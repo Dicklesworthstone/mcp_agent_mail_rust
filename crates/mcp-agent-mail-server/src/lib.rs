@@ -1066,6 +1066,15 @@ fn shutdown_runtime_services(config: &mcp_agent_mail_core::Config) {
     cleanup_shutdown_sqlite_sidecars(config);
 }
 
+fn start_archive_write_queues(config: &mcp_agent_mail_core::Config) {
+    mcp_agent_mail_storage::wbq_start();
+    // Ack-fast recovery replays writes journaled before a previous server died.
+    mcp_agent_mail_storage::archive_backlog_recover(config);
+    // Receipts and contacts can create recovery debt without enqueueing a
+    // message. Publish it even if this server never sends new mail.
+    let _ = mcp_agent_mail_storage::get_commit_coalescer();
+}
+
 fn shutdown_archive_write_queues() {
     mcp_agent_mail_storage::wbq_shutdown();
     // Both archive queues can enqueue Git commits. Stop the retry worker and
@@ -2265,12 +2274,7 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     integrity_guard::start(config);
     disk_monitor::start(config);
     maintenance::start(config);
-    mcp_agent_mail_storage::wbq_start();
-    // Ack-fast crash recovery (br-ack-fast-storage-commit-reply-3ac88): replay any
-    // archive writes journaled by a process killed after the DB commit but before
-    // materialization. The retention worker also reconciles DB-only messages
-    // without requiring a client read or retry, matching HTTP/TUI startup.
-    mcp_agent_mail_storage::archive_backlog_recover(config);
+    start_archive_write_queues(config);
     retention::anchor_settled_writes();
     retention::start(config);
 
@@ -4801,9 +4805,7 @@ fn run_http_supervised(
     let _ = startup_checks::write_listener_pid_hint(&config.http_host, config.http_port);
     heal_storage_lock_artifacts(config, None);
     init_search_bridge(config, &startup_scope.workers);
-    mcp_agent_mail_storage::wbq_start();
-    // Ack-fast crash recovery (br-ack-fast-storage-commit-reply-3ac88).
-    mcp_agent_mail_storage::archive_backlog_recover(config);
+    start_archive_write_queues(config);
     retention::anchor_settled_writes();
 
     // Initialize the Air Traffic Controller engine for proactive agent coordination.
@@ -4889,9 +4891,7 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
 
     // ── 2. Pre-paint essentials only ────────────────────────────────
     heal_storage_lock_artifacts(config, None);
-    mcp_agent_mail_storage::wbq_start();
-    // Ack-fast crash recovery (br-ack-fast-storage-commit-reply-3ac88).
-    mcp_agent_mail_storage::archive_backlog_recover(config);
+    start_archive_write_queues(config);
     retention::anchor_settled_writes();
     atc::init_global_atc(config);
     start_atc_operator_runtime(config);
