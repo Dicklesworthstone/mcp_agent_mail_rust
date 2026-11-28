@@ -219,6 +219,10 @@ impl<'a> DbStatQueryBatcher<'a> {
             fetch_reservation_snapshot_bundle(self.conn, now, self.sqlite_path, previous);
         let counts =
             self.fetch_counts_with_reservation_count(reservation_bundle.active_count, previous);
+        // The total includes historical identities. A successful live roster
+        // query can legitimately return fewer rows, including none.
+        let roster = fetch_agents_list(self.conn, self.primary_sqlite_path);
+        let retry_roster = roster.is_none();
         let mut snapshot = DbStatSnapshot {
             projects: counts.projects,
             agents: counts.agents,
@@ -226,7 +230,11 @@ impl<'a> DbStatQueryBatcher<'a> {
             file_reservations: counts.file_reservations,
             contact_links: counts.contact_links,
             ack_pending: counts.ack_pending,
-            agents_list: fetch_agents_list(self.conn, self.primary_sqlite_path),
+            agents_list: roster.unwrap_or_else(|| {
+                previous
+                    .filter(|_| counts.agents > 0)
+                    .map_or_else(Vec::new, |snapshot| snapshot.agents_list.clone())
+            }),
             projects_list: fetch_projects_list_with_reservation_counts(
                 self.conn,
                 Some(&reservation_bundle.active_counts_by_project),
@@ -240,6 +248,7 @@ impl<'a> DbStatQueryBatcher<'a> {
             &mut snapshot,
             self.sqlite_path,
             self.primary_sqlite_path,
+            retry_roster,
             &reservation_bundle.active_counts_by_project,
         );
         restore_missing_project_rollup_counts_from_previous(
@@ -1301,14 +1310,6 @@ fn restore_missing_detail_lists_from_previous(
         return;
     };
 
-    maybe_reuse_previous_detail_list(
-        "agents",
-        snapshot.agents,
-        MAX_AGENTS,
-        &mut snapshot.agents_list,
-        &previous.agents_list,
-        sqlite_path,
-    );
     restore_missing_agent_fields_from_previous(
         &mut snapshot.agents_list,
         &previous.agents_list,
@@ -1351,7 +1352,10 @@ fn restore_missing_agent_fields_from_previous(
         && current_agents.iter().any(agent_summary_missing_core_fields)
         && current_agents
             .iter()
-            .all(|agent| unique_previous_agent_summary(previous_agents, agent).is_some())
+            .zip(previous_agents)
+            .all(|(current, previous)| {
+                current.name == previous.name && current.project == previous.project
+            })
     {
         current_agents.clone_from_slice(previous_agents);
         tracing::warn!(
@@ -1611,9 +1615,14 @@ fn refill_missing_detail_lists_from_sqlite(
     snapshot: &mut DbStatSnapshot,
     sqlite_path: Option<&str>,
     primary_sqlite_path: Option<&str>,
+    retry_roster: bool,
     reservation_counts: &HashMap<i64, u64>,
 ) {
-    if !snapshot_has_missing_detail_lists(snapshot) {
+    let refill_agents = retry_roster && snapshot.agents > 0 && snapshot.agents_list.is_empty();
+    if !refill_agents
+        && (snapshot.projects == 0 || !snapshot.projects_list.is_empty())
+        && (snapshot.contact_links == 0 || !snapshot.contacts_list.is_empty())
+    {
         return;
     }
     let Some(sqlite_path) = sqlite_path else {
@@ -1626,8 +1635,8 @@ fn refill_missing_detail_lists_from_sqlite(
     // exit.
     let conn = guard_db_conn(conn, "tui_poller::refill_missing_detail_lists");
 
-    if snapshot.agents > 0 && snapshot.agents_list.is_empty() {
-        snapshot.agents_list = fetch_agents_list(&conn, primary_sqlite_path);
+    if refill_agents {
+        snapshot.agents_list = fetch_agents_list(&conn, primary_sqlite_path).unwrap_or_default();
     }
     if snapshot.projects > 0 && snapshot.projects_list.is_empty() {
         snapshot.projects_list =
@@ -1709,13 +1718,13 @@ pub(crate) fn timestamp_sort_expr(column: &str) -> String {
 }
 
 /// Fetch the agent list ordered by most recently active.
-fn fetch_agents_list(conn: &DbConn, primary_sqlite_path: Option<&str>) -> Vec<AgentSummary> {
-    let base_rows = fetch_agent_list_rows(conn);
-    if base_rows.is_empty() {
-        return Vec::new();
-    }
+fn fetch_agents_list(
+    conn: &DbConn,
+    primary_sqlite_path: Option<&str>,
+) -> Option<Vec<AgentSummary>> {
+    let base_rows = fetch_agent_list_rows(conn)?;
     let health_inputs = fetch_agent_health_inputs(conn, &base_rows, primary_sqlite_path);
-    base_rows
+    let agents = base_rows
         .into_iter()
         .map(|row| {
             let health = health_inputs.get(&row.id).map(compute_agent_health);
@@ -1728,24 +1737,24 @@ fn fetch_agents_list(conn: &DbConn, primary_sqlite_path: Option<&str>) -> Vec<Ag
                 health,
             }
         })
-        .collect()
+        .collect();
+    Some(agents)
 }
 
-fn fetch_agent_list_rows(conn: &DbConn) -> Vec<AgentListRow> {
-    let available_columns = table_column_names(conn, "agents").unwrap_or_default();
-    if available_columns.is_empty() || !available_columns.contains("id") {
-        return Vec::new();
+fn fetch_agent_list_rows(conn: &DbConn) -> Option<Vec<AgentListRow>> {
+    let available_columns = table_column_names(conn, "agents")?;
+    if !available_columns.contains("id") {
+        return None;
     }
     let has_project_id = available_columns.contains("project_id");
-    let has_projects_slug =
-        table_has_required_columns(conn, "projects", &["id", "slug"]).unwrap_or(false);
+    let has_projects_slug = table_has_required_columns(conn, "projects", &["id", "slug"])?;
     let has_name = available_columns.contains("name");
     let has_program = available_columns.contains("program");
     let has_model = available_columns.contains("model");
     let has_last_active = available_columns.contains("last_active_ts");
     let has_retired_at = available_columns.contains("retired_at");
     let has_deregistration_ledger =
-        table_has_required_columns(conn, "agent_deregistrations", &["agent_id"]).unwrap_or(false);
+        table_has_required_columns(conn, "agent_deregistrations", &["agent_id"])?;
 
     let raw_project_id_select = if has_project_id {
         "a.project_id AS raw_project_id"
@@ -1796,74 +1805,72 @@ fn fetch_agent_list_rows(conn: &DbConn) -> Vec<AgentListRow> {
     } else {
         format!("WHERE {}", lifecycle_predicates.join(" AND "))
     };
-    conn.query_sync(
-        &format!(
-            "SELECT \
-                a.id AS raw_agent_id, \
-                {raw_project_id_select}, \
-                {project_slug_select}, \
-                {name_select}, \
-                {program_select}, \
-                {model_select}, \
-                {last_active_select} \
-             FROM agents a \
-             {project_join} \
-             {lifecycle_where} \
-             ORDER BY {last_active_sort} DESC, a.id DESC \
-             LIMIT {MAX_AGENTS}"
-        ),
-        &[],
-    )
-    .ok()
-    .map(|rows| {
-        rows.into_iter()
-            .filter_map(|row| {
-                let agent_id = parse_raw_i64(&row, "raw_agent_id")?;
-                let project_id = parse_raw_i64(&row, "raw_project_id").unwrap_or(0);
-                let project = row
-                    .get_named::<String>("project_slug")
-                    .ok()
-                    .or_else(|| row.get_as::<String>(2).ok())
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| {
-                        if has_project_id {
-                            format!("[unknown-project-{project_id}]")
-                        } else {
-                            String::new()
-                        }
-                    });
-                let name = row
-                    .get_named::<String>("name")
-                    .ok()
-                    .or_else(|| row.get_as::<String>(3).ok())
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"));
-                let program = row
-                    .get_named::<String>("program")
-                    .ok()
-                    .or_else(|| row.get_as::<String>(4).ok())
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_default();
-                let model = row
-                    .get_named::<String>("model")
-                    .ok()
-                    .or_else(|| row.get_as::<String>(5).ok())
-                    .unwrap_or_default();
-                Some(AgentListRow {
-                    id: agent_id,
-                    project,
-                    name,
-                    program,
-                    model,
-                    last_active_ts: parse_raw_ts(&row, "last_active_ts"),
-                })
+    let rows = conn
+        .query_sync(
+            &format!(
+                "SELECT \
+                    a.id AS raw_agent_id, \
+                    {raw_project_id_select}, \
+                    {project_slug_select}, \
+                    {name_select}, \
+                    {program_select}, \
+                    {model_select}, \
+                    {last_active_select} \
+                 FROM agents a \
+                 {project_join} \
+                 {lifecycle_where} \
+                 ORDER BY {last_active_sort} DESC, a.id DESC \
+                 LIMIT {MAX_AGENTS}"
+            ),
+            &[],
+        )
+        .ok()?;
+    rows.into_iter()
+        .map(|row| {
+            let agent_id = parse_raw_i64(&row, "raw_agent_id")?;
+            let project_id = parse_raw_i64(&row, "raw_project_id").unwrap_or(0);
+            let project = row
+                .get_named::<String>("project_slug")
+                .ok()
+                .or_else(|| row.get_as::<String>(2).ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| {
+                    if has_project_id {
+                        format!("[unknown-project-{project_id}]")
+                    } else {
+                        String::new()
+                    }
+                });
+            let name = row
+                .get_named::<String>("name")
+                .ok()
+                .or_else(|| row.get_as::<String>(3).ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"));
+            let program = row
+                .get_named::<String>("program")
+                .ok()
+                .or_else(|| row.get_as::<String>(4).ok())
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_default();
+            let model = row
+                .get_named::<String>("model")
+                .ok()
+                .or_else(|| row.get_as::<String>(5).ok())
+                .unwrap_or_default();
+            Some(AgentListRow {
+                id: agent_id,
+                project,
+                name,
+                program,
+                model,
+                last_active_ts: parse_raw_ts(&row, "last_active_ts"),
             })
-            .collect()
-    })
-    .unwrap_or_default()
+        })
+        .collect()
 }
 
 fn fetch_agent_health_inputs(
@@ -6318,7 +6325,7 @@ first body
         let db_path = dir.path().join("test_agents_no_table.db");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open");
         // No tables created
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents, [] as [AgentSummary; 0]);
     }
 
@@ -6392,6 +6399,7 @@ first body
             &mut snapshot,
             Some(&db_path_str),
             Some(&db_path_str),
+            true,
             &HashMap::new(),
         );
 
@@ -6702,7 +6710,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 3);
         assert_eq!(agents[0].name, "NewAgent");
         assert_eq!(agents[1].name, "MidAgent");
@@ -6748,7 +6756,7 @@ first body
         )
         .expect("insert deregistration");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 1);
         assert_eq!(agents[0].name, "ActiveAgent");
     }
@@ -6772,7 +6780,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "Beta");
         assert_eq!(agents[1].name, "Alpha");
@@ -6797,7 +6805,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "FreshAgent");
         assert_eq!(agents[1].name, "LegacyAgent");
@@ -6823,7 +6831,7 @@ first body
         )
         .expect("insert");
 
-        let agents = fetch_agents_list(&conn, None);
+        let agents = fetch_agents_list(&conn, None).expect("read roster");
         assert_eq!(agents.len(), 2);
         assert_eq!(agents[0].name, "[unknown-agent-7]");
         assert_eq!(agents[0].program, "");
@@ -8259,6 +8267,46 @@ first body
             Some(DbPollSnapshotUpdate::Snapshot(snapshot)) => snapshot,
             _ => panic!("expected updated snapshot data"),
         }
+    }
+
+    #[test]
+    fn snapshot_drops_agents_as_they_retire_and_deregister() {
+        let (_dir, state) = retired_poller_fixture();
+        let conn = &state.conn;
+        conn.execute_sync("UPDATE agents SET retired_at = NULL", &[])
+            .unwrap();
+        conn.execute_sync("DELETE FROM agent_deregistrations", &[])
+            .unwrap();
+        let batcher = DbStatQueryBatcher::new(conn);
+        let before = batcher.fetch_snapshot(None);
+        assert_eq!(before.agents_list.len(), 2);
+        assert_eq!(before.agents_list[0].name, "GreenStone");
+
+        // A missing field can be recovered without replacing today's ordering.
+        conn.execute_sync(
+            "UPDATE agents SET last_active_ts = 10, program = NULL WHERE id = 1",
+            &[],
+        )
+        .unwrap();
+        let active = batcher.fetch_snapshot(Some(&before));
+        assert_eq!(active.agents_list[0].name, "BlueLake");
+        assert_eq!(active.agents_list[0].program, "test");
+
+        conn.execute_sync("UPDATE agents SET retired_at = 3 WHERE id = 1", &[])
+            .unwrap();
+        let retired = batcher.fetch_snapshot(Some(&active));
+        assert_eq!(retired.agents, 2);
+        assert_eq!(retired.agents_list.len(), 1);
+        assert_eq!(retired.agents_list[0].name, "GreenStone");
+
+        conn.execute_sync(
+            "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (2, 4)",
+            &[],
+        )
+        .unwrap();
+        let gone = batcher.fetch_snapshot(Some(&retired));
+        assert_eq!(gone.agents, 2);
+        assert!(gone.agents_list.is_empty());
     }
 
     #[test]
