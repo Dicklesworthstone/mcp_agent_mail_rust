@@ -14318,9 +14318,14 @@ impl EmbedPolicy {
 /// one bounded, no-follow read avoids a second path lookup after sniffing and
 /// also catches files that grow after the tool layer's size preflight.
 fn read_attachment_bytes(file_path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    // Preserve the conversion safety bound; configured per-file and total
-    // message limits are enforced by the tool layer before archive work.
-    let effective_limit = max_bytes.max(FALLBACK_MAX_ATTACHMENT_BYTES);
+    // The tool layer's metadata preflight cannot authorize later file growth
+    // or replacement. Enforce the configured bound against the bytes actually
+    // read; the fallback applies only when the operator selected unlimited.
+    let effective_limit = if max_bytes == 0 {
+        FALLBACK_MAX_ATTACHMENT_BYTES
+    } else {
+        max_bytes
+    };
     let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
         file_path,
         effective_limit as u64,
@@ -27847,6 +27852,92 @@ mod tests {
             assert!(matches!(error, StorageError::InvalidPath(_)));
             assert!(error.to_string().contains(expected), "{error}");
         }
+        assert!(!archive.root.join("attachments/files").exists());
+    }
+
+    #[test]
+    fn attachment_source_limit_is_enforced_before_raw_publication() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.max_attachment_bytes = 4;
+        let archive = ensure_archive(&config, "bounded-raw-publication").unwrap();
+        let source = archive.root.join("report.md");
+        fs::write(&source, b"12345").unwrap();
+
+        for result in [
+            store_raw_attachment(&archive, &source, config.max_attachment_bytes),
+            store_explicit_attachment(&archive, &config, &source, EmbedPolicy::File),
+        ] {
+            let error = result.expect_err("storage must enforce the configured source limit");
+            assert!(matches!(error, StorageError::InvalidPath(_)));
+            assert!(error.to_string().contains("max 4 bytes"), "{error}");
+        }
+        assert!(!archive.root.join("attachments/files").exists());
+        assert_eq!(fs::read(&source).unwrap(), b"12345");
+
+        // The bound is inclusive, including on the public raw-storage path.
+        fs::write(&source, b"1234").unwrap();
+        let stored = store_raw_attachment(&archive, &source, 4).unwrap();
+        assert_eq!(stored.meta.bytes, 4);
+        assert_eq!(
+            fs::read(archive.repo_root.join(stored.meta.path.unwrap())).unwrap(),
+            b"1234"
+        );
+    }
+
+    #[test]
+    fn attachment_source_limit_is_enforced_before_image_conversion() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "bounded-image-conversion").unwrap();
+        let source = archive.root.join("image.png");
+        create_test_png(&source);
+        let original = fs::read(&source).unwrap();
+        config.max_attachment_bytes = original.len() - 1;
+
+        for result in [
+            store_attachment(&archive, &config, &source, EmbedPolicy::File),
+            store_explicit_attachment(&archive, &config, &source, EmbedPolicy::Inline),
+        ] {
+            let error = result.expect_err("conversion must not bypass its source byte bound");
+            assert!(matches!(error, StorageError::InvalidPath(_)));
+            assert!(
+                error.to_string().contains("Attachment too large"),
+                "{error}"
+            );
+        }
+        assert!(!archive.root.join("attachments/_manifests").exists());
+        assert_eq!(fs::read(&source).unwrap(), original);
+
+        config.max_attachment_bytes = original.len();
+        let stored = store_attachment(&archive, &config, &source, EmbedPolicy::File).unwrap();
+        assert_eq!(stored.meta.media_type, "image/webp");
+        assert_eq!((stored.meta.width, stored.meta.height), (4, 4));
+    }
+
+    #[test]
+    fn attachment_source_growth_after_preflight_cannot_raise_the_configured_limit() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.max_attachment_bytes = 4;
+        let archive = ensure_archive(&config, "attachment-source-growth").unwrap();
+        let source = archive.root.join("report.md");
+        fs::write(&source, b"1234").unwrap();
+        assert_eq!(fs::metadata(&source).unwrap().len(), 4);
+
+        // Model the mutable source between metadata admission and the actual
+        // no-follow read. All callers must bind the limit to those later bytes.
+        fs::write(&source, b"12345").unwrap();
+        let error = process_attachments(
+            &archive,
+            &config,
+            &archive.root,
+            &["report.md".to_string()],
+            EmbedPolicy::Auto,
+        )
+        .expect_err("the batch path must reject a source that outgrew preflight");
+        assert!(matches!(error, StorageError::InvalidPath(_)));
+        assert!(error.to_string().contains("max 4 bytes"), "{error}");
         assert!(!archive.root.join("attachments/files").exists());
     }
 
