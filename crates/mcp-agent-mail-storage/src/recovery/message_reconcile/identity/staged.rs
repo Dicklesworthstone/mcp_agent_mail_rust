@@ -99,15 +99,16 @@ fn committed_entry<'repo>(
     head.get_path(Path::new(path))
 }
 
-pub(super) fn preflight(
+pub(super) fn preflight_bundle(
     repo: &Repository,
     archive: &ProjectArchive,
     message_id: i64,
-    canonical: &str,
-    expected: Oid,
+    canonical_entry: (&str, Oid),
+    required_entries: &[(String, Oid)],
     head: Option<&Tree<'_>>,
     budget: &mut CanonicalScanBudget<'_>,
 ) -> crate::Result<()> {
+    let (canonical, expected) = canonical_entry;
     budget.checkpoint("staged index open")?;
     let path = repo.path().join("index");
     if crate::path_existing_prefix_has_symlink(&path)? {
@@ -153,6 +154,7 @@ pub(super) fn preflight(
     // Reuse only the interpretation of byte-identical, freshly read input.
     // Every budget, ancestor, HEAD, object and message check below still runs.
     let index = decoded::open(repo, bytes, count, budget)?;
+    check_required_entries(&index, required_entries, budget)?;
     let root = crate::archive_project_root_checked(archive)?.join("messages");
     let relative = crate::rel_path_cached(&archive.canonical_repo_root, &root)?;
     let prefix = format!("{relative}/");
@@ -235,6 +237,45 @@ pub(super) fn preflight(
     Ok(())
 }
 
+/// Index-independent commits may legitimately leave a path absent from the
+/// index. A staged replacement, merge or directory obstruction is positive
+/// conflicting evidence even when HEAD and the worktree still match.
+fn check_required_entries(
+    index: &ObservedIndex,
+    required: &[(String, Oid)],
+    budget: &mut CanonicalScanBudget<'_>,
+) -> crate::Result<()> {
+    for (path, expected) in required {
+        budget.checkpoint("staged retention path")?;
+        reject_ancestor_entries(index, path, budget)?;
+        if index.find_prefix(&format!("{path}/"))?.is_some() {
+            return Err(invalid(format!(
+                "staged directory obstructs archive file {path}"
+            )));
+        }
+        if let Some(start) = index.find_prefix(path)? {
+            for position in start..index.len() {
+                let entry = index
+                    .get(position)
+                    .ok_or_else(|| invalid("staged retention path lost its index entry"))?;
+                if entry.path.as_ref() != path.as_bytes() {
+                    break;
+                }
+                budget.visit()?;
+                if entry.flags & 0x3000 != 0
+                    || !matches!(entry.mode, 0o100644 | 0o100755)
+                    || entry.id != *expected
+                {
+                    return Err(invalid(format!(
+                        "conflicting staged archive file {path}; preserved"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn canonical_artifact(suffix: &[u8]) -> crate::Result<bool> {
     let mut parts = suffix.split(|byte| *byte == b'/');
     let Some(year) = parts.next() else {
@@ -261,6 +302,26 @@ mod tests {
     use super::super::super::{ReconcileResult, reconcile_message_bundle};
     use super::*;
     use serde_json::json;
+
+    fn preflight(
+        repo: &Repository,
+        archive: &ProjectArchive,
+        message_id: i64,
+        canonical: &str,
+        expected: Oid,
+        head: Option<&Tree<'_>>,
+        budget: &mut CanonicalScanBudget<'_>,
+    ) -> crate::Result<()> {
+        preflight_bundle(
+            repo,
+            archive,
+            message_id,
+            (canonical, expected),
+            &[],
+            head,
+            budget,
+        )
+    }
 
     fn stage(repo: &Repository, archive: &ProjectArchive, path: &Path, bytes: &[u8]) -> Oid {
         crate::ensure_parent_dir(path).unwrap();

@@ -237,6 +237,17 @@ pub(super) fn revalidate_prepared(
     message_files_missing: bool,
     budget: &mut CanonicalScanBudget<'_>,
 ) -> crate::Result<bool> {
+    revalidate_bundle(repo, archive, proof, message_files_missing, &[], budget)
+}
+
+fn revalidate_bundle(
+    repo: &Repository,
+    archive: &ProjectArchive,
+    proof: &CommittedIdentityProof,
+    message_files_missing: bool,
+    required_index_entries: &[(String, Oid)],
+    budget: &mut CanonicalScanBudget<'_>,
+) -> crate::Result<bool> {
     budget.checkpoint("git proof revalidation")?;
     let tree = head_tree_for_identity(repo, budget)?;
     let root = crate::archive_project_root_checked(archive)?.join("messages");
@@ -251,12 +262,12 @@ pub(super) fn revalidate_prepared(
     }
     // Even a complete committed bundle can coexist with conflicting staged
     // evidence. Read current index bytes only after taking publication locks.
-    staged::preflight(
+    staged::preflight_bundle(
         repo,
         archive,
         proof.message_id,
-        &proof.canonical,
-        proof.expected,
+        (&proof.canonical, proof.expected),
+        required_index_entries,
         tree.as_ref(),
         budget,
     )?;
@@ -270,11 +281,12 @@ pub(super) fn preflight(
     repo: &Repository,
     archive: &ProjectArchive,
     message_id: i64,
-    canonical: &str,
-    expected: Oid,
+    canonical_entry: (&str, Oid),
+    required_index_entries: &[(String, Oid)],
     message_files_missing: bool,
     budget: &mut CanonicalScanBudget<'_>,
 ) -> crate::Result<bool> {
+    let (canonical, expected) = canonical_entry;
     let proof = prepare_committed(
         repo,
         archive,
@@ -284,7 +296,14 @@ pub(super) fn preflight(
         message_files_missing,
         budget,
     )?;
-    revalidate_prepared(repo, archive, &proof, message_files_missing, budget)
+    revalidate_bundle(
+        repo,
+        archive,
+        &proof,
+        message_files_missing,
+        required_index_entries,
+        budget,
+    )
 }
 
 fn date_trees(
@@ -1053,8 +1072,16 @@ mod tests {
                 ..Default::default()
             },
         ] {
-            let error =
-                preflight(&repo, &archive, 42, &relative, oid, true, &mut budget).unwrap_err();
+            let error = preflight(
+                &repo,
+                &archive,
+                42,
+                (&relative, oid),
+                &[],
+                true,
+                &mut budget,
+            )
+            .unwrap_err();
             assert!(error.to_string().contains("budget"), "{error}");
         }
         // Retain the same HEAD allowance after charging the real index snapshot.
@@ -1071,7 +1098,18 @@ mod tests {
             bytes_left: 2048 + index_bytes,
             ..Default::default()
         };
-        assert!(!preflight(&repo, &archive, 42, &relative, oid, true, &mut budget).unwrap());
+        assert!(
+            !preflight(
+                &repo,
+                &archive,
+                42,
+                (&relative, oid),
+                &[],
+                true,
+                &mut budget
+            )
+            .unwrap()
+        );
         assert_eq!(budget.entries_left, 7);
         assert_eq!(budget.bytes_left, 2048 - bytes.len() as u64);
         assert_eq!(std::fs::read(source).unwrap(), bytes);

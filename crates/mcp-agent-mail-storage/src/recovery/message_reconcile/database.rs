@@ -1044,7 +1044,7 @@ fn verify_prepared_without_mutation(
         return Err(changed());
     }
     if !matches!(
-        verify_retention_archive_at(&archive, prepared, &mut 0, &committed, control),
+        verify_retention_archive_at(&archive, prepared, &mut 0, &committed, control, None),
         Ok(Some(_))
     ) {
         super::checkpoint(control)?;
@@ -1057,7 +1057,7 @@ fn verify_prepared_without_mutation(
     if !committed.same_head(&archive)? {
         return Err(changed());
     }
-    if !canonical_identity_matches(&archive, prepared, &committed, control)? {
+    if !canonical_identity_matches(&archive, prepared, &committed, control, &[])? {
         return Ok(false);
     }
     super::checkpoint(control)?;
@@ -1078,6 +1078,7 @@ fn canonical_identity_matches(
     prepared: &PreparedMessage,
     committed: &CommittedMessages,
     control: Option<RepairControl<'_>>,
+    required_index_entries: &[(String, git2::Oid)],
 ) -> Result<bool, ReconcileFailure> {
     let paths = crate::message_paths_for_bundle(
         archive,
@@ -1099,8 +1100,8 @@ fn canonical_identity_matches(
             .as_i64()
             .filter(|id| *id > 0)
             .ok_or_else(|| super::invalid("message has no positive archive identity"))?,
-        &canonical,
-        expected,
+        (&canonical, expected),
+        required_index_entries,
         false,
         &mut budget,
     )?)
@@ -1592,17 +1593,31 @@ fn verify_retention_candidate(
     control: Option<RepairControl<'_>>,
 ) -> Result<Option<usize>, String> {
     let committed = CommittedMessages::open(archive)?;
-    let Some(bytes) =
-        verify_retention_archive_at(archive, prepared, admitted_bytes, &committed, control)?
+    let mut required_index_entries = Vec::new();
+    let Some(bytes) = verify_retention_archive_at(
+        archive,
+        prepared,
+        admitted_bytes,
+        &committed,
+        control,
+        Some(&mut required_index_entries),
+    )?
     else {
         return Ok(None);
     };
     // Retention relinquishes the live source. Even when all expected bytes
-    // match on disk and in HEAD, a conflicting canonical identity may still
-    // be staged for the next commit. Apply the same check as archive repair.
+    // match on disk and in HEAD, a replacement inbox, outbox or attachment
+    // may still be staged for the next commit. Check all required objects
+    // in the same bounded index snapshot as the canonical identity.
     if !committed.same_head(archive)?
-        || !canonical_identity_matches(archive, prepared, &committed, control)
-            .map_err(|error| error.detail)?
+        || !canonical_identity_matches(
+            archive,
+            prepared,
+            &committed,
+            control,
+            &required_index_entries,
+        )
+        .map_err(|error| error.detail)?
         || !committed.same_head(archive)?
     {
         return Err("retention canonical identity changed during verification".into());
@@ -1616,6 +1631,7 @@ fn verify_retention_archive_at(
     admitted_bytes: &mut usize,
     committed: &CommittedMessages,
     control: Option<RepairControl<'_>>,
+    mut required_index_entries: Option<&mut Vec<(String, git2::Oid)>>,
 ) -> Result<Option<usize>, String> {
     super::checkpoint(control).map_err(|error| error.to_string())?;
     let paths = crate::message_paths_for_bundle(
@@ -1720,6 +1736,11 @@ fn verify_retention_archive_at(
                 .map_err(|error| error.to_string())?
         {
             return Err("retention requires intact committed and on-disk archive copies".into());
+        }
+        if let Some(entries) = required_index_entries.as_deref_mut() {
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)
+                .map_err(|error| error.to_string())?;
+            entries.push((relative, oid));
         }
     }
     Ok(Some(bundle_bytes))
@@ -3215,6 +3236,24 @@ mod tests {
         });
     }
 
+    // Leave the verified blob in HEAD and on disk; only Git's index disagrees.
+    fn stage_retention_conflict(archive: &ProjectArchive, path: &std::path::Path) {
+        let original = std::fs::read(path).unwrap();
+        let mut conflicting = original.clone();
+        conflicting.extend_from_slice(b"\ndifferent staged contents");
+        std::fs::write(path, conflicting).unwrap();
+        stage_worktree_copy(archive, path);
+        std::fs::write(path, original).unwrap();
+    }
+
+    fn stage_worktree_copy(archive: &ProjectArchive, path: &std::path::Path) {
+        let repo = git2::Repository::open(&archive.repo_root).unwrap();
+        let relative = crate::rel_path_cached(&archive.canonical_repo_root, path).unwrap();
+        let mut index = repo.index().unwrap();
+        index.add_path(std::path::Path::new(&relative)).unwrap();
+        index.write().unwrap();
+    }
+
     #[test]
     fn retention_preserves_db_source_while_conflicting_canonical_payload_is_staged() {
         retention_fixture(2, |cx, pool, config| {
@@ -3233,34 +3272,27 @@ mod tests {
             .unwrap()
             .0;
             let repo = git2::Repository::open(&archive.repo_root).unwrap();
-            let relative =
-                crate::rel_path_cached(&archive.canonical_repo_root, &paths.canonical).unwrap();
-            let canonical = std::path::Path::new(&relative);
-            let original = std::fs::read(&paths.canonical).unwrap();
-            std::fs::write(
-                &paths.canonical,
-                crate::render_message_bundle_content(&prepared.message, "different staged body")
-                    .unwrap(),
-            )
-            .unwrap();
-            let mut index = repo.index().unwrap();
-            index.add_path(canonical).unwrap();
-            index.write().unwrap();
-            std::fs::write(&paths.canonical, &original).unwrap();
-            let staged = std::fs::read(repo.path().join("index")).unwrap();
-
             let mut cursor = ArchivePruneCursor::default();
             let stop = AtomicBool::new(false);
-            let refused =
-                prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
-                    .unwrap();
-            assert_eq!((refused.deferred, refused.pruned.deleted_messages), (1, 1));
-            assert_eq!(retained_message_ids(cx, pool), [901]);
-            assert_eq!(std::fs::read(repo.path().join("index")).unwrap(), staged);
-            assert_eq!(std::fs::read(&paths.canonical).unwrap(), original);
-
-            index.add_path(canonical).unwrap();
-            index.write().unwrap();
+            for (i, path) in [&paths.canonical, &paths.outbox]
+                .into_iter()
+                .chain(&paths.inbox)
+                .enumerate()
+            {
+                let original = std::fs::read(path).unwrap();
+                stage_retention_conflict(&archive, path);
+                let staged = std::fs::read(repo.path().join("index")).unwrap();
+                let refused =
+                    prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
+                        .unwrap();
+                // The unrelated settled message remains independently prunable.
+                assert_eq!(refused.pruned.deleted_messages, u64::from(i == 0));
+                assert_eq!(refused.deferred, 1, "{}", path.display());
+                assert_eq!(retained_message_ids(cx, pool), [901]);
+                assert_eq!(std::fs::read(repo.path().join("index")).unwrap(), staged);
+                assert_eq!(std::fs::read(path).unwrap(), original);
+                stage_worktree_copy(&archive, path);
+            }
             let cleared =
                 prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
                     .unwrap();
@@ -3332,6 +3364,14 @@ mod tests {
             assert_eq!(missing.deferred, 1);
             assert_eq!(retained_message_ids(cx, pool), [901]);
             std::fs::rename(&held, &path).unwrap();
+            stage_retention_conflict(&archive, &path);
+            let staged =
+                prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
+                    .unwrap();
+            assert_eq!((staged.deferred, staged.pruned.deleted_messages), (1, 0));
+            assert_eq!(retained_message_ids(cx, pool), [901]);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            stage_worktree_copy(&archive, &path);
             let complete =
                 prune_archived_message_batch(cx, pool, config, 3_000_000, &mut cursor, &stop)
                     .unwrap();
