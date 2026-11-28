@@ -9373,7 +9373,7 @@ enum RecoveryPublication {
 /// Commit each recovery publication as one consistent generation. Holding the
 /// DB-owned publication lock binds the current witness to durable per-key debt
 /// from every producer; temporary files, the outbox and locks stay out of Git.
-/// Returns true if background publication deferred a busy state lock.
+/// Returns true if background publication should back off before retrying.
 fn publish_pending_recovery_state(mode: RecoveryPublication) -> bool {
     use mcp_agent_mail_db::recovery_state;
 
@@ -9397,7 +9397,26 @@ fn publish_pending_recovery_state(mode: RecoveryPublication) -> bool {
         // before retaining recovery's state lock. A busy archive must not
         // consume the receipt/contact writers' bounded lock budget. Nested
         // commit guards on this thread reuse the outer mutation lease.
-        let _mutation = ArchiveMutationGuard::begin_at(&root);
+        let _mutation = match mode {
+            RecoveryPublication::Flush => ArchiveMutationGuard::begin_at(&root),
+            RecoveryPublication::Background => {
+                // All coalescer workers visit this path before selecting
+                // ordinary commits. Share the bounded, fair admission used
+                // for message repair so a busy publisher cannot park the
+                // entire pool behind a checkpoint attempt. No paths have
+                // been claimed yet. Since the fence is process-wide, a
+                // timeout also ends this pass over the other pending roots.
+                match ArchiveMutationGuard::begin_message_repair(&root, || false) {
+                    Ok(guard) => guard,
+                    Err(StorageError::LockContention { .. }) => return true,
+                    Err(error) => {
+                        tracing::warn!(root = %root.display(), %error, "recovery state archive admission deferred");
+                        busy = true;
+                        continue;
+                    }
+                }
+            }
+        };
         // A simultaneous flush sees an in-flight root, takes this same fence,
         // and observes either completed publication or the restored claim.
         let Some(claim) = recovery_state::claim_archive_paths(&root) else {
@@ -9425,6 +9444,7 @@ fn publish_pending_recovery_state(mode: RecoveryPublication) -> bool {
             Ok(Some(())) => claim.complete(),
             Ok(None) => busy = true,
             Err(error) => {
+                busy = true;
                 tracing::warn!(root = %root.display(), %error, "recovery state Git publication deferred");
             }
         }
@@ -40996,6 +41016,48 @@ mod tests {
         assert!(fs::read(config.storage_root.join("recovery-state/.git-pending.jsonl"))
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn background_recovery_yields_busy_archive_fence_and_retries_the_same_debt() {
+        if !isolated_coalescer_regression(
+            "tests::background_recovery_yields_busy_archive_fence_and_retries_the_same_debt",
+        ) {
+            return;
+        }
+        use mcp_agent_mail_db::recovery_state;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "busy-publication").unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        drop(conn);
+        let pending = config.storage_root.join("recovery-state/.git-pending.jsonl");
+        let initial = fs::read(&pending).unwrap();
+        assert!(!initial.is_empty());
+
+        let fence = ArchiveMutationGuard::begin_at(&config.storage_root);
+        let epoch = archive_mutation_epoch();
+        let (sent, received) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let busy = publish_pending_recovery_state(RecoveryPublication::Background);
+            sent.send(busy)
+        });
+        let yielded = received.recv_timeout(Duration::from_secs(3));
+        let retained = fs::read(&pending).unwrap();
+        let epoch_after = archive_mutation_epoch();
+        drop(fence);
+        worker.join().unwrap().unwrap();
+        assert_eq!(yielded, Ok(true), "background publication waited for the owner");
+        assert_eq!(retained, initial);
+        assert_eq!(epoch_after, epoch, "deferral opened a mutation window");
+
+        assert!(!publish_pending_recovery_state(RecoveryPublication::Background));
+        assert!(fs::read(&pending).unwrap().is_empty());
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        assert!(head_tree_contains(&repo, Path::new("recovery-state/active.json")));
     }
 
     #[test]
