@@ -16265,8 +16265,11 @@ mod alien_enhancement_tests {
 
         let first_ts = 1_700_000_000_000_000;
         let first_effect = restarted_identity_effect(&config, first_ts);
-        let first = crate::append_atc_experience_for_effect(&pool, &first_effect)
-            .expect("append first lifetime");
+        let append = |effect: &crate::atc::AtcEffectPlan| {
+            let row = crate::build_atc_experience_row(effect);
+            crate::append_atc_experience_for_effect(&pool, effect, row)
+        };
+        let first = append(&first_effect).expect("append first lifetime");
         assert_eq!(first.state, ExperienceState::Planned);
         crate::capture_atc_execution_result(
             &pool,
@@ -16302,15 +16305,13 @@ mod alien_enhancement_tests {
         assert_eq!(first_effect.decision_id, second_effect.decision_id);
         assert_ne!(first_effect.trace_id, second_effect.trace_id);
         assert_ne!(first_effect.effect_id, second_effect.effect_id);
-        let stale_error = crate::append_atc_experience_for_effect(&pool, &first_effect)
+        let stale_error = append(&first_effect)
             .expect_err("a stale effect cannot attach to a reused decision ID");
         assert!(stale_error.contains("no longer matches"));
-        let second = crate::append_atc_experience_for_effect(&pool, &second_effect)
-            .expect("append second lifetime");
+        let second = append(&second_effect).expect("append second lifetime");
         assert_ne!(first.experience_id, second.experience_id);
         assert_eq!(second.state, ExperienceState::Planned);
-        let repeated = crate::append_atc_experience_for_effect(&pool, &second_effect)
-            .expect("repeated append is idempotent");
+        let repeated = append(&second_effect).expect("repeated append is idempotent");
         assert_eq!(repeated.experience_id, second.experience_id);
         crate::capture_atc_execution_result(
             &pool,

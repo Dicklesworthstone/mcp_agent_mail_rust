@@ -8111,13 +8111,14 @@ fn build_atc_experience_row(effect: &atc::AtcEffectPlan) -> Result<ExperienceRow
 fn append_atc_experience_for_effect(
     pool: &mcp_agent_mail_db::DbPool,
     effect: &atc::AtcEffectPlan,
+    decision_row: Result<ExperienceRow, String>,
 ) -> Result<ExperienceRow, String> {
     if !atc_durable_experience_store_writable(pool) {
         return Err("ATC durable experience store is disabled by runtime gate".to_string());
     }
 
     let started_at = Instant::now();
-    let row = match build_atc_experience_row(effect) {
+    let row = match decision_row {
         Ok(row) => row,
         Err(error) => {
             mcp_agent_mail_core::global_metrics()
@@ -9567,7 +9568,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
     /// Refresh durable ATC population state once per minute to avoid cold-start
     /// emptiness and to absorb agents registered outside the current process.
     const ATC_POPULATION_SYNC_INTERVAL_MICROS: i64 = 60_000_000;
-    let mut pending_effects: VecDeque<atc::AtcEffectPlan> = VecDeque::new();
+    let mut pending_effects = VecDeque::new();
     let mut pending_effect_keys: HashSet<String> = HashSet::new();
     let mut atc_resolution_tick_counter: u64 = 0;
     let mut executor_registered_projects = AtcExecutorProjectCache::default();
@@ -9641,33 +9642,20 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
         // execute effects.  Shadow and DryRun modes suppress all real actions,
         // so recording experiences for them generates write churn without any
         // learning value.
-        for mut effect in new_effects {
-            if durable_writes_enabled {
-                if let Some(pool) = atc_db_pool.as_ref() {
-                    match append_atc_experience_for_effect(pool, &effect) {
-                        Ok(experience) => {
-                            effect.experience_id = Some(experience.experience_id);
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                decision_id = effect.decision_id,
-                                %error,
-                                "failed to append ATC experience"
-                            );
-                        }
-                    }
-                }
-            }
+        for effect in new_effects {
             let effect_key = atc_effect_semantic_key(&effect);
             if pending_effect_keys.insert(effect_key) {
                 // Enforce backpressure: if the queue is full, drop the oldest
                 // pending effect to make room. This prevents unbounded memory
                 // growth under sustained alert conditions.
                 while pending_effects.len() >= MAX_PENDING_EFFECTS {
-                    if let Some(dropped) = pending_effects.pop_front() {
+                    if let Some((dropped, _)) = pending_effects.pop_front() {
                         let dropped_key = atc_effect_semantic_key(&dropped);
                         pending_effect_keys.remove(&dropped_key);
-                        if durable_writes_enabled && let Some(pool) = atc_db_pool.as_ref() {
+                        if durable_writes_enabled
+                            && dropped.experience_id.is_some()
+                            && let Some(pool) = atc_db_pool.as_ref()
+                        {
                             capture_atc_execution_result(
                                 pool,
                                 dropped.experience_id,
@@ -9696,24 +9684,44 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                         );
                     }
                 }
-                pending_effects.push_back(effect);
+                // Retain the deciding ledger evidence while it is still available.
+                // Queue pressure or duplicate proposals must never create DB rows.
+                let decision_row = (durable_writes_enabled && effect.experience_id.is_none())
+                    .then(|| build_atc_experience_row(&effect));
+                pending_effects.push_back((effect, decision_row));
             }
         }
 
         cooldowns.prune(now_micros);
         let mut processed_this_tick = 0_usize;
         while processed_this_tick < ATC_OPERATOR_ACTION_CAPACITY {
-            let Some(effect) = pending_effects.pop_front() else {
+            let Some((mut effect, decision_row)) = pending_effects.pop_front() else {
                 break;
             };
             let cooldown_key = atc_effect_semantic_key(&effect);
             pending_effect_keys.remove(&cooldown_key);
+            let family = effect.semantics.family.clone();
+            let mut append_attempted = false;
             let status = cooldowns.execute(
                 &cooldown_key,
-                &effect.semantics.family,
+                &family,
                 effect.semantics.cooldown_micros,
                 now_micros,
                 || {
+                    if durable_writes_enabled
+                        && let Some(pool) = atc_db_pool.as_ref()
+                        && let Some(row) = decision_row
+                    {
+                        append_attempted = true;
+                        match append_atc_experience_for_effect(pool, &effect, row) {
+                            Ok(experience) => effect.experience_id = Some(experience.experience_id),
+                            Err(error) => tracing::warn!(
+                                decision_id = effect.decision_id,
+                                %error,
+                                "failed to append ATC experience"
+                            ),
+                        }
+                    }
                     execute_atc_effect(
                         executor_runtime.as_ref(),
                         executor_mode,
@@ -9723,7 +9731,10 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                 },
             );
             // Capture execution result into durable experience store (br-0qt6e.2.2).
-            if durable_writes_enabled && let Some(pool) = atc_db_pool.as_ref() {
+            if durable_writes_enabled
+                && (append_attempted || effect.experience_id.is_some())
+                && let Some(pool) = atc_db_pool.as_ref()
+            {
                 capture_atc_execution_result(
                     pool,
                     effect.experience_id,

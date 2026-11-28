@@ -2,7 +2,7 @@
 """Apply and regression-test GH258's deferred ATC experience persistence.
 
 This is a guarded, source-native migration, not a build-time source rewrite.
-Run `python3 scripts/atc_dispatch_persistence.py apply` once, then commit lib.rs.
+`apply` is retained for the legacy pre-cooldown-cache source layout.
 `test` compiles the actual admission/dispatch loops extracted from lib.rs with
 counting persistence/execution adapters. It requires rustc, but no crate deps.
 No production text is written by `check`, `harness`, or `test`.
@@ -21,6 +21,7 @@ from textwrap import indent
 SOURCE = Path("crates/mcp-agent-mail-server/src/lib.rs")
 START = "        for mut effect in new_effects {"
 NEW_START = "        // GH258: admission is memory-only; persist only budgeted dispatches.\n        for effect in new_effects {"
+CURRENT_START = "        for effect in new_effects {"
 MIDDLE = "        let mut processed_this_tick = 0_usize;"
 END = "        // Periodic resolution sweep for open experiences"
 APPEND = '''            if durable_writes_enabled {
@@ -70,12 +71,12 @@ def loop_region(source: str) -> tuple[int, int, str]:
     operator = source.index("fn run_atc_operator_loop(")
     end = source.index(END, operator)
     before = source[operator:end]
-    start_marker = NEW_START if NEW_START in before else START
+    start_marker = next(marker for marker in (NEW_START, START, CURRENT_START) if marker in before)
     start = source.index(start_marker, operator, end)
     return start, end, source[start:end]
 
 
-def check(source: str) -> None:
+def check_legacy_migration(source: str) -> None:
     _, _, region = loop_region(source)
     admission, dispatch = region.split(MIDDLE, 1)
     if "append_atc_experience_for_effect" in admission:
@@ -102,8 +103,28 @@ def check(source: str) -> None:
         raise ValueError("append helper must use captured decision evidence")
 
 
+def check(source: str) -> None:
+    _, _, region = loop_region(source)
+    admission, dispatch = region.split(MIDDLE, 1)
+    if "append_atc_experience_for_effect" in admission:
+        raise ValueError("proposals are written before dispatch")
+    dequeue = dispatch.index("pending_effects.pop_front()")
+    cooldown = dispatch.index("cooldowns.execute(")
+    append = dispatch.index("append_atc_experience_for_effect(pool, &effect, row)")
+    execute = dispatch.index("execute_atc_effect(")
+    if not dequeue < cooldown < append < execute:
+        raise ValueError("experience append is outside dispatch admission")
+    if "while processed_this_tick < ATC_OPERATOR_ACTION_CAPACITY" not in dispatch:
+        raise ValueError("dispatch action budget is missing")
+    if "build_atc_experience_row(&effect)" not in admission:
+        raise ValueError("queued effects must retain decision-time evidence")
+
+
 def transform(source: str) -> str:
     if NEW_START in source:
+        check_legacy_migration(source)
+        return source
+    if CURRENT_START in source:
         check(source)
         return source
     start, end, region = loop_region(source)
@@ -177,7 +198,7 @@ def transform(source: str) -> str:
         "    let row = match prepared_row.unwrap_or_else(|| build_atc_experience_row(effect)) {",
         "decision snapshot consumption",
     )
-    check(result)
+    check_legacy_migration(result)
     return result
 
 
@@ -190,6 +211,7 @@ extern crate self as tracing;
 macro_rules! warn { ($($tokens:tt)*) => {{}}; }
 const ATC_OPERATOR_ACTION_CAPACITY: usize = 64;
 const MAX_PENDING_EFFECTS: usize = 512;
+const ATC_OPERATOR_CACHE_KEY_BYTES: usize = 8192;
 const ATC_QUEUE_BACKPRESSURE_STATUS: &str = "throttled:pending_queue_capacity";
 #[derive(Clone, Debug)]
 struct Semantics { cooldown_key: String, cooldown_micros: i64, family: String }
@@ -207,11 +229,8 @@ fn build_atc_experience_row(_: &Effect) -> Result<ExperienceRow, String> {
 struct Mode;
 impl Mode { fn as_str(self) -> &'static str { "live" } }
 fn atc_effect_semantic_key(effect: &Effect) -> String { effect.semantics.cooldown_key.clone() }
-fn append_atc_experience_for_effect(pool: &Pool, effect: &Effect) -> Result<Experience, &'static str> {
-    append_atc_experience_for_effect_prepared(pool, effect, None)
-}
-fn append_atc_experience_for_effect_prepared(pool: &Pool, effect: &Effect, prepared: Option<Result<ExperienceRow, String>>) -> Result<Experience, &'static str> {
-    let mut row = prepared.unwrap_or_else(|| build_atc_experience_row(effect)).map_err(|_| "derive failure")?;
+fn append_atc_experience_for_effect(pool: &Pool, _: &Effect, prepared: Result<ExperienceRow, String>) -> Result<Experience, &'static str> {
+    let mut row = prepared.map_err(|_| "derive failure")?;
     pool.appends.set(pool.appends.get() + 1);
     pool.generations.set(pool.generations.get() + row.generation);
     if pool.fail { return Err("injected append failure"); }
@@ -244,7 +263,7 @@ fn effect(index: usize) -> Effect {
     } }
 }
 struct ResultCounts { appends: usize, captures: usize, missing: usize, generations: u64, pending_rows: usize, executions: Vec<Option<u64>>, pending: usize, processed: usize, visible: Vec<String> }
-fn run(new_effects: Vec<Effect>, mut last_action_by_key: HashMap<String, i64>, durable_writes_enabled: bool, fail: bool) -> ResultCounts {
+fn run(new_effects: Vec<Effect>, last_action_by_key: HashMap<String, i64>, durable_writes_enabled: bool, fail: bool) -> ResultCounts {
     GENERATION.with(|g| g.set(1));
     let pool = Pool { fail, ..Pool::default() };
     let atc_db_pool = Some(pool);
@@ -252,16 +271,17 @@ fn run(new_effects: Vec<Effect>, mut last_action_by_key: HashMap<String, i64>, d
     let executor_mode = Mode;
     let executor_runtime = Some(());
     let mut executor_registered_projects = Vec::new();
-    let mut pending_effects: VecDeque<Effect> = VecDeque::new();
+    let mut pending_effects = VecDeque::new();
     let mut pending_effect_keys: HashSet<String> = HashSet::new();
-    let mut pending_experience_rows: HashMap<String, Result<ExperienceRow, String>> = HashMap::new();
+    let mut cooldowns = AtcOperatorCooldowns::new(60_000_000, 16384);
+    cooldowns.last_action_by_key = last_action_by_key;
     let mut recent_executions = VecDeque::new();
     let mut recent_actions = VecDeque::new();
     let mut visible_actions = Vec::new();
 '''
 HARNESS_SUFFIX = r'''
     let pool = atc_db_pool.unwrap();
-    ResultCounts { appends: pool.appends.get(), captures: pool.captures.get(), missing: pool.missing.get(), generations: pool.generations.get(), pending_rows: pending_experience_rows.len(), executions: executor_registered_projects, pending: pending_effects.len(), processed: processed_this_tick, visible: visible_actions }
+    ResultCounts { appends: pool.appends.get(), captures: pool.captures.get(), missing: pool.missing.get(), generations: pool.generations.get(), pending_rows: pending_rows, executions: executor_registered_projects, pending: pending_effects.len(), processed: processed_this_tick, visible: visible_actions }
 }
 #[test]
 fn burst_940_agents_persists_only_64_dispatches() {
@@ -336,7 +356,16 @@ def harness(source: str) -> str:
     _, _, region = loop_region(source)
     # Change the decision source after admission to catch late re-derivation.
     region = replace_once(region, MIDDLE, "        GENERATION.with(|g| g.set(2));\n" + MIDDLE, "regression evidence-change boundary")
-    return HARNESS_PREFIX + region + HARNESS_SUFFIX
+    cooldowns = source[source.index("struct AtcOperatorCooldowns {"):source.index("/// A bounded success cache")]
+    prefix = HARNESS_PREFIX.replace("fn run(new_effects:", cooldowns + "\nfn run(new_effects:")
+    if CURRENT_START in region:
+        count_rows = "let pending_rows = pending_effects.iter().filter(|(_, row)| row.is_some()).count();"
+    else:
+        # The unmodified eager-persistence parent is an executable negative control.
+        prefix = prefix.replace("_: &Effect, prepared: Result<ExperienceRow, String>", "effect: &Effect")
+        prefix = prefix.replace("let mut row = prepared.map_err", "let mut row = build_atc_experience_row(effect).map_err")
+        count_rows = "let pending_rows = 0;"
+    return prefix + region + count_rows + HARNESS_SUFFIX
 
 
 def run_rust_tests(source: str, expect_failure: bool) -> None:
