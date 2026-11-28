@@ -9032,7 +9032,14 @@ mod tests {
 
     #[test]
     fn gh404_checkpoint_generation_drift_rolls_back_and_fresh_retry_restores_state() {
-        for (use_salvage, corrupt_salvage) in [(false, false), (true, false), (true, true)] {
+        // (salvage source, source unreadable after admission, merge corruption
+        // after the send-claim inspection passed)
+        for (use_salvage, corrupt_salvage, merge_corruption) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
             let (directory, storage, source_path, replacement_path) = checkpoint_drift_fixture();
             let source = DbConn::open_file(source_path.to_str().unwrap()).unwrap();
             let first = crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
@@ -9054,6 +9061,9 @@ mod tests {
                     .unwrap();
                     std::fs::write(&changed_source, b"not a SQLite database").unwrap();
                 }
+                if merge_corruption {
+                    FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.set(true));
+                }
             });
             let target = directory.path().join("refused.db");
             let result = if use_salvage {
@@ -9062,11 +9072,29 @@ mod tests {
                 reconstruct_from_archive(&target, &storage)
             };
             let error = result.expect_err("two valid but different checkpoints must not be mixed");
+            // The merge clears the injected corruption when it reaches it, so
+            // the send-claim inspection passed and the failure degraded to the
+            // archive-only candidate, whose replay must still refuse the drift.
             assert!(
-                error.to_string().contains(
-                    "active checkpoint changed between identity discovery and state replay"
-                ),
-                "salvage={use_salvage}, corruption={corrupt_salvage}: {error}"
+                !FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.replace(false)),
+                "the injected merge corruption was never reached: {error}"
+            );
+            // A salvage source that became unreadable after admission is now
+            // refused by its send-claim inspection, before the archive-only
+            // fallback could replay the drifted checkpoint. That refusal is the
+            // stronger one, so accept it; the state checks below still apply.
+            let expected: &[&str] = if corrupt_salvage {
+                &[
+                    "refusing to promote the archive-only candidate because DB-only coordination state could be lost",
+                    "send idempotency recovery refused",
+                ]
+            } else {
+                &["active checkpoint changed between identity discovery and state replay"]
+            };
+            let message = error.to_string();
+            assert!(
+                expected.iter().all(|part| message.contains(part)),
+                "salvage={use_salvage}, corruption={corrupt_salvage}, merge_corruption={merge_corruption}: {error}"
             );
             let refused = DbConn::open_file(target.to_str().unwrap()).unwrap();
             if use_salvage {
