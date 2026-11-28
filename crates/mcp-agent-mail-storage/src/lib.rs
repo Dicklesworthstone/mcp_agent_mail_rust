@@ -11754,7 +11754,15 @@ fn write_agent_reaper_exemption_with_config(
         // damage. Check its identity even on a same-value retry.
         let bytes = merge_agent_profile_publication(&profile, committed.as_ref(), None)?;
         if unchanged {
-            return Ok(None);
+            // A crash can lose the queued Git commit after profile.json
+            // reaches disk. Queue its existing bytes when the requested flag
+            // is missing in HEAD. If Git already confirms it, a field-only
+            // retry must not stage unrelated working profile changes.
+            let committed_exemption = committed
+                .as_ref()
+                .and_then(|value| value.get("reaper_exempt"))
+                .and_then(serde_json::Value::as_bool);
+            return Ok((committed_exemption != Some(exempt)).then_some(relative));
         }
         ensure_dir(&profile_dir)?;
         atomic_write_bytes(&profile_path, &bytes, true)?;
@@ -21543,6 +21551,40 @@ mod tests {
             read_agent_profile(&archive, "BlueLake").unwrap().unwrap()["reaper_exempt"],
             true
         );
+    }
+
+    #[test]
+    fn operator_exemption_retries_uncommitted_flag_without_rewriting_worktree() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        for (slug, stale_head) in [("missing-exemption", false), ("stale-exemption", true)] {
+            let archive = ensure_archive(&config, slug).unwrap();
+            let mut profile = publication_agent_profile();
+            if stale_head {
+                write_agent_profile_with_config(&archive, &config, &profile).unwrap();
+                flush_async_commits();
+            }
+            let path = archive.root.join("agents/BlueLake/profile.json");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            profile["reaper_exempt"] = serde_json::json!(true);
+            // Simulate exit after the file write and before its Git handoff.
+            // Distinct formatting detects an unnecessary rewrite.
+            let working = format!("  {}\n\n", serde_json::to_string(&profile).unwrap());
+            fs::write(&path, &working).unwrap();
+            let retry = || write_agent_reaper_exemption_sync_direct(&config, slug, &profile);
+            assert!(matches!(retry(), DirectArchiveWrite::Written));
+            flush_async_commits();
+            assert_eq!(fs::read(&path).unwrap(), working.as_bytes());
+            assert_eq!(committed_publication_profile(&archive), working.as_bytes());
+
+            let mut unrelated = profile.clone();
+            unrelated["extension"] = serde_json::json!("working change");
+            fs::write(&path, serde_json::to_vec(&unrelated).unwrap()).unwrap();
+            assert!(matches!(retry(), DirectArchiveWrite::Written));
+            flush_async_commits();
+            assert_eq!(committed_publication_profile(&archive), working.as_bytes());
+        }
     }
 
     #[test]
