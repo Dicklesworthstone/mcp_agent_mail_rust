@@ -34,7 +34,11 @@ use serde_json::json;
 #[cfg(test)]
 use self::source::prepare_message;
 use self::source::prepare_message_classified;
-use super::{ReconcileResult, RepairControl, read_surviving_message, reconcile_message_bundle};
+#[cfg(test)]
+use super::read_surviving_message;
+use super::{
+    ReconcileResult, RepairControl, read_surviving_message_bounded, reconcile_message_bundle,
+};
 use crate::{MessageBundleBatchEntry, ProjectArchive};
 
 const IDS_PER_LANE: i64 = 16;
@@ -901,9 +905,13 @@ fn reconcile_prepared_inner(
     )?
     .0;
     let mut surviving = None;
+    // Full copies can disappear before the inboxes do. Inspecting every
+    // remaining copy for metadata agreement must stay within a bundle's
+    // byte budget, even before we know enough to render its repair.
+    let mut remaining = super::MAX_BUNDLE_BYTES;
     for path in [&paths.canonical, &paths.outbox] {
         super::checkpoint(control)?;
-        if let Some((message, body)) = read_surviving_message(path)? {
+        if let Some((message, body)) = read_surviving_message_bounded(path, &mut remaining)? {
             validate_surviving_message(prepared, &message, &body)?;
             merge_surviving_metadata(
                 &mut surviving,
@@ -922,7 +930,7 @@ fn reconcile_prepared_inner(
     if let Some(committed) = &committed {
         for path in [&paths.canonical, &paths.outbox] {
             super::checkpoint(control)?;
-            if let Some((message, body)) = committed.read(&archive, path)? {
+            if let Some((message, body)) = committed.read_bounded(&archive, path, &mut remaining)? {
                 validate_surviving_message(prepared, &message, &body)?;
                 merge_surviving_metadata(
                     &mut surviving,
@@ -938,7 +946,7 @@ fn reconcile_prepared_inner(
     if surviving.is_none() {
         for path in &paths.inbox {
             super::checkpoint(control)?;
-            if let Some((message, body)) = read_surviving_message(path)? {
+            if let Some((message, body)) = read_surviving_message_bounded(path, &mut remaining)? {
                 let message = restore_inbox_metadata(prepared, message, &body)?;
                 merge_surviving_metadata(
                     &mut surviving,
@@ -956,7 +964,7 @@ fn reconcile_prepared_inner(
     {
         for path in &paths.inbox {
             super::checkpoint(control)?;
-            if let Some((message, body)) = committed.read(&archive, path)? {
+            if let Some((message, body)) = committed.read_bounded(&archive, path, &mut remaining)? {
                 let message = restore_inbox_metadata(prepared, message, &body)?;
                 merge_surviving_metadata(
                     &mut surviving,
@@ -974,14 +982,7 @@ fn reconcile_prepared_inner(
         && let Some(committed) = &committed
     {
         super::checkpoint(control)?;
-        surviving = staged::read_metadata(
-            &committed.repo,
-            &archive,
-            prepared,
-            &paths.canonical,
-            &paths.outbox,
-            &paths.inbox,
-        )?;
+        surviving = staged::read_metadata(&committed.repo, &archive, prepared, &paths, control)?;
     }
     let message = match surviving {
         Some(message) => message,
@@ -1186,6 +1187,16 @@ impl CommittedMessages {
         archive: &ProjectArchive,
         path: &std::path::Path,
     ) -> Result<Option<(Value, String)>, String> {
+        let mut remaining = super::MAX_MESSAGE_ARTIFACT_BYTES;
+        self.read_bounded(archive, path, &mut remaining)
+    }
+
+    fn read_bounded(
+        &self,
+        archive: &ProjectArchive,
+        path: &std::path::Path,
+        remaining: &mut usize,
+    ) -> Result<Option<(Value, String)>, String> {
         let Some(tree_id) = self.tree_id else {
             return Ok(None);
         };
@@ -1209,9 +1220,12 @@ impl CommittedMessages {
         let (size, kind) = odb
             .read_header(entry.id())
             .map_err(|error| error.to_string())?;
-        if kind != git2::ObjectType::Blob || size > super::MAX_MESSAGE_ARTIFACT_BYTES {
+        if kind != git2::ObjectType::Blob
+            || size > super::MAX_MESSAGE_ARTIFACT_BYTES.min(*remaining)
+        {
             return Err("committed message exceeds the archive recovery byte bound".to_string());
         }
+        *remaining -= size;
         let blob = self
             .repo
             .find_blob(entry.id())
@@ -1222,7 +1236,7 @@ impl CommittedMessages {
             entry.id().object_format(),
         )
         .map_err(|error| error.to_string())?;
-        if actual_id != entry.id() {
+        if blob.content().len() != size || actual_id != entry.id() {
             return Err("committed message content does not match its object identity".to_string());
         }
         let text = std::str::from_utf8(blob.content())
@@ -2595,6 +2609,77 @@ mod tests {
             assert_eq!(repo.head().unwrap().target().unwrap(), head);
             assert!(!paths.canonical.exists());
         }
+    }
+
+    #[test]
+    fn surviving_copy_reads_share_a_byte_budget_across_disk_and_git() {
+        let (_temp, _config, original, archive) = git_fixture();
+        let paths = crate::message_paths_for_bundle(
+            &archive,
+            &original.message,
+            &original.sender,
+            &original.recipients,
+        )
+        .unwrap()
+        .0;
+        let inbox = crate::redact_message_bcc_for_inbox(&original.message);
+        let content = crate::render_message_bundle_content(&inbox, &original.body).unwrap();
+        commit_survivors(
+            &archive,
+            &[(paths.inbox[0].as_path(), &inbox)],
+            &original.body,
+        );
+        let committed = CommittedMessages::open(&archive).unwrap();
+        let disk = &paths.inbox[1];
+        crate::ensure_parent_dir(disk).unwrap();
+        std::fs::write(disk, content.as_bytes()).unwrap();
+
+        let mut remaining = content.len() * 2 - 1;
+        assert_eq!(
+            read_surviving_message_bounded(disk, &mut remaining)
+                .unwrap()
+                .unwrap()
+                .0,
+            inbox
+        );
+        assert_eq!(remaining, content.len() - 1);
+        assert!(
+            committed
+                .read_bounded(&archive, &paths.inbox[0], &mut remaining)
+                .unwrap_err()
+                .contains("byte bound")
+        );
+        assert_eq!(remaining, content.len() - 1);
+        assert!(read_surviving_message_bounded(disk, &mut remaining).is_err());
+
+        let mut remaining = content.len() * 2;
+        assert_eq!(
+            committed
+                .read_bounded(&archive, &paths.inbox[0], &mut remaining)
+                .unwrap()
+                .unwrap()
+                .0,
+            inbox
+        );
+        assert_eq!(
+            read_surviving_message_bounded(disk, &mut remaining)
+                .unwrap()
+                .unwrap()
+                .0,
+            inbox
+        );
+        assert_eq!(remaining, 0);
+        assert!(
+            read_surviving_message_bounded(&paths.canonical, &mut remaining)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            committed
+                .read_bounded(&archive, &paths.canonical, &mut remaining)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]

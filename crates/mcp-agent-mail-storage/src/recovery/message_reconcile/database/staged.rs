@@ -5,16 +5,17 @@
 //! never refresh, repair, or write the real index while selecting metadata.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use git2::{ErrorCode, Index, ObjectType, Oid, Repository};
 use serde_json::Value;
 
+use super::super::invalid;
 use super::{
-    PreparedMessage, ReconcileFailure, merge_surviving_metadata, restore_inbox_metadata,
-    validate_surviving_message,
+    PreparedMessage, ReconcileFailure, RepairControl, merge_surviving_metadata,
+    restore_inbox_metadata, validate_surviving_message,
 };
-use crate::ProjectArchive;
+use crate::{MessageArchivePaths, ProjectArchive};
 
 const MAX_INDEX_BYTES: u64 = 64 * 1024 * 1024;
 // Recipient copies and other projects must not consume this project's
@@ -176,23 +177,22 @@ impl StagedMessages {
         &self,
         repo: &Repository,
         archive: &ProjectArchive,
-        canonical: &Path,
-        message_id: i64,
+        target: (&Path, i64),
         remaining: &mut usize,
         entries_left: &mut u32,
-    ) -> Result<(), String> {
-        let root = crate::archive_project_root_checked(archive)
-            .map_err(|error| error.to_string())?
-            .join("messages");
+        control: Option<RepairControl<'_>>,
+    ) -> crate::Result<()> {
+        let (canonical, message_id) = target;
+        let root = crate::archive_project_root_checked(archive)?.join("messages");
         let prefix = format!(
             "{}/",
-            crate::rel_path_cached(&archive.canonical_repo_root, &root)
-                .map_err(|error| error.to_string())?,
+            crate::rel_path_cached(&archive.canonical_repo_root, &root)?,
         );
-        let canonical_relative = crate::rel_path_cached(&archive.canonical_repo_root, canonical)
-            .map_err(|error| error.to_string())?;
+        let canonical_relative = crate::rel_path_cached(&archive.canonical_repo_root, canonical)?;
         if !canonical_relative.starts_with(&prefix) {
-            return Err("staged canonical target is outside its project namespace".to_string());
+            return Err(invalid(
+                "staged canonical target is outside its project namespace",
+            ));
         }
         // The private index uses Git's case-sensitive sorted path order.
         // Seek once; unrelated projects and inbox/outbox copies do not spend
@@ -202,13 +202,14 @@ impl StagedMessages {
         let start = match self.index.find_prefix(prefix.as_str()) {
             Ok(start) => start,
             Err(error) if error.code() == ErrorCode::NotFound => return Ok(()),
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(error.into()),
         };
         for position in start..self.index.len() {
+            super::super::checkpoint(control)?;
             let entry = self
                 .index
                 .get(position)
-                .ok_or_else(|| "staged canonical scan lost its index entry".to_string())?;
+                .ok_or_else(|| invalid("staged canonical scan lost its index entry"))?;
             let Some(suffix) = entry.path.strip_prefix(prefix.as_bytes()) else {
                 break;
             };
@@ -216,9 +217,9 @@ impl StagedMessages {
             // files. Canonical blobs still share the metadata byte budget.
             *entries_left = entries_left
                 .checked_sub(1)
-                .ok_or_else(|| "staged canonical scan entry budget exceeded".to_string())?;
+                .ok_or_else(|| invalid("staged canonical scan entry budget exceeded"))?;
             let suffix = std::str::from_utf8(suffix)
-                .map_err(|_| "staged canonical path is not UTF-8".to_string())?;
+                .map_err(|_| invalid("staged canonical path is not UTF-8"))?;
             let mut parts = suffix.split('/');
             let (Some(year), Some(month), Some(name), None) =
                 (parts.next(), parts.next(), parts.next(), parts.next())
@@ -240,14 +241,15 @@ impl StagedMessages {
                 continue;
             }
             let (message, _) = self
-                .read(repo, archive, &path, remaining)?
-                .ok_or_else(|| "staged canonical observation lost its entry".to_string())?;
+                .read(repo, archive, &path, remaining)
+                .map_err(invalid)?
+                .ok_or_else(|| invalid("staged canonical observation lost its entry"))?;
             let id = crate::positive_message_id(&message)
-                .ok_or_else(|| "staged canonical source has no positive message ID".to_string())?;
+                .ok_or_else(|| invalid("staged canonical source has no positive message ID"))?;
             if id == message_id {
-                return Err(format!(
+                return Err(invalid(format!(
                     "canonical message id {id} already staged at another path; repair refused",
-                ));
+                )));
             }
         }
         Ok(())
@@ -262,19 +264,23 @@ pub(super) fn read_metadata(
     repo: &Repository,
     archive: &ProjectArchive,
     prepared: &PreparedMessage,
-    canonical: &Path,
-    outbox: &Path,
-    inboxes: &[PathBuf],
+    paths: &MessageArchivePaths,
+    control: Option<RepairControl<'_>>,
 ) -> Result<Option<Value>, ReconcileFailure> {
+    super::super::checkpoint(control)?;
     let Some(snapshot) = StagedMessages::open(repo)? else {
         return Ok(None);
     };
     let mut remaining = super::super::MAX_BUNDLE_BYTES;
     let mut surviving = None;
-    for (path, inbox) in [(canonical, false), (outbox, false)]
-        .into_iter()
-        .chain(inboxes.iter().map(|path| (path.as_path(), true)))
+    for (path, inbox) in [
+        (paths.canonical.as_path(), false),
+        (paths.outbox.as_path(), false),
+    ]
+    .into_iter()
+    .chain(paths.inbox.iter().map(|path| (path.as_path(), true)))
     {
+        super::super::checkpoint(control)?;
         if let Some((message, body)) = snapshot.read(repo, archive, path, &mut remaining)? {
             let message = if inbox {
                 restore_inbox_metadata(prepared, message, &body)?
@@ -296,10 +302,10 @@ pub(super) fn read_metadata(
         snapshot.reject_other_canonical_id(
             repo,
             archive,
-            canonical,
-            id,
+            (&paths.canonical, id),
             &mut remaining,
             &mut entries_left,
+            control,
         )?;
     }
     Ok(surviving)
@@ -594,16 +600,9 @@ mod tests {
             let head_before = repo.head().ok().and_then(|head| head.target());
             for (prepared, full, _, paths, _, _) in &expected {
                 assert_eq!(
-                    read_metadata(
-                        &repo,
-                        &archive,
-                        prepared,
-                        &paths.canonical,
-                        &paths.outbox,
-                        &paths.inbox,
-                    )
-                    .unwrap()
-                    .as_ref(),
+                    read_metadata(&repo, &archive, prepared, paths, None)
+                        .unwrap()
+                        .as_ref(),
                     Some(full)
                 );
                 assert!(!paths.canonical.exists());
@@ -757,22 +756,68 @@ mod tests {
         let mut remaining = expected_bytes;
         let mut entries = 2;
         snapshot
-            .reject_other_canonical_id(&repo, &archive, &canonical, 9, &mut remaining, &mut entries)
+            .reject_other_canonical_id(
+                &repo,
+                &archive,
+                (&canonical, 9),
+                &mut remaining,
+                &mut entries,
+                None,
+            )
             .unwrap();
         assert_eq!((remaining, entries), (0, 0));
+        let stop = std::sync::atomic::AtomicBool::new(true);
+        let cx = asupersync::Cx::for_testing();
+        let control = RepairControl {
+            cx: &cx,
+            stop: &stop,
+        };
+        let mut remaining = expected_bytes;
+        let mut entries = 2;
+        let error = snapshot
+            .reject_other_canonical_id(
+                &repo,
+                &archive,
+                (&canonical, 9),
+                &mut remaining,
+                &mut entries,
+                Some(control),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&error, crate::StorageError::Io(io) if io.kind() == std::io::ErrorKind::Interrupted),
+            "{error}"
+        );
+        assert!(!ReconcileFailure::from(error).transient);
+        assert_eq!((remaining, entries), (expected_bytes, 2));
         for (mut bytes, mut entries) in [(expected_bytes, 1), (expected_bytes - 1, 2)] {
             let error = snapshot
-                .reject_other_canonical_id(&repo, &archive, &canonical, 9, &mut bytes, &mut entries)
+                .reject_other_canonical_id(
+                    &repo,
+                    &archive,
+                    (&canonical, 9),
+                    &mut bytes,
+                    &mut entries,
+                    None,
+                )
                 .unwrap_err();
-            assert!(error.contains("budget"), "{error}");
+            assert!(error.to_string().contains("budget"), "{error}");
         }
         let wrong = archive
             .repo_root
             .join("projects/project-other/messages/2025/01/new.md");
         assert!(
             snapshot
-                .reject_other_canonical_id(&repo, &archive, &wrong, 9, &mut expected_bytes, &mut 2)
+                .reject_other_canonical_id(
+                    &repo,
+                    &archive,
+                    (&wrong, 9),
+                    &mut expected_bytes,
+                    &mut 2,
+                    None
+                )
                 .unwrap_err()
+                .to_string()
                 .contains("outside its project")
         );
         assert_eq!(std::fs::read(repo.path().join("index")).unwrap(), before);
@@ -807,15 +852,7 @@ mod tests {
             index.write().unwrap();
             let before = std::fs::read(repo.path().join("index")).unwrap();
             assert_eq!(
-                read_metadata(
-                    &repo,
-                    &archive,
-                    &original,
-                    &paths.canonical,
-                    &paths.outbox,
-                    &paths.inbox
-                )
-                .unwrap(),
+                read_metadata(&repo, &archive, &original, &paths, None).unwrap(),
                 Some(full.clone())
             );
             assert_eq!(std::fs::read(repo.path().join("index")).unwrap(), before);

@@ -810,15 +810,22 @@ fn publish_missing_file(path: &Path, bytes: &[u8]) -> crate::Result<()> {
 /// Read a surviving canonical/outbox artifact with a bounded no-follow open.
 /// Used by the DB reconciler to retain archive-only metadata such as `reply_to`.
 pub fn read_surviving_message(path: &Path) -> crate::Result<Option<(serde_json::Value, String)>> {
+    let mut remaining = MAX_MESSAGE_ARTIFACT_BYTES;
+    read_surviving_message_bounded(path, &mut remaining)
+}
+
+fn read_surviving_message_bounded(
+    path: &Path,
+    remaining: &mut usize,
+) -> crate::Result<Option<(serde_json::Value, String)>> {
+    let limit = MAX_MESSAGE_ARTIFACT_BYTES.min(*remaining);
     if crate::path_existing_prefix_has_symlink(path)? {
         return Err(invalid("archive recovery source has a symlinked authority"));
     }
     match std::fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
-        Ok(metadata)
-            if !metadata.is_file() || metadata.len() > MAX_MESSAGE_ARTIFACT_BYTES as u64 =>
-        {
+        Ok(metadata) if !metadata.is_file() || metadata.len() > limit as u64 => {
             return Err(invalid(
                 "archive recovery source is nonregular or exceeds its byte bound",
             ));
@@ -827,11 +834,11 @@ pub fn read_surviving_message(path: &Path) -> crate::Result<Option<(serde_json::
     }
     let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?;
     let mut bytes = Vec::new();
-    file.take(MAX_MESSAGE_ARTIFACT_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() > MAX_MESSAGE_ARTIFACT_BYTES {
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
         return Err(invalid("archive recovery source grew past its byte bound"));
     }
+    *remaining -= bytes.len();
     let text =
         std::str::from_utf8(&bytes).map_err(|_| invalid("archive recovery source is not UTF-8"))?;
     let (frontmatter, body) = text
