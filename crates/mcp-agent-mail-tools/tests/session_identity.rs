@@ -452,12 +452,12 @@ fn registering_existing_agent_with_reused_id_does_not_bind_it() {
         // Model the process-local proof retained when a recovered database
         // assigns the former identity's numeric id to a different project.
         // The canonical database row, lookup, and registration remain real.
-        mcp_agent_mail_tools::session_identity::bind(
-            &stale,
-            current.project_id + 1000,
-            current.id.unwrap(),
-            "BlueLake",
-        );
+        let previous = mcp_agent_mail_db::AgentRow {
+            project_id: current.project_id + 1000,
+            name: "BlueLake".to_string(),
+            ..current.clone()
+        };
+        mcp_agent_mail_tools::session_identity::bind(&stale, &previous);
         let before = mcp_agent_mail_tools::session_identity::session_bindings(&stale);
         register_named(&stale, &project, "PurpleHill").await;
         assert_eq!(
@@ -478,6 +478,180 @@ fn registering_existing_agent_with_reused_id_does_not_bind_it() {
         assert!(mcp_agent_mail_tools::session_identity::holds(
             &owner, &refreshed
         ));
+    });
+}
+
+#[test]
+fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
+    use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+    for fail_closed in [false, true] {
+        run_with_session_identity(true, fail_closed, |cx| async move {
+            let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
+            let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
+            let project = format!("/tmp/session-incarnation-{}", unique_suffix());
+            ensure_project(&owner, project.clone(), None)
+                .await
+                .expect("project");
+            let alice = create_identity(&owner, &project).await;
+            let bob = create_identity(&other, &project).await;
+            let original = stored_agent(&cx, &project, &alice).await;
+            let pool = mcp_agent_mail_tools::tool_util::get_db_pool().expect("pool");
+            let read_pool = mcp_agent_mail_tools::tool_util::get_coalescer_bypass_read_db_pool()
+                .expect("live read pool");
+
+            // Model recovery assigning the same numeric id and canonical name
+            // to a later identity. The real database, cache, session contexts
+            // and tool dispatch remain in use; no row is deleted.
+            let conn = pool.acquire(&cx).await.into_result().expect("connection");
+            conn.execute_sync(
+                "UPDATE agents SET inception_ts = ? WHERE id = ?",
+                &[
+                    SqlValue::BigInt(original.inception_ts + 1),
+                    SqlValue::BigInt(original.id.unwrap()),
+                ],
+            )
+            .expect("new canonical incarnation");
+            drop(conn);
+            let replacement = stored_agent(&cx, &project, &alice).await;
+            assert_eq!(replacement.inception_ts, original.inception_ts + 1);
+            let token_update = mcp_agent_mail_db::queries::update_agent_registration_token_guarded(
+                &cx,
+                &pool,
+                &original,
+                "must-not-become-the-replacement-credential",
+            )
+            .await
+            .into_result()
+            .expect_err("a delayed registration token write cannot change the replacement");
+            assert!(matches!(
+                token_update,
+                mcp_agent_mail_db::DbError::InvalidArgument {
+                    field: "session_identity_mismatch",
+                    ..
+                }
+            ));
+            send_as(&other, &project, &bob, &alice)
+                .await
+                .expect("mail for the replacement identity");
+
+            // A late cache writer can repopulate the pre-recovery row. Both
+            // actor read and write lanes must consult the durable incarnation.
+            for scope in [pool.sqlite_identity_key(), read_pool.sqlite_identity_key()] {
+                mcp_agent_mail_db::read_cache().put_agent_scoped(&scope, &original);
+                let cached = mcp_agent_mail_db::read_cache()
+                    .get_agent_by_id_scoped(&scope, original.id.unwrap())
+                    .expect("stale fixture is cached");
+                assert_eq!(cached.inception_ts, original.inception_ts);
+            }
+            let bindings = mcp_agent_mail_tools::session_identity::session_bindings(&owner);
+            assert_eq!(
+                inbox(&owner, &project, &alice)
+                    .await
+                    .expect_err("the prior incarnation cannot read new mail"),
+                "SESSION_IDENTITY_MISMATCH"
+            );
+            let events = mcp_agent_mail_tools::fetch_inbox_events(
+                &owner,
+                project.clone(),
+                alice.clone(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("delivery cursors require the current identity");
+            assert_eq!(tool_error_code(&events), Some("SESSION_IDENTITY_MISMATCH"));
+            let rejected_send = send_as(&owner, &project, &alice, &bob)
+                .await
+                .expect_err("the prior incarnation cannot send");
+            assert!(
+                matches!(
+                    rejected_send.as_str(),
+                    "SESSION_IDENTITY_MISMATCH" | "SENDER_TOKEN_REQUIRED"
+                ),
+                "unexpected send refusal: {rejected_send}"
+            );
+            let registration = register_agent(
+                &owner,
+                project.clone(),
+                "borrowed-program".to_string(),
+                "borrowed-model".to_string(),
+                Some(alice.clone()),
+                Some("must not overwrite the replacement".to_string()),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect_err("old ownership cannot re-register the replacement");
+            assert_eq!(
+                tool_error_code(&registration),
+                Some("SESSION_IDENTITY_MISMATCH")
+            );
+            assert_eq!(
+                serde_json::to_value(stored_agent(&cx, &project, &alice).await).unwrap(),
+                serde_json::to_value(&replacement).unwrap(),
+                "refused calls must preserve the replacement profile and credentials"
+            );
+            assert_eq!(
+                mcp_agent_mail_tools::session_identity::session_bindings(&owner),
+                bindings,
+                "stale proof must neither rebind nor restore trusted-local fallback"
+            );
+            assert!(!mcp_agent_mail_tools::session_identity::holds(
+                &owner,
+                &replacement
+            ));
+            assert!(inbox(&other, &project, &bob).await.unwrap().is_empty());
+        });
+    }
+}
+
+#[test]
+fn bearer_rotation_and_revocation_preserve_real_session_ownership() {
+    run_with_session_identity(true, true, |cx| async move {
+        let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
+        let other = McpContext::with_state(cx.clone(), 2, SessionState::new());
+        let project = format!("/tmp/session-token-independent-{}", unique_suffix());
+        ensure_project(&owner, project.clone(), None)
+            .await
+            .expect("project");
+        let alice = create_identity(&owner, &project).await;
+        let bob = create_identity(&other, &project).await;
+        let original = stored_agent(&cx, &project, &alice).await;
+        mcp_agent_mail_tools::rotate_agent_token(
+            &owner,
+            project.clone(),
+            alice.clone(),
+            original.registration_token.clone().expect("original token"),
+            Some(false),
+        )
+        .await
+        .expect("rotate bearer only");
+        let rotated = stored_agent(&cx, &project, &alice).await;
+        assert_ne!(rotated.registration_token, original.registration_token);
+        assert_eq!(rotated.inception_ts, original.inception_ts);
+        assert_eq!(
+            send_as(&owner, &project, &alice, &bob).await.unwrap()["sender_verification"],
+            "session"
+        );
+        mcp_agent_mail_tools::revoke_agent_token(
+            &owner,
+            project.clone(),
+            alice.clone(),
+            rotated.registration_token.expect("replacement token"),
+        )
+        .await
+        .expect("revoke bearer only");
+        assert!(stored_token(&cx, &project, &alice).await.is_none());
+        assert_eq!(
+            send_as(&owner, &project, &alice, &bob).await.unwrap()["sender_verification"],
+            "session"
+        );
     });
 }
 

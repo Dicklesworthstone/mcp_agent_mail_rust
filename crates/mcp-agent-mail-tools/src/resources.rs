@@ -9251,7 +9251,7 @@ mod resource_shape_tests {
                     let before = inbox_read_only_witness(&cx, &pool, reader_id).await;
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    crate::session_identity::bind(&ctx, project_id, sender_id, &sender.name);
+                    crate::session_identity::bind(&ctx, &sender);
                     let mut router = fastmcp_server::Router::new();
                     router.add_resource(AgentsListResource);
                     router.add_resource(OutboxResource);
@@ -9482,7 +9482,7 @@ mod resource_shape_tests {
                     }
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    crate::session_identity::bind(&ctx, project_id, agent_id, &agent.name);
+                    crate::session_identity::bind(&ctx, &agent);
                     let router = agent_mail_resource_router();
                     for include_bodies in [false, true] {
                         let response = router.handle_resources_read(
@@ -9707,7 +9707,7 @@ mod resource_shape_tests {
                     assert_eq!(before["retired_at"], retired_at);
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    crate::session_identity::bind(&ctx, project_id, agent_id, &agent.name);
+                    crate::session_identity::bind(&ctx, &agent);
                     let mut router = agent_mail_resource_router();
                     router.add_resource(ProjectDetailsResource);
                     for (query, included) in [
@@ -9837,7 +9837,7 @@ mod resource_shape_tests {
 
                         let state = fastmcp_core::SessionState::new();
                         let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                        crate::session_identity::bind(&ctx, project_id, own.id.unwrap(), &own.name);
+                        crate::session_identity::bind(&ctx, &own);
                         let unbound = fastmcp_core::SessionState::new();
                         let unbound_ctx = McpContext::with_state(cx, 2, unbound.clone());
                         let router = agent_mail_resource_router();
@@ -9914,7 +9914,7 @@ mod resource_shape_tests {
                 assert_eq!(cached.name, "BlueLake");
                 let state = fastmcp_core::SessionState::new();
                 let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                crate::session_identity::bind(&ctx, project_id, own_id, &own.name);
+                crate::session_identity::bind(&ctx, &own);
                 let writer = acquire_resource_conn(&cx, &pool).await.unwrap();
                 writer
                     .execute_sync(

@@ -76,17 +76,16 @@ fn register_agent_retry_sleep_ms(attempt: u32, now_ns: u64) -> u64 {
 async fn persist_agent_registration_token_with_retry(
     ctx: &McpContext,
     pool: &mcp_agent_mail_db::DbPool,
-    agent_id: i64,
-    agent_name: &str,
+    agent: &mcp_agent_mail_db::AgentRow,
     registration_token: &str,
 ) -> Outcome<(), mcp_agent_mail_db::DbError> {
     const UPDATE_TOKEN_TOOL_RETRIES: u32 = 4;
     let mut attempt: u32 = 0;
     loop {
-        let out = mcp_agent_mail_db::queries::update_agent_registration_token(
+        let out = mcp_agent_mail_db::queries::update_agent_registration_token_guarded(
             ctx.cx(),
             pool,
-            agent_id,
+            agent,
             registration_token,
         )
         .await;
@@ -99,7 +98,7 @@ async fn persist_agent_registration_token_with_retry(
         tracing::warn!(
             attempt,
             max = UPDATE_TOKEN_TOOL_RETRIES,
-            agent = %agent_name,
+            agent = %agent.name,
             "update_agent_registration_token: tool-layer retry on RESOURCE_BUSY"
         );
         let now_ns = std::time::SystemTime::now()
@@ -135,11 +134,12 @@ async fn register_agent_db_with_retry(
     task_description: Option<&str>,
     policy: &str,
     reaper_exempt: Option<bool>,
+    expected_identity: Option<&mcp_agent_mail_db::AgentRow>,
 ) -> Outcome<mcp_agent_mail_db::AgentRow, mcp_agent_mail_db::DbError> {
     const REGISTER_AGENT_TOOL_RETRIES: u32 = 4;
     let mut attempt: u32 = 0;
     loop {
-        let out = mcp_agent_mail_db::queries::register_agent(
+        let out = mcp_agent_mail_db::queries::register_agent_guarded(
             ctx.cx(),
             pool,
             project_id,
@@ -149,6 +149,7 @@ async fn register_agent_db_with_retry(
             task_description,
             Some(policy),
             reaper_exempt,
+            expected_identity,
         )
         .await;
 
@@ -3404,7 +3405,9 @@ Check that all parameters have valid values."
         && let Some(agent_name) = explicit_name.as_deref()
     {
         match mcp_agent_mail_db::queries::get_agent(ctx.cx(), &pool, project_id, agent_name).await {
-            asupersync::Outcome::Ok(existing) => Some(existing),
+            asupersync::Outcome::Ok(existing) => {
+                Some(refresh_credential_agent(ctx, &pool, &existing).await?)
+            }
             Outcome::Err(mcp_agent_mail_db::DbError::NotFound { .. }) => None,
             outcome => Some(db_outcome_to_mcp_result(outcome)?),
         }
@@ -3454,6 +3457,7 @@ Check that all parameters have valid values."
                                 task_description.as_deref(),
                                 &policy,
                                 reaper_exempt,
+                                Some(&created),
                             )
                             .await,
                         )?
@@ -3471,6 +3475,7 @@ Check that all parameters have valid values."
                         )
                         .await,
                     )?;
+                    let raced = refresh_credential_agent(ctx, &pool, &raced).await?;
                     crate::session_identity::authorize_actor(ctx, &raced, false, "re-register")?;
                     db_outcome_to_mcp_result(
                         register_agent_db_with_retry(
@@ -3483,6 +3488,7 @@ Check that all parameters have valid values."
                             task_description.as_deref(),
                             &policy,
                             reaper_exempt,
+                            Some(&raced),
                         )
                         .await,
                     )?
@@ -3510,6 +3516,7 @@ Check that all parameters have valid values."
                     task_description.as_deref(),
                     &policy,
                     reaper_exempt,
+                    existing_before.as_ref(),
                 )
                 .await,
             )?
@@ -3548,6 +3555,7 @@ Check that all parameters have valid values."
                     task_description.as_deref(),
                     &policy,
                     reaper_exempt,
+                    Some(&row),
                 )
                 .await,
             )?
@@ -3581,18 +3589,15 @@ Check that all parameters have valid values."
             }
         }
     };
-    if !registration_token.is_empty()
-        && let Some(agent_id) = row.id
-    {
-        let token_update = persist_agent_registration_token_with_retry(
-            ctx,
-            &pool,
-            agent_id,
-            &row.name,
-            &registration_token,
-        )
-        .await;
+    if !registration_token.is_empty() && row.id.is_some() {
+        let token_update =
+            persist_agent_registration_token_with_retry(ctx, &pool, &row, &registration_token)
+                .await;
         if let Err(e) = db_outcome_to_mcp_result(token_update) {
+            if crate::tool_error_code(&e) == Some("SESSION_IDENTITY_MISMATCH") {
+                return Err(e);
+            }
+            ctx.ensure_live()?;
             tracing::warn!(
                 "failed to persist registration_token for agent {}: {e}",
                 row.name
@@ -3612,10 +3617,8 @@ Check that all parameters have valid values."
 
     // GH#279 (opt-in): this session established the agent when it created
     // it, or already held it.
-    if let Some(agent_id) = row.id
-        && (created_this_call || crate::session_identity::holds(ctx, &row))
-    {
-        crate::session_identity::bind(ctx, project_id, agent_id, &row.name);
+    if created_this_call || crate::session_identity::holds(ctx, &row) {
+        crate::session_identity::bind(ctx, &row);
     }
 
     // Invalidate + repopulate read cache after mutation. Scope to the live
@@ -3913,18 +3916,15 @@ Choose a different name (or omit the name to auto-generate one)."
             String::new()
         }
     };
-    if !registration_token.is_empty()
-        && let Some(agent_id) = row.id
-    {
-        let token_update = persist_agent_registration_token_with_retry(
-            ctx,
-            &pool,
-            agent_id,
-            &row.name,
-            &registration_token,
-        )
-        .await;
+    if !registration_token.is_empty() && row.id.is_some() {
+        let token_update =
+            persist_agent_registration_token_with_retry(ctx, &pool, &row, &registration_token)
+                .await;
         if let Err(e) = db_outcome_to_mcp_result(token_update) {
+            if crate::tool_error_code(&e) == Some("SESSION_IDENTITY_MISMATCH") {
+                return Err(e);
+            }
+            ctx.ensure_live()?;
             tracing::warn!(
                 "failed to persist registration_token for agent {}: {e}",
                 row.name
@@ -3982,9 +3982,7 @@ Choose a different name (or omit the name to auto-generate one)."
 
     // GH#279 (opt-in): a freshly created identity belongs to this session, so
     // it can act as that agent without the token in its transcript.
-    if let Some(agent_id) = row.id {
-        crate::session_identity::bind(ctx, project_id, agent_id, &row.name);
-    }
+    crate::session_identity::bind(ctx, &row);
 
     // Transcript safety (GH#255, Python-parity with issue #154): when the
     // caller opts out of the token echo, omit the token from the tool result
@@ -4877,6 +4875,101 @@ mod tests {
             token_policy,
         )
         .await
+    }
+
+    #[test]
+    fn registration_rechecks_incarnation_after_the_session_preflight() {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        crate::test_support::with_isolated_mailbox(
+            &LOCK,
+            "registration incarnation race",
+            &[("MESSAGING_SESSION_IDENTITY", "true"), ("TMUX_PANE", "")],
+            |_| {
+                Config::reset_cached();
+                let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+                runtime.block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    let owner =
+                        McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
+                    let project = "/registration-incarnation-race";
+                    ensure_project(&owner, project.to_string(), None)
+                        .await
+                        .expect("project");
+                    let created: serde_json::Value = serde_json::from_str(
+                        &register_race_agent(
+                            &owner,
+                            project,
+                            "BlueLake",
+                            "original-program",
+                            TokenPolicy::Rotate,
+                        )
+                        .await
+                        .expect("original registration"),
+                    )
+                    .expect("registration JSON");
+                    let agent_id = created["id"].as_i64().unwrap();
+                    let pool = get_db_pool().expect("pool");
+                    let original =
+                        mcp_agent_mail_db::queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                            .await
+                            .into_result()
+                            .expect("original identity");
+                    let replacement_inception = original.inception_ts + 1;
+                    let hook = RegistrationPreflightHook::install(move || {
+                        std::thread::spawn(move || {
+                            let runtime =
+                                RuntimeBuilder::current_thread().build().expect("runtime");
+                            runtime.block_on(async {
+                                let cx = Cx::current().expect("competing context");
+                                let pool = get_db_pool().expect("competing pool");
+                                let conn =
+                                    pool.acquire(&cx).await.into_result().expect("connection");
+                                conn.execute_sync(
+                                    "UPDATE agents SET inception_ts = ? WHERE id = ?",
+                                    &[
+                                        mcp_agent_mail_db::sqlmodel::Value::BigInt(
+                                            replacement_inception,
+                                        ),
+                                        mcp_agent_mail_db::sqlmodel::Value::BigInt(agent_id),
+                                    ],
+                                )
+                                .expect("replace incarnation after authorization");
+                            });
+                        })
+                        .join()
+                        .expect("replacement completed");
+                    });
+                    let error = register_race_agent(
+                        &owner,
+                        project,
+                        "BlueLake",
+                        "must-not-persist",
+                        TokenPolicy::Rotate,
+                    )
+                    .await
+                    .expect_err("writer admission must reject the replaced identity");
+                    drop(hook);
+                    assert_eq!(
+                        crate::tool_error_code(&error),
+                        Some("SESSION_IDENTITY_MISMATCH")
+                    );
+                    let current =
+                        mcp_agent_mail_db::queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                            .await
+                            .into_result()
+                            .expect("replacement identity");
+                    let expected = mcp_agent_mail_db::AgentRow {
+                        inception_ts: replacement_inception,
+                        ..original
+                    };
+                    assert_eq!(
+                        serde_json::to_value(&current).unwrap(),
+                        serde_json::to_value(expected).unwrap()
+                    );
+                    assert!(!crate::session_identity::holds(&owner, &current));
+                });
+            },
+        );
     }
 
     #[test]

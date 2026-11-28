@@ -12,6 +12,9 @@
 //!   `register_agent` binds an agent it created, or one this session already
 //!   holds. Naming an existing agent never binds it: an arbitrary name,
 //!   project key, pane id or header establishes nothing.
+//!   Proof includes the canonical row's inception timestamp: reusing the
+//!   same numeric id and name for a new identity does not inherit ownership.
+//!   Bearer rotation or revocation does not change this session proof.
 //! - **Verified sender.** A bound agent sends and replies with
 //!   `verified_sender: true` and `sender_verification: "session"`, without a
 //!   `sender_token`. Under `MESSAGING_FAIL_CLOSED_SEND_PROFILE` the binding is
@@ -57,7 +60,7 @@ use crate::tool_util::legacy_tool_error;
 
 /// One atomic session-state value holds both proofs and eviction restrictions.
 /// This state is process-local: server restart already ends every session.
-const SESSION_IDENTITY_STATE_KEY: &str = "mcp_agent_mail.session_identity.v2";
+const SESSION_IDENTITY_STATE_KEY: &str = "mcp_agent_mail.session_identity.v3";
 
 /// Most identities one session may hold; the oldest binding is dropped first.
 const MAX_SESSION_BINDINGS: usize = 32;
@@ -76,14 +79,15 @@ pub struct SessionBinding {
     pub project_id: i64,
     pub agent_id: i64,
     pub agent_name: String,
+    pub inception_ts: i64,
     pub bound_at_us: i64,
 }
 
 impl SessionBinding {
     /// Compare the resolved canonical row, not a caller alias or only its id.
-    /// Recovery can reuse an id for a different name; that is not the identity
-    /// this session established. This does not identify database generations
-    /// whose project, id and canonical name are all unchanged.
+    /// Recovery can reuse an id and name for a later incarnation; that is not
+    /// the identity this session established. A faithful reconstruction that
+    /// preserves the original inception timestamp preserves the identity.
     fn matches_agent(&self, agent: &mcp_agent_mail_db::AgentRow) -> bool {
         self.project_id > 0
             && self.agent_id > 0
@@ -91,6 +95,7 @@ impl SessionBinding {
             && agent.project_id == self.project_id
             && agent.id == Some(self.agent_id)
             && agent.name == self.agent_name
+            && agent.inception_ts == self.inception_ts
     }
 }
 
@@ -192,9 +197,15 @@ pub fn session_bindings(ctx: &McpContext) -> Vec<SessionBinding> {
     }
 }
 
-/// Bind `agent_id` to this session. A no-op when the feature is off or the
-/// call has no session state.
-pub fn bind(ctx: &McpContext, project_id: i64, agent_id: i64, agent_name: &str) {
+/// Bind a newly established canonical identity to this session. A no-op when
+/// the feature is off or the call has no session state. Credentials are never
+/// retained: changing a bearer token does not change the agent incarnation.
+pub fn bind(ctx: &McpContext, agent: &mcp_agent_mail_db::AgentRow) {
+    let Some(agent_id) = agent.id else {
+        return;
+    };
+    let project_id = agent.project_id;
+    let agent_name = &agent.name;
     if !enabled()
         || !ctx.has_session_state()
         || agent_id <= 0
@@ -223,6 +234,7 @@ pub fn bind(ctx: &McpContext, project_id: i64, agent_id: i64, agent_name: &str) 
             project_id,
             agent_id,
             agent_name: agent_name.to_string(),
+            inception_ts: agent.inception_ts,
             bound_at_us: mcp_agent_mail_db::now_micros(),
         });
         for previous_project in displaced_projects {
@@ -255,8 +267,8 @@ pub fn unbind(ctx: &McpContext, agent_id: i64) {
 }
 
 /// Whether the live session holds the resolved canonical agent identity.
-/// A reused numeric id alone is never proof: the project and canonical name
-/// must still match the identity this session established.
+/// A reused numeric id alone is never proof: the project, canonical name and
+/// inception timestamp must still match the identity this session established.
 #[must_use]
 pub fn holds(ctx: &McpContext, agent: &mcp_agent_mail_db::AgentRow) -> bool {
     let Ok(snapshot) = ActorAuthorizationSnapshot::capture(ctx) else {
@@ -473,6 +485,10 @@ mod tests {
         }
     }
 
+    fn bind(ctx: &McpContext, project_id: i64, agent_id: i64, name: &str) {
+        super::bind(ctx, &agent(agent_id, project_id, name));
+    }
+
     fn with_feature<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
         let value = if enabled { "true" } else { "false" };
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(
@@ -500,6 +516,7 @@ mod tests {
             project_id: 10,
             agent_id: 1,
             agent_name: "BlueLake".to_string(),
+            inception_ts: 0,
             bound_at_us: 100,
         };
         let own = agent(1, 10, "BlueLake");
@@ -510,6 +527,10 @@ mod tests {
             agent(1, 20, "BlueLake"),
             agent(2, 10, "BlueLake"),
             agent(0, 10, "BlueLake"),
+            mcp_agent_mail_db::AgentRow {
+                inception_ts: 1,
+                ..own.clone()
+            },
             mcp_agent_mail_db::AgentRow { id: None, ..own },
         ] {
             assert!(!binding.matches_agent(&other), "accepted {other:?}");
@@ -531,6 +552,51 @@ mod tests {
             let row = agent(invalid.agent_id, invalid.project_id, &invalid.agent_name);
             assert!(!invalid.matches_agent(&row), "invalid tuple granted proof");
         }
+    }
+
+    #[test]
+    fn session_proof_tracks_incarnation_independently_of_bearer_credentials() {
+        with_feature(true, || {
+            let ctx = session_ctx();
+            let mut original = agent(1, 10, "BlueLake");
+            original.inception_ts = 100;
+            original.registration_token = Some("original-private-token".to_string());
+            super::bind(&ctx, &original);
+            let snapshot = ActorAuthorizationSnapshot::capture(&ctx).unwrap();
+            let held = session_bindings(&ctx);
+            assert_eq!(held[0].inception_ts, 100);
+            assert!(holds(&ctx, &original));
+
+            for token in [Some("replacement-private-token".to_string()), None] {
+                let refreshed = mcp_agent_mail_db::AgentRow {
+                    registration_token: token,
+                    ..original.clone()
+                };
+                assert!(holds(&ctx, &refreshed));
+                authorize_actor(&ctx, &refreshed, false, "send")
+                    .expect("bearer changes preserve session ownership");
+            }
+
+            let replacement = mcp_agent_mail_db::AgentRow {
+                inception_ts: 101,
+                ..original
+            };
+            assert!(!holds(&ctx, &replacement));
+            for result in [
+                authorize_actor(&ctx, &replacement, false, "send"),
+                snapshot.authorize(&ctx, &replacement, "acknowledge mail"),
+            ] {
+                let error = result.expect_err("a new incarnation needs new ownership proof");
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+            }
+            assert_eq!(session_bindings(&ctx), held);
+            let encoded = serde_json::to_string(&identity_state(&ctx)).unwrap();
+            assert!(!encoded.contains("original-private-token"));
+            assert!(!encoded.contains("replacement-private-token"));
+        });
     }
 
     #[test]

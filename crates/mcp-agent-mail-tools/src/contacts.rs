@@ -1194,7 +1194,7 @@ mod tests {
                     let agent_id = agent.id.unwrap();
                     let ctx =
                         McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(&ctx, project_id, agent_id, &agent.name);
+                    crate::session_identity::bind(&ctx, &agent);
                     set_contact_policy(
                         &ctx,
                         project_key.clone(),

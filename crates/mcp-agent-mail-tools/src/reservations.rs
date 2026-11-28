@@ -8770,18 +8770,8 @@ mod tests {
                         McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let peer_ctx =
                         McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(
-                        &holder_ctx,
-                        project_id,
-                        holder.id.unwrap(),
-                        &holder.name,
-                    );
-                    crate::session_identity::bind(
-                        &peer_ctx,
-                        project_id,
-                        peer.id.unwrap(),
-                        &peer.name,
-                    );
+                    crate::session_identity::bind(&holder_ctx, &holder);
+                    crate::session_identity::bind(&peer_ctx, &peer);
                     let grant = keyed_reservation_response(
                         &holder_ctx,
                         &project.human_key,
@@ -9337,12 +9327,7 @@ mod tests {
                             1,
                             fastmcp_core::SessionState::new(),
                         );
-                        crate::session_identity::bind(
-                            &bound,
-                            project_id,
-                            alice.id.unwrap(),
-                            &alice.name,
-                        );
+                        crate::session_identity::bind(&bound, &alice);
                         assert_eq!(
                             crate::session_identity::session_bindings(&bound).is_empty(),
                             !enabled
@@ -9506,13 +9491,8 @@ mod tests {
                         McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let bob_ctx =
                         McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(
-                        &alice_ctx,
-                        project_id,
-                        alice.id.unwrap(),
-                        &alice.name,
-                    );
-                    crate::session_identity::bind(&bob_ctx, project_id, bob.id.unwrap(), &bob.name);
+                    crate::session_identity::bind(&alice_ctx, &alice);
+                    crate::session_identity::bind(&bob_ctx, &bob);
                     let conn = pool.acquire(&cx).await.into_result().expect("connection");
                     conn.execute_sync(
                         "CREATE TRIGGER reject_test_release BEFORE UPDATE ON file_reservations \

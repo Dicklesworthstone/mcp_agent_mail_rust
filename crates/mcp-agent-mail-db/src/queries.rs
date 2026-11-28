@@ -175,6 +175,9 @@ fn lock_message_write_serializer(
 type StaleReleaseBeforeCommitHook = Box<dyn FnOnce(&crate::DbConn) + Send>;
 
 #[cfg(test)]
+type AgentCreationBeforeProbeHook = Box<dyn FnOnce(&AgentRow) + Send>;
+
+#[cfg(test)]
 thread_local! {
     /// Whether the message write serializer was held when each post-commit
     /// visibility probe on this thread started (br-kp1in.32 regression test).
@@ -187,6 +190,10 @@ thread_local! {
     static DURABILITY_PROBE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Inspect staged release writes and revoke request authority before commit.
     static BEFORE_STALE_RELEASE_COMMIT: std::cell::RefCell<Option<StaleReleaseBeforeCommitHook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Schedule a competing write after agent creation commits, before its
+    /// independent visibility probe decides which identity may be returned.
+    static AFTER_AGENT_CREATION_COMMIT: std::cell::RefCell<Option<AgentCreationBeforeProbeHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -6379,7 +6386,7 @@ pub fn db_generation_id_conn(conn: &crate::DbConn) -> Option<String> {
 // =============================================================================
 
 /// Register or update an agent
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments)]
 pub async fn register_agent(
     cx: &Cx,
     pool: &DbPool,
@@ -6390,6 +6397,52 @@ pub async fn register_agent(
     task_description: Option<&str>,
     attachments_policy: Option<&str>,
     reaper_exempt: Option<bool>,
+) -> Outcome<AgentRow, DbError> {
+    register_agent_guarded(
+        cx,
+        pool,
+        project_id,
+        name,
+        program,
+        model,
+        task_description,
+        attachments_policy,
+        reaper_exempt,
+        None,
+    )
+    .await
+}
+
+fn same_agent_incarnation(expected: &AgentRow, current: &AgentRow) -> bool {
+    expected.id.is_some_and(|id| id > 0)
+        && expected.id == current.id
+        && expected.project_id == current.project_id
+        && expected.name == current.name
+        && expected.inception_ts == current.inception_ts
+}
+
+fn changed_session_incarnation() -> DbError {
+    DbError::invalid(
+        "session_identity_mismatch",
+        "The agent identity changed after authorization; the replacement requires its own session ownership proof.",
+    )
+}
+
+/// Register or refresh an identity without applying an authorized refresh to
+/// a replacement row. The optional canonical identity is checked in the same
+/// transaction as the profile update, including on every contention retry.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn register_agent_guarded(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    name: &str,
+    program: &str,
+    model: &str,
+    task_description: Option<&str>,
+    attachments_policy: Option<&str>,
+    reaper_exempt: Option<bool>,
+    expected_identity: Option<&AgentRow>,
 ) -> Outcome<AgentRow, DbError> {
     // Validate agent name
     if !mcp_agent_mail_core::models::is_valid_agent_name(name) {
@@ -6441,6 +6494,15 @@ pub async fn register_agent(
                 )
                 .first()
                 .map(decode_agent_row_indexed);
+
+                if let Some(expected) = expected_identity
+                    && !existing
+                        .as_ref()
+                        .is_some_and(|current| same_agent_incarnation(expected, current))
+                {
+                    rollback_tx(cx, &tracked).await;
+                    return Outcome::Err(changed_session_incarnation());
+                }
 
                 if let Some(existing_id) = existing.as_ref().and_then(|agent| agent.id)
                     && try_in_tx!(
@@ -6557,6 +6619,9 @@ pub async fn register_agent(
     };
 
     let final_agent = durable.unwrap_or_else(|| provisional.clone());
+    if expected_identity.is_some_and(|expected| !same_agent_incarnation(expected, &final_agent)) {
+        return Outcome::Err(changed_session_incarnation());
+    }
     if final_agent.id != provisional.id {
         tracing::warn!(
             project_id,
@@ -6596,6 +6661,88 @@ pub async fn update_agent_registration_token(
         Outcome::Cancelled(r) => Outcome::Cancelled(r),
         Outcome::Panicked(p) => Outcome::Panicked(p),
     }
+}
+
+/// Persist a registration's new token only for the exact identity returned by
+/// registration. A recovery/replacement between the profile commit and this
+/// write must not receive the old registration's credential.
+pub async fn update_agent_registration_token_guarded(
+    cx: &Cx,
+    pool: &DbPool,
+    expected: &AgentRow,
+    token: &str,
+) -> Outcome<(), DbError> {
+    let Some(agent_id) = expected.id else {
+        return Outcome::Err(changed_session_incarnation());
+    };
+    run_with_mvcc_retry(cx, "update_agent_registration_token_guarded", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+        let rows = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_query(
+                    cx,
+                    &tracked,
+                    "SELECT id, project_id, name, program, model, task_description, \
+                        inception_ts, last_active_ts, attachments_policy, contact_policy, \
+                        reaper_exempt, registration_token, retired_at FROM agents WHERE id = ?",
+                    &[Value::BigInt(agent_id)],
+                )
+                .await
+            )
+        );
+        if !rows
+            .first()
+            .map(decode_agent_row_indexed)
+            .is_some_and(|current| same_agent_incarnation(expected, &current))
+        {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(changed_session_incarnation());
+        }
+        try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_execute(
+                    cx,
+                    &tracked,
+                    "UPDATE agents SET registration_token = ? WHERE id = ?",
+                    &[Value::Text(token.to_string()), Value::BigInt(agent_id)],
+                )
+                .await
+            )
+        );
+        let persisted = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(
+                traw_query(
+                    cx,
+                    &tracked,
+                    "SELECT registration_token FROM agents WHERE id = ?",
+                    &[Value::BigInt(agent_id)],
+                )
+                .await
+            )
+        );
+        if persisted.first().and_then(|row| row.get(0)) != Some(&Value::Text(token.to_string())) {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Err(DbError::Internal(
+                "agent registration credential was not stored".to_string(),
+            ));
+        }
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        Outcome::Ok(())
+    })
+    .await
 }
 
 /// Replace or revoke a bearer credential only while the caller still owns it.
@@ -6847,6 +6994,10 @@ pub async fn create_agent(
             found
         };
         drop(conn);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_AGENT_CREATION_COMMIT.with_borrow_mut(Option::take) {
+            hook(&provisional);
+        }
         let probe_detail = format!("{project_id}:{name}");
         let provisional_id = provisional.id.unwrap_or(0);
         let durable = match verify_agent_visible_after_commit(cx, pool, project_id, name).await {
@@ -6899,6 +7050,17 @@ pub async fn create_agent(
     };
 
     let final_agent = durable.unwrap_or_else(|| provisional.clone());
+    // The independent probe may correct a provisional numeric id, but it
+    // must still identify the incarnation this call actually created. A
+    // replacement must not inherit a fresh token or session ownership. Do
+    // not compensate by deleting it: that row belongs to another identity.
+    if final_agent.id.is_none_or(|id| id <= 0)
+        || final_agent.project_id != provisional.project_id
+        || final_agent.name != provisional.name
+        || final_agent.inception_ts != provisional.inception_ts
+    {
+        return Outcome::Err(changed_session_incarnation());
+    }
     if final_agent.id != provisional.id {
         tracing::warn!(
             project_id,
@@ -9511,6 +9673,66 @@ pub struct AgentCredentialProof<'a> {
     pub registration_token: &'a str,
 }
 
+/// Sender authority retained across tool preflight and database admission.
+///
+/// Session ownership survives token rotation, but never an agent replacement
+/// that happens to reuse the same numeric id and name. Keep the two proof
+/// kinds distinct, and recheck either on the snapshot that uses it.
+#[derive(Clone, Copy)]
+pub enum MessageSenderProof<'a> {
+    Token(AgentCredentialProof<'a>),
+    Session {
+        project_id: i64,
+        agent_name: &'a str,
+        inception_ts: i64,
+    },
+}
+
+async fn ensure_message_sender_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    agent_id: i64,
+    proof: MessageSenderProof<'_>,
+) -> Outcome<(), DbError> {
+    let (project_id, agent_name, inception_ts) = match proof {
+        MessageSenderProof::Token(credential) => {
+            return ensure_agent_credential_in_tx(cx, tracked, agent_id, credential).await;
+        }
+        MessageSenderProof::Session {
+            project_id,
+            agent_name,
+            inception_ts,
+        } => (project_id, agent_name, inception_ts),
+    };
+    let rows = match map_sql_outcome(
+        traw_query(
+            cx,
+            tracked,
+            "SELECT name, inception_ts FROM agents WHERE id = ? AND project_id = ? LIMIT 1",
+            &[Value::BigInt(agent_id), Value::BigInt(project_id)],
+        )
+        .await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(panic) => return Outcome::Panicked(panic),
+    };
+    let current = rows
+        .first()
+        .map(|row| Ok::<_, SqlError>((row.get_as::<String>(0)?, row.get_as::<i64>(1)?)));
+    match current.transpose() {
+        Ok(Some((name, created))) if name == agent_name && created == inception_ts => {
+            Outcome::Ok(())
+        }
+        Ok(_) => Outcome::Err(DbError::invalid(
+            "session_identity_mismatch",
+            "The agent identity established by this MCP session changed before message admission.",
+        )),
+        Err(error) => Outcome::Err(map_sql_error(&error)),
+    }
+}
+
 /// Revalidate bearer ownership in the transaction that uses it. Callers must
 /// roll back on refusal. No secret is included in diagnostics or persisted.
 async fn ensure_agent_credential_in_tx(
@@ -9627,15 +9849,58 @@ pub async fn create_message_with_recipients_guarded(
     .await
 }
 
-/// Create a message with transaction-bound bearer and contact authorization.
+/// Compatibility entry point for transaction-bound bearer and contact checks.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_message_with_recipients_authorized(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    sender_id: i64,
+    subject: &str,
+    body_md: &str,
+    thread_id: Option<&str>,
+    topic: Option<&str>,
+    reply_to: Option<i64>,
+    importance: &str,
+    ack_required: bool,
+    attachments: &str,
+    recipients: &[(i64, &str)],
+    project_mailbox: Option<&str>,
+    contacts: Option<MessageContactScope>,
+    credential: Option<AgentCredentialProof<'_>>,
+    idempotency: Option<IdempotencyClaim<'_>>,
+) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+    create_message_with_recipients_with_sender_proof(
+        cx,
+        pool,
+        project_id,
+        sender_id,
+        subject,
+        body_md,
+        thread_id,
+        topic,
+        reply_to,
+        importance,
+        ack_required,
+        attachments,
+        recipients,
+        project_mailbox,
+        contacts,
+        credential.map(MessageSenderProof::Token),
+        idempotency,
+    )
+    .await
+}
+
+/// Create a message with transaction-bound sender and contact authorization.
 ///
-/// User-facing sends and replies pass their supplied `credential`, if any.
-/// Bearer authority is checked before both fresh writes and idempotent replays.
+/// User-facing sends and replies pass their bearer or session proof, if any.
+/// Sender authority is checked before both fresh writes and idempotent replays.
 /// Local sends use `SameProject` when contact enforcement is enabled; qualified
 /// sends always use `CrossProject`. An existing idempotency result is returned
 /// before checking current contact permission: replay creates no mail.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub async fn create_message_with_recipients_authorized(
+pub async fn create_message_with_recipients_with_sender_proof(
     cx: &Cx,
     pool: &DbPool,
     project_id: i64,
@@ -9651,7 +9916,7 @@ pub async fn create_message_with_recipients_authorized(
     recipients: &[(i64, &str)], // (agent_id, kind)
     project_mailbox: Option<&str>,
     contacts: Option<MessageContactScope>,
-    credential: Option<AgentCredentialProof<'_>>,
+    sender_proof: Option<MessageSenderProof<'_>>,
     idempotency: Option<IdempotencyClaim<'_>>,
 ) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
     if let Some(MessageContactScope::CrossProject(scope)) = contacts
@@ -9788,7 +10053,7 @@ pub async fn create_message_with_recipients_authorized(
                     recipients,
                     project_mailbox,
                     contacts,
-                    credential,
+                    sender_proof,
                     now,
                     archive_seed,
                     idempotency,
@@ -10361,7 +10626,7 @@ async fn create_message_with_recipients_tx(
     recipients: &[(i64, &str)],
     project_mailbox: Option<&str>,
     contacts: Option<MessageContactScope>,
-    credential: Option<AgentCredentialProof<'_>>,
+    sender_proof: Option<MessageSenderProof<'_>>,
     now: i64,
     archive_seed: Option<i64>,
     idempotency: Option<IdempotencyClaim<'_>>,
@@ -10373,11 +10638,11 @@ async fn create_message_with_recipients_tx(
     // A caller may have waited behind attachment work, pool acquisition or
     // another message since preflight. Recheck in every MVCC attempt, before
     // even pruning idempotency records or replaying a committed result.
-    if let Some(proof) = credential {
+    if let Some(proof) = sender_proof {
         try_in_tx!(
             cx,
             tracked,
-            ensure_agent_credential_in_tx(cx, tracked, sender_id, proof).await
+            ensure_message_sender_in_tx(cx, tracked, sender_id, proof).await
         );
     }
 
@@ -10788,19 +11053,35 @@ pub async fn lookup_idempotency_result<T: DeserializeOwned>(
     pool: &DbPool,
     claim: IdempotencyClaim<'_>,
 ) -> Outcome<Option<std::result::Result<T, IdempotencyConflict>>, DbError> {
-    lookup_idempotency_result_with_credential(cx, pool, claim, None).await
+    lookup_idempotency_result_with_sender_proof(cx, pool, claim, None).await
 }
 
-/// Look up a committed result and, when supplied, authorize its bearer in the
-/// same read snapshot.
-///
-/// A credential revoked while a request waited after preflight cannot disclose
-/// an old result or a conflicting claim.
+/// Compatibility entry point for bearer-authorized idempotency lookups.
 pub async fn lookup_idempotency_result_with_credential<T: DeserializeOwned>(
     cx: &Cx,
     pool: &DbPool,
     claim: IdempotencyClaim<'_>,
     credential: Option<(i64, AgentCredentialProof<'_>)>,
+) -> Outcome<Option<std::result::Result<T, IdempotencyConflict>>, DbError> {
+    lookup_idempotency_result_with_sender_proof(
+        cx,
+        pool,
+        claim,
+        credential.map(|(agent_id, proof)| (agent_id, MessageSenderProof::Token(proof))),
+    )
+    .await
+}
+
+/// Look up a committed result and, when supplied, authorize its sender in the
+/// same read snapshot.
+///
+/// A revoked credential or replaced session identity cannot disclose an old
+/// result or a conflicting claim after waiting beyond tool preflight.
+pub async fn lookup_idempotency_result_with_sender_proof<T: DeserializeOwned>(
+    cx: &Cx,
+    pool: &DbPool,
+    claim: IdempotencyClaim<'_>,
+    sender_proof: Option<(i64, MessageSenderProof<'_>)>,
 ) -> Outcome<Option<std::result::Result<T, IdempotencyConflict>>, DbError> {
     run_read_with_mvcc_retry(cx, "lookup_idempotency_result", || async {
         let conn = match acquire_conn(cx, pool).await {
@@ -10818,11 +11099,11 @@ pub async fn lookup_idempotency_result_with_credential<T: DeserializeOwned>(
                 &tracked,
                 map_sql_outcome(tracked.execute(cx, "BEGIN", &[]).await)
             );
-            if let Some((agent_id, proof)) = credential {
+            if let Some((agent_id, proof)) = sender_proof {
                 try_in_tx!(
                     cx,
                     &tracked,
-                    ensure_agent_credential_in_tx(cx, &tracked, agent_id, proof).await
+                    ensure_message_sender_in_tx(cx, &tracked, agent_id, proof).await
                 );
             }
             let rows = try_in_tx!(
@@ -40785,6 +41066,106 @@ mod tests {
                 assert!(message.contains("boom"));
             }
             other => panic!("expected Internal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn create_agent_probe_rejects_replacement_but_accepts_corrected_id() {
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                AFTER_AGENT_CREATION_COMMIT.with_borrow_mut(|hook| *hook = None);
+            }
+        }
+        let _clear_hook = ClearHook;
+
+        for replace_incarnation in [true, false] {
+            let (cx, pool, _dir) = setup_test_pool("create-agent-probe-incarnation.db");
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("creation race runtime");
+            runtime.block_on(async {
+                let project_id = ensure_project(&cx, &pool, "/tmp/agent-probe-incarnation")
+                    .await
+                    .into_result()
+                    .expect("project")
+                    .id
+                    .expect("project id");
+                let db_path = pool.sqlite_path().to_string();
+                let expected = Arc::new(std::sync::Mutex::new(None));
+                let expected_at_probe = Arc::clone(&expected);
+                AFTER_AGENT_CREATION_COMMIT.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move |provisional| {
+                        let mut replacement = provisional.clone();
+                        if replace_incarnation {
+                            replacement.inception_ts += 1;
+                        } else {
+                            replacement.id = Some(provisional.id.expect("committed id") + 1000);
+                        }
+                        let conn = crate::DbConn::open_file(&db_path)
+                            .expect("independent competing writer");
+                        conn.execute_sync(
+                            "UPDATE agents SET id = ?, inception_ts = ? WHERE id = ?",
+                            &[
+                                Value::BigInt(replacement.id.expect("replacement id")),
+                                Value::BigInt(replacement.inception_ts),
+                                Value::BigInt(provisional.id.expect("committed id")),
+                            ],
+                        )
+                        .expect("competing committed identity change");
+                        crate::close_db_conn(conn, "agent creation race writer");
+                        *expected_at_probe.lock().unwrap() = Some(replacement);
+                    }));
+                });
+
+                let result = create_agent(
+                    &cx,
+                    &pool,
+                    project_id,
+                    "BlueLake",
+                    "codex-cli",
+                    "gpt-5",
+                    Some("created profile"),
+                    Some("auto"),
+                )
+                .await
+                .into_result();
+                let expected = expected
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("competing write reached the real post-commit boundary");
+                if replace_incarnation {
+                    assert!(matches!(
+                        result,
+                        Err(DbError::InvalidArgument {
+                            field: "session_identity_mismatch",
+                            ..
+                        })
+                    ));
+                    assert!(
+                        crate::cache::read_cache()
+                            .get_agent_scoped(&cache_scope_for_pool(&pool), project_id, "BlueLake")
+                            .is_none()
+                    );
+                } else {
+                    let created = result.expect("durable id correction preserves this creation");
+                    assert_eq!(
+                        serde_json::to_value(created).unwrap(),
+                        serde_json::to_value(&expected).unwrap()
+                    );
+                }
+                let durable =
+                    get_agent_by_id_fresh(&cx, &pool, expected.id.expect("canonical durable id"))
+                        .await
+                        .into_result()
+                        .expect("the competing row must never be removed");
+                assert_eq!(
+                    serde_json::to_value(durable).unwrap(),
+                    serde_json::to_value(expected).unwrap()
+                );
+            });
         }
     }
 

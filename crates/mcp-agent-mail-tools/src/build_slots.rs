@@ -2247,7 +2247,7 @@ mod tests {
 
     #[test]
     fn public_build_slot_calls_reach_the_inventoried_alias() {
-        lifecycle_mailbox(|ctx, _, config, key| {
+        lifecycle_mailbox(|ctx, pool, config, key| {
             let root = project_archive_root(config, "slot-lifecycle");
             let slot = slot_dir(&root, "aliases");
             let preferred = lease_path_for_holder(&slot, "BlueLake", None);
@@ -2257,8 +2257,12 @@ mod tests {
             write_lease_json(&preferred, &expired).unwrap();
             write_lease_json(&alias, &make_lease("BlueLake", Some("old"), true)).unwrap();
             let preferred_before = std::fs::read(&preferred).unwrap();
-            crate::session_identity::bind(ctx, 71, 81, "BlueLake");
             fastmcp_core::block_on(async {
+                let agent = mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, 81)
+                    .await
+                    .into_result()
+                    .unwrap();
+                crate::session_identity::bind(ctx, &agent);
                 let result = renew_build_slot(
                     ctx,
                     key.into(),
@@ -2331,7 +2335,11 @@ mod tests {
     fn public_slots_refuse_retired_work_preserve_release_and_resume_after_unretire() {
         lifecycle_mailbox(|ctx, pool, config, key| {
             fastmcp_core::block_on(async {
-                crate::session_identity::bind(ctx, 71, 81, "BlueLake");
+                let agent = mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, 81)
+                    .await
+                    .into_result()
+                    .unwrap();
+                crate::session_identity::bind(ctx, &agent);
                 let acquired = acquire_build_slot(
                     ctx,
                     key.into(),
@@ -2479,7 +2487,11 @@ mod tests {
     fn public_slots_refuse_ledger_only_deregistration_and_preserve_release() {
         lifecycle_mailbox(|ctx, pool, config, key| {
             fastmcp_core::block_on(async {
-                crate::session_identity::bind(ctx, 71, 81, "BlueLake");
+                let agent = mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, 81)
+                    .await
+                    .into_result()
+                    .unwrap();
+                crate::session_identity::bind(ctx, &agent);
                 acquire_build_slot(
                     ctx,
                     key.into(),
@@ -2663,14 +2675,18 @@ mod tests {
 
     #[test]
     fn public_slot_release_does_not_bypass_session_authority_for_inactive_peers() {
-        lifecycle_mailbox(|ctx, _, config, key| {
+        lifecycle_mailbox(|ctx, pool, config, key| {
             let root = project_archive_root(config, "slot-lifecycle");
             let existing = slot_dir(&root, "peer");
             acquire_slot_lease(&existing, "peer", "RedStone", None, 3600, true).unwrap();
             let path = lease_path_for_holder(&existing, "RedStone", None);
             let before = std::fs::read(&path).unwrap();
-            crate::session_identity::bind(ctx, 71, 81, "BlueLake");
             fastmcp_core::block_on(async {
+                let agent = mcp_agent_mail_db::queries::get_agent_by_id_fresh(ctx.cx(), pool, 81)
+                    .await
+                    .into_result()
+                    .unwrap();
+                crate::session_identity::bind(ctx, &agent);
                 let acquire_error = acquire_build_slot(
                     ctx,
                     key.into(),

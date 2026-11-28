@@ -2531,9 +2531,9 @@ fn verify_sender(
     })
 }
 
-/// Bearer proof must use current durable state, including for idempotent
-/// replays. Cache invalidation alone cannot revoke a credential: an overlapping
-/// reader can repopulate an old row after the invalidation.
+/// Sender proof must use current durable state, including for idempotent
+/// replays. Cache invalidation cannot revoke a credential or an old identity:
+/// an overlapping reader can repopulate the old row after invalidation.
 async fn verify_current_sender(
     ctx: &McpContext,
     pool: &mcp_agent_mail_db::DbPool,
@@ -2543,7 +2543,9 @@ async fn verify_current_sender(
     require_verified_sender: bool,
 ) -> McpResult<SenderProof> {
     let current;
-    let sender = if sender_token.is_some_and(|token| !token.is_empty()) {
+    let sender = if sender_token.is_some_and(|token| !token.is_empty())
+        || crate::session_identity::enabled()
+    {
         current = crate::identity::refresh_credential_agent(ctx, pool, sender).await?;
         &current
     } else {
@@ -2558,22 +2560,32 @@ async fn verify_current_sender(
     )
 }
 
-/// Bind a supplied credential to the canonical sender for the eventual
-/// database admission. Session and trusted-local tokenless calls keep their
-/// existing authorization; an explicitly supplied bearer is always rechecked.
-fn sender_credential_proof<'a>(
+/// Carry the verified proof into final admission, including a session's exact
+/// agent incarnation. Session ownership deliberately does not depend on the
+/// current bearer token; trusted-local tokenless calls retain their behavior.
+fn sender_admission_proof<'a>(
     sender: &'a mcp_agent_mail_db::AgentRow,
     sender_token: Option<&'a str>,
-) -> Option<mcp_agent_mail_db::queries::AgentCredentialProof<'a>> {
+    proof: SenderProof,
+) -> Option<mcp_agent_mail_db::queries::MessageSenderProof<'a>> {
+    use mcp_agent_mail_db::queries::{AgentCredentialProof, MessageSenderProof};
+
     sender_token
         .filter(|token| !token.is_empty())
-        .map(
-            |registration_token| mcp_agent_mail_db::queries::AgentCredentialProof {
+        .map(|registration_token| {
+            MessageSenderProof::Token(AgentCredentialProof {
                 project_id: sender.project_id,
                 agent_name: &sender.name,
                 registration_token,
-            },
-        )
+            })
+        })
+        .or_else(|| {
+            (proof == SenderProof::Session).then_some(MessageSenderProof::Session {
+                project_id: sender.project_id,
+                agent_name: &sender.name,
+                inception_ts: sender.inception_ts,
+            })
+        })
 }
 
 /// Mark a session-verified send so audit and diagnostics can tell it from a
@@ -2976,13 +2988,13 @@ async fn try_replay_message(
     #[cfg(test)]
     tests::run_before_message_replay_hook();
     match db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::lookup_idempotency_result_with_credential::<
+        mcp_agent_mail_db::queries::lookup_idempotency_result_with_sender_proof::<
             mcp_agent_mail_db::MessageRow,
         >(
             ctx.cx(),
             &pool,
             claim,
-            sender_credential_proof(&sender, sender_token)
+            sender_admission_proof(&sender, sender_token, sender_proof)
                 .map(|proof| (sender.id.unwrap_or(0), proof)),
         )
         .await,
@@ -3878,7 +3890,7 @@ effective_free_bytes={free}"
     // A replay returns before checking current contact permission and skips
     // indexing, notification and archive side effects below: no new mail is sent.
     let (message, idempotent_replay) = match db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::create_message_with_recipients_authorized(
+        mcp_agent_mail_db::queries::create_message_with_recipients_with_sender_proof(
             ctx.cx(),
             &pool,
             delivery_id,
@@ -3894,7 +3906,7 @@ effective_free_bytes={free}"
             &recipient_refs,
             project_mailbox.as_ref().map(|mailbox| mailbox.kind),
             contacts,
-            sender_credential_proof(&sender, sender_token.as_deref()),
+            sender_admission_proof(&sender, sender_token.as_deref(), sender_proof),
             claim,
         )
         .await,
@@ -4843,11 +4855,11 @@ effective_free_bytes={free}"
             });
     #[cfg(test)]
     tests::run_before_message_admission_hook();
-    // Ordinary replies need the same final bearer check as sends and
-    // cross-project replies. A cached preflight verdict cannot outlive a
-    // credential rotation while attachment processing or pool waits run.
+    // Ordinary replies need the same final identity check as sends and
+    // cross-project replies. Preflight cannot authorize a replaced identity or
+    // rotated bearer after attachment processing or pool waits.
     let (reply, idempotent_replay) = match db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::create_message_with_recipients_authorized(
+        mcp_agent_mail_db::queries::create_message_with_recipients_with_sender_proof(
             ctx.cx(),
             &pool,
             project_id,
@@ -4865,7 +4877,7 @@ effective_free_bytes={free}"
             config
                 .contact_enforcement_enabled
                 .then_some(mcp_agent_mail_db::queries::MessageContactScope::SameProject),
-            sender_credential_proof(&sender, sender_token.as_deref()),
+            sender_admission_proof(&sender, sender_token.as_deref(), sender_proof),
             claim,
         )
         .await,
@@ -7031,7 +7043,7 @@ mod tests {
                     assert!(queries::agent_touch_due(&pool, agent_id));
                     let ctx =
                         McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(&ctx, project_id, agent_id, name);
+                    crate::session_identity::bind(&ctx, &before);
                     let response = match action {
                         "bulk" => {
                             mark_all_read(
@@ -8832,6 +8844,188 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn send_reply_and_replay_recheck_session_incarnation_after_tool_preflight() {
+        with_messaging_mailbox(
+            &[
+                ("CONTACT_ENFORCEMENT_ENABLED", "0"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "1"),
+            ],
+            |mailbox| {
+                let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+                rt.block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    let pool = get_db_pool().expect("private test mailbox");
+                    let project =
+                        ensure_project_row(&cx, &pool, "/data/projects/session-admission").await;
+                    let sender =
+                        register_agent_row(&cx, &pool, project.id.unwrap(), "BlueLake").await;
+                    let recipient =
+                        register_agent_row(&cx, &pool, project.id.unwrap(), "RedFox").await;
+                    let original = queries::create_message_with_recipients(
+                        &cx,
+                        &pool,
+                        project.id.unwrap(),
+                        recipient.id.unwrap(),
+                        "Parent",
+                        "Reply to this message",
+                        None,
+                        "normal",
+                        true,
+                        "[]",
+                        &[(sender.id.unwrap(), "to")],
+                    )
+                    .await
+                    .into_result()
+                    .expect("reply parent");
+
+                    for (mode, is_reply, keyed, replay) in [
+                        ("send", false, false, false),
+                        ("keyed_send", false, true, false),
+                        ("reply", true, false, false),
+                        ("keyed_reply", true, true, false),
+                        ("send_replay", false, true, true),
+                        ("reply_replay", true, true, true),
+                    ] {
+                        let sender = queries::get_agent_by_id_fresh(&cx, &pool, sender.id.unwrap())
+                            .await
+                            .into_result()
+                            .expect("current sender incarnation");
+                        let ctx = McpContext::with_state(
+                            cx.clone(),
+                            1,
+                            fastmcp_core::SessionState::new(),
+                        );
+                        crate::session_identity::bind(&ctx, &sender);
+                        let key = keyed.then(|| format!("session-incarnation-{mode}"));
+                        let parent = is_reply.then_some(original.id.unwrap());
+                        let first = if replay {
+                            let json = bearer_admission_call(
+                                &ctx,
+                                &project,
+                                &sender,
+                                &recipient,
+                                parent,
+                                None,
+                                key.as_deref(),
+                            )
+                            .await
+                            .expect("seed committed idempotency result");
+                            Some(serde_json::from_str::<Value>(&json).expect("seed receipt"))
+                        } else {
+                            None
+                        };
+                        let before = bearer_admission_counts(&cx, &pool).await;
+                        let writer = mcp_agent_mail_db::DbConn::open_file(
+                            mailbox.database_path.to_str().expect("database path"),
+                        )
+                        .expect("independent identity writer");
+                        let called = std::rc::Rc::new(std::cell::Cell::new(false));
+                        let observed = std::rc::Rc::clone(&called);
+                        let agent_id = sender.id.unwrap();
+                        let replacement_inception = sender.inception_ts + 1;
+                        let hook: Box<dyn FnOnce()> = Box::new(move || {
+                            writer
+                                .execute_sync(
+                                    "UPDATE agents SET inception_ts = ? WHERE id = ?",
+                                    &[
+                                        sqlmodel_core::Value::BigInt(replacement_inception),
+                                        sqlmodel_core::Value::BigInt(agent_id),
+                                    ],
+                                )
+                                .expect("replace same-name identity after tool preflight");
+                            assert_eq!(
+                                writer
+                                    .query_sync(
+                                        "SELECT inception_ts FROM agents WHERE id = ?",
+                                        &[sqlmodel_core::Value::BigInt(agent_id)],
+                                    )
+                                    .expect("read replacement incarnation")[0]
+                                    .get_as::<i64>(0)
+                                    .unwrap(),
+                                replacement_inception,
+                            );
+                            observed.set(true);
+                            mcp_agent_mail_db::close_db_conn(
+                                writer,
+                                "session-admission test writer",
+                            );
+                        });
+                        let _hook_guard = MessageAdmissionHookGuard;
+                        if replay {
+                            BEFORE_MESSAGE_REPLAY.with(|slot| {
+                                assert!(slot.borrow().is_none());
+                                *slot.borrow_mut() = Some(hook);
+                            });
+                        } else {
+                            BEFORE_MESSAGE_ADMISSION.with(|slot| {
+                                assert!(slot.borrow().is_none());
+                                *slot.borrow_mut() = Some(hook);
+                            });
+                        }
+                        let error = bearer_admission_call(
+                            &ctx,
+                            &project,
+                            &sender,
+                            &recipient,
+                            parent,
+                            None,
+                            key.as_deref(),
+                        )
+                        .await
+                        .expect_err("old session proof must not authorize a replacement");
+                        assert!(called.get(), "{mode} must pass tool preflight");
+                        assert_eq!(
+                            crate::tool_util::tool_error_code(&error),
+                            Some("SESSION_IDENTITY_MISMATCH"),
+                            "{mode}: {error:?}",
+                        );
+                        assert_eq!(
+                            bearer_admission_counts(&cx, &pool).await,
+                            before,
+                            "{mode} must not publish messages, recipients, events or keys"
+                        );
+
+                        // A session legitimately established for the replacement
+                        // can still use the same request/key. Refusal must leave
+                        // the transaction reusable and the original receipt intact.
+                        let replacement = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                            .await
+                            .into_result()
+                            .expect("replacement profile");
+                        crate::session_identity::bind(&ctx, &replacement);
+                        let accepted = bearer_admission_call(
+                            &ctx,
+                            &project,
+                            &replacement,
+                            &recipient,
+                            parent,
+                            None,
+                            key.as_deref(),
+                        )
+                        .await
+                        .expect("current session proof remains usable");
+                        let accepted: Value = serde_json::from_str(&accepted).unwrap();
+                        assert_eq!(accepted["verified_sender"], true);
+                        assert_eq!(accepted["sender_verification"], "session");
+                        if let Some(first) = first {
+                            assert_eq!(accepted["idempotent_replay"], true);
+                            assert_eq!(
+                                accepted["deliveries"][0]["payload"]["id"],
+                                first["deliveries"][0]["payload"]["id"]
+                            );
+                            assert_eq!(bearer_admission_counts(&cx, &pool).await, before);
+                        } else {
+                            assert!(accepted.get("idempotent_replay").is_none());
+                        }
+                    }
+                });
+            },
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn send_reply_and_replay_recheck_bearer_after_tool_preflight() {
         const ORIGINAL_TOKEN: &str = "admission-original-bearer";
         const ROTATED_TOKEN: &str = "admission-rotated-bearer";
@@ -9873,7 +10067,7 @@ mod tests {
                 use std::time::{Duration, Instant};
 
                 let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
-                let (project_id, recipient_id, messages, cursors) = runtime.block_on(async {
+                let (project_id, recipient, messages, cursors) = runtime.block_on(async {
                     let cx = Cx::current().expect("fixture context");
                     let pool = DbPool::new(&DbPoolConfig::from_env()).expect("seed pool");
                     let project = ensure_project_row(&cx, &pool, PROJECT).await;
@@ -9908,7 +10102,7 @@ mod tests {
                         rows[0].get_named::<i64>("seq").unwrap(),
                         rows[1].get_named::<i64>("seq").unwrap(),
                     ];
-                    (project_id, recipient_id, messages, cursors)
+                    (project_id, recipient, messages, cursors)
                 });
                 let cfg = DbPoolConfig::from_env();
                 assert!(mcp_agent_mail_db::get_cached_pool(&cfg).is_none());
@@ -9956,7 +10150,7 @@ mod tests {
                         case + 1,
                         fastmcp_core::SessionState::new(),
                     );
-                    crate::session_identity::bind(&ctx, project_id, recipient_id, "BlueLake");
+                    crate::session_identity::bind(&ctx, &recipient);
                     contexts.push(ctx.clone());
                     requests.push(std::thread::spawn(move || {
                         let runtime = RuntimeBuilder::current_thread()
@@ -10048,7 +10242,7 @@ mod tests {
                             case + 100,
                             fastmcp_core::SessionState::new(),
                         );
-                        crate::session_identity::bind(&ctx, project_id, recipient_id, "BlueLake");
+                        crate::session_identity::bind(&ctx, &recipient);
                         let after = match case {
                             1 => Some(cursors[0]),
                             2 => None,
@@ -10195,77 +10389,75 @@ mod tests {
                 use std::time::{Duration, Instant};
 
                 let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
-                let (project_id, recipient_id, peer_id, messages, timestamps) =
-                    runtime.block_on(async {
-                        let cx = Cx::current().expect("fixture context");
-                        let pool = DbPool::new(&DbPoolConfig::from_env()).expect("seed pool");
-                        let project = ensure_project_row(&cx, &pool, PROJECT).await;
-                        let project_id = project.id.unwrap();
-                        let recipient =
-                            register_agent_row(&cx, &pool, project_id, "BlueLake").await;
-                        let peer = register_agent_row(&cx, &pool, project_id, "GreenStone").await;
-                        let recipient_id = recipient.id.unwrap();
-                        let peer_id = peer.id.unwrap();
-                        let mut messages = [0; 4];
-                        for message in &mut messages {
-                            *message = create_ack_test_message(
-                                &cx,
-                                &pool,
-                                project_id,
-                                peer_id,
-                                &[(recipient_id, "to"), (peer_id, "cc")],
-                            )
-                            .await;
-                        }
-                        let conn = pool
-                            .acquire(&cx)
-                            .await
-                            .into_result()
-                            .expect("seed read times");
-                        conn.execute_raw(&format!(
-                            "UPDATE message_recipients SET read_ts = 123 \
+                let (recipient, peer, messages, timestamps) = runtime.block_on(async {
+                    let cx = Cx::current().expect("fixture context");
+                    let pool = DbPool::new(&DbPoolConfig::from_env()).expect("seed pool");
+                    let project = ensure_project_row(&cx, &pool, PROJECT).await;
+                    let project_id = project.id.unwrap();
+                    let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    let peer = register_agent_row(&cx, &pool, project_id, "GreenStone").await;
+                    let recipient_id = recipient.id.unwrap();
+                    let peer_id = peer.id.unwrap();
+                    let mut messages = [0; 4];
+                    for message in &mut messages {
+                        *message = create_ack_test_message(
+                            &cx,
+                            &pool,
+                            project_id,
+                            peer_id,
+                            &[(recipient_id, "to"), (peer_id, "cc")],
+                        )
+                        .await;
+                    }
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("seed read times");
+                    conn.execute_raw(&format!(
+                        "UPDATE message_recipients SET read_ts = 123 \
                              WHERE agent_id = {recipient_id} AND message_id IN ({}, {})",
-                            messages[0], messages[2],
-                        ))
-                        .expect("read predates the acknowledgement");
-                        drop(conn);
-                        let mut timestamps = [(0, 0); 2];
-                        for (index, (message_id, key)) in
-                            [(messages[0], KEY), (messages[2], EXPIRED_KEY)]
-                                .into_iter()
-                                .enumerate()
+                        messages[0], messages[2],
+                    ))
+                    .expect("read predates the acknowledgement");
+                    drop(conn);
+                    let mut timestamps = [(0, 0); 2];
+                    for (index, (message_id, key)) in
+                        [(messages[0], KEY), (messages[2], EXPIRED_KEY)]
+                            .into_iter()
+                            .enumerate()
+                    {
+                        let claim = ack_retry_claim(&recipient.name, message_id, key);
+                        timestamps[index] = match queries::acknowledge_message_idempotent(
+                            &cx,
+                            &pool,
+                            recipient_id,
+                            message_id,
+                            mcp_agent_mail_db::IdempotencyClaim {
+                                project_id,
+                                tool: "acknowledge_message",
+                                key,
+                                fingerprint: &claim.fingerprint,
+                            },
+                        )
+                        .await
+                        .into_result()
+                        .expect("commit original acknowledgement")
                         {
-                            let claim = ack_retry_claim(&recipient.name, message_id, key);
-                            timestamps[index] = match queries::acknowledge_message_idempotent(
-                                &cx,
-                                &pool,
-                                recipient_id,
-                                message_id,
-                                mcp_agent_mail_db::IdempotencyClaim {
-                                    project_id,
-                                    tool: "acknowledge_message",
-                                    key,
-                                    fingerprint: &claim.fingerprint,
-                                },
-                            )
-                            .await
-                            .into_result()
-                            .expect("commit original acknowledgement")
-                            {
-                                mcp_agent_mail_db::IdempotentOutcome::Fresh(value) => value,
-                                other => panic!("expected fresh receipt: {other:?}"),
-                            };
-                        }
-                        let conn = pool.acquire(&cx).await.into_result().expect("seed expiry");
-                        conn.execute_raw(&format!(
-                            "UPDATE idempotency_keys SET expires_ts = 1 \
+                            mcp_agent_mail_db::IdempotentOutcome::Fresh(value) => value,
+                            other => panic!("expected fresh receipt: {other:?}"),
+                        };
+                    }
+                    let conn = pool.acquire(&cx).await.into_result().expect("seed expiry");
+                    conn.execute_raw(&format!(
+                        "UPDATE idempotency_keys SET expires_ts = 1 \
                              WHERE idempotency_key = '{EXPIRED_KEY}'"
-                        ))
-                        .expect("expire the second claim");
-                        conn.execute_raw("UPDATE agents SET last_active_ts = 1")
-                            .expect("make any activity write observable");
-                        (project_id, recipient_id, peer_id, messages, timestamps)
-                    });
+                    ))
+                    .expect("expire the second claim");
+                    conn.execute_raw("UPDATE agents SET last_active_ts = 1")
+                        .expect("make any activity write observable");
+                    (recipient, peer, messages, timestamps)
+                });
                 let cfg = DbPoolConfig::from_env();
                 assert!(mcp_agent_mail_db::get_cached_pool(&cfg).is_none());
                 // The registry is weak. Retain the actual pool without the
@@ -10348,12 +10540,8 @@ mod tests {
                         case + 1,
                         fastmcp_core::SessionState::new(),
                     );
-                    let (actor_id, actor_name) = if case == 2 {
-                        (peer_id, "GreenStone")
-                    } else {
-                        (recipient_id, "BlueLake")
-                    };
-                    crate::session_identity::bind(&ctx, project_id, actor_id, actor_name);
+                    let actor = if case == 2 { &peer } else { &recipient };
+                    crate::session_identity::bind(&ctx, actor);
                     if case >= 4 {
                         admission_controls.push(ctx.clone());
                     }
@@ -10459,7 +10647,7 @@ mod tests {
 
                 let ctx =
                     McpContext::with_state(Cx::for_testing(), 7, fastmcp_core::SessionState::new());
-                crate::session_identity::bind(&ctx, project_id, recipient_id, "BlueLake");
+                crate::session_identity::bind(&ctx, &recipient);
                 let replay: Value = serde_json::from_str(
                     &runtime
                         .block_on(acknowledge_message(
@@ -10687,13 +10875,8 @@ mod tests {
                         McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                     let other_ctx =
                         McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
-                    crate::session_identity::bind(
-                        &recipient_ctx,
-                        project_id,
-                        recipient_id,
-                        &recipient.name,
-                    );
-                    crate::session_identity::bind(&other_ctx, project_id, other_id, &other.name);
+                    crate::session_identity::bind(&recipient_ctx, &recipient);
+                    crate::session_identity::bind(&other_ctx, &other);
 
                     let conn = pool
                         .acquire(&cx)
@@ -11248,12 +11431,7 @@ mod tests {
                             1,
                             fastmcp_core::SessionState::new(),
                         );
-                        crate::session_identity::bind(
-                            &bound,
-                            project_id,
-                            alice.id.unwrap(),
-                            &alice.name,
-                        );
+                        crate::session_identity::bind(&bound, &alice);
                         assert_eq!(
                             crate::session_identity::session_bindings(&bound).is_empty(),
                             !enabled
@@ -11412,13 +11590,8 @@ mod tests {
                     McpContext::with_state(cx.clone(), 1, fastmcp_core::SessionState::new());
                 let bob_ctx =
                     McpContext::with_state(cx.clone(), 2, fastmcp_core::SessionState::new());
-                crate::session_identity::bind(
-                    &alice_ctx,
-                    project_id,
-                    alice.id.unwrap(),
-                    &alice.name,
-                );
-                crate::session_identity::bind(&bob_ctx, project_id, bob.id.unwrap(), &bob.name);
+                crate::session_identity::bind(&alice_ctx, &alice);
+                crate::session_identity::bind(&bob_ctx, &bob);
                 let conn = pool.acquire(&cx).await.into_result().expect("connection");
                 conn.execute_sync(
                     "CREATE TRIGGER reject_test_ack BEFORE UPDATE ON message_recipients \
@@ -13467,7 +13640,7 @@ mod tests {
                 registration_token: Some("current-test-token".to_string()),
                 ..AgentRow::default()
             };
-            crate::session_identity::bind(&ctx, own.project_id, 1, &own.name);
+            crate::session_identity::bind(&ctx, &own);
             assert_eq!(
                 verify_sender(&ctx, &own, &own.name, None, true).unwrap(),
                 SenderProof::Session
@@ -13567,12 +13740,11 @@ mod tests {
                         );
                         // Model a retained session after recovery assigned its
                         // old numeric id to a differently named canonical row.
-                        crate::session_identity::bind(
-                            &ctx,
-                            project_id,
-                            sender.id.unwrap(),
-                            "BlueLake",
-                        );
+                        let prior = AgentRow {
+                            name: "BlueLake".to_string(),
+                            ..sender.clone()
+                        };
+                        crate::session_identity::bind(&ctx, &prior);
                         let send = send_message(
                             &ctx,
                             project.human_key.clone(),

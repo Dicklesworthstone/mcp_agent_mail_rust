@@ -882,6 +882,22 @@ pub mod tool_util {
                 ),
             ),
             DbError::InvalidArgument {
+                field: "session_identity_mismatch",
+                message,
+            } => legacy_tool_error(
+                "SESSION_IDENTITY_MISMATCH",
+                message.clone(),
+                false,
+                db_error_data(
+                    classification,
+                    &failure_envelope,
+                    json!({
+                        "error_detail": message,
+                        "phase": "session_authorization",
+                    }),
+                ),
+            ),
+            DbError::InvalidArgument {
                 field: field @ ("agent_credential_mismatch" | "agent_credential_unavailable"),
                 message,
             } => legacy_tool_error(
@@ -2789,7 +2805,18 @@ pub mod tool_util {
         let out = mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, project_id, name).await;
 
         match db_outcome_to_mcp_result(out) {
-            Ok(agent) => Ok(agent),
+            Ok(agent) => {
+                // Cache entries resolve names, but cannot establish a session
+                // actor's current incarnation. Another process or recovery can
+                // reuse the same id/name while a prior row remains cached.
+                // Read the canonical row before any downstream actor check;
+                // ordinary trusted-local mode keeps its cache-first path.
+                if crate::session_identity::enabled() {
+                    crate::identity::refresh_credential_agent(ctx, pool, &agent).await
+                } else {
+                    Ok(agent)
+                }
+            }
             Err(e) => {
                 // Only enhance NOT_FOUND errors with suggestions
                 let is_not_found = e
@@ -3428,6 +3455,18 @@ body
                 assert_eq!(data["error"]["data"]["field"], "sender_token");
                 assert_eq!(data["error"]["data"]["phase"], "credential_authorization");
             }
+        }
+
+        #[test]
+        fn db_error_to_mcp_error_preserves_session_admission_errors() {
+            let err = db_error_to_mcp_error(DbError::invalid(
+                "session_identity_mismatch",
+                "The bound agent incarnation changed.",
+            ));
+            assert_eq!(tool_error_code(&err), Some("SESSION_IDENTITY_MISMATCH"));
+            let error = &err.data.as_ref().unwrap()["error"];
+            assert_eq!(error["recoverable"], false);
+            assert_eq!(error["data"]["phase"], "session_authorization");
         }
 
         #[test]
