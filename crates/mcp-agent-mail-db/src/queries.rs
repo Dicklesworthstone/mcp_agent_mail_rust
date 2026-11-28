@@ -11425,6 +11425,98 @@ pub async fn list_project_threads(
     })
 }
 
+/// One of the neighboring messages displayed on a message detail page.
+#[derive(Debug, Serialize)]
+pub struct ThreadPreviewItem {
+    pub id: i64,
+    pub subject: String,
+    pub from: String,
+}
+
+/// The exact number of other messages and their first five chronological links.
+#[derive(Debug, Default)]
+pub struct ThreadPreview {
+    pub other_count: i64,
+    pub items: Vec<ThreadPreviewItem>,
+}
+
+// Count named replies from the covering conversation index. Only the first
+// five index keys and the optional implicit numeric root enter the merge.
+// Fetch subjects and sender names after selecting that window. All reads
+// belong to one statement snapshot, including the count displayed beside it.
+const THREAD_PREVIEW_SQL: &str = "WITH named_page AS (\
+    SELECT id, created_ts FROM messages \
+    WHERE project_id = ?1 AND thread_id = ?2 AND id <> ?3 \
+    ORDER BY created_ts, id LIMIT 5\
+), implicit_root AS (\
+    SELECT id, created_ts FROM messages \
+    WHERE id = ?4 AND project_id = ?1 AND id <> ?3 AND COALESCE(TRIM(thread_id), '') = ''\
+), preview AS (\
+    SELECT id, created_ts FROM named_page UNION ALL SELECT id, created_ts FROM implicit_root \
+    ORDER BY created_ts, id LIMIT 5\
+) \
+SELECT p.id, m.subject, a.name, \
+       (SELECT COUNT(*) FROM messages WHERE project_id = ?1 AND thread_id = ?2 AND id <> ?3) \
+       + (SELECT COUNT(*) FROM implicit_root) AS other_count \
+FROM preview p JOIN messages m ON m.id = p.id LEFT JOIN agents a ON a.id = m.sender_id \
+ORDER BY p.created_ts, p.id";
+
+/// Read the related-message links without hydrating any message bodies.
+pub async fn canonical_thread_preview(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    current_id: i64,
+    stored_thread_id: Option<&str>,
+) -> Outcome<ThreadPreview, DbError> {
+    let key = canonical_thread_id(current_id, stored_thread_id);
+    let root = key.parse::<i64>().ok().filter(|id| id.to_string() == key);
+    let params = [
+        Value::BigInt(project_id),
+        Value::Text(key),
+        Value::BigInt(current_id),
+        root.map_or(Value::Null, Value::BigInt),
+    ];
+    let conn = match acquire_conn(cx, pool).await {
+        Outcome::Ok(conn) => conn,
+        Outcome::Err(e) => return Outcome::Err(e),
+        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+    let tracked = tracked(&*conn);
+    let rows = match map_sql_outcome(traw_query(cx, &tracked, THREAD_PREVIEW_SQL, &params).await) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(e) => return Outcome::Err(e),
+        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+    match decode_thread_preview(&rows) {
+        Ok(preview) => Outcome::Ok(preview),
+        Err(error) => Outcome::Err(map_sql_error(&error)),
+    }
+}
+
+fn decode_thread_preview(rows: &[SqlRow]) -> std::result::Result<ThreadPreview, SqlError> {
+    let other_count = rows
+        .first()
+        .map(|row| row.get_as(3))
+        .transpose()?
+        .unwrap_or(0);
+    let items = rows
+        .iter()
+        .map(|row| {
+            Ok(ThreadPreviewItem {
+                id: row.get_as(0)?,
+                subject: row.get_as(1)?,
+                from: row
+                    .get_as::<Option<String>>(2)?
+                    .unwrap_or_else(|| UNKNOWN_SENDER_DISPLAY.to_string()),
+            })
+        })
+        .collect::<std::result::Result<_, SqlError>>()?;
+    Ok(ThreadPreview { other_count, items })
+}
+
 /// Fetch one canonical conversation without the numeric-seed expansion of
 /// [`list_thread_messages`].
 ///
@@ -34765,6 +34857,53 @@ mod tests {
                     snapshot_id, anchor_message_id, anchor_created_ts: 0, newer: false,
                 };
                 assert!(matches!(list_project_threads(&cx, &pool, 1, 3, Some(&cursor)).await, Outcome::Err(_)));
+            }
+        });
+    }
+
+    #[test]
+    fn message_preview_excludes_current_and_keeps_exact_canonical_counts() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (cx, pool, _dir) = setup_test_pool("message-thread-preview.db");
+        rt.block_on(async {
+            seed_project_thread_fixture(&cx, &pool).await;
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute(
+                &cx,
+                "INSERT INTO messages(id, project_id, sender_id, thread_id, subject, body_md, created_ts) \
+                 VALUES (101, 1, 2, 'topic', 'new A', '', 50), (102, 1, 2, 'topic', 'new B', '', 50), \
+                        (103, 1, 2, 'topic', 'new C', '', 50), (104, 1, 2, 'topic', 'new D', '', 50)",
+                &[],
+            )
+            .await
+            .into_result()
+            .unwrap();
+            drop(conn);
+
+            for (current, key, total, expected) in [
+                (1, None, 1, vec![2]),
+                (13, Some("12"), 1, vec![12]),
+                (15, Some("14"), 1, vec![14]),
+                (9, Some("8"), 0, vec![]),
+                (7, Some("0001"), 0, vec![]),
+                (3, Some("topic"), 6, vec![5, 4, 101, 102, 103]),
+            ] {
+                let preview = canonical_thread_preview(&cx, &pool, 1, current, key)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(preview.other_count, total);
+                assert_eq!(
+                    preview.items.iter().map(|row| row.id).collect::<Vec<_>>(),
+                    expected
+                );
+                for row in preview.items {
+                    let sender = if row.id >= 101 { "RedStone" } else { "BlueLake" };
+                    assert_eq!(row.from, sender);
+                    assert!(!row.subject.is_empty());
+                }
             }
         });
     }

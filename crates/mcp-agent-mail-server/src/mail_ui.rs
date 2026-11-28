@@ -4530,9 +4530,9 @@ struct MessageCtx {
     project: ProjectView,
     message: MessageView,
     recipients: Vec<MessageRecipientView>,
-    thread_items: Vec<MessageThreadPreview>,
-    other_thread_items: Vec<MessageThreadPreview>,
-    extra_thread_count: usize,
+    thread_count: i64,
+    other_thread_items: Vec<queries::ThreadPreviewItem>,
+    extra_thread_count: i64,
     commit_sha: Option<String>,
     static_export: bool,
 }
@@ -4557,13 +4557,6 @@ struct MessageRecipientView {
     name: String,
 }
 
-#[derive(Serialize, Clone)]
-struct MessageThreadPreview {
-    id: i64,
-    from: String,
-    subject: String,
-}
-
 fn render_message(
     cx: &Cx,
     pool: &DbPool,
@@ -4586,23 +4579,16 @@ fn render_message(
         queries::list_message_recipients_by_message(cx, pool, pid, message_id),
     )?;
     let thread_ref = queries::canonical_thread_id(current_message_id, m.thread_id.as_deref());
-    let thread_items = block_on_outcome(
+    let preview = block_on_outcome(
         cx,
-        queries::list_canonical_thread_messages(cx, pool, pid, &thread_ref, None),
-    )?
-    .into_iter()
-    .map(|item| MessageThreadPreview {
-        id: item.id,
-        from: item.from,
-        subject: item.subject,
-    })
-    .collect::<Vec<_>>();
-    let other_thread_items = thread_items
-        .iter()
-        .filter(|item| item.id != current_message_id)
-        .cloned()
-        .collect::<Vec<_>>();
-    let extra_thread_count = other_thread_items.len().saturating_sub(5);
+        queries::canonical_thread_preview(
+            cx,
+            pool,
+            pid,
+            current_message_id,
+            m.thread_id.as_deref(),
+        ),
+    )?;
     render(
         "mail_message.html",
         MessageCtx {
@@ -4626,9 +4612,9 @@ fn render_message(
                     name: recipient.name,
                 })
                 .collect(),
-            thread_items,
-            other_thread_items,
-            extra_thread_count,
+            thread_count: preview.other_count + 1,
+            extra_thread_count: (preview.other_count - 5).max(0),
+            other_thread_items: preview.items,
             commit_sha: None,
             static_export,
         },
