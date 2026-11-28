@@ -7601,6 +7601,34 @@ impl CommitCoalescer {
         }
     }
 
+    /// Keep newly accepted requests behind any existing overflow. A worker
+    /// drains the spill only after the regular queue becomes empty, so filling
+    /// freshly freed queue slots would let continuous arrivals starve older
+    /// spilled paths indefinitely. Serialize producer admission in the same
+    /// queue -> spill order used by depth repair and lag sampling.
+    fn enqueue_to_repo(rq: &RepoQueue, fields: CoalescerCommitFields, queue_cap: usize) {
+        let mut queue = rq
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let spill_pending = rq
+            .spill
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .inner
+            .as_ref()
+            .is_some_and(|spill| spill.pending_requests > 0);
+        if queue.len() < queue_cap && !spill_pending {
+            queue.push_back(fields);
+            rq.depth.fetch_add(1, Ordering::Relaxed);
+        } else {
+            // Keep producer admission serialized until the request is in the
+            // spill. The worker may already have claimed its previous contents;
+            // its per-repository processing guard still orders that older work.
+            Self::spill_to_repo(rq, fields);
+        }
+    }
+
     /// Enqueue a commit request. **Non-blocking, fire-and-forget.**
     ///
     /// Files must already be written to disk before calling this.
@@ -7669,26 +7697,7 @@ impl CommitCoalescer {
             metrics.storage.commit_over_80_since_us.set(0);
         }
 
-        // Try to push into the per-repo queue; spill if full.
-        let repo_queue_cap = config.coalescer_queue_cap;
-        let queue_depth = rq.depth.load(Ordering::Relaxed);
-        if queue_depth < repo_queue_cap as u64 {
-            let mut q = rq
-                .queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // Re-check under lock
-            if q.len() < repo_queue_cap {
-                q.push_back(fields);
-                rq.depth.fetch_add(1, Ordering::Relaxed);
-                drop(q);
-            } else {
-                drop(q);
-                Self::spill_to_repo(&rq, fields);
-            }
-        } else {
-            Self::spill_to_repo(&rq, fields);
-        }
+        Self::enqueue_to_repo(&rq, fields, config.coalescer_queue_cap);
 
         // Wake a worker
         let (lock, cvar) = &*self.work_cv;
@@ -38044,6 +38053,123 @@ mod tests {
             assert_eq!(stats.avg_batch_size, 2.33);
             assert_eq!(*batch_sizes.lock().unwrap(), VecDeque::from([3, 2, 2]));
         });
+    }
+
+    #[test]
+    fn coalescer_spilled_paths_commit_while_new_requests_keep_arriving() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spilled_paths_commit_while_new_requests_keep_arriving",
+        ) {
+            return;
+        }
+        assert_eq!(configured_coalescer_batch_size(), 1);
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        fs::write(tmp.path().join("unrelated.txt"), b"preserve unrelated work\n").unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(0));
+        let repos = Arc::new(Mutex::new(HashMap::from([(
+            tmp.path().to_path_buf(),
+            Arc::clone(&rq),
+        )])));
+        let work_cv = Arc::new((Mutex::new(0), std::sync::Condvar::new()));
+        let enqueue = |id: usize, cap| {
+            let path = format!("mail-{id}.md");
+            fs::write(tmp.path().join(&path), format!("accepted message {id}\n")).unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(format!("mail {id}"), vec![path]),
+                cap,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+        };
+        // Control admission and worker turns, but use the production queue,
+        // spill, commit paths and real Git objects throughout.
+        let run_pass = || {
+            assert!(!rq.processing.swap(true, Ordering::Acquire));
+            assert!(!self_process_repo(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending,
+                1,
+                &repos,
+                &work_cv,
+            ));
+        };
+
+        // Fill the bounded queue and overflow one older request. Two real
+        // commits free queue slots before continuous new arrivals begin.
+        for id in 0..=4 {
+            enqueue(id, 4);
+        }
+        run_pass();
+        run_pass();
+        let mut committed_while_arriving = Vec::new();
+        for id in 5..=8 {
+            enqueue(id, 4);
+            run_pass();
+            committed_while_arriving.push(
+                repo.head()
+                    .unwrap()
+                    .peel_to_tree()
+                    .unwrap()
+                    .get_path(Path::new("mail-4.md"))
+                    .is_ok(),
+            );
+        }
+
+        // Finish every accepted request even on the old admission policy,
+        // then assert the earlier Git observations, not merely eventual drain.
+        for _ in 0..16 {
+            if pending.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            run_pass();
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+
+        // A zero-capacity queue still admits overflow. After it drains, an
+        // ordinary queue slot is reusable; spill mode is not permanent.
+        enqueue(9, 0);
+        assert!(rq.queue.lock().unwrap().is_empty());
+        assert_eq!(
+            rq.spill.lock().unwrap().inner.as_ref().unwrap().pending_requests,
+            1
+        );
+        run_pass();
+        enqueue(10, 1);
+        assert_eq!(rq.queue.lock().unwrap().len(), 1);
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        run_pass();
+
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for id in 0..=10 {
+            let entry = tree.get_path(Path::new(&format!("mail-{id}.md"))).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                format!("accepted message {id}\n").as_bytes()
+            );
+        }
+        assert!(tree.get_path(Path::new("unrelated.txt")).is_err());
+        assert_eq!(
+            fs::read(tmp.path().join("unrelated.txt")).unwrap(),
+            b"preserve unrelated work\n"
+        );
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 11);
+        assert_eq!(stats.lock().unwrap().batched, 11);
+        assert_eq!(stats.lock().unwrap().errors, 0);
+        assert_eq!(
+            committed_while_arriving,
+            [false, true, true, true],
+            "older overflow must enter Git as soon as its original queue drains"
+        );
     }
 
     #[test]
