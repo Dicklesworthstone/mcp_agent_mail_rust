@@ -8073,6 +8073,7 @@ fn coalescer_pool_worker(
     // Reduce idle wakeups while keeping periodic safety probes in case a
     // notification is lost under extreme contention.
     let idle_wait = flush_interval.max(Duration::from_secs(1));
+    let mut next_recovery_attempt = None;
     loop {
         if shutdown.load(Ordering::Relaxed) {
             return;
@@ -8109,7 +8110,13 @@ fn coalescer_pool_worker(
         // DB receipt/contact mutations have no dependency on the storage
         // crate. Their durable files enter Git here, including when no new
         // message arrives to wake the archive queue (GH#404).
-        publish_pending_recovery_state();
+        // A busy receipt writer must not consume the global archive fence or
+        // turn an ordinary commit backlog into a tight recovery retry loop.
+        // An idle worker also revisits retained debt on its timed wake above.
+        if next_recovery_attempt.is_none_or(|due| Instant::now() >= due) {
+            let busy = publish_pending_recovery_state(RecoveryPublication::Background);
+            next_recovery_attempt = busy.then(|| Instant::now() + Duration::from_millis(100));
+        }
 
         // Phase 2: Pick a repo via LRS (least-recently-serviced) scheduling
         loop {
@@ -9350,23 +9357,38 @@ pub fn enqueue_async_commit(
 /// Call this in tests, during graceful shutdown, or before reading git history
 /// that depends on recent writes.
 pub fn flush_async_commits() {
-    publish_pending_recovery_state();
+    publish_pending_recovery_state(RecoveryPublication::Flush);
     if let Some(coalescer) = COMMIT_COALESCER.get() {
         coalescer.flush_sync();
     }
 }
 
+#[derive(Clone, Copy)]
+enum RecoveryPublication {
+    Background,
+    Flush,
+}
+
 /// Commit each recovery publication as one consistent generation. Holding the
 /// DB-owned publication lock binds the current witness to durable per-key debt
 /// from every producer; temporary files, the outbox and locks stay out of Git.
-fn publish_pending_recovery_state() {
-    for (root, paths) in mcp_agent_mail_db::recovery_state::take_pending_archive_paths() {
+/// Returns true if background publication deferred a busy state lock.
+fn publish_pending_recovery_state(mode: RecoveryPublication) -> bool {
+    use mcp_agent_mail_db::recovery_state;
+
+    let mut busy = false;
+    for root in recovery_state::pending_archive_roots(matches!(mode, RecoveryPublication::Flush)) {
         // A healthy database may be checkpointed before the first archive is
         // initialized. Retain that work; never manufacture a Git repository
         // merely because a database read opened its recovery state.
         if !root.join(".git").exists() {
-            if root.exists() {
-                mcp_agent_mail_db::recovery_state::note_pending_archive_paths(&root, paths);
+            if root.try_exists().is_ok_and(|exists| !exists)
+                && let Some(claim) = recovery_state::claim_archive_paths(&root)
+                && root.try_exists().is_ok_and(|exists| !exists)
+            {
+                // Recheck after claiming: a producer may have recreated the
+                // directory and queued fresh hints after our first stat.
+                claim.complete();
             }
             continue;
         }
@@ -9375,25 +9397,38 @@ fn publish_pending_recovery_state() {
         // consume the receipt/contact writers' bounded lock budget. Nested
         // commit guards on this thread reuse the outer mutation lease.
         let _mutation = ArchiveMutationGuard::begin_at(&root);
-        let result = mcp_agent_mail_db::recovery_state::with_archive_publication(
-            &root,
-            &paths,
-            |publication| {
-                let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
-                commit_paths_with_retry(
-                    &root,
-                    &Config::get(),
-                    "Preserve mailbox recovery state",
-                    &references,
-                )
-                .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
-            },
-        );
-        if let Err(error) = result {
-            tracing::warn!(root = %root.display(), %error, "recovery state Git publication deferred");
-            mcp_agent_mail_db::recovery_state::note_pending_archive_paths(&root, paths);
+        // A simultaneous flush sees an in-flight root, takes this same fence,
+        // and observes either completed publication or the restored claim.
+        let Some(claim) = recovery_state::claim_archive_paths(&root) else {
+            continue;
+        };
+        let publish = |publication: &[String]| {
+            let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
+            commit_paths_with_retry(
+                &root,
+                &Config::get(),
+                "Preserve mailbox recovery state",
+                &references,
+            )
+            .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
+        };
+        let result = match mode {
+            RecoveryPublication::Background => {
+                recovery_state::try_with_archive_publication(&root, claim.paths(), publish)
+            }
+            RecoveryPublication::Flush => {
+                recovery_state::with_archive_publication(&root, claim.paths(), publish).map(Some)
+            }
+        };
+        match result {
+            Ok(Some(())) => claim.complete(),
+            Ok(None) => busy = true,
+            Err(error) => {
+                tracing::warn!(root = %root.display(), %error, "recovery state Git publication deferred");
+            }
         }
     }
+    busy
 }
 
 // ---------------------------------------------------------------------------
@@ -40758,6 +40793,108 @@ mod tests {
     }
 
     #[test]
+    fn recovery_flush_joins_inflight_archive_claim_and_commits_requeued_debt() {
+        if !isolated_coalescer_regression(
+            "tests::recovery_flush_joins_inflight_archive_claim_and_commits_requeued_debt",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "overlap").unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        drop(conn);
+
+        // Pause at the background worker's actual ownership boundary.
+        let fence = ArchiveMutationGuard::begin_at(&config.storage_root);
+        let claim = recovery_state::claim_archive_paths(&config.storage_root).unwrap();
+        assert!(!claim.paths().is_empty());
+        let flush = std::thread::spawn(flush_async_commits);
+        let waits = &mcp_agent_mail_core::global_metrics().storage.archive_fence_wait_since_us;
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while waits.load() == 0 && !flush.is_finished() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let flush_joined_fence = waits.load() != 0;
+        drop(claim); // Refusal restores these paths before releasing the fence.
+        drop(fence);
+        flush.join().unwrap();
+        assert!(flush_joined_fence, "flush returned before the in-flight outcome");
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        assert!(head_tree_contains(&repo, Path::new("recovery-state/active.json")));
+        assert!(fs::read(config.storage_root.join("recovery-state/.git-pending.jsonl"))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn recovery_state_lock_contention_leaves_ordinary_commits_and_idle_retry_live() {
+        if !isolated_coalescer_regression(
+            "tests::recovery_state_lock_contention_leaves_ordinary_commits_and_idle_retry_live",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "active").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        drop(conn);
+
+        let state = config.storage_root.join("recovery-state");
+        let pending = state.join(".git-pending.jsonl");
+        let debt = fs::read(&pending).unwrap();
+        assert!(!debt.is_empty());
+        let writer = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(state.join(".state.lock"))
+            .unwrap();
+        fs2::FileExt::try_lock_exclusive(&writer).unwrap();
+        assert!(publish_pending_recovery_state(RecoveryPublication::Background));
+        assert_eq!(fs::read(&pending).unwrap(), debt);
+        assert!(archive_publication_fence_holder().is_none());
+
+        let ordinary = "projects/active/work.txt";
+        fs::write(archive.repo_root.join(ordinary), b"ordinary progress").unwrap();
+        let coalescer = CommitCoalescer::new(Duration::from_millis(10));
+        coalescer.enqueue(
+            archive.repo_root.clone(),
+            &config,
+            "ordinary commit while recovery writer holds its lock".into(),
+            vec![ordinary.to_owned()],
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !head_tree_contains(&repo, Path::new(ordinary)) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(head_tree_contains(&repo, Path::new(ordinary)));
+        assert_eq!(fs::read(&pending).unwrap(), debt);
+        assert!(!head_tree_contains(&repo, Path::new("recovery-state/active.json")));
+        drop(writer);
+
+        // No new enqueue, flush, or read-side repair should wake the worker.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while fs::metadata(&pending).unwrap().len() != 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(fs::read(&pending).unwrap().is_empty());
+        assert!(head_tree_contains(&repo, Path::new("recovery-state/active.json")));
+        assert!(head_tree_contains(&repo, Path::new(ordinary)));
+        drop(coalescer);
+    }
+
+    #[test]
     fn nested_recovery_commit_contention_preserves_debt_for_next_publication() {
         if !isolated_coalescer_regression(
             "tests::nested_recovery_commit_contention_preserves_debt_for_next_publication",
@@ -40810,7 +40947,7 @@ mod tests {
                         panic!("a nested publication must defer instead of backoff");
                     }));
                 });
-                publish_pending_recovery_state();
+                publish_pending_recovery_state(RecoveryPublication::Flush);
                 done_tx.send(()).unwrap();
             });
             let completed_while_owned = done_rx.recv_timeout(Duration::from_secs(10));
@@ -40831,7 +40968,7 @@ mod tests {
             assert!(archive_publication_fence_holder().is_none());
             // Retry the actual outer publisher, not its inner commit helper:
             // the retained hint rebuilds one current, locked recovery snapshot.
-            publish_pending_recovery_state();
+            publish_pending_recovery_state(RecoveryPublication::Flush);
             let tree = repo.head().unwrap().peel_to_tree().unwrap();
             for path in [
                 "recovery-state/active.json".to_string(),
