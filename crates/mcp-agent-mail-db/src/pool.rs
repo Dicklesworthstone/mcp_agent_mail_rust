@@ -10050,6 +10050,7 @@ pub struct CanonicalSnapshotTempDir {
 /// [`CanonicalSnapshotTempDir`] instead.
 #[derive(Debug, Clone, Copy)]
 pub enum EphemeralSnapshotKind {
+    HealthProbe,
     LiveSalvage,
     Mailbox,
     FullMailbox,
@@ -10058,6 +10059,7 @@ pub enum EphemeralSnapshotKind {
 impl EphemeralSnapshotKind {
     const fn prefix(self) -> &'static str {
         match self {
+            Self::HealthProbe => HEALTH_PROBE_DIR_PREFIX,
             Self::LiveSalvage => "reconstruct-live-salvage-",
             Self::Mailbox => "canonical-mailbox-snapshot-",
             Self::FullMailbox => "canonical-mailbox-full-snapshot-",
@@ -10066,6 +10068,7 @@ impl EphemeralSnapshotKind {
 
     const fn database_name(self) -> &'static str {
         match self {
+            Self::HealthProbe => HEALTH_PROBE_STAGED_STEM,
             Self::LiveSalvage => "salvage.sqlite3",
             Self::Mailbox | Self::FullMailbox => "mailbox.sqlite3",
         }
@@ -10073,12 +10076,17 @@ impl EphemeralSnapshotKind {
 
     fn from_directory_name(name: &OsStr) -> Option<Self> {
         let name = name.to_str()?;
-        [Self::LiveSalvage, Self::Mailbox, Self::FullMailbox]
-            .into_iter()
-            .find(|kind| {
-                name.strip_prefix(kind.prefix())
-                    .is_some_and(|suffix| !suffix.is_empty())
-            })
+        [
+            Self::HealthProbe,
+            Self::LiveSalvage,
+            Self::Mailbox,
+            Self::FullMailbox,
+        ]
+        .into_iter()
+        .find(|kind| {
+            name.strip_prefix(kind.prefix())
+                .is_some_and(|suffix| !suffix.is_empty())
+        })
     }
 }
 
@@ -10106,15 +10114,28 @@ impl EphemeralSnapshotTempDir {
     }
 
     pub fn new_in(kind: EphemeralSnapshotKind, root: &Path) -> std::io::Result<Self> {
-        use std::io::Write as _;
-
         // Freeze the cleanup guard's spelling too, not only the database path:
         // neither a relative TMPDIR nor a changed symlink may strand the copy.
         let root = root.canonicalize()?;
         // Reclaim before allocating: abandoned copies may have filled TMPDIR.
         sweep_abandoned_ephemeral_snapshots_in(&root);
+        Self::allocate_in(&root, kind.prefix())
+    }
+
+    fn new_health_probe(root: &Path) -> std::io::Result<Self> {
+        // The health path sweeps on first use, before its free-space check.
+        // Keep recurring probes from scanning the entire temp root each time.
+        Self::allocate_in(
+            &root.canonicalize()?,
+            &health_probe_dir_prefix_for_this_process(),
+        )
+    }
+
+    fn allocate_in(root: &Path, prefix: &str) -> std::io::Result<Self> {
+        use std::io::Write as _;
+
         let mut builder = tempfile::Builder::new();
-        builder.prefix(kind.prefix());
+        builder.prefix(prefix);
         // tempfile creates directories with the process umask (usually 0755),
         // and the sweep only reclaims owner-private directories. Without an
         // explicit 0700 every abandoned copy was refused forever (GH#401), and
@@ -10124,7 +10145,7 @@ impl EphemeralSnapshotTempDir {
             use std::os::unix::fs::PermissionsExt as _;
             builder.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let directory = builder.tempdir_in(&root)?;
+        let directory = builder.tempdir_in(root)?;
         let canonical_path = directory.path().to_path_buf();
         let mut lease = std::fs::OpenOptions::new()
             .read(true)
@@ -10186,7 +10207,9 @@ fn ephemeral_snapshot_payload_name(kind: EphemeralSnapshotKind, name: &OsStr) ->
             // ATC simulate snapshots its telemetry alongside the mailbox.
             match kind {
                 EphemeralSnapshotKind::FullMailbox => name.strip_prefix("atc.sqlite3"),
-                EphemeralSnapshotKind::LiveSalvage | EphemeralSnapshotKind::Mailbox => None,
+                EphemeralSnapshotKind::HealthProbe
+                | EphemeralSnapshotKind::LiveSalvage
+                | EphemeralSnapshotKind::Mailbox => None,
             }
         })
     }) else {
@@ -13773,7 +13796,7 @@ fn os_str_starts_with(value: &OsStr, prefix: &OsStr) -> bool {
 /// Dropping the value removes the staged copy; keep it alive for as long as a
 /// connection opened on [`Self::path`] is in use.
 pub struct SqliteHealthProbeSource {
-    _directory: CanonicalSnapshotTempDir,
+    _directory: EphemeralSnapshotTempDir,
     path: PathBuf,
 }
 
@@ -13828,10 +13851,8 @@ pub fn health_probe_staging_bytes(source: &Path) -> u64 {
         .saturating_add(HEALTH_PROBE_STAGING_HEADROOM_BYTES)
 }
 
-/// Fallback age bound for a staged probe directory whose owning PID cannot be
-/// read, or is currently held by some live process (PID reuse). Generous enough
-/// that a slow probe over a very large mailbox is never swept out from under
-/// itself; an orphan whose owner is provably gone does not wait for it.
+/// Fallback age bound for a legacy probe directory without a recorded PID.
+/// New health probes carry an OS-held snapshot lease.
 const STALE_HEALTH_PROBE_MAX_AGE: Duration = Duration::from_mins(60);
 
 /// The staging-directory name prefix for this process: the shared prefix plus
@@ -13860,23 +13881,65 @@ fn health_probe_dir_owner_pid(name: &str) -> Option<u32> {
 /// Anything else — a single unrecognized entry, or a directory that cannot be
 /// read — disqualifies it, so the sweep can only ever remove artifacts the
 /// probe itself wrote.
-fn is_health_probe_staging_dir(path: &Path) -> bool {
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return false;
-    };
-    for entry in entries {
-        let Ok(entry) = entry else {
+fn legacy_health_probe_files(path: &Path) -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(path).ok()? {
+        let entry = entry.ok()?;
+        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+        if !metadata.is_file()
+            || !ephemeral_snapshot_entry_is_owned(&metadata)
+            || !ephemeral_snapshot_payload_name(
+                EphemeralSnapshotKind::HealthProbe,
+                &entry.file_name(),
+            )
+        {
+            return None;
+        }
+        files.push(entry.path());
+    }
+    Some(files)
+}
+
+/// Unlink only the flat inventory observed above. Bind Unix unlinks to the
+/// inspected directory even if its public name is subsequently replaced.
+fn remove_legacy_health_probe_files(
+    path: &Path,
+    expected: &std::fs::Metadata,
+    files: &[PathBuf],
+) -> bool {
+    #[cfg(unix)]
+    {
+        use rustix::fs::{AtFlags, Mode, OFlags, open, unlinkat};
+
+        let Ok(dir) = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) else {
             return false;
         };
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else {
-            return false;
+        let dir = std::fs::File::from(dir);
+        let same_directory = |meta: &std::fs::Metadata| {
+            meta.is_dir() && meta.dev() == expected.dev() && meta.ino() == expected.ino()
         };
-        if !name.starts_with(HEALTH_PROBE_STAGED_STEM) {
+        if !dir.metadata().is_ok_and(|meta| same_directory(&meta))
+            || !files.iter().all(|file| {
+                file.file_name()
+                    .is_some_and(|name| unlinkat(&dir, name, AtFlags::empty()).is_ok())
+            })
+            || !std::fs::symlink_metadata(path).is_ok_and(|meta| same_directory(&meta))
+        {
             return false;
         }
     }
-    true
+    #[cfg(not(unix))]
+    {
+        let _ = expected;
+        if !files.iter().all(|file| std::fs::remove_file(file).is_ok()) {
+            return false;
+        }
+    }
+    std::fs::remove_dir(path).is_ok()
 }
 
 /// Reclaim staged health-probe directories left behind by killed invocations.
@@ -13893,8 +13956,9 @@ fn is_health_probe_staging_dir(path: &Path) -> bool {
 /// followed by a suffix; the entry is a real directory, not a symlink (so a
 /// link planted in a shared temp root cannot redirect the removal); it contains
 /// nothing but this probe's own staged files; it is not owned by this process;
-/// and its owning PID is provably gone — or, when that cannot be established,
-/// it has not been modified for `max_age`. Every error is ignored: reclaiming
+/// and its owning PID is provably gone, or a legacy name without a PID has
+/// not been modified for `max_age`. The lease marker in newer directories
+/// excludes them from this legacy scan. Every error is ignored: reclaiming
 /// disk is best effort and must never fail a health check.
 ///
 /// The PID gate is what keeps the leak bounded in the reported scenario. A
@@ -13927,19 +13991,20 @@ fn sweep_stale_health_probe_dirs_in(root: &Path, max_age: Duration, now: SystemT
             // Our own staging directory, in use right now.
             continue;
         }
-        // An owner that is gone proves the directory is an orphan whatever its
-        // age. Otherwise — no PID in the name, or a PID some live process
-        // currently holds — fall back to the age bound.
-        let owner_is_gone = owner.is_some_and(|pid| !pid_is_alive(pid));
+        // Old copies have no lease. A live (or uninspectable) recorded owner
+        // may still have the family open, regardless of directory mtime.
+        if owner.is_some_and(pid_is_alive) {
+            continue;
+        }
 
         let path = entry.path();
         let Ok(metadata) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        if !metadata.is_dir() {
+        if !metadata.is_dir() || !ephemeral_snapshot_entry_is_owned(&metadata) {
             continue;
         }
-        if !owner_is_gone {
+        if owner.is_none() {
             let Ok(modified) = metadata.modified() else {
                 continue;
             };
@@ -13951,11 +14016,13 @@ fn sweep_stale_health_probe_dirs_in(root: &Path, max_age: Duration, now: SystemT
                 continue;
             }
         }
-        if !is_health_probe_staging_dir(&path) {
+        let Some(files) = legacy_health_probe_files(&path) else {
             continue;
-        }
+        };
 
-        if std::fs::remove_dir_all(&path).is_ok() {
+        // Only unlink the files we recognized. A newly added entry makes
+        // remove_dir fail; a substituted subdirectory is never descended.
+        if remove_legacy_health_probe_files(&path, &metadata, &files) {
             reclaimed += 1;
             tracing::debug!(
                 path = %path.display(),
@@ -13972,8 +14039,10 @@ fn sweep_stale_health_probe_dirs_in(root: &Path, max_age: Duration, now: SystemT
 fn sweep_stale_health_probe_dirs_once() {
     static SWEPT: OnceLock<()> = OnceLock::new();
     SWEPT.get_or_init(|| {
+        let root = snapshot_temp_root();
+        sweep_abandoned_ephemeral_snapshots_in(&root);
         sweep_stale_health_probe_dirs_in(
-            &snapshot_temp_root(),
+            &root,
             STALE_HEALTH_PROBE_MAX_AGE,
             SystemTime::now(),
         );
@@ -14156,12 +14225,9 @@ fn stage_native_family_for_health_probe(
         SQLITE_SHM_LOCK | SQLITE_SHM_SHARED,
     )
     .map_err(native_health_copy_error)?;
-    let prefix = health_probe_dir_prefix_for_this_process();
-    let directory = match root {
-        Some(root) => CanonicalSnapshotTempDir::new_in(&prefix, root),
-        None => CanonicalSnapshotTempDir::new(&prefix),
-    }
-    .map_err(native_health_destination_error)?;
+    let staging_root = root.map_or_else(snapshot_temp_root, Path::to_path_buf);
+    let directory = EphemeralSnapshotTempDir::new_health_probe(&staging_root)
+        .map_err(native_health_destination_error)?;
     let staged_path = directory.path().join(HEALTH_PROBE_STAGED_STEM);
     let mut sidecars = Vec::new();
     for suffix in ["-journal", "-wal", "-wal-cert", "-wal-cert-head"] {
@@ -14436,11 +14502,7 @@ fn stage_sqlite_family_for_health_probe_with_copy_hook(
     let Some(before) = capture_idle_health_family(source)? else {
         return Ok(None);
     };
-    let prefix = health_probe_dir_prefix_for_this_process();
-    let directory = match root {
-        Some(root) => CanonicalSnapshotTempDir::new_in(&prefix, root)?,
-        None => CanonicalSnapshotTempDir::new(&prefix)?,
-    };
+    let directory = EphemeralSnapshotTempDir::new_health_probe(&staging_root)?;
     let staged_path = directory.path().join(HEALTH_PROBE_STAGED_STEM);
     let main = before
         .first()
@@ -23538,7 +23600,8 @@ mod tests {
         const CHILD_ROOT: &str = "MCP_AGENT_MAIL_EPHEMERAL_SNAPSHOT_CHILD_ROOT";
         const TEST: &str =
             "pool_impl::tests::ephemeral_snapshot_cleanup_survives_owner_termination";
-        const KINDS: [EphemeralSnapshotKind; 3] = [
+        const KINDS: [EphemeralSnapshotKind; 4] = [
+            EphemeralSnapshotKind::HealthProbe,
             EphemeralSnapshotKind::LiveSalvage,
             EphemeralSnapshotKind::Mailbox,
             EphemeralSnapshotKind::FullMailbox,
@@ -23629,8 +23692,22 @@ mod tests {
         assert_eq!(
             children.len(),
             KINDS.len(),
-            "child filter must run all three allocations"
+            "the child must allocate every snapshot kind"
         );
+        // A mixed-version installation may still have a long-running probe
+        // owned by an older process. Age alone cannot reclaim its database.
+        let legacy = root.path().join(format!(
+            "{HEALTH_PROBE_DIR_PREFIX}{}-legacy",
+            child.0.id()
+        ));
+        std::fs::create_dir(&legacy).unwrap();
+        std::fs::write(legacy.join(HEALTH_PROBE_STAGED_STEM), b"active").unwrap();
+        assert_eq!(
+            sweep_stale_health_probe_dirs_in(root.path(), Duration::ZERO, SystemTime::now()),
+            0
+        );
+        assert!(legacy.join(HEALTH_PROBE_STAGED_STEM).is_file());
+
         let next = EphemeralSnapshotTempDir::new_in(KINDS[1], root.path()).unwrap();
         assert!(
             children.iter().all(|path| path.exists()),
@@ -23684,6 +23761,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let root = tempfile::tempdir().unwrap();
         for kind in [
+            EphemeralSnapshotKind::HealthProbe,
             EphemeralSnapshotKind::LiveSalvage,
             EphemeralSnapshotKind::Mailbox,
             EphemeralSnapshotKind::FullMailbox,
@@ -44061,6 +44139,12 @@ mod tests {
             .expect("staged directory name")
             .to_string();
 
+        let directory = staged.path().parent().unwrap();
+        assert!(directory.join(EPHEMERAL_SNAPSHOT_LEASE).is_file());
+        assert!(
+            !reclaim_abandoned_ephemeral_snapshot(directory, EphemeralSnapshotKind::HealthProbe)
+                .unwrap()
+        );
         assert_eq!(
             health_probe_dir_owner_pid(&name),
             Some(std::process::id()),
@@ -44126,6 +44210,13 @@ mod tests {
         std::fs::create_dir(&impostor).expect("create impostor");
         std::fs::write(impostor.join("irreplaceable.txt"), b"keep me").expect("impostor payload");
 
+        // A payload sharing the exact database name as a directory must not
+        // authorize recursive removal of unrelated data.
+        let nested = root.join(format!("{HEALTH_PROBE_DIR_PREFIX}nested"));
+        std::fs::create_dir_all(nested.join(HEALTH_PROBE_STAGED_STEM)).unwrap();
+        let nested_payload = nested.join(HEALTH_PROBE_STAGED_STEM).join("keep");
+        std::fs::write(&nested_payload, b"preserve").unwrap();
+
         // The prefix with no random component at all.
         let bare_prefix = root.join(HEALTH_PROBE_DIR_PREFIX);
         std::fs::create_dir(&bare_prefix).expect("create bare prefix dir");
@@ -44159,6 +44250,7 @@ mod tests {
         assert!(!empty_orphan.exists(), "an empty orphan is still an orphan");
         assert!(impostor.exists(), "a foreign payload is never removed");
         assert!(impostor.join("irreplaceable.txt").exists());
+        assert!(nested_payload.exists());
         assert!(bare_prefix.exists(), "the bare prefix is not a probe dir");
         assert!(neighbour.exists(), "unrelated neighbours are never touched");
         assert!(neighbour.join("data.txt").exists());
