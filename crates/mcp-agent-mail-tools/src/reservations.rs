@@ -230,6 +230,14 @@ const MAX_CONFLICT_CHECK_SNAPSHOT_ROWS: usize = 10_000;
 const MAX_CONFLICT_HOLDERS_PER_PATH: usize = 50;
 const MAX_CONFLICT_HOLDERS_TOTAL: usize = 1_000;
 
+/// Whether a project-relative conflict probe can be evaluated by the matcher.
+#[must_use]
+pub fn valid_reservation_conflict_pattern(normalized: &str) -> bool {
+    !normalized.is_empty()
+        && invalid_file_reservation_pattern(normalized).is_none()
+        && CompiledPattern::cached(normalized).is_matchable()
+}
+
 fn validate_conflict_check_paths(paths: &[String]) -> McpResult<()> {
     if paths.is_empty() {
         return Err(legacy_tool_error(
@@ -2079,11 +2087,7 @@ pub async fn check_file_reservation_conflicts(
                 json!({"fail_closed": true, "do_not_edit": paths}),
             ));
         };
-        let compiled = CompiledPattern::cached(&normalized);
-        if normalized.is_empty()
-            || invalid_file_reservation_pattern(&normalized).is_some()
-            || !compiled.is_matchable()
-        {
+        if !valid_reservation_conflict_pattern(&normalized) {
             return Err(legacy_tool_error(
                 "INVALID_PATH_PATTERN",
                 format!("Malformed conflict-check path pattern: {path:?}"),

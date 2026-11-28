@@ -21733,9 +21733,19 @@ fn cli_released_reservation_ids(
 // Anchor CLI conflict probes to the same project key as MCP reservation tools,
 // including when the caller selected that project by slug.
 fn reservation_conflict_query_pattern(project_root: &str, path: &str) -> CliResult<String> {
-    mcp_agent_mail_tools::reservations::relativize_path(project_root, path).ok_or_else(|| {
-        CliError::InvalidArgument(format!("Reservation path is outside the project root: {path:?}"))
-    })
+    use mcp_agent_mail_tools::reservations::{relativize_path, valid_reservation_conflict_pattern};
+
+    let normalized = relativize_path(project_root, path).ok_or_else(|| {
+        CliError::InvalidArgument(format!(
+            "Reservation path is outside the project root: {path:?}"
+        ))
+    })?;
+    if !valid_reservation_conflict_pattern(&normalized) {
+        return Err(CliError::InvalidArgument(format!(
+            "Invalid reservation conflict pattern: {path:?}"
+        )));
+    }
+    Ok(normalized)
 }
 
 fn reservation_patterns_overlap(left: &str, right: &str) -> bool {
@@ -81089,9 +81099,11 @@ startup_timeout_sec = 42
         let dir = tempfile::tempdir().unwrap();
         let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
         let root = "/tmp/test-proj";
-        for (path, in_project) in [
+        for (path, valid) in [
             ("/tmp/test-proj/src/api/file.rs", true),
             ("/tmp/test-proj-other/src/api/file.rs", false),
+            ("/tmp/test-proj", false),
+            ("src/[unterminated", false),
         ] {
             let action = || FileReservationsCommand::Conflicts {
                 project: "test-proj".to_string(),
@@ -81119,7 +81131,7 @@ startup_timeout_sec = 42
                     handle_file_reservations_with_conn(&conn, action())
                 };
                 let output = capture.drain_to_string();
-                if in_project {
+                if valid {
                     result.unwrap();
                     assert!(output.contains("BlueLake"), "{output}");
                 } else {
