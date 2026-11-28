@@ -2070,8 +2070,9 @@ pub fn write_op_sync_direct(op: &WriteOp) -> DirectArchiveWrite {
 /// Publish an operator's reaper-exemption change before returning.
 ///
 /// Existing profiles retain every other field, including extension and
-/// lifecycle metadata. A missing profile is created from the caller's
-/// non-secret canonical profile. A same-value retry still repairs a missing
+/// lifecycle metadata. Restore a missing working file from its committed
+/// profile, or from the caller's non-secret profile when Git has none.
+/// A same-value retry still repairs a missing
 /// or stale artifact after a previously committed database update.
 #[must_use]
 pub fn write_agent_reaper_exemption_sync_direct(
@@ -11688,41 +11689,56 @@ fn write_agent_reaper_exemption_with_config(
             ));
         }
         let profile_path = profile_dir.join("profile.json");
-        let mut profile = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+        let relative = rel_path_cached(&archive.canonical_repo_root, &profile_path)?;
+        let committed = committed_agent_profile_publication(repo_root, &relative)?;
+        let working = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
             &profile_path,
-            1024 * 1024,
+            MAX_AGENT_PROFILE_PUBLICATION_BYTES,
         ) {
-            Ok(bytes) => {
-                let value: serde_json::Value = serde_json::from_slice(&bytes)?;
-                if value.get("registration_token").is_some() {
-                    return Err(invalid("registration credentials must not be archived"));
-                }
-                let archived_name = value
-                    .get("name")
-                    .and_then(serde_json::Value::as_str)
-                    .ok_or_else(|| invalid("archived agent profile must contain a name"))?;
-                if !archived_name.eq_ignore_ascii_case(name) {
-                    return Err(invalid("archived agent profile identity does not match"));
-                }
-                if value
-                    .get("reaper_exempt")
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(exempt)
-                {
-                    return Ok(None);
-                }
-                value
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => fallback.clone(),
+            Ok(bytes) => Some(serde_json::from_slice::<serde_json::Value>(&bytes)?),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(StorageError::Io(error)),
         };
+        let unchanged = working.as_ref().is_some_and(|value| {
+            value.get("reaper_exempt").and_then(serde_json::Value::as_bool) == Some(exempt)
+        });
+        // This is a field-only update. When the worktree is lost, Git still
+        // owns every other field, including reversible retirement and unknown
+        // extensions. A captured database profile may predate those changes.
+        let mut profile = working.or_else(|| committed.clone()).unwrap_or_else(|| fallback.clone());
+        let archived_name = profile.get("name").and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid("archived agent profile must contain a name"))?;
+        if !archived_name.eq_ignore_ascii_case(name) {
+            return Err(invalid("archived agent profile identity does not match"));
+        }
+        let archived_inception = agent_profile_publication_inception(&profile)?;
+        if archived_inception.is_some()
+            && archived_inception != agent_profile_publication_inception(fallback)?
+        {
+            return Err(agent_profile_publication_conflict(
+                "archived agent inception conflicts with the exemption update",
+            ));
+        }
+        if agent_profile_publication_deregistration(&profile)?
+            != agent_profile_publication_deregistration(fallback)?
+        {
+            return Err(agent_profile_publication_conflict(
+                "permanent deregistration conflicts with the exemption update",
+            ));
+        }
         let fields = profile
             .as_object_mut()
             .ok_or_else(|| invalid("archived agent profile must be a JSON object"))?;
         fields.insert("reaper_exempt".to_string(), serde_json::Value::Bool(exempt));
+        // Git can be the last surviving lifecycle record after worktree
+        // damage. Check its identity even on a same-value retry.
+        let bytes = merge_agent_profile_publication(&profile, committed.as_ref(), None)?;
+        if unchanged {
+            return Ok(None);
+        }
         ensure_dir(&profile_dir)?;
-        write_json(&profile_path, &profile, true)?;
-        rel_path_cached(&archive.canonical_repo_root, &profile_path).map(Some)
+        atomic_write_bytes(&profile_path, &bytes, true)?;
+        Ok(Some(relative))
     })?;
     if let Some(rel) = changed_path {
         enqueue_async_commit(
@@ -21447,6 +21463,65 @@ mod tests {
         assert_eq!(
             read_agent_profile(&archive, "RedStone").unwrap(),
             Some(profile)
+        );
+    }
+
+    #[test]
+    fn operator_exemption_validates_worktree_and_committed_incarnation_before_publication() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "operator-history").unwrap();
+        let path = archive.root.join("agents/BlueLake/profile.json");
+        let mut tombstone = publication_deregistered_profile();
+        tombstone["extension"] = serde_json::json!({"retained": true});
+        write_agent_profile_with_config(&archive, &config, &tombstone).unwrap();
+        flush_async_commits();
+        let committed = committed_publication_profile(&archive);
+        fs::rename(&path, path.with_extension("saved")).unwrap();
+
+        let publish = |profile: &serde_json::Value| {
+            write_agent_reaper_exemption_sync_direct(&config, &archive.slug, profile)
+        };
+        let mut stale = publication_agent_profile();
+        stale["reaper_exempt"] = serde_json::json!(true);
+        assert!(matches!(publish(&stale), DirectArchiveWrite::Failed(_)));
+        assert!(!path.exists());
+        assert_eq!(committed_publication_profile(&archive), committed);
+
+        // Even a same-value retry must detect a worktree whose active
+        // lifecycle conflicts with the committed deregistration.
+        let damaged = serde_json::to_vec_pretty(&stale).unwrap();
+        fs::write(&path, &damaged).unwrap();
+        assert!(matches!(publish(&stale), DirectArchiveWrite::Failed(_)));
+        assert_eq!(fs::read(&path).unwrap(), damaged);
+        fs::rename(&path, path.with_extension("damaged")).unwrap();
+
+        let mut current = publication_deregistered_profile();
+        current["reaper_exempt"] = serde_json::json!(true);
+        current["task_description"] = serde_json::json!("older database description");
+        current["retired_at"] = serde_json::json!("2025-12-25T00:00:00Z");
+        current["extension"] = serde_json::json!({"stale": true});
+        assert!(matches!(publish(&current), DirectArchiveWrite::Written));
+        flush_async_commits();
+        tombstone["reaper_exempt"] = serde_json::json!(true);
+        assert_eq!(
+            read_agent_profile(&archive, "BlueLake").unwrap(),
+            Some(tombstone)
+        );
+        assert_eq!(
+            committed_publication_profile(&archive),
+            fs::read(&path).unwrap()
+        );
+
+        // A matching name and permanent timestamp cannot authorize a flag
+        // change for a different incarnation.
+        current["inception_ts"] = serde_json::json!("2025-01-01T00:00:00Z");
+        current["reaper_exempt"] = serde_json::json!(false);
+        assert!(matches!(publish(&current), DirectArchiveWrite::Failed(_)));
+        assert_eq!(
+            read_agent_profile(&archive, "BlueLake").unwrap().unwrap()["reaper_exempt"],
+            true
         );
     }
 
