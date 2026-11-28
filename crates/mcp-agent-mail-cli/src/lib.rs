@@ -20998,7 +20998,7 @@ fn handle_file_reservations(action: FileReservationsCommand) -> CliResult<()> {
             )?
         };
         if let Some(read) = read {
-            render_server_file_reservations(&action, read.reservations)?;
+            render_server_file_reservations(&action, &read.project.human_key, read.reservations)?;
             let attestation = if explicit_server {
                 robot::server_reservation_read_attestation()
             } else {
@@ -21075,6 +21075,7 @@ fn reservation_server_read_error(error: CliError) -> CliError {
 
 fn render_server_file_reservations(
     action: &FileReservationsCommand,
+    project_root: &str,
     mut rows: Vec<reservation_read::ServerReservation>,
 ) -> CliResult<()> {
     let now_us = mcp_agent_mail_db::now_micros();
@@ -21150,8 +21151,9 @@ fn render_server_file_reservations(
             let mut table = output::CliTable::new(vec!["PATH", "HOLDER", "PATTERN", "EXPIRES"]);
             let mut count = 0;
             for path in paths {
+                let pattern = reservation_conflict_query_pattern(project_root, path)?;
                 for row in &rows {
-                    if row.exclusive && reservation_patterns_overlap(path, &row.path_pattern) {
+                    if row.exclusive && reservation_patterns_overlap(&pattern, &row.path_pattern) {
                         count += 1;
                         let expires = mcp_agent_mail_db::micros_to_iso(row.expires_ts);
                         table.add_row(vec![
@@ -21728,6 +21730,14 @@ fn cli_released_reservation_ids(
     Ok(set)
 }
 
+// Anchor CLI conflict probes to the same project key as MCP reservation tools,
+// including when the caller selected that project by slug.
+fn reservation_conflict_query_pattern(project_root: &str, path: &str) -> CliResult<String> {
+    mcp_agent_mail_tools::reservations::relativize_path(project_root, path).ok_or_else(|| {
+        CliError::InvalidArgument(format!("Reservation path is outside the project root: {path:?}"))
+    })
+}
+
 fn reservation_patterns_overlap(left: &str, right: &str) -> bool {
     let left = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(left);
     let right = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(right);
@@ -22020,10 +22030,11 @@ fn handle_file_reservations_with_conn(
                 })
                 .collect::<Vec<_>>();
             for path in &paths {
+                let query_pattern = reservation_conflict_query_pattern(&project.human_key, path)?;
                 for r in &active_rows {
                     let holder: String = r.get_named("agent_name").unwrap_or_default();
                     let pattern: String = r.get_named("path_pattern").unwrap_or_default();
-                    if !reservation_patterns_overlap(path, &pattern) {
+                    if !reservation_patterns_overlap(&query_pattern, &pattern) {
                         continue;
                     }
                     let rid: i64 = r.get_named("id").unwrap_or(0);
@@ -81068,6 +81079,55 @@ startup_timeout_sec = 42
             output.contains("conflict") && output.contains("BlueLake"),
             "expected conflict with BlueLake, got: {output}"
         );
+    }
+
+    #[test]
+    fn absolute_reservation_conflict_probes_use_the_resolved_root_on_both_read_paths() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+        let root = "/tmp/test-proj";
+        for (path, in_project) in [
+            ("/tmp/test-proj/src/api/file.rs", true),
+            ("/tmp/test-proj-other/src/api/file.rs", false),
+        ] {
+            let action = || FileReservationsCommand::Conflicts {
+                project: "test-proj".to_string(),
+                paths: vec![path.to_string()],
+                server: false,
+            };
+            for server in [false, true] {
+                let capture = ftui_runtime::StdioCapture::install().unwrap();
+                let result = if server {
+                    render_server_file_reservations(
+                        &action(),
+                        root,
+                        vec![reservation_read::ServerReservation {
+                            id: 1,
+                            agent: "BlueLake".to_string(),
+                            path_pattern: "src/api/*.rs".to_string(),
+                            exclusive: true,
+                            reason: String::new(),
+                            created_ts: 0,
+                            expires_ts: mcp_agent_mail_db::now_micros() + 3_600_000_000,
+                            released_ts: None,
+                        }],
+                    )
+                } else {
+                    handle_file_reservations_with_conn(&conn, action())
+                };
+                let output = capture.drain_to_string();
+                if in_project {
+                    result.unwrap();
+                    assert!(output.contains("BlueLake"), "{output}");
+                } else {
+                    assert!(matches!(result, Err(CliError::InvalidArgument(_))));
+                    assert!(!output.contains("No conflicts"), "{output}");
+                }
+            }
+        }
     }
 
     #[test]

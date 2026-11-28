@@ -955,7 +955,11 @@ fn path_looks_absolute(input: &str) -> bool {
     if input.starts_with("//") {
         return false;
     }
-    if std::path::Path::new(input).is_absolute() || input.starts_with("~/") || input == "~" {
+    if input.starts_with('/')
+        || std::path::Path::new(input).is_absolute()
+        || input.starts_with("~/")
+        || input == "~"
+    {
         return true;
     }
 
@@ -966,7 +970,9 @@ fn path_looks_absolute(input: &str) -> bool {
         && matches!(bytes[2], b'/' | b'\\')
 }
 
-fn relativize_path(project_root: &str, path: &str) -> Option<String> {
+/// Resolve a reservation path or glob lexically within the registered project root.
+#[must_use]
+pub fn relativize_path(project_root: &str, path: &str) -> Option<String> {
     fn normalize_parts(input: &str) -> Option<Vec<&str>> {
         let mut parts = Vec::new();
         for piece in input.split(['/', '\\']) {
