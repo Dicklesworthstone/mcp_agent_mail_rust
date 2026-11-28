@@ -52,6 +52,9 @@ use crate::sync::{ReceiptWriteError, receipt_write_checkpoint, receipt_write_out
 use sqlmodel_core::Value;
 use std::collections::HashMap;
 
+mod context;
+pub use context::{SharedRecipientSummary, shared_recipient_summaries};
+
 /// Recipient `kind` reported for a project mailbox delivery. It never appears
 /// in `message_recipients`.
 pub const PROJECT_MAILBOX_KIND: &str = "project";

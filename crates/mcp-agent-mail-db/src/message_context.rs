@@ -325,6 +325,28 @@ fn bodies(
     include_bodies: bool,
     bytes: &mut i64,
 ) -> Result<(), DbError> {
+    if let Some(first) = messages.first() {
+        let ids = messages.iter().map(|m| m.id).collect::<Vec<_>>();
+        let shared =
+            crate::project_mailbox::shared_recipient_summaries(conn, first.project_id, &ids)?;
+        for message in messages.iter_mut() {
+            if let Some(delivery) = shared.get(&message.id) {
+                *bytes = bytes
+                    .checked_add(
+                        i64::try_from(delivery.display_bytes()).map_err(|_| bound_error())?,
+                    )
+                    .ok_or_else(bound_error)?;
+                if *bytes > i64::try_from(MAX_CONTEXT_BYTES).unwrap_or(i64::MAX) {
+                    return Err(bound_error());
+                }
+                delivery.add_address(&mut message.to);
+                message.recipient_count +=
+                    usize::try_from(delivery.recipient_count).map_err(|_| bound_error())?;
+                message.acked_count +=
+                    usize::try_from(delivery.acked_count).map_err(|_| bound_error())?;
+            }
+        }
+    }
     for chunk in messages.chunks_mut(256) {
         let placeholders = std::iter::repeat_n("?", chunk.len())
             .collect::<Vec<_>>()
@@ -517,6 +539,34 @@ mod tests {
         );
         let project = seed(&conn);
         (conn, project)
+    }
+
+    #[test]
+    fn shared_addresses_and_ack_counts_agree_across_resource_contexts() {
+        let (conn, project) = fixture();
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts)
+                VALUES(102,1,'to',200),(104,1,'cc',300);
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,ack_ts)
+                VALUES(102,1,501),(102,4,501),(104,2,501);
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts,contact_policy)
+                VALUES(6,1,'Late','test','model',999,999,'auto'),
+                      (7,1,'OptedOut','test','model',1,1,'BLOCK_ALL');
+             PRAGMA query_only=ON;",
+        ).unwrap();
+        let thread = thread_context_from_conn(&conn, &project, "101", 5, None, false, 999).unwrap();
+        let primary = &thread.messages[1];
+        assert_eq!(primary.to, ["project:conversation"]);
+        // Blue sent 102. Amber and Coral receive it via the project, and
+        // Hidden (direct BCC) still owes its ACK despite the stale shared receipt.
+        assert_eq!((primary.recipient_count, primary.acked_count), (3, 1));
+        assert!(!thread.participants.iter().any(|name| name == "Hidden"));
+        let context = message_context_from_conn(&conn, &project, 104, 999).unwrap();
+        assert_eq!(context.message.to, ["Amber", "cc: project:conversation"]);
+        assert_eq!(
+            (context.message.recipient_count, context.message.acked_count),
+            (3, 1)
+        );
     }
 
     #[test]

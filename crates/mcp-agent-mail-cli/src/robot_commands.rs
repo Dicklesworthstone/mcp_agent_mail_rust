@@ -7394,6 +7394,7 @@ fn build_outbox_entries(
     limit: usize,
     include_bodies: bool,
 ) -> Result<Vec<InboxEntry>, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
     let body_select = if include_bodies {
         "m.body_md"
@@ -7422,6 +7423,7 @@ fn build_outbox_entries(
         )
         .map_err(|e| CliError::Other(format!("outbox query failed: {e}")))?;
 
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
     let mut entries = Vec::with_capacity(rows.len());
     for row in &rows {
         let id: i64 = row.get_named("id").unwrap_or(0);
@@ -7432,10 +7434,15 @@ fn build_outbox_entries(
         let importance: String = row.get_named("importance").unwrap_or_default();
         let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
         let ack_required: i64 = row.get_named("ack_required").unwrap_or(0);
-        let acked_count = row.get_named::<i64>("acked_count").unwrap_or(0);
-        let recipient_count = row.get_named::<i64>("recipient_count").unwrap_or(0);
-
-        let recipient_names = load_recipient_display_names(conn, id, "outbox")?.join(", ");
+        let mut acked_count = row.get_named::<i64>("acked_count").unwrap_or(0);
+        let mut recipient_count = row.get_named::<i64>("recipient_count").unwrap_or(0);
+        let mut names = load_recipient_display_names(conn, id, "outbox")?;
+        if let Some(delivery) = shared.get(&id) {
+            delivery.add_address(&mut names);
+            recipient_count += delivery.recipient_count;
+            acked_count += delivery.acked_count;
+        }
+        let recipient_names = names.join(", ");
         let recipient_names = if recipient_names.is_empty() {
             "(no recipients)".to_string()
         } else {
@@ -7476,7 +7483,19 @@ fn build_outbox_entries(
         });
     }
 
+    snapshot.finish()?;
     Ok(entries)
+}
+
+fn shared_context_for_rows(
+    conn: &DbConn,
+    project_id: i64,
+    rows: &[sqlmodel_core::Row],
+) -> Result<HashMap<i64, mcp_agent_mail_db::project_mailbox::SharedRecipientSummary>, CliError> {
+    let ids = rows.iter().map(|row| row.get_named::<i64>("id"))
+        .collect::<Result<Vec<_>, _>>().map_err(|error| CliError::Other(error.to_string()))?;
+    mcp_agent_mail_db::project_mailbox::shared_recipient_summaries(conn, project_id, &ids)
+        .map_err(|error| CliError::Other(error.to_string()))
 }
 
 // ── Thread command implementation ───────────────────────────────────────────
@@ -7546,6 +7565,7 @@ fn build_thread(
     since: Option<&str>,
     include_bodies: bool,
 ) -> Result<ThreadData, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
     let thread_subject = load_thread_subject(conn, project_id, thread_id, false)?
         .ok_or_else(|| CliError::InvalidArgument(format!("thread not found: {thread_id}")))?;
@@ -7601,6 +7621,7 @@ fn build_thread(
     let mut rows = conn
         .query_sync(&sql, &params)
         .map_err(|e| CliError::Other(format!("thread query failed: {e}")))?;
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
     rows.reverse();
     let omitted = total.saturating_sub(rows.len());
 
@@ -7624,7 +7645,13 @@ fn build_thread(
         }
 
         // Get recipients for this message
-        let to_names = load_recipient_display_names(conn, msg_id, "thread")?;
+        let mut to_names = load_recipient_display_names(conn, msg_id, "thread")?;
+        let (recipient_count, acked_count) = if let Some(delivery) = shared.get(&msg_id) {
+            delivery.add_address(&mut to_names);
+            (recipient_count + delivery.recipient_count, acked_count + delivery.acked_count)
+        } else {
+            (recipient_count, acked_count)
+        };
 
         // Check ack status
         let ack_status = if ack_required == 0 {
@@ -7661,6 +7688,7 @@ fn build_thread(
         "unknown".to_string()
     };
 
+    snapshot.finish()?;
     Ok(ThreadData {
         thread_id: thread_id.to_string(),
         subject: thread_subject,
@@ -7918,6 +7946,7 @@ fn build_message(
     project_id: i64,
     message_id: i64,
 ) -> Result<MessageContext, CliError> {
+    let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
 
     // Fetch the message
@@ -7955,7 +7984,12 @@ fn build_message(
     let thread_ref = canonical_thread_ref(message_id, &thread_id);
 
     // Recipients
-    let to = load_recipient_display_names(conn, message_id, "message")?;
+    let shared = shared_context_for_rows(conn, project_id, &rows)?;
+    let shared = shared.get(&message_id);
+    let mut to = load_recipient_display_names(conn, message_id, "message")?;
+    if let Some(delivery) = shared {
+        delivery.add_address(&mut to);
+    }
 
     // Ack status
     let ack_status = if ack_required == 0 {
@@ -7980,6 +8014,8 @@ fn build_message(
             .first()
             .and_then(|r2| r2.get_named::<i64>("cnt").ok())
             .unwrap_or(0);
+        let total_recipients = total_recipients + shared.map_or(0, |d| d.recipient_count);
+        let acked_count = acked_count + shared.map_or(0, |d| d.acked_count);
         if total_recipients > 0 && acked_count >= total_recipients {
             "done".to_string()
         } else if total_recipients > 0 && acked_count > 0 {
@@ -8037,6 +8073,7 @@ fn build_message(
     let age_seconds = age_seconds_from_micros(now_us, created_ts);
     let created_iso = mcp_agent_mail_db::micros_to_iso(created_ts);
 
+    snapshot.finish()?;
     Ok(MessageContext {
         id: message_id,
         from: sender_name,
@@ -27533,6 +27570,31 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::env::set_current_dir(&self.original);
         }
+    }
+
+    #[test]
+    fn robot_outbox_thread_and_message_share_delivery_and_ack_state() {
+        let (_dir, conn) = setup_robot_thread_message_test_db();
+        conn.execute_raw(
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,thread_id,ack_required)
+                VALUES(101,1,1,'Shared','',100,'handoff',1),
+                      (102,1,1,'Mixed','',101,'handoff',1);
+             INSERT INTO message_recipients(message_id,agent_id,kind,ack_ts) VALUES(102,2,'to',102);
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts)
+                VALUES(101,1,'to',100),(102,1,'cc',101);
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,ack_ts)
+                VALUES(101,2,110),(101,3,111),(102,2,112);
+             PRAGMA query_only=ON;",
+        ).unwrap();
+        let outbox = build_outbox_entries(&conn, 1, 1, 10, false).unwrap();
+        assert_eq!((&outbox[0].from[..], &outbox[0].ack_status[..]), ("Bob, cc: project:proj", "partial (1/2)"));
+        assert_eq!((&outbox[1].from[..], &outbox[1].ack_status[..]), ("project:proj", "done"));
+        let thread = build_thread(&conn, 1, "handoff", None, None, false).unwrap();
+        assert_eq!(thread.messages[0].to, outbox[1].from);
+        assert_eq!(thread.messages[1].ack, outbox[0].ack_status);
+        let message = build_message(&conn, 1, 102).unwrap();
+        assert_eq!(message.to, ["Bob", "cc: project:proj"]);
+        assert_eq!(message.ack_status, "partial (1/2)");
     }
 
     #[test]
