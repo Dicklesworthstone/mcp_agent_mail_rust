@@ -259,35 +259,12 @@ fn read_with_options(
     if cx.checkpoint().is_err() {
         return cancelled(cx);
     }
-    if i64::try_from(limit).is_err() {
-        return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
-    }
-    if limit == 0 {
-        return Outcome::Ok(Vec::new());
-    }
     let checked = CancellableRead {
         connection: conn,
         cx,
         interrupted: Cell::new(false),
     };
-    let result = inbox::with_snapshot(&checked, || {
-        // Reuse the public shared-schema proof rather than interpreting a
-        // failed query as an empty mailbox. A partial upgrade or a view in
-        // place of either table cannot publish a direct-only success.
-        let shared = shared_deliveries_available(&checked, project_id)?;
-        let mut selected = direct_window(&checked, project_id, agent_id, limit, options.before_ts)?;
-        if shared {
-            extend_shared_window(
-                &checked,
-                project_id,
-                agent_id,
-                limit,
-                options.before_ts,
-                &mut selected,
-            )?;
-        }
-        hydrate(&checked, project_id, selected, options)
-    });
+    let result = read_window(&checked, project_id, agent_id, limit, options);
     if checked.interrupted.get() || cx.checkpoint().is_err() {
         return cancelled(cx);
     }
@@ -298,6 +275,58 @@ fn read_with_options(
         }
         Err(error) => Outcome::Err(error),
     }
+}
+
+/// Fetch oldest pending acknowledgements on an already admitted connection.
+/// The inclusive cutoff applies before merging and limiting both delivery lanes.
+pub fn read_metadata_from_conn(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    limit: usize,
+    before_ts: i64,
+) -> Result<Vec<UnackedInboxRow>, DbError> {
+    read_window(
+        conn,
+        project_id,
+        agent_id,
+        limit,
+        ReadOptions {
+            before_ts: Some(before_ts),
+            include_bodies: false,
+        },
+    )
+}
+
+fn read_window(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    limit: usize,
+    options: ReadOptions,
+) -> Result<Vec<UnackedInboxRow>, DbError> {
+    i64::try_from(limit).map_err(|_| DbError::invalid("limit", "limit exceeds i64::MAX"))?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    inbox::with_snapshot(conn, || {
+        // Reuse the public shared-schema proof rather than interpreting a
+        // failed query as an empty mailbox. A partial upgrade or a view in
+        // place of either table cannot publish a direct-only success.
+        let shared = shared_deliveries_available(conn, project_id)?;
+        let mut selected = direct_window(conn, project_id, agent_id, limit, options.before_ts)?;
+        if shared {
+            extend_shared_window(
+                conn,
+                project_id,
+                agent_id,
+                limit,
+                options.before_ts,
+                &mut selected,
+            )?;
+        }
+        hydrate(conn, project_id, selected, options)
+    })
 }
 
 fn shared_deliveries_available(conn: &impl SyncQuery, project_id: i64) -> Result<bool, DbError> {

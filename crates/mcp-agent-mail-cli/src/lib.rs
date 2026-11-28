@@ -22118,169 +22118,95 @@ fn handle_acks_with_conn(
     action: AcksCommand,
 ) -> CliResult<()> {
     let now_us = mcp_agent_mail_db::timestamps::now_micros();
-
-    match action {
+    let (project, agent, limit) = match &action {
         AcksCommand::Pending {
             project,
             agent,
             limit,
-        } => {
-            let project_id = crate::context::resolve_project(conn, &project)?.id;
-            let agent_id = crate::context::resolve_agent(conn, project_id, &agent)?.id;
-            // Messages sent TO this agent with ack_required=1 that haven't been acked
-            let rows = conn
-                .query_sync(
-                    &format!(
-                        "SELECT m.id, m.subject, m.importance, m.created_ts, \
-                            COALESCE(sender_a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name \
-                     FROM messages m \
-                     JOIN message_recipients i ON i.message_id = m.id \
-                     JOIN agents recv_a ON recv_a.id = i.agent_id \
-                     LEFT JOIN agents sender_a ON sender_a.id = m.sender_id \
-                     WHERE m.project_id = ? AND recv_a.id = ? \
-                       AND m.ack_required = 1 AND i.ack_ts IS NULL \
-                     ORDER BY m.created_ts DESC \
-                     LIMIT ?"
-                    ),
-                    &[
-                        sqlmodel_core::Value::BigInt(project_id),
-                        sqlmodel_core::Value::BigInt(agent_id),
-                        sqlmodel_core::Value::BigInt(limit),
-                    ],
-                )
-                .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
-
+        }
+        | AcksCommand::Remind {
+            project,
+            agent,
+            limit,
+            ..
+        }
+        | AcksCommand::Overdue {
+            project,
+            agent,
+            limit,
+            ..
+        } => (project, agent, *limit),
+    };
+    let project_id = crate::context::resolve_project(conn, project)?.id;
+    let agent_id = crate::context::resolve_agent(conn, project_id, agent)?.id;
+    // Preserve SQLite LIMIT semantics: a negative limit asks for all matches.
+    let limit = usize::try_from(if limit < 0 { i64::MAX } else { limit }).unwrap_or(usize::MAX);
+    let (age_minutes, empty_message, heading, age_column) = match action {
+        AcksCommand::Pending { .. } => {
+            let rows = mcp_agent_mail_db::sync::fetch_inbox_metadata_rows_from_conn(
+                conn, project_id, agent_id, false, false, true, None, limit,
+            )
+            .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
             if rows.is_empty() {
                 output::empty_result(false, "No pending acks.");
                 return Ok(());
             }
             let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", "IMPORTANCE"]);
-            for r in &rows {
-                let id: i64 = r.get_named("id").unwrap_or(0);
-                let subject: String = r.get_named("subject").unwrap_or_default();
-                let sender: String = r.get_named("sender_name").unwrap_or_default();
-                let importance: String = r.get_named("importance").unwrap_or_default();
-                let subject_display = subject.get(..40).unwrap_or(&subject).to_string();
-                table.add_row(vec![id.to_string(), sender, subject_display, importance]);
+            for row in rows {
+                let message = row.message;
+                let subject = message.subject.get(..40).unwrap_or(&message.subject);
+                table.add_row(vec![
+                    message.id.unwrap_or_default().to_string(),
+                    row.sender_name,
+                    subject.to_string(),
+                    message.importance,
+                ]);
             }
             table.render();
-            Ok(())
+            return Ok(());
         }
         AcksCommand::Remind {
-            project,
-            agent,
+            min_age_minutes, ..
+        } => (
             min_age_minutes,
-            limit,
-        } => {
-            let project_id = crate::context::resolve_project(conn, &project)?.id;
-            let agent_id = crate::context::resolve_agent(conn, project_id, &agent)?.id;
-            // Stale acks: ack_required but not acked, older than min_age_minutes
-            let cutoff = now_us.saturating_sub(saturating_minutes_to_micros(min_age_minutes));
-            let rows = conn
-                .query_sync(
-                    &format!(
-                        "SELECT m.id, m.subject, m.created_ts, COALESCE(sender_a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name \
-                     FROM messages m \
-                     JOIN message_recipients i ON i.message_id = m.id \
-                     JOIN agents recv_a ON recv_a.id = i.agent_id \
-                     LEFT JOIN agents sender_a ON sender_a.id = m.sender_id \
-                     WHERE m.project_id = ? AND recv_a.id = ? \
-                       AND m.ack_required = 1 AND i.ack_ts IS NULL \
-                       AND m.created_ts < ? \
-                     ORDER BY m.created_ts ASC \
-                     LIMIT ?"
-                    ),
-                    &[
-                        sqlmodel_core::Value::BigInt(project_id),
-                        sqlmodel_core::Value::BigInt(agent_id),
-                        sqlmodel_core::Value::BigInt(cutoff),
-                        sqlmodel_core::Value::BigInt(limit),
-                    ],
-                )
-                .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
-
-            if rows.is_empty() {
-                output::empty_result(false, "No stale acks needing reminders.");
-                return Ok(());
-            }
-            output::section(&format!("Stale acks (>{min_age_minutes}min old):"));
-            let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", "AGE"]);
-            for r in &rows {
-                let id: i64 = r.get_named("id").unwrap_or(0);
-                let subject: String = r.get_named("subject").unwrap_or_default();
-                let sender: String = r.get_named("sender_name").unwrap_or_default();
-                let age_min = saturating_age_minutes_since(
-                    now_us,
-                    r.get_named::<i64>("created_ts").unwrap_or(now_us),
-                );
-                table.add_row(vec![
-                    id.to_string(),
-                    sender,
-                    subject,
-                    format!("{age_min}min"),
-                ]);
-            }
-            table.render();
-            Ok(())
-        }
-        AcksCommand::Overdue {
-            project,
-            agent,
+            "No stale acks needing reminders.",
+            format!("Stale acks (>{min_age_minutes}min old):"),
+            "AGE",
+        ),
+        AcksCommand::Overdue { ttl_minutes, .. } => (
             ttl_minutes,
-            limit,
-        } => {
-            let project_id = crate::context::resolve_project(conn, &project)?.id;
-            let agent_id = crate::context::resolve_agent(conn, project_id, &agent)?.id;
-            // Overdue acks: ack_required, not acked, older than ttl_minutes
-            let cutoff = now_us.saturating_sub(saturating_minutes_to_micros(ttl_minutes));
-            let rows = conn
-                .query_sync(
-                    &format!(
-                        "SELECT m.id, m.subject, m.created_ts, COALESCE(sender_a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name \
-                     FROM messages m \
-                     JOIN message_recipients i ON i.message_id = m.id \
-                     JOIN agents recv_a ON recv_a.id = i.agent_id \
-                     LEFT JOIN agents sender_a ON sender_a.id = m.sender_id \
-                     WHERE m.project_id = ? AND recv_a.id = ? \
-                       AND m.ack_required = 1 AND i.ack_ts IS NULL \
-                       AND m.created_ts < ? \
-                     ORDER BY m.created_ts ASC \
-                     LIMIT ?"
-                    ),
-                    &[
-                        sqlmodel_core::Value::BigInt(project_id),
-                        sqlmodel_core::Value::BigInt(agent_id),
-                        sqlmodel_core::Value::BigInt(cutoff),
-                        sqlmodel_core::Value::BigInt(limit),
-                    ],
-                )
-                .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
-
-            if rows.is_empty() {
-                output::empty_result(false, "No overdue acks.");
-                return Ok(());
-            }
-            output::section(&format!("OVERDUE acks (>{ttl_minutes}min TTL):"));
-            let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", "OVERDUE"]);
-            for r in &rows {
-                let id: i64 = r.get_named("id").unwrap_or(0);
-                let subject: String = r.get_named("subject").unwrap_or_default();
-                let sender: String = r.get_named("sender_name").unwrap_or_default();
-                let age_min = saturating_age_minutes_since(
-                    now_us,
-                    r.get_named::<i64>("created_ts").unwrap_or(now_us),
-                );
-                table.add_row(vec![
-                    id.to_string(),
-                    sender,
-                    subject,
-                    format!("{age_min}min"),
-                ]);
-            }
-            table.render();
-            Ok(())
-        }
+            "No overdue acks.",
+            format!("OVERDUE acks (>{ttl_minutes}min TTL):"),
+            "OVERDUE",
+        ),
+    };
+    // The CLI cutoff is strict while the oldest-first reader is inclusive.
+    let cutoff = now_us.saturating_sub(saturating_minutes_to_micros(age_minutes));
+    let rows = if let Some(before_ts) = cutoff.checked_sub(1) {
+        mcp_agent_mail_db::unacked_inbox::read_metadata_from_conn(
+            conn, project_id, agent_id, limit, before_ts,
+        )
+        .map_err(|e| CliError::Other(format!("query failed: {e}")))?
+    } else {
+        Vec::new()
+    };
+    if rows.is_empty() {
+        output::empty_result(false, empty_message);
+        return Ok(());
     }
+    output::section(&heading);
+    let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", age_column]);
+    for row in rows {
+        let age_min = saturating_age_minutes_since(now_us, row.message.created_ts);
+        table.add_row(vec![
+            row.message.id.unwrap_or_default().to_string(),
+            row.sender_name,
+            row.message.subject,
+            format!("{age_min}min"),
+        ]);
+    }
+    table.render();
+    Ok(())
 }
 
 fn handle_contacts(action: ContactsCommand) -> CliResult<()> {
@@ -79716,6 +79642,74 @@ startup_timeout_sec = 42
             output.contains("RedFox") && output.contains("Please review PR"),
             "expected ack-required message in output, got: {output}"
         );
+    }
+
+    #[test]
+    fn acks_commands_share_one_window_across_direct_and_project_obligations() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+        conn.execute_raw(
+            "UPDATE agents SET inception_ts = 0 WHERE id = 1;
+             INSERT INTO messages (id, project_id, sender_id, subject, body_md, importance,
+                                   ack_required, created_ts, attachments)
+             SELECT 200, project_id, sender_id, 'Shared handoff', '', 'normal', 1,
+                    created_ts - 120000000, '[]' FROM messages WHERE id = 100;
+             INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+             SELECT id, project_id, 'to', created_ts FROM messages WHERE id IN (100,200);
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+
+        let listing = |action| {
+            let capture = ftui_runtime::StdioCapture::install().unwrap();
+            handle_acks_with_conn(&conn, action).unwrap();
+            capture.drain_to_string()
+        };
+        let pending = || AcksCommand::Pending {
+            project: "test-proj".to_string(),
+            agent: "BlueLake".to_string(),
+            limit: 1,
+        };
+        let remind = || AcksCommand::Remind {
+            project: "test-proj".to_string(),
+            agent: "BlueLake".to_string(),
+            min_age_minutes: 1,
+            limit: 1,
+        };
+        let overdue = || AcksCommand::Overdue {
+            project: "test-proj".to_string(),
+            agent: "BlueLake".to_string(),
+            ttl_minutes: 1,
+            limit: 1,
+        };
+        // The direct delivery is newer. A missing lazy receipt is pending.
+        assert!(listing(pending()).contains("Please review PR"));
+        assert!(listing(remind()).contains("Shared handoff"));
+        assert!(listing(overdue()).contains("Shared handoff"));
+
+        conn.execute_raw(
+            "PRAGMA query_only=OFF;
+             UPDATE message_recipients SET ack_ts = 1 WHERE message_id = 100 AND agent_id = 1;
+             INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (200, 1, 5, NULL);
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        // Direct ACK wins over the same message's shared delivery, and
+        // reading a shared message still leaves its ACK outstanding.
+        assert!(listing(pending()).contains("Shared handoff"));
+        conn.execute_raw(
+            "PRAGMA query_only=OFF;
+             UPDATE project_mailbox_receipts SET ack_ts = 6 WHERE message_id = 200 AND agent_id = 1;
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        assert!(listing(pending()).contains("No pending acks"));
+        assert!(listing(remind()).contains("No stale acks"));
+        assert!(listing(overdue()).contains("No overdue acks"));
     }
 
     #[test]
