@@ -1354,7 +1354,9 @@ fn restore_missing_agent_fields_from_previous(
             .iter()
             .zip(previous_agents)
             .all(|(current, previous)| {
-                current.name == previous.name && current.project == previous.project
+                current.name == previous.name
+                    && current.project == previous.project
+                    && unique_previous_agent_summary(previous_agents, current).is_some()
             })
     {
         current_agents.clone_from_slice(previous_agents);
@@ -1787,10 +1789,10 @@ fn fetch_agent_list_rows(conn: &DbConn) -> Option<Vec<AgentListRow>> {
     } else {
         ""
     };
-    let last_active_sort = if has_last_active {
-        timestamp_sort_expr("a.last_active_ts")
+    let roster_order = if has_last_active {
+        format!("{} DESC, a.id DESC", timestamp_sort_expr("a.last_active_ts"))
     } else {
-        "0".to_string()
+        "a.id DESC".to_string()
     };
     let mut lifecycle_predicates = Vec::with_capacity(2);
     if has_retired_at {
@@ -1819,7 +1821,7 @@ fn fetch_agent_list_rows(conn: &DbConn) -> Option<Vec<AgentListRow>> {
                  FROM agents a \
                  {project_join} \
                  {lifecycle_where} \
-                 ORDER BY {last_active_sort} DESC, a.id DESC \
+                 ORDER BY {roster_order} \
                  LIMIT {MAX_AGENTS}"
             ),
             &[],
@@ -6320,13 +6322,30 @@ first body
     }
 
     #[test]
-    fn fetch_agents_list_returns_empty_for_no_table() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("test_agents_no_table.db");
-        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open");
-        // No tables created
-        let agents = fetch_agents_list(&conn, None).expect("read roster");
-        assert_eq!(agents, [] as [AgentSummary; 0]);
+    fn unavailable_roster_reuses_previous_membership_and_empty_roster_clears_it() {
+        let conn = DbConn::open_memory().expect("open database");
+        let previous = DbStatSnapshot {
+            agents: 1,
+            agents_list: vec![AgentSummary {
+                project: "quiet".to_string(),
+                name: "BlueLake".to_string(),
+                program: "test".to_string(),
+                model: String::new(),
+                last_active_ts: 1,
+                health: None,
+            }],
+            ..DbStatSnapshot::default()
+        };
+        let batcher = DbStatQueryBatcher::new(&conn);
+        assert!(fetch_agents_list(&conn, None).is_none());
+        let unavailable = batcher.fetch_snapshot(Some(&previous));
+        assert_eq!(unavailable.agents_list, previous.agents_list);
+
+        create_empty_mail_schema(&conn);
+        assert_eq!(fetch_agents_list(&conn, None), Some(Vec::new()));
+        let empty = batcher.fetch_snapshot(Some(&unavailable));
+        assert_eq!(empty.agents, 0);
+        assert!(empty.agents_list.is_empty());
     }
 
     #[test]
@@ -6688,6 +6707,26 @@ first body
         assert_eq!(bundle.active_count, 1);
         assert_eq!(bundle.snapshots.len(), 1);
         assert_eq!(bundle.snapshots[0].path_pattern, "[missing-path-pattern-1]");
+    }
+
+    #[test]
+    fn legacy_roster_without_activity_column_uses_identity_order() {
+        let conn = DbConn::open_memory().expect("open database");
+        conn.execute_sync(
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT)",
+            &[],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO agents (id, name) VALUES (1, 'BlueLake'), (2, 'GreenStone')",
+            &[],
+        )
+        .unwrap();
+
+        let agents = fetch_agents_list(&conn, None).expect("read legacy roster");
+        assert_eq!(agents.len(), 2);
+        assert_eq!(agents[0].name, "GreenStone");
+        assert_eq!(agents[1].name, "BlueLake");
     }
 
     #[test]
