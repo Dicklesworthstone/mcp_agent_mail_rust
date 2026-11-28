@@ -8,7 +8,7 @@
     -Version vX.Y.Z   Install a specific release tag (default: latest)
     -Dest PATH        Install directory (default: %LOCALAPPDATA%\Programs\mcp-agent-mail)
     -Portable         Install both binaries without changing PATH or moving Python launchers
-    -Force            Reinstall without probing the already-installed version
+    -Force            Suppress the existing-installation notice during replacement
     -NoVerify         UNSAFE: skip checksum + signature checks (minisign for releases
                       >= v0.3.31, Sigstore/cosign for older); downloaded code still executes
     -Verify           Explicitly require archive verification (already the default)
@@ -235,6 +235,27 @@ function Get-ReleaseContract {
     }
 }
 
+function Get-LatestReleaseRedirect {
+    param([string]$Url)
+
+    $request = [Net.WebRequest]::CreateHttp($Url)
+    $request.Method = "HEAD"
+    $request.UserAgent = "mcp-agent-mail-install.ps1"
+    $request.AllowAutoRedirect = $false
+    $request.Timeout = 15000
+    $response = $null
+    try {
+        $response = $request.GetResponse()
+        if ([int]$response.StatusCode -in @(301, 302, 303, 307, 308)) {
+            return $response.Headers["Location"]
+        }
+    } catch {
+        Write-Verbose "Release redirect lookup failed: $($_.Exception.Message)"
+    } finally {
+        if ($null -ne $response) { $response.Close() }
+    }
+}
+
 function Resolve-Version {
     param([string]$RequestedVersion)
     if (-not [string]::IsNullOrWhiteSpace($RequestedVersion)) {
@@ -244,13 +265,33 @@ function Resolve-Version {
     Write-Info "Resolving latest release version..."
     $latestUrl = "https://api.github.com/repos/$Owner/$Repo/releases/latest"
     $headers = @{ "User-Agent" = "mcp-agent-mail-install.ps1" }
-    $response = Invoke-RestMethod -Method Get -Uri $latestUrl -Headers $headers
-
-    if ($null -eq $response -or [string]::IsNullOrWhiteSpace($response.tag_name)) {
-        throw "Unable to resolve latest release tag from $latestUrl. Check network/GitHub API access, or pass -Version vX.Y.Z explicitly."
+    try {
+        $response = Invoke-RestMethod -Method Get -Uri $latestUrl -Headers $headers
+        if (-not [string]::IsNullOrWhiteSpace($response.tag_name)) {
+            return [string]$response.tag_name
+        }
+    } catch {
+        Write-Verbose "Release API lookup failed: $($_.Exception.Message)"
     }
 
-    return [string]$response.tag_name
+    # The public release redirect remains available when the unauthenticated
+    # REST API quota is exhausted. Read only its Location header and accept a
+    # tag from the canonical repository. Archive verification uses that exact tag.
+    $latestPage = "https://github.com/$Owner/$Repo/releases/latest"
+    $location = Get-LatestReleaseRedirect -Url $latestPage
+    $tagPrefix = "/$Owner/$Repo/releases/tag/"
+    if (-not [string]::IsNullOrWhiteSpace($location)) {
+        $tagUri = [Uri]::new([Uri]$latestPage, $location)
+        if ($tagUri.Scheme -ceq "https" -and $tagUri.Authority -ieq "github.com" -and
+            $tagUri.UserInfo -ceq "" -and $tagUri.Query -ceq "" -and $tagUri.Fragment -ceq "" -and
+            $tagUri.AbsolutePath.StartsWith($tagPrefix, [StringComparison]::Ordinal)) {
+            $tag = $tagUri.AbsolutePath.Substring($tagPrefix.Length)
+            if ((Get-ReleaseContract -RawVersion $tag).Tag -ceq $tag) {
+                return $tag
+            }
+        }
+    }
+    throw "Unable to resolve the latest published release. Check GitHub access or pass -Version vX.Y.Z explicitly."
 }
 
 function Get-PrioritizedInstallPath {
@@ -579,27 +620,6 @@ function Assert-ExactBinaryVersion {
             $displayActual += " [stderr: $($probe.Stderr)]"
         }
         throw "$Phase '$BinaryPath --version' reported '$displayActual' (exit $($probe.ExitCode)); expected exactly '$ExpectedOutput'."
-    }
-}
-
-function Test-InstalledReleaseVersion {
-    param(
-        [string]$InstallDir,
-        [string]$ExpectedVersion
-    )
-
-    try {
-        Assert-ExactBinaryVersion `
-            -BinaryPath (Join-Path $InstallDir "am.exe") `
-            -ExpectedOutput "am $ExpectedVersion" `
-            -Phase "Installed"
-        Assert-ExactBinaryVersion `
-            -BinaryPath (Join-Path $InstallDir "mcp-agent-mail.exe") `
-            -ExpectedOutput "mcp-agent-mail $ExpectedVersion" `
-            -Phase "Installed"
-        return $true
-    } catch {
-        return $false
     }
 }
 
@@ -1725,9 +1745,10 @@ try {
     }
     $script:ActiveBinaryTransactionInstallDir = $null
 
-    if (-not $Force -and (Test-InstalledReleaseVersion -InstallDir $Dest -ExpectedVersion $requestedNormalized)) {
-        Write-Info "mcp-agent-mail $resolvedVersion already reports the requested version at $Dest."
-        Write-Info "Continuing with authenticated download and byte-for-byte replacement; a version string alone is not release provenance."
+    # An existing installation may be damaged. Its version output cannot
+    # authenticate it, and executing it is unnecessary for repair or rollback.
+    if (-not $Force -and (Test-Path -LiteralPath (Join-Path $Dest "am.exe") -PathType Leaf)) {
+        Write-Info "Replacing the existing installation at $Dest with the requested release."
     }
 
     $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ("mcp-agent-mail-install-" + [Guid]::NewGuid().ToString("N"))

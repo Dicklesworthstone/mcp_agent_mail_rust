@@ -132,6 +132,49 @@ foreach ($invalidRelease in @("v9.8.7+build", "release-v9.8.7", "v9.8.7/../../ot
     }
 }
 
+# Exercise the normal selection path with independent API and redirect controls.
+Load-InstallFunction "Write-Info"
+Load-InstallFunction "Resolve-Version"
+$Owner = "Dicklesworthstone"
+$Repo = "mcp_agent_mail_rust"
+$apiTag = "v1.2.3"
+$releaseRoot = "https://github.com/$Owner/$Repo/releases"
+$redirect = "$releaseRoot/tag/v1.2.4-rc.1"
+$script:apiCalls = 0
+$script:redirectCalls = 0
+function Invoke-RestMethod($Method, $Uri, $Headers) {
+    $script:apiCalls++
+    if ($Uri -cne "https://api.github.com/repos/$Owner/$Repo/releases/latest") {
+        throw "unexpected API endpoint"
+    }
+    if (-not $apiTag) { throw "rate limited" }
+    return @{ tag_name = $apiTag }
+}
+function Get-LatestReleaseRedirect($Url) {
+    $script:redirectCalls++
+    if ($Url -cne "$releaseRoot/latest") { throw "unexpected release page" }
+    return $redirect
+}
+if ((Resolve-Version -RequestedVersion "v1.2.2") -cne "v1.2.2" -or $apiCalls -ne 0 -or $redirectCalls -ne 0) {
+    throw "explicit version should bypass discovery"
+}
+if ((Resolve-Version "") -cne $apiTag -or $apiCalls -ne 1 -or $redirectCalls -ne 0) {
+    throw "normal API lookup failed or queried the fallback"
+}
+$apiTag = $null
+foreach ($location in @($redirect, "/$Owner/$Repo/releases/tag/v1.2.4-rc.1")) {
+    $redirect = $location
+    if ((Resolve-Version "") -cne "v1.2.4-rc.1") { throw "release redirect lookup failed" }
+}
+foreach ($location in @("", "https://example.invalid/$Owner/$Repo/releases/tag/v1.2.4",
+    "https://github.com/$Owner/other/releases/tag/v1.2.4", "$releaseRoot/tag/1.2.4",
+    "$releaseRoot/tag/v1.2.4?latest", "$releaseRoot/tag/v1.2.4/extra")) {
+    $redirect = $location
+    $rejected = $false
+    try { $null = Resolve-Version "" } catch { $rejected = $true }
+    if (-not $rejected) { throw "invalid release redirect was accepted: $location" }
+}
+
 $safeCosignCases = @(
     @{ Output = @("GitVersion: v3.1.3"); Expected = "3.1.3" },
     @{ Output = @("GitVersion: v3.99.0"); Expected = "3.99.0" }
@@ -803,7 +846,24 @@ $release = $env:AM_E2E_INSTALL_PS1_PORTABLE_VERSION
 $expectedVersion = $release.TrimStart("v")
 $firstHashes = @{}
 foreach ($attempt in 1..2) {
-    & $InstallPath -Version $release -Dest $dest -Portable
+    $global:downloadStarted = $false
+    $global:earlyVersionProbes = 0
+    $global:verifiedVersionProbes = 0
+    $downloadBreakpoint = Set-PSBreakpoint -Script $InstallPath -Command Download-File -Action {
+        $global:downloadStarted = $true
+    }
+    $probeBreakpoint = Set-PSBreakpoint -Script $InstallPath -Command Invoke-VersionProbeBounded -Action {
+        if ($global:downloadStarted) { $global:verifiedVersionProbes++ }
+        else { $global:earlyVersionProbes++ }
+    }
+    try {
+        & $InstallPath -Version $release -Dest $dest -Portable
+    } finally {
+        Remove-PSBreakpoint -Breakpoint @($downloadBreakpoint, $probeBreakpoint)
+    }
+    if ($earlyVersionProbes -ne 0 -or $verifiedVersionProbes -lt 4) {
+        throw "Expected staged and post-install probes only: early=$earlyVersionProbes later=$verifiedVersionProbes"
+    }
     foreach ($name in @("am", "mcp-agent-mail")) {
         $exe = Join-Path $dest "$name.exe"
         $actualVersion = & $exe --version
