@@ -38,7 +38,13 @@ const MAX_READ_REVISION_BYTES: u64 = 4096;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ERROR_PREFIX: &str = "archive recovery state ";
 
-static PENDING_ARCHIVE_PATHS: LazyLock<Mutex<BTreeMap<PathBuf, BTreeSet<String>>>> =
+#[derive(Default)]
+struct PendingPaths {
+    paths: BTreeSet<String>,
+    claimed: bool,
+}
+
+static PENDING_ARCHIVE_PATHS: LazyLock<Mutex<BTreeMap<PathBuf, PendingPaths>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
 
 #[cfg(test)]
@@ -59,7 +65,11 @@ pub fn note_pending_archive_paths(root: &Path, paths: impl IntoIterator<Item = S
     let mut pending = PENDING_ARCHIVE_PATHS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    pending.entry(root.to_path_buf()).or_default().extend(paths);
+    pending
+        .entry(root.to_path_buf())
+        .or_default()
+        .paths
+        .extend(paths);
 }
 
 /// Take pending root-relative paths. A publisher must requeue failed groups.
@@ -67,10 +77,85 @@ pub fn take_pending_archive_paths() -> Vec<(PathBuf, Vec<String>)> {
     let mut pending = PENDING_ARCHIVE_PATHS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    std::mem::take(&mut *pending)
-        .into_iter()
-        .map(|(root, paths)| (root, paths.into_iter().collect()))
+    let mut groups = Vec::new();
+    pending.retain(|root, entry| {
+        if entry.claimed {
+            return true;
+        }
+        groups.push((
+            root.clone(),
+            std::mem::take(&mut entry.paths).into_iter().collect(),
+        ));
+        false
+    });
+    groups
+}
+
+/// Include roots currently claimed by another publisher. A foreground flush
+/// must still join that root's archive fence before reporting completion.
+#[must_use]
+pub fn pending_archive_roots(include_claimed: bool) -> Vec<PathBuf> {
+    PENDING_ARCHIVE_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|(_, entry)| include_claimed || !entry.claimed)
+        .map(|(root, _)| root.clone())
         .collect()
+}
+
+/// Paths owned by one publication attempt. Producers can keep adding fresh
+/// hints to the same root while Git runs. Dropping the claim retries it.
+pub struct ArchivePublicationClaim<'a> {
+    root: &'a Path,
+    paths: Vec<String>,
+    completed: bool,
+}
+
+/// Call under the archive publication fence. Keep the root visible until
+/// the attempt has committed or restored its paths, including on unwind.
+pub fn claim_archive_paths(root: &Path) -> Option<ArchivePublicationClaim<'_>> {
+    let mut pending = PENDING_ARCHIVE_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = pending.get_mut(root)?;
+    if entry.claimed {
+        return None;
+    }
+    entry.claimed = true;
+    Some(ArchivePublicationClaim {
+        root,
+        paths: std::mem::take(&mut entry.paths).into_iter().collect(),
+        completed: false,
+    })
+}
+
+impl ArchivePublicationClaim<'_> {
+    #[must_use]
+    pub fn paths(&self) -> &[String] {
+        &self.paths
+    }
+
+    pub fn complete(mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for ArchivePublicationClaim<'_> {
+    fn drop(&mut self) {
+        let mut pending = PENDING_ARCHIVE_PATHS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(entry) = pending.get_mut(self.root) {
+            entry.claimed = false;
+            if !self.completed {
+                entry.paths.extend(self.paths.drain(..));
+            }
+            if entry.paths.is_empty() && self.completed {
+                pending.remove(self.root);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,19 +418,29 @@ struct LockedState {
 
 impl LockedState {
     fn open(root: &Path, create: bool) -> DbResult<Self> {
+        Self::acquire(root, create, LOCK_TIMEOUT)?
+            .ok_or_else(|| state_error("lock acquisition", fs2::lock_contended_error()))
+    }
+
+    fn acquire(root: &Path, create: bool, wait: Duration) -> DbResult<Option<Self>> {
         let directory = JournalDirectory::open(root, DIRECTORY, create)
             .map_err(|error| state_error("directory", error))?;
         let lock = directory
             .open_file(LOCK_FILE, JournalFileMode::Lock)
             .map_err(|error| state_error("lock file", error))?;
-        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let deadline = Instant::now() + wait;
         loop {
             match fs2::FileExt::try_lock_exclusive(&lock) {
                 Ok(()) => break,
                 Err(error)
-                    if error.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    if error.kind() == io::ErrorKind::WouldBlock
+                        || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
                 {
-                    std::thread::sleep(Duration::from_millis(5));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(5)));
                 }
                 Err(error) => return Err(state_error("lock acquisition", error)),
             }
@@ -353,7 +448,7 @@ impl LockedState {
         directory
             .validate_file(LOCK_FILE, &lock)
             .map_err(|error| state_error("lock binding", error))?;
-        Ok(Self { directory, lock })
+        Ok(Some(Self { directory, lock }))
     }
 
     fn validate(&self) -> DbResult<()> {
@@ -2102,16 +2197,37 @@ pub fn with_archive_publication<T>(
     pending: &[String],
     publish: impl FnOnce(&[String]) -> DbResult<T>,
 ) -> DbResult<T> {
-    let state = LockedState::open(root, false)?;
-    ensure_git_pending_journal(&state)?;
+    publish_locked(&LockedState::open(root, false)?, pending, publish)
+}
+
+/// Attempt publication without waiting behind a receipt or checkpoint writer.
+/// `None` means the state lock was contended; the callback did not run and
+/// all durable publication debt remains owed. Other errors stay errors.
+pub fn try_with_archive_publication<T>(
+    root: &Path,
+    pending: &[String],
+    publish: impl FnOnce(&[String]) -> DbResult<T>,
+) -> DbResult<Option<T>> {
+    let Some(state) = LockedState::acquire(root, false, Duration::ZERO)? else {
+        return Ok(None);
+    };
+    publish_locked(&state, pending, publish).map(Some)
+}
+
+fn publish_locked<T>(
+    state: &LockedState,
+    pending: &[String],
+    publish: impl FnOnce(&[String]) -> DbResult<T>,
+) -> DbResult<T> {
+    ensure_git_pending_journal(state)?;
     let mut paths = GitPublicationPaths::default();
     for path in pending {
         paths.insert(path.clone())?;
     }
-    let inventory = collect_git_pending_paths(&state, &mut paths)?;
+    let inventory = collect_git_pending_paths(state, &mut paths)?;
     let manifest = read_manifest(&state.directory)?;
     if inventory {
-        collect_git_generation_inventory(&state, manifest.as_ref(), &mut paths)?;
+        collect_git_generation_inventory(state, manifest.as_ref(), &mut paths)?;
     }
     if let Some(manifest) = &manifest {
         let generation = state.generation(&manifest.generation, false)?;
@@ -4212,6 +4328,54 @@ mod tests {
                 assert_eq!(std::fs::read(&journal).unwrap(), debt, "{scenario}");
             }
         }
+    }
+
+    #[test]
+    fn completed_git_claim_preserves_new_hints_and_unwind_restores_its_paths() {
+        let root = tempfile::tempdir().unwrap();
+        note_pending_archive_paths(root.path(), ["first".into()]);
+        let first = claim_archive_paths(root.path()).unwrap();
+        assert!(pending_archive_roots(true).iter().any(|path| path == root.path()));
+        assert!(!pending_archive_roots(false).iter().any(|path| path == root.path()));
+        // A newer write to the very same path still needs publication.
+        note_pending_archive_paths(root.path(), ["first".into(), "second".into()]);
+        first.complete();
+        let interrupted = std::panic::catch_unwind(|| {
+            let claim = claim_archive_paths(root.path()).unwrap();
+            assert_eq!(claim.paths(), ["first", "second"]);
+            panic!("interrupted publisher");
+        });
+        assert!(interrupted.is_err());
+        let retry = claim_archive_paths(root.path()).unwrap();
+        assert_eq!(retry.paths(), ["first", "second"]);
+        retry.complete();
+        assert!(claim_archive_paths(root.path()).is_none());
+    }
+
+    #[test]
+    fn opportunistic_git_publication_preserves_contended_debt_and_rechecks_on_retry() {
+        let root = tempfile::tempdir().unwrap();
+        ensure_checkpoint(&database(), root.path()).unwrap();
+        let state = LockedState::open(root.path(), false).unwrap();
+        let journal = root.path().join(DIRECTORY).join(GIT_PENDING_FILE);
+        let before = std::fs::read(&journal).unwrap();
+        assert!(!before.is_empty());
+
+        let blocked = try_with_archive_publication(root.path(), &[], |_| -> DbResult<()> {
+            panic!("contended state cannot authorize a Git publication");
+        })
+        .unwrap();
+        assert_eq!(blocked, None);
+        assert_eq!(std::fs::read(&journal).unwrap(), before);
+        drop(state);
+
+        let published = try_with_archive_publication(root.path(), &[], |paths| {
+            assert!(paths.contains(&format!("{DIRECTORY}/{MANIFEST_FILE}")));
+            Ok(paths.len())
+        })
+        .unwrap();
+        assert!(published.is_some_and(|count| count > 0));
+        assert!(std::fs::read(journal).unwrap().is_empty());
     }
 
     #[test]
