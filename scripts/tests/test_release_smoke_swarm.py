@@ -680,6 +680,27 @@ class ArchiveParityTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertTrue(json.loads(detail)['deadline_exceeded'])
 
+    def test_timeout_retains_last_completed_archive_observation(self):
+        previous = {'db_messages': 3, 'archive_messages': 2, 'missing_ids': [7]}
+        expired = {'db_messages': 0, 'archive_messages': 0, 'missing_ids': [],
+                   'db_error': 'TimeoutError', 'deadline_exceeded': True}
+        with (
+            patch.object(smoke, 'archive_db_parity',
+                         side_effect=[(False, previous), (False, expired)]),
+            patch.object(smoke.time, 'monotonic', side_effect=[0, 1, 2]),
+            patch.object(smoke.time, 'sleep'),
+        ):
+            ok, raw = self.arm.wait_converged(2, 1)
+        self.assertFalse(ok)
+        detail = json.loads(raw)
+        self.assertTrue(detail['deadline_exceeded'])
+        self.assertEqual(detail['last_completed_observation']['db_messages'], 3)
+        self.assertEqual(detail['last_completed_observation']['missing_ids'], [7])
+        self.assertEqual(detail['last_completed_observation']['elapsed_s'], 1)
+        trace = self.arm.root / 'out' / 'archive_convergence.jsonl'
+        last = json.loads(trace.read_text().splitlines()[-1])
+        self.assertEqual(last, {'ok': False, **detail})
+
     def test_expensive_sqlite_observation_cannot_pass_after_its_deadline(self):
         self.update_db('ALTER TABLE messages RENAME TO retained_messages')
         self.update_db('''CREATE VIEW messages AS

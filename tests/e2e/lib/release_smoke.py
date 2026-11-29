@@ -891,6 +891,7 @@ class Arm:
                        client_threads: list[threading.Thread] | None = None) -> tuple[bool, str]:
         started = time.monotonic()
         deadline = started + bound_s
+        last_completed = None
         while True:
             active = sum(thread.is_alive() for thread in client_threads or [])
             if active:
@@ -901,6 +902,11 @@ class Arm:
             now = time.monotonic()
             detail.update(elapsed_s=round(now - started, 3), bound_s=bound_s,
                           no_mcp_requests=not active, within_bound=now <= deadline)
+            if detail.get("deadline_exceeded") or now > deadline:
+                if last_completed is not None:
+                    detail["last_completed_observation"] = last_completed
+            elif not active and detail.keys().isdisjoint(("db_error", "archive_error", "git_error")):
+                last_completed = detail
             with (self.root / "out" / "archive_convergence.jsonl").open("a") as trace:
                 trace.write(json.dumps({"ok": ok and now <= deadline, **detail}) + "\n")
             if active:
