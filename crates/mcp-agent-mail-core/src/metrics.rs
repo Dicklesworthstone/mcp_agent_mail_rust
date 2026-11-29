@@ -1307,6 +1307,10 @@ pub struct StorageMetrics {
     pub commit_enqueued_total: Counter,
     pub commit_drained_total: Counter,
     pub commit_errors_total: Counter,
+    /// Requests retired after repeated request-specific commit failures while
+    /// their repository made progress. Files remain on disk, but retirement
+    /// does not confirm a Git commit and must not count as a successful drain.
+    pub commit_retired_requests_total: Counter,
     pub commit_sync_fallbacks_total: Counter,
     pub commit_pending_requests: GaugeU64,
     pub commit_soft_cap: GaugeU64,
@@ -1374,6 +1378,7 @@ pub struct StorageMetricsSnapshot {
     pub commit_enqueued_total: u64,
     pub commit_drained_total: u64,
     pub commit_errors_total: u64,
+    pub commit_retired_requests_total: u64,
     pub commit_sync_fallbacks_total: u64,
     pub commit_pending_requests: u64,
     pub commit_soft_cap: u64,
@@ -2473,6 +2478,7 @@ impl Default for StorageMetrics {
             commit_enqueued_total: Counter::new(),
             commit_drained_total: Counter::new(),
             commit_errors_total: Counter::new(),
+            commit_retired_requests_total: Counter::new(),
             commit_sync_fallbacks_total: Counter::new(),
             commit_pending_requests: GaugeU64::new(),
             commit_soft_cap: GaugeU64::new(),
@@ -2526,6 +2532,7 @@ impl StorageMetrics {
             commit_enqueued_total: self.commit_enqueued_total.load(),
             commit_drained_total: self.commit_drained_total.load(),
             commit_errors_total: self.commit_errors_total.load(),
+            commit_retired_requests_total: self.commit_retired_requests_total.load(),
             commit_sync_fallbacks_total: self.commit_sync_fallbacks_total.load(),
             commit_pending_requests: self.commit_pending_requests.load(),
             commit_soft_cap: self.commit_soft_cap.load(),
@@ -3174,6 +3181,7 @@ mod tests {
         m.git_index_lock_failures_total.inc();
         m.commit_attempts_total.add(10);
         m.commit_failures_total.inc();
+        m.commit_retired_requests_total.add(2);
         m.commit_batch_size_last.set(7);
         m.lockfree_commits_total.add(5);
         m.lockfree_commit_fallbacks_total.add(2);
@@ -3187,6 +3195,8 @@ mod tests {
         assert_eq!(snap.git_index_lock_failures_total, 1);
         assert_eq!(snap.commit_attempts_total, 10);
         assert_eq!(snap.commit_failures_total, 1);
+        assert_eq!(snap.commit_retired_requests_total, 2);
+        assert_eq!(snap.commit_drained_total, 0);
         assert_eq!(snap.commit_batch_size_last, 7);
         assert_eq!(snap.lockfree_commits_total, 5);
         assert_eq!(snap.lockfree_commit_fallbacks_total, 2);
@@ -3200,6 +3210,7 @@ mod tests {
         assert!(json.get("git_index_lock_failures_total").is_some());
         assert!(json.get("commit_attempts_total").is_some());
         assert!(json.get("commit_failures_total").is_some());
+        assert_eq!(json["commit_retired_requests_total"], 2);
         assert!(json.get("commit_batch_size_last").is_some());
         assert!(json.get("lockfree_commits_total").is_some());
         assert!(json.get("lockfree_commit_fallbacks_total").is_some());

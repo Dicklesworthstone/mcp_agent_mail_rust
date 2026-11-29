@@ -1255,6 +1255,7 @@ mod tests {
                 commit_enqueued_total: 0,
                 commit_drained_total: 0,
                 commit_errors_total: 0,
+                commit_retired_requests_total: 0,
                 commit_sync_fallbacks_total: 0,
                 commit_pending_requests: 0,
                 commit_soft_cap: 8192,

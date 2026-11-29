@@ -1720,6 +1720,7 @@ mod tests {
                 commit_enqueued_total: commit_drained + 5,
                 commit_drained_total: commit_drained,
                 commit_errors_total: 0,
+                commit_retired_requests_total: 0,
                 commit_sync_fallbacks_total: 0,
                 commit_pending_requests: 5,
                 commit_soft_cap: 8192,

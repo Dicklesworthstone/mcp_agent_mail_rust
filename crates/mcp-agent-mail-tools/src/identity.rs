@@ -2346,6 +2346,10 @@ pub struct CommitCoalescerHealthResponse {
     pub enqueued_total: u64,
     pub drained_total: u64,
     pub errors_total: u64,
+    /// Requests removed from active retries without a confirmed Git commit.
+    /// This lifetime count is distinct from successfully drained requests.
+    #[serde(default)]
+    pub retired_requests_total: u64,
     pub sync_fallbacks_total: u64,
     pub latency_p50_ms: u64,
     pub latency_p95_ms: u64,
@@ -2725,6 +2729,11 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         metrics.storage.commit_queue_latency_us.p99,
         config.health_commit_coalescer_p99_degraded_ms,
     );
+    let coalescer_retirement_level = if metrics.storage.commit_retired_requests_total > 0 {
+        mcp_agent_mail_core::HealthLevel::Yellow
+    } else {
+        mcp_agent_mail_core::HealthLevel::Green
+    };
     let now_us = u64::try_from(mcp_agent_mail_db::now_micros()).unwrap_or(0);
     let over_80_for_s = if metrics.db.pool_over_80_since_us == 0 {
         0
@@ -2820,6 +2829,10 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     // consuming most of the fixed ecosystem client deadline. Treat that as
     // functional degradation so an all-zero pool snapshot cannot hide it.
     effective_level = effective_level.max(coalescer_latency_level);
+    // A drained active queue does not prove every request reached Git: poison
+    // requests can be retired to let healthy work progress. Keep this visible
+    // without tripping the WBQ write-admission latch or blocking new writes.
+    effective_level = effective_level.max(coalescer_retirement_level);
     // br-kp1in.17: descriptor exhaustion is what took v0.3.36 daemons down;
     // name the headroom and a rising descriptor floor before it bites.
     let descriptors = mcp_agent_mail_core::fd_metrics_snapshot();
@@ -2893,6 +2906,20 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                 metrics.storage.commit_queue_latency_us.p99 / 1_000,
                 config.health_commit_coalescer_p99_degraded_ms
             ),
+        },
+        HealthLevelContributor {
+            name: "coalescer_retirements".to_string(),
+            level: coalescer_retirement_level.to_string(),
+            detail: if metrics.storage.commit_retired_requests_total == 0 {
+                "no commit requests retired after repeated failures".to_string()
+            } else {
+                format!(
+                    "{} commit requests retired after repeated failures in this process; \
+                     files remain on disk, but these requests had no confirmed Git commit; \
+                     inspect and reconcile the archive from the authoritative database",
+                    metrics.storage.commit_retired_requests_total
+                )
+            },
         },
         HealthLevelContributor {
             name: "descriptors".to_string(),
@@ -3012,6 +3039,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                     enqueued_total: metrics.storage.commit_enqueued_total,
                     drained_total: metrics.storage.commit_drained_total,
                     errors_total: metrics.storage.commit_errors_total,
+                    retired_requests_total: metrics.storage.commit_retired_requests_total,
                     sync_fallbacks_total: metrics.storage.commit_sync_fallbacks_total,
                     latency_p50_ms: us_to_ms_ceil(metrics.storage.commit_queue_latency_us.p50),
                     latency_p95_ms: us_to_ms_ceil(metrics.storage.commit_queue_latency_us.p95),
@@ -3021,7 +3049,8 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                         != mcp_agent_mail_core::HealthLevel::Green,
                     over_80_for_s: commit_over_80_for_s,
                     warning: commit_over_80_for_s >= 300
-                        || coalescer_latency_level != mcp_agent_mail_core::HealthLevel::Green,
+                        || coalescer_latency_level != mcp_agent_mail_core::HealthLevel::Green
+                        || coalescer_retirement_level != mcp_agent_mail_core::HealthLevel::Green,
                 },
                 archive_lag: ArchiveLagHealthResponse::from_sample(
                     &archive_lag,
@@ -8523,6 +8552,39 @@ body
                     healthy["queues"]["commit_coalescer"]["soft_cap"],
                     configured_soft_cap
                 );
+
+                // Retiring an uncommittable request must remain observable
+                // after the active queue drains, without disabling writes or
+                // initializing workers during this read-only health probe.
+                assert_eq!(
+                    healthy["queues"]["commit_coalescer"]["retired_requests_total"],
+                    0
+                );
+                metrics.storage.commit_retired_requests_total.add(2);
+                let retired: serde_json::Value =
+                    serde_json::from_str(&health_check(&ctx).unwrap()).unwrap();
+                let coalescer = &retired["queues"]["commit_coalescer"];
+                assert_eq!(coalescer["retired_requests_total"], 2);
+                assert_eq!(coalescer["pending_requests"], 0);
+                assert_eq!(coalescer["drained_total"], 0);
+                assert_eq!(coalescer["warning"], true);
+                assert_ne!(retired["health_level"], "green");
+                assert_eq!(retired["status"], healthy["status"]);
+                assert!(!mcp_agent_mail_storage::durability_degraded());
+                let contributor = retired["health_level_contributors"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["name"] == "coalescer_retirements")
+                    .expect("retirement health contributor");
+                assert_eq!(contributor["level"], "yellow");
+                assert!(
+                    contributor["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("2 commit requests")
+                );
+                assert_not_started();
 
                 // Startup remains explicit and functional. Observational
                 // fallback limits must agree with the actual running workers.
