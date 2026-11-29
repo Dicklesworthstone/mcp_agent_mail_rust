@@ -12,6 +12,9 @@ readiness and runs the same phases:
                  send/fetch/ack/reply, delivery receipt, search, summarize,
                  resource://inbox, inbox-event cursor, broadcast refusal,
                  idempotent replay + IDEMPOTENCY_KEY_CONFLICT.
+  idle_receipt   after a clean restart, acknowledge an existing message and
+                 verify its exact recovery receipt in Git while HTTP stays
+                 live and no new message is sent.
   cross_project  a send to a contact-linked agent in another project is
                  delivered there or refused with a structured error, and never
                  creates a same-name placeholder in the sender's project.
@@ -282,7 +285,7 @@ class ArchiveCommitSnapshot:
     once in this observation. No index refresh, repair or per-message Git spawn.
     """
 
-    def __init__(self, storage: Path, deadline: float):
+    def __init__(self, storage: Path, deadline: float, *, subtree: str = "projects"):
         self.storage = storage
         self.deadline = deadline
         self.reader: subprocess.Popen | None = None
@@ -302,7 +305,7 @@ class ArchiveCommitSnapshot:
             raise ValueError("invalid archive commit identity")
         self.algorithm = "sha1" if len(self.head) == 40 else "sha256"
         self.entries = {}
-        inventory = self.run("ls-tree", "-rz", "--full-tree", self.head, "--", "projects")
+        inventory = self.run("ls-tree", "-rz", "--full-tree", self.head, "--", subtree)
         for record in inventory.split(b"\0"):
             if not record:
                 continue
@@ -1055,6 +1058,78 @@ def phase_flow(arm: Arm, state: dict, c: list) -> dict:
     return {}
 
 
+def phase_idle_receipt(arm: Arm, state: dict, c: list) -> dict:
+    sent_error, sent = arm.call(
+        "send_message",
+        {"project_key": arm.proj1, "sender_name": state["A"], "to": [state["B"]],
+         "subject": "Idle receipt after restart", "body_md": "receipt fixture",
+         "ack_required": True},
+    )
+    mid = deliveries_id(sent)
+    if not check(c, "restart fixture message sent", not sent_error and type(mid) is int and mid > 0):
+        return {}
+    if not check(c, "server exits cleanly before receipt acknowledgment",
+                 arm.alive() and arm.kill(signal.SIGTERM) and arm.proc.returncode == 0):
+        return {}
+    arm.start(wait_for_readiness=True)
+    pid = arm.pid()
+    storage = arm.root / "storage"
+    pattern = "recovery-state/g*/receipt-*.json"
+    old_receipts = set(storage.glob(pattern))
+    ack_error, ack = arm.call(
+        "acknowledge_message",
+        {"project_key": arm.proj1, "agent_name": state["B"], "message_id": mid},
+    )
+    started = time.monotonic()
+    deadline = started + 15
+    if not check(c, "existing message acknowledged after restart",
+                 not ack_error and isinstance(ack, dict) and ack.get("acknowledged") is True
+                 and ack.get("message_id") == mid):
+        return {}
+    receipts = set(storage.glob(pattern)) - old_receipts
+    if not check(c, "acknowledgment wrote one new recovery receipt", len(receipts) == 1):
+        return {}
+    path = receipts.pop()
+    try:
+        raw = archive_file_bytes(storage, path, deadline)
+        record = json.loads(raw)["record"]
+        receipt = record["state"]
+        matches = (record["kind"] == "receipt" and receipt["message_id"] == mid
+                   and receipt["agent"]["name"] == state["B"]
+                   and type(receipt["ack_ts"]) is int)
+    except (KeyError, OSError, TypeError, ValueError) as error:
+        check(c, "acknowledgment wrote a readable recovery receipt", False, str(error))
+        return {}
+    if not check(c, "recovery receipt identifies the acknowledged message and recipient",
+                 matches):
+        return {}
+
+    # After acknowledgment, observe the archive without issuing any MCP calls.
+    head = None
+    elapsed = None
+    while arm.alive() and time.monotonic() < deadline:
+        try:
+            snapshot = ArchiveCommitSnapshot(storage, deadline, subtree="recovery-state")
+            try:
+                verified_live = snapshot.verify(path, raw) and arm.alive()
+                observed_at = time.monotonic()
+                if verified_live and observed_at <= deadline:
+                    head = snapshot.head
+                    elapsed = observed_at - started
+                    break
+            finally:
+                snapshot.close()
+        except (TimeoutError, subprocess.TimeoutExpired):
+            break
+        time.sleep(max(0, min(0.1, deadline - time.monotonic())))
+    elapsed = round(elapsed if elapsed is not None else time.monotonic() - started, 3)
+    check(c, "exact receipt committed while idle server stays live within 15 s", head is not None,
+          {"head": head, "seconds": elapsed, "alive": arm.alive()})
+    return {"committed_head": head, "server_pid": pid, "message_id": mid,
+            "receipt_path": path.relative_to(storage).as_posix(),
+            "receipt_sha256": hashlib.sha256(raw).hexdigest(), "seconds": elapsed}
+
+
 def phase_cross_project(arm: Arm, state: dict, c: list) -> dict:
     e, _ = arm.call("ensure_project", {"human_key": arm.proj2})
     e, peer = arm.call("register_agent", {"project_key": arm.proj2, "program": "gemini-cli",
@@ -1674,7 +1749,8 @@ def phase_archive_contention(arm: Arm, state: dict, c: list) -> dict:
     return phase_swarm(arm, state, c, sparse_conflicts=True)
 
 
-PHASES = (("flow", phase_flow), ("cross_project", phase_cross_project),
+PHASES = (("flow", phase_flow), ("idle_receipt", phase_idle_receipt),
+          ("cross_project", phase_cross_project),
           ("storm", phase_storm), ("crash", phase_crash), ("soak", phase_soak),
           ("swarm", phase_swarm))
 
