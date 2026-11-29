@@ -960,10 +960,9 @@ fn reconcile_released_reservation_archive(
 }
 
 fn path_looks_absolute(input: &str) -> bool {
-    if input.starts_with("//") {
-        return false;
-    }
+    let input = input.trim();
     if input.starts_with('/')
+        || input.starts_with('\\')
         || std::path::Path::new(input).is_absolute()
         || input.starts_with("~/")
         || input == "~"
@@ -979,14 +978,44 @@ fn path_looks_absolute(input: &str) -> bool {
 }
 
 /// Resolve a reservation path or glob lexically within the registered project root.
+/// Rooted spellings must be classified before collapsing their separators, or
+/// `///project/src` can evade a lease on `src` as the unrelated `project/src`.
 #[must_use]
 pub fn relativize_path(project_root: &str, path: &str) -> Option<String> {
     fn normalize_parts(input: &str) -> Option<Vec<&str>> {
+        let bytes = input.as_bytes();
+        let protected_parts =
+            usize::from(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':');
+        #[cfg(windows)]
+        let protected_parts = match std::path::Path::new(input).components().next() {
+            Some(std::path::Component::Prefix(prefix)) => {
+                // A UNC share is a volume root, not a directory that `..`
+                // can remove. Verbatim namespaces do not interpret dot
+                // components, so refuse them instead of changing their target.
+                if prefix.kind().is_verbatim()
+                    && input
+                        .split(['/', '\\'])
+                        .any(|part| matches!(part, "." | ".."))
+                {
+                    return None;
+                }
+                prefix
+                    .as_os_str()
+                    .to_str()?
+                    .split(['/', '\\'])
+                    .filter(|part| !part.is_empty())
+                    .count()
+            }
+            _ => protected_parts,
+        };
         let mut parts = Vec::new();
         for piece in input.split(['/', '\\']) {
             match piece {
                 "" | "." => {}
                 ".." => {
+                    if parts.len() <= protected_parts {
+                        return None;
+                    }
                     parts.pop()?;
                 }
                 other => parts.push(other),
@@ -995,13 +1024,53 @@ pub fn relativize_path(project_root: &str, path: &str) -> Option<String> {
         Some(parts)
     }
 
-    let expanded_path = expand_tilde(path).to_string_lossy().into_owned();
-    let expanded_root = expand_tilde(project_root).to_string_lossy().into_owned();
+    let expanded_path = expand_tilde(path.trim()).to_string_lossy().into_owned();
+    let expanded_root = expand_tilde(project_root.trim())
+        .to_string_lossy()
+        .into_owned();
+
+    // A drive-relative spelling depends on that drive's ambient working
+    // directory. It is neither a project-relative path nor an absolute witness.
+    let bytes = expanded_path.as_bytes();
+    if bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && !bytes
+            .get(2)
+            .is_some_and(|byte| matches!(byte, b'/' | b'\\'))
+    {
+        return None;
+    }
 
     let path_is_absolute = path_looks_absolute(&expanded_path);
 
     let path_parts = normalize_parts(&expanded_path)?;
     if path_is_absolute {
+        if !path_looks_absolute(&expanded_root) {
+            return None;
+        }
+        // Windows root-relative paths must not inherit the process's current
+        // drive, and a local volume must not be confused with a UNC share.
+        #[cfg(windows)]
+        {
+            let prefix = |value: &str| {
+                std::path::Path::new(value).components().next().and_then(
+                    |component| match component {
+                        std::path::Component::Prefix(prefix) => Some(
+                            prefix
+                                .as_os_str()
+                                .to_string_lossy()
+                                .replace('\\', "/")
+                                .to_ascii_lowercase(),
+                        ),
+                        _ => None,
+                    },
+                )
+            };
+            if prefix(&expanded_path) != prefix(&expanded_root) {
+                return None;
+            }
+        }
         let root_parts = normalize_parts(&expanded_root)?;
         if path_parts.len() < root_parts.len() {
             return None;
@@ -5712,22 +5781,35 @@ mod tests {
                         other => panic!("before snapshot failed: {other:?}"),
                     };
                 let ctx = McpContext::new(cx.clone(), 1);
+                let mut paths = vec![
+                    "src/main.rs".to_string(),
+                    "src/**".to_string(),
+                    "docs/guide/readme.md".to_string(),
+                    "config/app.toml".to_string(),
+                    "own/file.rs".to_string(),
+                    "expired/file.rs".to_string(),
+                    "released/file.rs".to_string(),
+                    "shared/file.rs".to_string(),
+                    "free/file.rs".to_string(),
+                ];
+                paths.extend([
+                    format!("  {}/src/main.rs  ", project.human_key),
+                    format!("{}/src/main.rs", project.human_key).replace('/', "\\"),
+                ]);
+                // POSIX repeated leading separators name the same rooted file.
+                // They must deduplicate to the existing conflict, never certify
+                // an unrelated project-prefixed path as clear (GH#416).
+                #[cfg(not(windows))]
+                paths.extend([
+                    format!("/{}/src/main.rs", project.human_key),
+                    format!("//{}/src/main.rs", project.human_key),
+                ]);
                 let response: ReservationConflictCheckResponse = serde_json::from_str(
                     &check_file_reservation_conflicts(
                         &ctx,
                         project_key,
                         "bluelake".to_string(),
-                        vec![
-                            "src/main.rs".to_string(),
-                            "src/**".to_string(),
-                            "docs/guide/readme.md".to_string(),
-                            "config/app.toml".to_string(),
-                            "own/file.rs".to_string(),
-                            "expired/file.rs".to_string(),
-                            "released/file.rs".to_string(),
-                            "shared/file.rs".to_string(),
-                            "free/file.rs".to_string(),
-                        ],
+                        paths,
                     )
                     .await
                     .expect("conflict check"),
@@ -8151,6 +8233,109 @@ mod tests {
     }
 
     #[test]
+    fn relativize_path_preserves_rooted_authority() {
+        for path in [
+            "/project/src/main.rs",
+            "\\project\\src\\main.rs",
+            "  /project/src/main.rs  ",
+        ] {
+            assert_eq!(
+                relativize_path(" /project ", path),
+                Some("src/main.rs".to_string()),
+                "rooted alias: {path:?}"
+            );
+        }
+        for path in [
+            "//outside/private.txt",
+            "\\outside\\private.txt",
+            "C:src/main.rs",
+            "C:",
+        ] {
+            assert_eq!(relativize_path("/project", path), None, "{path:?}");
+        }
+        assert_eq!(relativize_path("project", "/project/src/main.rs"), None);
+        assert_eq!(
+            relativize_path("C:/project", "D:/project/src/main.rs"),
+            None
+        );
+        assert_eq!(
+            relativize_path("C:/project", "C:\\project\\src\\main.rs"),
+            Some("src/main.rs".to_string())
+        );
+        assert_eq!(
+            relativize_path(
+                "\\\\server\\share\\project",
+                "//server/share/project/src/main.rs"
+            ),
+            Some("src/main.rs".to_string())
+        );
+        assert_eq!(
+            relativize_path(
+                "\\\\server\\share\\project",
+                "//other/share/project/src/main.rs"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn rooted_posix_reservation_aliases_share_conflict_and_filter_identity() {
+        for path in [
+            "//project/src/main.rs",
+            "///project/src/main.rs",
+            "  ///project/src/main.rs  ",
+        ] {
+            assert_eq!(
+                relativize_path("/project", path),
+                Some("src/main.rs".to_string()),
+                "{path:?}"
+            );
+            assert_eq!(
+                normalize_filter_paths("/project", Some(vec![path.to_string()]))
+                    .expect("rooted release/renew filter"),
+                Some(vec!["src/main.rs".to_string()])
+            );
+            assert!(
+                detect_suspicious_file_reservation(path).is_some(),
+                "new grants must keep their project-relative-only policy: {path:?}"
+            );
+        }
+        assert_eq!(
+            relativize_path("/project", "///project-other/src/main.rs"),
+            None
+        );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn rooted_windows_reservation_paths_cannot_inherit_ambient_drive_authority() {
+        assert_eq!(
+            relativize_path("C:/project", "\\project\\src\\main.rs"),
+            None
+        );
+        assert_eq!(relativize_path("C:/project", "C:src/main.rs"), None);
+        assert_eq!(
+            relativize_path(
+                "\\\\server\\share\\project",
+                "\\server\\share\\project\\src\\main.rs"
+            ),
+            None
+        );
+        assert_eq!(
+            relativize_path(
+                "\\\\server\\share\\project",
+                "\\\\server\\share\\..\\share\\project\\src\\main.rs"
+            ),
+            None
+        );
+        assert_eq!(
+            relativize_path("\\\\?\\C:\\project", "\\\\?\\C:\\project\\src\\..\\main.rs"),
+            None
+        );
+    }
+
+    #[test]
     fn normalize_filter_paths_normalizes_relative_and_backslash_forms() {
         let root = "/project";
         let normalized = normalize_filter_paths(
@@ -10057,10 +10242,18 @@ mod tests {
     }
 
     #[test]
-    fn unc_path_not_flagged() {
-        // UNC paths (starting with //) should NOT trigger the absolute path warning
-        let warning = detect_suspicious_file_reservation("//network/share");
-        assert!(warning.is_none());
+    fn rooted_separator_aliases_are_flagged() {
+        // The former UNC exemption also admitted ///project/src as the
+        // unrelated project/src, bypassing an exclusive src lease (GH#416).
+        for path in [
+            "//network/share",
+            "///project/src",
+            "\\\\network\\share",
+            " /project/src ",
+        ] {
+            let warning = detect_suspicious_file_reservation(path).expect("rooted path warning");
+            assert!(warning.contains("absolute path"), "{path:?}: {warning}");
+        }
     }
 
     #[test]

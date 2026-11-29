@@ -81093,12 +81093,25 @@ startup_timeout_sec = 42
         let dir = tempfile::tempdir().unwrap();
         let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
         let root = "/tmp/test-proj";
-        for (path, valid) in [
+        let mut cases = vec![
             ("/tmp/test-proj/src/api/file.rs", true),
             ("/tmp/test-proj-other/src/api/file.rs", false),
             ("/tmp/test-proj", false),
             ("src/[unterminated", false),
-        ] {
+        ];
+        cases.extend([
+            ("  /tmp/test-proj/src/api/file.rs  ", true),
+            ("\\tmp\\test-proj\\src\\api\\file.rs", true),
+            ("\\tmp\\test-proj-other\\src\\api\\file.rs", false),
+            ("C:src/api/file.rs", false),
+        ]);
+        #[cfg(not(windows))]
+        cases.extend([
+            ("//tmp/test-proj/src/api/file.rs", true),
+            ("///tmp/test-proj/src/api/file.rs", true),
+            ("///tmp/test-proj-other/src/api/file.rs", false),
+        ]);
+        for (path, valid) in cases {
             let action = || FileReservationsCommand::Conflicts {
                 project: "test-proj".to_string(),
                 paths: vec![path.to_string()],
