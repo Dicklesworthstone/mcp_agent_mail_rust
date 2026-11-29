@@ -67,7 +67,6 @@ import json
 import os
 import random
 import re
-import resource
 import select
 import signal
 import socket
@@ -768,16 +767,22 @@ class Arm:
         }
 
     def start(self, *, wait_for_readiness: bool = False) -> None:
-        def soft_limit_1024() -> None:
-            _, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-            resource.setrlimit(resource.RLIMIT_NOFILE, (min(1024, hard), hard))
-
+        # The swarm restarts while client threads are active. Set the limit in
+        # a fresh interpreter, then exec am into the same PID.
+        limit_then_exec = (
+            "import os, resource, sys\n"
+            "_, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+            "soft = 1024 if hard == resource.RLIM_INFINITY else min(1024, hard)\n"
+            "resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))\n"
+            "print(f'release smoke launch RLIMIT_NOFILE soft={soft} hard={hard}', "
+            "file=sys.stderr, flush=True)\n"
+            "os.execv(sys.argv[1], sys.argv[1:])\n"
+        )
         with self.server_log.open("ab") as log_file:
             self.proc = subprocess.Popen(
-                [str(self.binary), "serve-http", "--host", "127.0.0.1", "--port",
-                 str(self.port), "--no-auth", "--no-tui"],
+                [sys.executable, "-c", limit_then_exec, str(self.binary), "serve-http",
+                 "--host", "127.0.0.1", "--port", str(self.port), "--no-auth", "--no-tui"],
                 cwd=self.root, env=self.env(), stdout=log_file, stderr=log_file,
-                preexec_fn=soft_limit_1024,
             )
         # Initial qualification starts with an admitted mailbox. Deliberate
         # crash and restart phases still resume as soon as HTTP is live.
@@ -1073,6 +1078,9 @@ def phase_idle_receipt(arm: Arm, state: dict, c: list) -> dict:
         return {}
     arm.start(wait_for_readiness=True)
     pid = arm.pid()
+    if not check(c, "restarted server runs the requested executable",
+                 Path(f"/proc/{pid}/exe").samefile(arm.binary)):
+        return {}
     storage = arm.root / "storage"
     pattern = "recovery-state/g*/receipt-*.json"
     old_receipts = set(storage.glob(pattern))
