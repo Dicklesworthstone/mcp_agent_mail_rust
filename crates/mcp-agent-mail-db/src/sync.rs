@@ -8,6 +8,7 @@ use crate::error::DbError;
 #[cfg(test)]
 use crate::models::MessageRow;
 use crate::queries::{InboxRow, UNKNOWN_SENDER_DISPLAY};
+use crate::recovery_state::ReceiptPublication;
 use sqlmodel_core::Value;
 
 pub(crate) mod inbox;
@@ -23,12 +24,15 @@ pub(crate) enum ReceiptWriteError {
     Database(#[from] DbError),
     #[error("inbox read receipt request was cancelled")]
     Cancelled(asupersync::CancelReason),
+    #[error("archive recovery state lock is busy")]
+    ArchiveBusy,
 }
 
 impl ReceiptWriteError {
     pub(crate) fn into_database_error(self) -> DbError {
         match self {
             Self::Database(error) => error,
+            Self::ArchiveBusy => crate::recovery_state::receipt_publication_busy(),
             Self::Cancelled(_) => {
                 DbError::Internal("unguarded read receipt reported cancellation".to_string())
             }
@@ -58,6 +62,30 @@ pub(crate) fn receipt_write_outcome<T>(
         Ok(value) => asupersync::Outcome::Ok(value),
         Err(ReceiptWriteError::Database(error)) => asupersync::Outcome::Err(error),
         Err(ReceiptWriteError::Cancelled(reason)) => asupersync::Outcome::Cancelled(reason),
+        Err(ReceiptWriteError::ArchiveBusy) => {
+            asupersync::Outcome::Err(crate::recovery_state::receipt_publication_busy())
+        }
+    }
+}
+
+pub(crate) fn retry_receipt_archive_contention<T>(
+    publication: Option<&ReceiptPublication<'_>>,
+    mut attempt: impl FnMut() -> Result<T, ReceiptWriteError>,
+) -> Result<T, ReceiptWriteError> {
+    let deadline = std::time::Instant::now() + crate::recovery_state::LOCK_TIMEOUT;
+    loop {
+        let result = attempt();
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let (Err(ReceiptWriteError::ArchiveBusy), Some(publication)) = (&result, publication)
+        else {
+            return result;
+        };
+        if remaining.is_zero() {
+            return result;
+        }
+        // Wait only after the failed attempt has rolled back and released its
+        // SQLite writer. If another producer wins the next race, try again.
+        publication.wait_for_lock(remaining)?;
     }
 }
 
@@ -1611,14 +1639,21 @@ fn mark_messages_read_batch_sync_conn(
     agent_id: i64,
     message_ids: &[i64],
 ) -> Result<Option<MarkMessagesReadBatch>, DbError> {
-    mark_messages_read_batch_sync_conn_with_checkpoint(conn, agent_id, message_ids, &|| Ok(()))
-        .map_err(ReceiptWriteError::into_database_error)
+    mark_messages_read_batch_sync_conn_with_checkpoint(
+        conn,
+        agent_id,
+        message_ids,
+        None,
+        &|| Ok(()),
+    )
+    .map_err(ReceiptWriteError::into_database_error)
 }
 
 fn mark_messages_read_batch_sync_conn_with_checkpoint(
     conn: &DbConn,
     agent_id: i64,
     message_ids: &[i64],
+    publication: Option<&ReceiptPublication<'_>>,
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
 ) -> Result<Option<MarkMessagesReadBatch>, ReceiptWriteError> {
     checkpoint()?;
@@ -1680,7 +1715,7 @@ fn mark_messages_read_batch_sync_conn_with_checkpoint(
         Ok(updated_message_ids)
     })();
 
-    let updated_message_ids = transaction.finish(result)?;
+    let updated_message_ids = transaction.finish_receipts(result, publication, checkpoint)?;
     Ok(
         (!updated_message_ids.is_empty()).then_some(MarkMessagesReadBatch {
             read_ts,
@@ -1761,19 +1796,20 @@ fn mark_messages_read_batch_sync_with_checkpoint(
         )
     };
     let conn = open_sync_conn(sqlite_path)?;
-    let result = mark_messages_read_batch_sync_conn_with_checkpoint(
-        &conn,
-        agent_id,
-        message_ids,
-        checkpoint,
-    )
-    .and_then(|batch| {
-        // Do not cancel after COMMIT: these receipts must survive recovery.
-        if sqlite_path != ":memory:" {
-            crate::recovery_state::persist_receipts(&conn, storage_root, agent_id, message_ids)?;
-        }
-        Ok(batch)
-    });
+    let result = (|| {
+        let publication = (sqlite_path != ":memory:")
+            .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, message_ids))
+            .transpose()?;
+        retry_receipt_archive_contention(publication.as_ref(), || {
+            mark_messages_read_batch_sync_conn_with_checkpoint(
+                &conn,
+                agent_id,
+                message_ids,
+                publication.as_ref(),
+                checkpoint,
+            )
+        })
+    })();
     crate::close_db_conn(conn, "mark_messages_read_batch_sync connection");
     result
 }
@@ -1781,34 +1817,74 @@ fn mark_messages_read_batch_sync_with_checkpoint(
 /// Own only a transaction successfully begun here. COMMIT failure and
 /// unwinding must release it too. A refused nested BEGIN never gives us
 /// ownership of the caller's transaction.
-struct SyncWriteTransaction<'a> {
+pub(crate) struct SyncWriteTransaction<'a> {
     conn: &'a DbConn,
     active: bool,
+    failure_context: &'static str,
 }
 
 impl<'a> SyncWriteTransaction<'a> {
     fn begin(conn: &'a DbConn) -> Result<Self, DbError> {
-        conn.execute_sync("BEGIN IMMEDIATE", &[])
-            .map_err(|e| DbError::Sqlite(e.to_string()))?;
-        Ok(Self { conn, active: true })
+        Self::begin_with_context(conn, "synchronous write")
     }
 
-    fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E>
+    pub(crate) fn begin_with_context(
+        conn: &'a DbConn,
+        failure_context: &'static str,
+    ) -> Result<Self, DbError> {
+        conn.execute_sync("BEGIN IMMEDIATE", &[])
+            .map_err(|e| DbError::Sqlite(e.to_string()))?;
+        Ok(Self {
+            conn,
+            active: true,
+            failure_context,
+        })
+    }
+
+    pub(crate) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E>
     where
         E: From<DbError> + std::fmt::Display,
     {
+        let result = result.and_then(|value| self.commit().map(|()| value).map_err(E::from));
+        self.finish_result(result)
+    }
+
+    pub(crate) fn finish_receipts<T>(
+        mut self,
+        result: Result<T, ReceiptWriteError>,
+        publication: Option<&ReceiptPublication<'_>>,
+        checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
+    ) -> Result<T, ReceiptWriteError> {
+        let conn = self.conn;
         let result = result.and_then(|value| {
-            self.conn
-                .execute_sync("COMMIT", &[])
-                .map(|_| value)
-                .map_err(|e| E::from(DbError::Sqlite(e.to_string())))
-        });
-        match result {
-            Ok(value) => {
-                self.active = false;
+            let commit = || {
+                checkpoint()?;
+                self.commit()?;
                 Ok(value)
+            };
+            if let Some(publication) = publication {
+                publication.commit(conn, commit)
+            } else {
+                commit()
             }
-            Err(error) => match self.conn.execute_sync("ROLLBACK", &[]) {
+        });
+        self.finish_result(result)
+    }
+
+    fn commit(&mut self) -> Result<(), DbError> {
+        self.conn
+            .execute_sync("COMMIT", &[])
+            .map_err(|error| DbError::Sqlite(error.to_string()))?;
+        self.active = false;
+        Ok(())
+    }
+
+    fn finish_result<T, E>(mut self, result: Result<T, E>) -> Result<T, E>
+    where
+        E: From<DbError> + std::fmt::Display,
+    {
+        match result {
+            Err(error) if self.active => match self.conn.execute_sync("ROLLBACK", &[]) {
                 Ok(_) => {
                     self.active = false;
                     Err(error)
@@ -1817,10 +1893,12 @@ impl<'a> SyncWriteTransaction<'a> {
                     // Drop makes one last attempt; report both failures,
                     // never a guarantee that this session is reusable.
                     Err(E::from(DbError::Sqlite(format!(
-                        "synchronous write failed ({error}); rollback failed ({rollback})"
+                        "{} failed ({error}); rollback failed ({rollback})",
+                        self.failure_context
                     ))))
                 }
             },
+            result => result,
         }
     }
 }
@@ -5044,6 +5122,7 @@ mod tests {
                     conn,
                     recipient,
                     &[first, second],
+                    None,
                     &|| receipt_write_checkpoint(&cx, &still_live),
                 );
                 assert!(matches!(
@@ -5068,6 +5147,7 @@ mod tests {
                     conn,
                     recipient,
                     &[first, second],
+                    None,
                     &|| receipt_write_checkpoint(&cx, &|| true),
                 )
                 .unwrap()

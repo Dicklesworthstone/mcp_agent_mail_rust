@@ -7439,7 +7439,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
-    fn fetch_inbox_refuses_failed_recovery_publication_after_auto_read_commit() {
+    fn fetch_inbox_rolls_back_auto_read_when_recovery_cannot_prepare() {
         with_messaging_mailbox(&[], |mailbox| {
             let rt = RuntimeBuilder::current_thread().build().expect("runtime");
             rt.block_on(async {
@@ -7467,13 +7467,31 @@ mod tests {
                         "normal", false, "[]", &recipients, shared.then_some("to"),
                     )
                     .await.into_result().expect("seed unread message").id.unwrap();
-                    // Warm the query-only inbox pool while the checkpoint is
-                    // valid so the injected fault exercises postcommit writeback.
+                    // Warm the query-only inbox pool before injecting a
+                    // publication failure into the auto-read transaction.
                     fetch_inbox(
                         &ctx, project.human_key.clone(), recipient.name.clone(),
                         None, None, None, None, Some(true), None, None, Some(false),
                     )
                     .await.expect("warm inbox without reading");
+                    let state = mailbox.storage_root.join("recovery-state");
+                    let witness = state.join("read-revision.json");
+                    let sealed = std::fs::read(&witness).unwrap();
+                    let lock = std::fs::File::open(state.join(".state.lock")).unwrap();
+                    fs2::FileExt::try_lock_exclusive(&lock).expect("hold the recovery state lock");
+                    let held = fetch_inbox(
+                        &ctx, project.human_key.clone(), recipient.name.clone(),
+                        None, None, None, None, Some(true), None, None, Some(true),
+                    )
+                    .await.expect_err("contention must leave the read retryable");
+                    assert_eq!(
+                        crate::tool_util::tool_error_code(&held),
+                        Some("RECOVERY_STATE_UNAVAILABLE")
+                    );
+                    assert!(held.message.contains("lock acquisition"));
+                    assert_eq!(std::fs::read(&witness).unwrap(), sealed);
+                    drop(lock);
+
                     std::fs::write(&active, b"invalid recovery manifest").unwrap();
                     let failure = fetch_inbox(
                         &ctx, project.human_key.clone(), recipient.name.clone(),
@@ -7494,12 +7512,25 @@ mod tests {
                         &format!("SELECT read_ts, ack_ts FROM {table} WHERE agent_id = ? AND message_id = ?"),
                         &[sqlmodel_core::Value::BigInt(agent_id), sqlmodel_core::Value::BigInt(message_id)],
                     ).unwrap();
-                    let committed: i64 = rows[0].get_named("read_ts").unwrap();
-                    assert_eq!(rows[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                    if shared {
+                        assert!(rows.is_empty(), "the lazy receipt must roll back");
+                    } else {
+                        assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+                        assert_eq!(rows[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                    }
                     drop(conn);
-                    let retried = queries::mark_message_read(&cx, &pool, agent_id, message_id)
-                        .await.into_result().expect("explicit retry completes publication");
-                    assert_eq!(retried, committed);
+                    fetch_inbox(
+                        &ctx, project.human_key.clone(), recipient.name.clone(),
+                        None, None, None, None, Some(true), None, None, Some(true),
+                    )
+                    .await.expect("the same fetch can retry after archive recovery");
+                    let conn = pool.acquire(&cx).await.into_result().unwrap();
+                    let rows = conn.query_sync(
+                        &format!("SELECT read_ts FROM {table} WHERE agent_id = ? AND message_id = ?"),
+                        &[sqlmodel_core::Value::BigInt(agent_id), sqlmodel_core::Value::BigInt(message_id)],
+                    ).unwrap();
+                    let committed: i64 = rows[0].get_named("read_ts").unwrap();
+                    drop(conn);
                     let mut preserved = false;
                     mcp_agent_mail_db::recovery_state::visit_records(&mailbox.storage_root, |record| {
                         if let mcp_agent_mail_db::recovery_state::RecoveryRecord::Receipt(receipt) = record {
@@ -7509,7 +7540,7 @@ mod tests {
                         }
                         Ok(())
                     }).unwrap();
-                    assert!(preserved, "explicit retry must durably preserve the committed receipt");
+                    assert!(preserved, "the fetch retry must durably preserve the committed receipt");
                 }
             });
         });

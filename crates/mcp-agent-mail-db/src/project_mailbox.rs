@@ -45,10 +45,14 @@ use crate::models::MessageRow;
 use crate::queries::InboxRow;
 #[cfg(test)]
 use crate::queries::UNKNOWN_SENDER_DISPLAY;
+use crate::recovery_state::ReceiptPublication;
 #[cfg(test)]
 use crate::sync::InboxBodyPolicy;
 use crate::sync::InboxFetchOptions;
-use crate::sync::{ReceiptWriteError, receipt_write_checkpoint, receipt_write_outcome};
+use crate::sync::{
+    ReceiptWriteError, SyncWriteTransaction, receipt_write_checkpoint, receipt_write_outcome,
+    retry_receipt_archive_contention,
+};
 use sqlmodel_core::Value;
 use std::collections::HashMap;
 
@@ -1054,61 +1058,6 @@ pub struct ProjectMailboxReadBatch {
     pub message_ids: Vec<i64>,
 }
 
-/// Own only the transaction this call successfully began. A failed COMMIT can
-/// leave it active; a failed body or unwinding must also release its writer.
-/// Never roll back a caller's transaction when our nested BEGIN was refused.
-struct ReceiptTransaction<'a> {
-    conn: &'a DbConn,
-    active: bool,
-}
-
-impl<'a> ReceiptTransaction<'a> {
-    fn begin(conn: &'a DbConn) -> Result<Self, DbError> {
-        conn.execute_sync("BEGIN IMMEDIATE", &[])
-            .map_err(|error| DbError::Sqlite(error.to_string()))?;
-        Ok(Self { conn, active: true })
-    }
-
-    fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E>
-    where
-        E: From<DbError> + std::fmt::Display,
-    {
-        let result = result.and_then(|value| {
-            self.conn
-                .execute_sync("COMMIT", &[])
-                .map(|_| value)
-                .map_err(|error| E::from(DbError::Sqlite(error.to_string())))
-        });
-        match result {
-            Ok(value) => {
-                self.active = false;
-                Ok(value)
-            }
-            Err(error) => match self.conn.execute_sync("ROLLBACK", &[]) {
-                Ok(_) => {
-                    self.active = false;
-                    Err(error)
-                }
-                Err(rollback) => {
-                    // Drop makes one last cleanup attempt. The caller still
-                    // receives an error, not a reusable-session guarantee.
-                    Err(E::from(DbError::Sqlite(format!(
-                        "project mailbox receipt transaction failed ({error}); rollback failed ({rollback})"
-                    ))))
-                }
-            },
-        }
-    }
-}
-
-impl Drop for ReceiptTransaction<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            let _ = self.conn.execute_sync("ROLLBACK", &[]);
-        }
-    }
-}
-
 /// Recheck every observed receipt after the writes, within the same transaction.
 /// Do not trust affected-row counts: an ignored insert/update is not a receipt.
 /// Checking the complete observation also catches a trigger changing a receipt
@@ -1142,9 +1091,13 @@ pub fn mark_project_mailbox_read_batch_sync_conn(
     agent_id: i64,
     message_ids: &[i64],
 ) -> Result<Option<ProjectMailboxReadBatch>, DbError> {
-    mark_project_mailbox_read_batch_sync_conn_with_checkpoint(conn, agent_id, message_ids, &|| {
-        Ok(())
-    })
+    mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
+        conn,
+        agent_id,
+        message_ids,
+        None,
+        &|| Ok(()),
+    )
     .map_err(ReceiptWriteError::into_database_error)
 }
 
@@ -1152,6 +1105,7 @@ fn mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
     conn: &DbConn,
     agent_id: i64,
     message_ids: &[i64],
+    publication: Option<&ReceiptPublication<'_>>,
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
 ) -> Result<Option<ProjectMailboxReadBatch>, ReceiptWriteError> {
     checkpoint()?;
@@ -1163,7 +1117,8 @@ fn mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
     unique.dedup();
     let read_ts = crate::now_micros();
 
-    let transaction = ReceiptTransaction::begin(conn)?;
+    let transaction =
+        SyncWriteTransaction::begin_with_context(conn, "project mailbox receipt transaction")?;
     let result = (|| -> Result<Vec<i64>, ReceiptWriteError> {
         // Admission may have waited behind a peer after transport cancellation.
         checkpoint()?;
@@ -1189,7 +1144,7 @@ fn mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
         checkpoint()?;
         Ok(updated)
     })();
-    let updated = transaction.finish(result)?;
+    let updated = transaction.finish_receipts(result, publication, checkpoint)?;
     Ok((!updated.is_empty()).then_some(ProjectMailboxReadBatch {
         read_ts,
         message_ids: updated,
@@ -1266,20 +1221,20 @@ fn mark_project_mailbox_read_batch_sync_with_checkpoint(
         "PRAGMA busy_timeout = {}",
         mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
     ));
-    let result = mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
-        &conn,
-        agent_id,
-        message_ids,
-        checkpoint,
-    )
-    .and_then(|batch| {
-        // Repeated reads also finish a prior failed post-commit publication.
-        // COMMIT has already succeeded: cancellation must not omit recovery.
-        if sqlite_path != ":memory:" {
-            crate::recovery_state::persist_receipts(&conn, storage_root, agent_id, message_ids)?;
-        }
-        Ok(batch)
-    });
+    let result = (|| {
+        let publication = (sqlite_path != ":memory:")
+            .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, message_ids))
+            .transpose()?;
+        retry_receipt_archive_contention(publication.as_ref(), || {
+            mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
+                &conn,
+                agent_id,
+                message_ids,
+                publication.as_ref(),
+                checkpoint,
+            )
+        })
+    })();
     crate::close_db_conn(conn, "mark_project_mailbox_read_batch_sync connection");
     result
 }
@@ -1680,6 +1635,7 @@ mod tests {
                     conn,
                     20,
                     &[100, 200],
+                    None,
                     &|| receipt_write_checkpoint(&cx, &still_live),
                 );
                 assert!(matches!(
@@ -1704,6 +1660,7 @@ mod tests {
                     conn,
                     20,
                     &[100, 200],
+                    None,
                     &|| receipt_write_checkpoint(&cx, &|| true),
                 )
                 .unwrap()
@@ -1816,7 +1773,11 @@ mod tests {
     #[test]
     fn receipt_transaction_rolls_back_body_errors_and_unwinding() {
         receipt_fixture(|conn| {
-            let transaction = ReceiptTransaction::begin(conn).unwrap();
+            let transaction = SyncWriteTransaction::begin_with_context(
+                conn,
+                "project mailbox receipt transaction",
+            )
+            .unwrap();
             conn.execute_raw("INSERT INTO project_mailbox_receipts VALUES (100, 20, 42, NULL)")
                 .unwrap();
             let result = conn
@@ -1831,7 +1792,11 @@ mod tests {
             assert_receipt_writer_released(conn);
 
             let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _transaction = ReceiptTransaction::begin(conn).unwrap();
+                let _transaction = SyncWriteTransaction::begin_with_context(
+                    conn,
+                    "project mailbox receipt transaction",
+                )
+                .unwrap();
                 conn.execute_raw("INSERT INTO project_mailbox_receipts VALUES (100, 20, 42, NULL)")
                     .unwrap();
                 panic!("receipt transaction unwind");

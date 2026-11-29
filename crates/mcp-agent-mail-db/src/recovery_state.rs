@@ -35,7 +35,7 @@ const READ_REVISION_VERSION: u32 = 2;
 const BATCH_ROWS: usize = 256;
 const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_READ_REVISION_BYTES: u64 = 4096;
-const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ERROR_PREFIX: &str = "archive recovery state ";
 
 #[derive(Default)]
@@ -646,6 +646,27 @@ fn with_read_revision<T>(
     generation: &str,
     publish: impl FnOnce(&mut ReadRevision) -> DbResult<T>,
 ) -> DbResult<T> {
+    with_read_revision_after(
+        state,
+        conn,
+        root,
+        generation,
+        || Ok(()),
+        |revision, ()| publish(revision),
+    )
+}
+
+fn with_read_revision_after<T, U, E>(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    generation: &str,
+    commit: impl FnOnce() -> Result<U, E>,
+    publish: impl FnOnce(&mut ReadRevision, U) -> DbResult<T>,
+) -> Result<T, E>
+where
+    E: From<DbError>,
+{
     // Validate existing authority before writing even an invalidation marker.
     // In particular, a malformed manifest must retain its original evidence.
     let active = read_manifest(&state.directory)?;
@@ -659,7 +680,8 @@ fn with_read_revision<T>(
         return Err(state_error(
             "read revision",
             "active checkpoint differs from the completed publication",
-        ));
+        )
+        .into());
     }
     let reconcile_pending = active.is_some()
         && previous_revision
@@ -682,6 +704,9 @@ fn with_read_revision<T>(
     };
     ensure_git_pending_journal(state)?;
     write_revision(state, &revision)?;
+    // A crash after the database commits must leave a witness that tells
+    // startup to reconcile from SQLite, even before any receipt file exists.
+    let committed = commit()?;
     let manifest = checkpoint_locked(state, conn, root, generation)?;
     #[cfg(test)]
     if active
@@ -709,7 +734,7 @@ fn with_read_revision<T>(
         // earlier receipt/contact publication that stopped partway through.
         reconcile_incomplete_publication(state, conn, root, generation, &mut revision)?;
     }
-    let result = publish(&mut revision)?;
+    let result = publish(&mut revision, committed)?;
     let manifest = read_manifest(&state.directory)?
         .ok_or_else(|| state_error("read revision", "publication has no active checkpoint"))?;
     if manifest.generation != generation
@@ -722,7 +747,8 @@ fn with_read_revision<T>(
         return Err(state_error(
             "read revision",
             "publication changed the active database generation or left a pending record",
-        ));
+        )
+        .into());
     }
     revision.manifest = Some(manifest);
     write_revision(state, &revision)?;
@@ -2319,38 +2345,129 @@ pub fn persist_receipts(
     let state = LockedState::open(root, true)?;
     let generation = ensure_generation(conn)?;
     with_read_revision(&state, conn, root, &generation, |revision| {
-        checkpoint_locked(&state, conn, root, &generation)?;
-        let directory = state.generation(&generation, true)?;
-        crate::sync::with_read_snapshot(conn, || {
-            for shared in [false, true] {
-                for ids in message_ids.chunks(BATCH_ROWS) {
-                    let placeholders = std::iter::repeat_n("?", ids.len())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let sql = format!(
-                        "{} WHERE r.agent_id = ? AND r.message_id IN ({placeholders}) \
+        write_receipts(
+            &state,
+            conn,
+            root,
+            &generation,
+            revision,
+            agent_id,
+            message_ids,
+        )
+    })
+}
+
+pub(crate) fn receipt_publication_busy() -> DbError {
+    state_error("lock acquisition", fs2::lock_contended_error())
+}
+
+/// Resolve the database generation before opening the receipt transaction.
+/// The archive lock is acquired only at commit, after SQLite writer admission.
+pub(crate) struct ReceiptPublication<'a> {
+    root: &'a Path,
+    generation: String,
+    agent_id: i64,
+    message_ids: &'a [i64],
+}
+
+impl<'a> ReceiptPublication<'a> {
+    pub(crate) fn prepare(
+        conn: &impl SyncQuery,
+        root: &'a Path,
+        agent_id: i64,
+        message_ids: &'a [i64],
+    ) -> DbResult<Self> {
+        Ok(Self {
+            root,
+            generation: ensure_generation(conn)?,
+            agent_id,
+            message_ids,
+        })
+    }
+
+    pub(crate) fn wait_for_lock(
+        &self,
+        remaining: Duration,
+    ) -> Result<(), crate::sync::ReceiptWriteError> {
+        if LockedState::acquire(self.root, true, remaining)?.is_none() {
+            return Err(crate::sync::ReceiptWriteError::ArchiveBusy);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn commit<T>(
+        &self,
+        conn: &impl SyncQuery,
+        commit: impl FnOnce() -> Result<T, crate::sync::ReceiptWriteError>,
+    ) -> Result<T, crate::sync::ReceiptWriteError> {
+        if ensure_generation(conn)? != self.generation {
+            return Err(state_error("receipt publication", "database generation changed").into());
+        }
+        // Never wait for the archive lock inside the SQLite write transaction.
+        let Some(state) = LockedState::acquire(self.root, true, Duration::ZERO)? else {
+            return Err(crate::sync::ReceiptWriteError::ArchiveBusy);
+        };
+        with_read_revision_after(
+            &state,
+            conn,
+            self.root,
+            &self.generation,
+            commit,
+            |revision, value| {
+                write_receipts(
+                    &state,
+                    conn,
+                    self.root,
+                    &self.generation,
+                    revision,
+                    self.agent_id,
+                    self.message_ids,
+                )?;
+                Ok(value)
+            },
+        )
+    }
+}
+
+fn write_receipts(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    generation: &str,
+    revision: &mut ReadRevision,
+    agent_id: i64,
+    message_ids: &[i64],
+) -> DbResult<()> {
+    let directory = state.generation(generation, true)?;
+    crate::sync::with_read_snapshot(conn, || {
+        for shared in [false, true] {
+            for ids in message_ids.chunks(BATCH_ROWS) {
+                let placeholders = std::iter::repeat_n("?", ids.len())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let sql = format!(
+                    "{} WHERE r.agent_id = ? AND r.message_id IN ({placeholders}) \
                      AND (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL)",
-                        receipt_select(shared),
-                    );
-                    let mut params = vec![Value::BigInt(agent_id)];
-                    params.extend(ids.iter().copied().map(Value::BigInt));
-                    for row in query(conn, &sql, &params)? {
-                        write_record(
-                            &state,
-                            root,
-                            &directory,
-                            &generation,
-                            revision,
-                            RecoveryRecord::Receipt(receipt(&row, shared)?),
-                        )?;
-                    }
+                    receipt_select(shared),
+                );
+                let mut params = vec![Value::BigInt(agent_id)];
+                params.extend(ids.iter().copied().map(Value::BigInt));
+                for row in query(conn, &sql, &params)? {
+                    write_record(
+                        state,
+                        root,
+                        &directory,
+                        generation,
+                        revision,
+                        RecoveryRecord::Receipt(receipt(&row, shared)?),
+                    )?;
                 }
             }
-            Ok(())
-        })
-        .map_err(|error| state_error("receipt snapshot", error))?;
-        state.validate()
+        }
+        Ok(())
     })
+    .map_err(|error| state_error("receipt snapshot", error))?;
+    state.validate()
 }
 
 /// Reconcile all committed receipts for one project's bulk mark-read operation.
@@ -2718,6 +2835,103 @@ mod tests {
         assert!(witness.matches_manifest(&manifest));
         assert!(witness.matches_inventory(&inventory));
         inventory
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_replays_receipt_commit_killed_before_archive_files() {
+        use std::os::unix::process::ExitStatusExt as _;
+
+        const CHILD: &str = "AM_TEST_RECEIPT_PRECOMMIT_WITNESS_CHILD";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let archive = root.join("archive");
+            let conn =
+                crate::CanonicalDbConn::open_file(root.join("mailbox.sqlite3").to_str().unwrap())
+                    .unwrap();
+            let publication = ReceiptPublication::prepare(&conn, &archive, 29, &[41, 52]).unwrap();
+            conn.execute_raw(
+                "BEGIN IMMEDIATE;
+                 UPDATE message_recipients SET read_ts = 444 WHERE message_id = 41;
+                 UPDATE project_mailbox_receipts SET read_ts = 555 WHERE message_id = 52;",
+            )
+            .unwrap();
+            let _: Result<(), _> = publication.commit(&conn, || {
+                assert!(read_revision_witness(&archive).unwrap().is_none());
+                conn.execute_raw("COMMIT").unwrap();
+                std::fs::write(root.join("committed"), b"committed").unwrap();
+                loop {
+                    std::thread::park();
+                }
+            });
+            panic!("child returned before committing the receipt");
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        let archive = root.path().join("archive");
+        let database = root.path().join("mailbox.sqlite3");
+        let conn = crate::CanonicalDbConn::open_file(database.to_str().unwrap()).unwrap();
+        populate_database(&conn);
+        conn.execute_raw(
+            "UPDATE message_recipients SET read_ts = NULL;
+             UPDATE project_mailbox_receipts SET read_ts = NULL, ack_ts = NULL;",
+        )
+        .unwrap();
+        assert_eq!(ensure_checkpoint(&conn, &archive).unwrap().receipts, 0);
+        drop(conn);
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--test-threads=1"])
+            .env(CHILD, root.path())
+            .spawn()
+            .unwrap();
+        let committed = root.path().join("committed");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !committed.exists() && Instant::now() < deadline {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child exited before COMMIT"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        child.kill().unwrap();
+        assert_eq!(child.wait().unwrap().signal(), Some(9));
+        assert!(
+            committed.is_file(),
+            "the child did not reach the post-COMMIT window"
+        );
+        assert!(read_revision_witness(&archive).unwrap().is_none());
+        assert!(
+            !records(&archive)
+                .1
+                .iter()
+                .any(|record| matches!(record, RecoveryRecord::Receipt(_)))
+        );
+
+        let conn = crate::CanonicalDbConn::open_file(database.to_str().unwrap()).unwrap();
+        assert_eq!(ensure_checkpoint(&conn, &archive).unwrap().receipts, 0);
+        assert_sealed_inventory(&archive);
+        let (_, records) = records(&archive);
+        let observed: BTreeSet<_> = records
+            .into_iter()
+            .filter_map(|record| {
+                if let RecoveryRecord::Receipt(receipt) = record {
+                    Some((
+                        receipt.message_id,
+                        receipt.shared,
+                        receipt.read_ts,
+                        receipt.ack_ts,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(
+            observed,
+            BTreeSet::from([(41, false, Some(444), None), (52, true, Some(555), None)])
+        );
     }
 
     fn direct_receipt_filename(conn: &crate::CanonicalDbConn) -> String {
