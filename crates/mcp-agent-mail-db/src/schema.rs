@@ -5893,6 +5893,58 @@ mod tests {
             conn.execute(cx, sql, &[]).await.into_result().unwrap();
         }
 
+        // Fail the ledger write only after the production dispatcher has
+        // executed every replacement statement. Its transaction must restore
+        // the exact historical definitions, not leave a partial upgrade.
+        for sql in [
+            "CREATE TABLE contact_upgrade_fault(enabled INTEGER NOT NULL)".to_string(),
+            "INSERT INTO contact_upgrade_fault VALUES(1)".to_string(),
+            format!(
+                "CREATE TRIGGER refuse_contact_upgrade_ledger BEFORE INSERT ON {MIGRATIONS_TABLE_NAME} \
+                 WHEN NEW.id='{RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION}' \
+                 AND (SELECT enabled FROM contact_upgrade_fault)=1 \
+                 BEGIN SELECT RAISE(ABORT,'fixture contact upgrade ledger failure'); END"
+            ),
+        ] {
+            conn.execute(cx, &sql, &[]).await.into_result().unwrap();
+        }
+        let trigger_sql = "SELECT name, sql FROM sqlite_master WHERE type='trigger' \
+             AND name IN ('trg_recovery_contact_insert','trg_recovery_contact_update') ORDER BY name";
+        let ledger_sql = format!(
+            "SELECT id, description, applied_at, checksum FROM {MIGRATIONS_TABLE_NAME} ORDER BY id"
+        );
+        let migration_snapshot = || {
+            [trigger_sql, ledger_sql.as_str()].map(|sql| {
+                conn.query_sync(sql, &[])
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.values().cloned().collect::<Vec<_>>())
+                    .collect::<Vec<_>>()
+            })
+        };
+        let before_failure = migration_snapshot();
+        assert_eq!(before_failure[0].len(), 2);
+        assert_eq!(before_failure[1].len(), 6);
+        let error = run_specific_migrations(cx, conn, migrations.clone())
+            .await
+            .into_result()
+            .expect_err("the planted v39 ledger failure must abort the whole upgrade");
+        let detail = error.to_string();
+        assert!(
+            detail.contains("fixture contact upgrade ledger failure"),
+            "{detail}"
+        );
+        assert!(detail.contains("migration record insert"), "{detail}");
+        assert_eq!(migration_snapshot(), before_failure);
+        let queued = conn
+            .query_sync("SELECT COUNT(*) AS n FROM recovery_contact_outbox", &[])
+            .unwrap();
+        assert_eq!(queued[0].get_named::<i64>("n").unwrap(), 0);
+        conn.execute(cx, "UPDATE contact_upgrade_fault SET enabled=0", &[])
+            .await
+            .into_result()
+            .expect("disable the fault without removing its regression fixture");
+
         assert_eq!(
             run_specific_migrations(cx, conn, migrations.clone())
                 .await
@@ -5933,9 +5985,6 @@ mod tests {
         assert_eq!(
             legacy_after, legacy_before,
             "v38 ledger bytes must survive upgrade"
-        );
-        let ledger_sql = format!(
-            "SELECT id, description, applied_at, checksum FROM {MIGRATIONS_TABLE_NAME} ORDER BY id"
         );
         let ledger_before = conn
             .query_sync(&ledger_sql, &[])
