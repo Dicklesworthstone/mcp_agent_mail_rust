@@ -18001,8 +18001,55 @@ impl CanonicalReadInboxDb {
     }
 
     fn require_delivery_cursor_state(&self) -> CliResult<()> {
-        self.read_db.source.require_delivery_cursor_state()
+        self.read_db.source.require_delivery_cursor_state()?;
+        require_inbox_events_read_schema(self.conn())
     }
+}
+
+/// Existing mailboxes remain read-only, including private live copies. Check
+/// the cursor seek schema before the event reader can expose cursor metadata.
+fn require_inbox_events_read_schema(
+    conn: &impl mcp_agent_mail_db::pool::SyncQuery,
+) -> CliResult<()> {
+    const INDEXES: [(&str, &[&str]); 2] = [
+        (
+            "idx_inbox_delivery_events_agent_cursor_seq",
+            &["agent_id", "cursor_seq"],
+        ),
+        (
+            "idx_inbox_delivery_events_project_kind_cursor_seq",
+            &["project_id", "kind", "cursor_seq"],
+        ),
+    ];
+    let unavailable = |detail: String| {
+        read_verb_refused_migrating_open(
+            "inbox-events",
+            &CliError::Other(format!(
+                "inbox event reads require v40_inbox_delivery_cursor_seek ({detail})"
+            )),
+        )
+    };
+    conn.query_sync("SELECT cursor_seq FROM inbox_delivery_events LIMIT 0", &[])
+        .map_err(|error| unavailable(error.to_string()))?;
+    for (index, expected) in INDEXES {
+        let columns = conn
+            .query_sync(&format!("PRAGMA index_info({index})"), &[])
+            .map_err(|error| unavailable(format!("inspect {index}: {error}")))?
+            .iter()
+            .map(|row| row.get_named::<String>("name"))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| unavailable(format!("decode {index}: {error}")))?;
+        if !columns
+            .iter()
+            .map(String::as_str)
+            .eq(expected.iter().copied())
+        {
+            return Err(unavailable(format!(
+                "cursor index {index} has columns {columns:?}, expected {expected:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
@@ -87997,6 +88044,110 @@ startup_timeout_sec = 42
             !sqlite_conn_supports_robot_reads(&conn).expect("robot schema probe"),
             "partial schemas that break robot subcommands must not be blessed for best-effort fallback"
         );
+    }
+
+    #[test]
+    fn inbox_events_read_schema_reports_pre_v40_upgrade_without_writes() {
+        fn check(conn: &impl mcp_agent_mail_db::pool::SyncQuery) {
+            conn.execute_raw(
+                "CREATE TABLE inbox_delivery_events(seq INTEGER PRIMARY KEY, \
+                 project_id INTEGER, agent_id INTEGER, message_id INTEGER, kind TEXT, \
+                 delivered_ts INTEGER); \
+                 INSERT INTO inbox_delivery_events VALUES(7,1,2,3,'to',4); \
+                 PRAGMA query_only=ON",
+            )
+            .unwrap();
+            let error = require_inbox_events_read_schema(conn)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("v40_inbox_delivery_cursor_seek"), "{error}");
+            assert!(error.contains("cursor_seq"), "{error}");
+            assert!(error.contains("am serve-http"), "{error}");
+            assert!(error.contains("am migrate"), "{error}");
+            assert!(
+                conn.query_sync("SELECT cursor_seq FROM inbox_delivery_events LIMIT 0", &[])
+                    .is_err(),
+                "the read gate must leave the legacy schema unchanged"
+            );
+            assert_eq!(
+                conn.query_sync("SELECT seq FROM inbox_delivery_events", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("seq")
+                    .unwrap(),
+                7
+            );
+        }
+        check(&mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap());
+        check(&mcp_agent_mail_db::DbConn::open_memory().unwrap());
+    }
+
+    #[test]
+    fn inbox_events_read_schema_requires_both_cursor_seek_indexes() {
+        fn check(conn: &impl mcp_agent_mail_db::pool::SyncQuery) {
+            conn.execute_raw(
+                "CREATE TABLE inbox_delivery_events(seq INTEGER PRIMARY KEY, \
+                 project_id INTEGER, agent_id INTEGER, message_id INTEGER, kind TEXT, \
+                 delivered_ts INTEGER, cursor_seq INTEGER GENERATED ALWAYS AS(seq) VIRTUAL); \
+                 CREATE INDEX idx_inbox_delivery_events_agent_cursor_seq \
+                 ON inbox_delivery_events(agent_id,cursor_seq); \
+                 CREATE INDEX idx_inbox_delivery_events_project_kind_cursor_seq \
+                 ON inbox_delivery_events(project_id,kind,cursor_seq); \
+                 INSERT INTO inbox_delivery_events(seq,project_id,agent_id,message_id,kind,delivered_ts) \
+                 VALUES(7,1,2,3,'to',4); PRAGMA query_only=ON",
+            )
+            .unwrap();
+            require_inbox_events_read_schema(conn).unwrap();
+
+            conn.execute_raw(
+                "PRAGMA query_only=OFF; \
+                 DROP INDEX idx_inbox_delivery_events_agent_cursor_seq; PRAGMA query_only=ON",
+            )
+            .unwrap();
+            let error = require_inbox_events_read_schema(conn)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("idx_inbox_delivery_events_agent_cursor_seq"),
+                "{error}"
+            );
+            assert!(error.contains("am migrate"), "{error}");
+
+            conn.execute_raw(
+                "PRAGMA query_only=OFF; \
+                 CREATE INDEX idx_inbox_delivery_events_agent_cursor_seq \
+                 ON inbox_delivery_events(agent_id,cursor_seq); \
+                 DROP INDEX idx_inbox_delivery_events_project_kind_cursor_seq; \
+                 CREATE INDEX idx_inbox_delivery_events_project_kind_cursor_seq \
+                 ON inbox_delivery_events(cursor_seq,project_id,kind); PRAGMA query_only=ON",
+            )
+            .unwrap();
+            let error = require_inbox_events_read_schema(conn)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("idx_inbox_delivery_events_project_kind_cursor_seq"),
+                "{error}"
+            );
+            assert!(error.contains("am migrate"), "{error}");
+
+            conn.execute_raw(
+                "PRAGMA query_only=OFF; \
+                 DROP INDEX idx_inbox_delivery_events_project_kind_cursor_seq; \
+                 CREATE INDEX idx_inbox_delivery_events_project_kind_cursor_seq \
+                 ON inbox_delivery_events(project_id,kind,cursor_seq); PRAGMA query_only=ON",
+            )
+            .unwrap();
+            require_inbox_events_read_schema(conn).unwrap();
+            assert_eq!(
+                conn.query_sync("SELECT cursor_seq FROM inbox_delivery_events", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("cursor_seq")
+                    .unwrap(),
+                7
+            );
+        }
+        check(&mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap());
+        check(&mcp_agent_mail_db::DbConn::open_memory().unwrap());
     }
 
     #[test]
