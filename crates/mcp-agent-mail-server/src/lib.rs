@@ -22048,8 +22048,8 @@ mod tests {
             let mut receiver = Box::pin(DispatchThreadReceiver {
                 state: Arc::clone(&state),
             });
-            let wakes = Arc::new(WakeCounter::default());
-            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let notifications = Arc::new(WakeCounter::default());
+            let waker = std::task::Waker::from(Arc::clone(&notifications));
             let mut task_cx = Context::from_waker(&waker);
             assert!(receiver.as_mut().poll(&mut task_cx).is_pending());
 
@@ -22068,7 +22068,7 @@ mod tests {
             drop(submitted);
 
             assert!(lock_mutex(&shared_permit).is_none());
-            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+            assert_eq!(notifications.0.load(Ordering::Relaxed), 1);
             let Poll::Ready(Err(error)) = receiver.as_mut().poll(&mut task_cx) else {
                 panic!("discarded closure must publish a terminal error");
             };
@@ -22269,13 +22269,13 @@ mod tests {
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
-            let reused_permit = Arc::new(Mutex::new(Some(
+            let idle_admission = Arc::new(Mutex::new(Some(
                 DispatchPermit::try_acquire().expect("replacement admission"),
             )));
             let reused = spawn_dispatch_thread(
                 "test/physical-cap-idle-reuse".to_string(),
                 DispatchCancel::new(),
-                Arc::clone(&reused_permit),
+                Arc::clone(&idle_admission),
                 Some(&pool),
                 |_cancel| Ok(std::thread::current().id()),
             )
@@ -22322,7 +22322,7 @@ mod tests {
             }
             assert_eq!(physical_workers.load(Ordering::Acquire), 0);
             assert!(permits.iter().all(|permit| lock_mutex(permit).is_none()));
-            assert!(lock_mutex(&reused_permit).is_none());
+            assert!(lock_mutex(&idle_admission).is_none());
         });
     }
 
