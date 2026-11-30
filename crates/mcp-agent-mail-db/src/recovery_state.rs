@@ -489,7 +489,8 @@ fn state_error(context: &str, error: impl std::fmt::Display) -> DbError {
 /// publication without replacing the original receipt timestamps.
 #[must_use]
 pub fn is_publication_error(error: &DbError) -> bool {
-    matches!(error, DbError::Internal(message) if message.starts_with(ERROR_PREFIX))
+    matches!(error, DbError::Internal(message) | DbError::ResourceBusy(message)
+        if message.starts_with(ERROR_PREFIX))
 }
 
 fn query(conn: &impl SyncQuery, sql: &str, params: &[Value]) -> DbResult<Vec<Row>> {
@@ -542,8 +543,7 @@ struct LockedState {
 
 impl LockedState {
     fn open(root: &Path, create: bool) -> DbResult<Self> {
-        Self::acquire(root, create, LOCK_TIMEOUT)?
-            .ok_or_else(|| state_error("lock acquisition", fs2::lock_contended_error()))
+        Self::acquire(root, create, LOCK_TIMEOUT)?.ok_or_else(receipt_publication_busy)
     }
 
     fn acquire(root: &Path, create: bool, wait: Duration) -> DbResult<Option<Self>> {
@@ -2920,7 +2920,10 @@ pub fn persist_receipts(
 }
 
 pub(crate) fn receipt_publication_busy() -> DbError {
-    state_error("lock acquisition", fs2::lock_contended_error())
+    DbError::ResourceBusy(format!(
+        "{ERROR_PREFIX}lock acquisition: {}; recovery completeness is not confirmed",
+        fs2::lock_contended_error()
+    ))
 }
 
 /// Resolve the database generation before opening the receipt transaction.
@@ -5661,6 +5664,40 @@ mod tests {
     }
 
     #[test]
+    fn publication_lock_contention_remains_a_retryable_durability_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        conn.execute_raw("UPDATE message_recipients SET ack_ts=444 WHERE message_id=41")
+            .unwrap();
+        let before = next_pending_state(&conn, PendingStateKind::Receipt, 0)
+            .unwrap()
+            .unwrap();
+        let held = LockedState::open(root.path(), false).unwrap();
+        let refusal = persist_receipts(&conn, root.path(), 29, &[41]).unwrap_err();
+        assert!(matches!(&refusal, DbError::ResourceBusy(_)), "{refusal}");
+        assert!(
+            is_publication_error(&refusal),
+            "a retryable publication failure must never become best-effort fetch success"
+        );
+        let retained = next_pending_state(&conn, PendingStateKind::Receipt, 0)
+            .unwrap()
+            .unwrap();
+        assert_eq!(retained.version, before.version);
+        assert_eq!(retained.record.unwrap(), before.record.unwrap());
+        assert!(!is_publication_error(&DbError::ResourceBusy(
+            "unrelated database contention".into()
+        )));
+        drop(held);
+        persist_receipts(&conn, root.path(), 29, &[41]).unwrap();
+        assert_sealed_inventory(root.path());
+        assert!(records(root.path()).1.iter().any(|record| matches!(record,
+            RecoveryRecord::Receipt(receipt) if receipt.message_id == 41
+                && receipt.read_ts == Some(111) && receipt.ack_ts == Some(444))));
+    }
+
+    #[test]
     fn corrupted_or_incomplete_metadata_never_becomes_successful_recovery() {
         let root = tempfile::tempdir().unwrap();
         let conn = database();
@@ -5683,6 +5720,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(error.to_string().contains("checksum"));
+        assert!(matches!(&error, DbError::Internal(_)));
         assert!(is_publication_error(&error));
         assert!(!is_publication_error(&DbError::Sqlite(
             "database is locked".to_string()
