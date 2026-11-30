@@ -978,6 +978,7 @@ fn path_looks_absolute(input: &str) -> bool {
 }
 
 /// Resolve a reservation path or glob lexically within the registered project root.
+///
 /// Rooted spellings must be classified before collapsing their separators, or
 /// `///project/src` can evade a lease on `src` as the unrelated `project/src`.
 #[must_use]

@@ -197,9 +197,11 @@ pub fn session_bindings(ctx: &McpContext) -> Vec<SessionBinding> {
     }
 }
 
-/// Bind a newly established canonical identity to this session. A no-op when
-/// the feature is off or the call has no session state. Credentials are never
-/// retained: changing a bearer token does not change the agent incarnation.
+/// Bind a newly established canonical identity to this session.
+///
+/// A no-op when the feature is off or the call has no session state.
+/// Credentials are never retained: changing a bearer token does not change
+/// the agent incarnation.
 pub fn bind(ctx: &McpContext, agent: &mcp_agent_mail_db::AgentRow) {
     let Some(agent_id) = agent.id else {
         return;
@@ -233,7 +235,7 @@ pub fn bind(ctx: &McpContext, agent: &mcp_agent_mail_db::AgentRow) {
         state.held.push(SessionBinding {
             project_id,
             agent_id,
-            agent_name: agent_name.to_string(),
+            agent_name: agent_name.clone(),
             inception_ts: agent.inception_ts,
             bound_at_us: mcp_agent_mail_db::now_micros(),
         });
@@ -267,6 +269,7 @@ pub fn unbind(ctx: &McpContext, agent_id: i64) {
 }
 
 /// Whether the live session holds the resolved canonical agent identity.
+///
 /// A reused numeric id alone is never proof: the project, canonical name and
 /// inception timestamp must still match the identity this session established.
 #[must_use]
