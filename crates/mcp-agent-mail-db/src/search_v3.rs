@@ -268,7 +268,10 @@ impl TantivyBridge {
         let text_query: Box<dyn Query> = match outcome {
             ParseOutcome::Parsed(q) | ParseOutcome::Fallback { query: q, .. } => q,
             ParseOutcome::Empty => {
-                if compiled.is_empty() {
+                // Only an absent text constraint means a filter-only search.
+                // An unsearchable expression must not silently broaden into
+                // every message that matches the project or other facets.
+                if !query.text.trim().is_empty() || compiled.is_empty() {
                     return Ok(Vec::new());
                 }
                 Box::new(AllQuery)
@@ -3548,6 +3551,44 @@ mod tests {
             2,
             "Empty query with project filter should return all project documents"
         );
+    }
+
+    #[test]
+    fn unsearchable_text_never_becomes_a_filter_only_search() {
+        let bridge = setup_bridge_with_docs();
+        for canonical_candidates in [false, true] {
+            for text in ["*", "***", "!!!", "???", "()", "AND OR", "NOT", "[ ]"] {
+                let query = PlannerQuery::messages(text, 1);
+                assert!(
+                    bridge
+                        .search_inner(&query, canonical_candidates)
+                        .unwrap()
+                        .is_empty(),
+                    "unsearchable text {text:?} must not return the whole project"
+                );
+            }
+
+            for text in ["", " \t\n"] {
+                let query = PlannerQuery::messages(text, 1);
+                let mut ids = bridge
+                    .search_inner(&query, canonical_candidates)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(ids, [1, 2], "blank text must retain facet-only browsing");
+            }
+
+            let query = PlannerQuery::messages("migration", 1);
+            let ids = bridge
+                .search_inner(&query, canonical_candidates)
+                .unwrap()
+                .into_iter()
+                .map(|hit| hit.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [1], "ordinary text must still be searched");
+        }
     }
 
     #[test]

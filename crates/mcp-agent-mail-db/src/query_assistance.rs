@@ -629,28 +629,40 @@ impl LexicalParser {
 
     /// Try to build a prefix query from a simple `term*` pattern.
     ///
-    /// Returns `Some(query)` if the input is a single prefix pattern (e.g., `migrat*`).
-    /// Returns `None` if the input is not a simple prefix pattern.
+    /// Returns `Some(query)` for one prefix term, optionally qualified by
+    /// `subject:` or `body:` (for example, `subject:migrat*`).
+    /// Returns `None` for expressions that require the regular query parser.
     fn try_prefix_query(&self, query_str: &str) -> Option<Box<dyn Query>> {
         let trimmed = query_str.trim();
 
-        // Must be a single word ending with *
-        if !trimmed.ends_with('*') || trimmed.contains(' ') {
+        // Only a single prefix term belongs in this fast path. Let the
+        // regular parser retain phrases, Boolean operators and unary clauses.
+        if !trimmed.ends_with('*') || trimmed.chars().any(char::is_whitespace) {
             return None;
         }
 
-        let prefix = trimmed.trim_end_matches('*').to_lowercase();
-        if prefix.is_empty() {
+        let (fields, term) = match trimmed.split_once(':') {
+            Some((field, term)) if field.eq_ignore_ascii_case("subject") => {
+                (vec![self.subject_field], term)
+            }
+            Some((field, term)) if field.eq_ignore_ascii_case("body") => {
+                (vec![self.body_field], term)
+            }
+            Some(_) => return None,
+            None => (self.default_fields(), trimmed),
+        };
+        let prefix = term.trim_end_matches('*').to_lowercase();
+        if prefix.is_empty() || prefix.starts_with(['+', '-']) || prefix.contains(['"', ':', '*']) {
             return None;
         }
 
-        // Escape regex special chars and build pattern
+        // Field qualifiers select a field; they are not part of its token.
         let escaped = regex_escape_prefix(&prefix);
         let pattern = format!("{escaped}.*");
 
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
-        for field in self.default_fields() {
+        for field in fields {
             if let Ok(rq) = RegexQuery::from_pattern(&pattern, field) {
                 clauses.push((Occur::Should, Box::new(rq) as Box<dyn Query>));
             }
@@ -1559,6 +1571,61 @@ mod tests {
                 .search(&query, &TopDocs::with_limit(10).order_by_score())
                 .unwrap();
             assert_eq!(hits.len(), 1);
+        }
+
+        #[test]
+        fn fielded_prefixes_search_only_the_named_text_field() {
+            let (index, handles) = setup_index();
+            let parser = LexicalParser::with_defaults(handles.subject, handles.body);
+            let reader = index.reader().unwrap();
+            let searcher = reader.searcher();
+
+            for (text, expected) in [
+                ("subject:deploy*", vec![2]),
+                ("body:engin*", vec![2]),
+                ("subject:engin*", vec![]),
+                ("body:check*", vec![]),
+                ("subject:check*", vec![2]),
+                ("SUBJECT:deploy*", vec![2]),
+                ("BODY:engin*", vec![2]),
+                ("migrat*", vec![1]),
+            ] {
+                let query = parser
+                    .parse(&index, text)
+                    .into_query()
+                    .expect("a fielded prefix must compile");
+                let mut ids = searcher
+                    .search(&query, &TopDocs::with_limit(10).order_by_score())
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, address)| {
+                        let doc: TantivyDocument = searcher.doc(address).unwrap();
+                        doc.get_first(handles.id).unwrap().as_u64().unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(ids, expected, "query {text:?}");
+            }
+        }
+
+        #[test]
+        fn prefix_fast_path_leaves_complex_expressions_to_the_parser() {
+            let (_, handles) = setup_index();
+            let parser = LexicalParser::with_defaults(handles.subject, handles.body);
+            for text in [
+                "subject:-migrat*",
+                "body:+engin*",
+                "\"migrat\"*",
+                "subject:body:engin*",
+                "unknown:engin*",
+                "migration\tengin*",
+                "migration\nengin*",
+            ] {
+                assert!(
+                    parser.try_prefix_query(text).is_none(),
+                    "complex expression {text:?} must reach the regular parser"
+                );
+            }
         }
 
         #[test]
