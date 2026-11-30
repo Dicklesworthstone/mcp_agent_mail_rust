@@ -7559,7 +7559,6 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
     fn fetch_inbox_mixed_receipts_roll_back_together_before_publication() {
         with_messaging_mailbox(&[], |mailbox| {
             let rt = RuntimeBuilder::current_thread().build().expect("runtime");
