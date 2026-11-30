@@ -7159,49 +7159,198 @@ impl<T> Future for DispatchThreadReceiver<T> {
     }
 }
 
+/// A pool can reject a submission or discard queued work without invoking it.
+/// Keep completion ownership in the submitted closure so those paths wake the
+/// request instead of stranding its future until the dispatch deadline.
+struct DispatchThreadCompletion<T> {
+    state: Option<Arc<Mutex<DispatchThreadState<T>>>>,
+    method: String,
+}
+
+impl<T> DispatchThreadCompletion<T> {
+    fn finish(&mut self, result: Result<T, McpError>) {
+        let Some(state) = self.state.take() else {
+            return;
+        };
+        let waker = {
+            let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+            state.result = Some(result);
+            state.waker.take()
+        };
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+    }
+}
+
+impl<T> Drop for DispatchThreadCompletion<T> {
+    fn drop(&mut self) {
+        if self.state.is_some() {
+            self.finish(Err(McpError::new(
+                McpErrorCode::InternalError,
+                format!("Blocking dispatch ended before executing {}", self.method),
+            )));
+        }
+    }
+}
+
+type DispatchWork = Box<dyn FnOnce() + Send + 'static>;
+
+struct IdleDispatchWorker {
+    thread_id: std::thread::ThreadId,
+    sender: std::sync::mpsc::SyncSender<DispatchWork>,
+}
+
+/// Reuse idle dispatch threads without consuming the request runtime's
+/// blocking pool. Tools can synchronously await nested work on that pool.
+/// Admission still owns the active-worker limit, including zombie expiry;
+/// a cache of idle workers must not prevent replacement of a stuck worker.
+struct DispatchWorkerPool {
+    idle: Mutex<Vec<IdleDispatchWorker>>,
+    max_idle: usize,
+    idle_timeout: Duration,
+}
+
+impl DispatchWorkerPool {
+    fn new(max_idle: usize, idle_timeout: Duration) -> Arc<Self> {
+        Arc::new(Self {
+            idle: Mutex::new(Vec::new()),
+            max_idle,
+            idle_timeout,
+        })
+    }
+
+    fn spawn(self: &Arc<Self>, mut work: DispatchWork) -> std::io::Result<()> {
+        {
+            let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+            while let Some(worker) = idle.pop() {
+                // Hold the registry lock through handoff. A worker whose idle
+                // timeout races this send must observe either its own entry
+                // or an already-delivered job before deciding to retire.
+                match worker.sender.try_send(work) {
+                    Ok(()) => return Ok(()),
+                    Err(std::sync::mpsc::TrySendError::Disconnected(returned))
+                    | Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                        work = returned;
+                    }
+                }
+            }
+        }
+
+        let pool = Arc::downgrade(self);
+        let idle_timeout = self.idle_timeout;
+        // The runtime's general blocking pool cannot configure this stack.
+        // Preserve the archive reconstruction headroom required by GH#202.
+        mcp_agent_mail_core::worker_thread("dispatch-blocking")
+            .spawn(move || Self::run_worker(pool, work, idle_timeout))
+            .map(|_| ())
+    }
+
+    fn run_worker(pool: std::sync::Weak<Self>, mut work: DispatchWork, idle_timeout: Duration) {
+        let thread_id = std::thread::current().id();
+        loop {
+            // Dispatch catches tool panics and completes its response. Also
+            // contain a panic in completion cleanup so a reusable worker can
+            // continue serving other requests.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+            let receiver = {
+                let Some(pool) = pool.upgrade() else {
+                    return;
+                };
+                let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+                if idle.len() >= pool.max_idle {
+                    return;
+                }
+                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                idle.push(IdleDispatchWorker { thread_id, sender });
+                receiver
+            };
+
+            work = match receiver.recv_timeout(idle_timeout) {
+                Ok(work) => work,
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let Some(pool) = pool.upgrade() else {
+                        return;
+                    };
+                    let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(index) = idle
+                        .iter()
+                        .position(|worker| worker.thread_id == thread_id)
+                    {
+                        idle.swap_remove(index);
+                        return;
+                    }
+                    // A dispatcher removed the entry and sent while holding
+                    // this same lock. Receive that job even though the timed
+                    // wait expired; it must not disappear during retirement.
+                    drop(idle);
+                    match receiver.try_recv() {
+                        Ok(work) => work,
+                        Err(_) => return,
+                    }
+                }
+            };
+        }
+    }
+}
+
+fn dispatch_worker_pool() -> &'static Arc<DispatchWorkerPool> {
+    static POOL: OnceLock<Arc<DispatchWorkerPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        DispatchWorkerPool::new(MAX_CONCURRENT_DISPATCHES as usize, Duration::from_secs(30))
+    })
+}
+
 fn spawn_dispatch_thread<T, F>(
     method: String,
     cancel: DispatchCancel,
     shared_permit: SharedPermit,
+    blocking_pool: Option<&Arc<DispatchWorkerPool>>,
     work: F,
 ) -> Result<DispatchThreadReceiver<T>, McpError>
 where
     T: Send + 'static,
     F: FnOnce(DispatchCancel) -> Result<T, McpError> + Send + 'static,
 {
-    // Do not use asupersync::runtime::spawn_blocking here: under a current Cx
-    // with no blocking-pool handle it deliberately runs inline, which prevents
-    // the timeout wrapper from being polled.
+    // Always use an off-thread lane. The generic spawn_blocking helper can
+    // execute inline, preventing the request's timeout from being polled.
     let state = Arc::new(Mutex::new(DispatchThreadState {
         result: None,
         waker: None,
     }));
-    let worker_state = Arc::clone(&state);
-    let worker_permit = Arc::clone(&shared_permit);
-    let worker_method = method.clone();
+    // Acquire both guards before submission. A rejected or discarded closure
+    // must release admission even though its worker body never starts.
+    let worker_permit = SharedPermitGuard(Arc::clone(&shared_permit));
+    let mut completion = DispatchThreadCompletion {
+        state: Some(Arc::clone(&state)),
+        method: method.clone(),
+    };
+    let worker = move || {
+        let _permit_guard = worker_permit;
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // A request may time out before its assigned worker starts.
+            // Cancelled work must not begin a late database mutation.
+            cancel.check()?;
+            work(cancel)
+        })) {
+            Ok(result) => result,
+            Err(payload) => Err(dispatch_panic_error(&completion.method, payload.as_ref())),
+        };
+        completion.finish(result);
+    };
 
-    let spawn_result = std::thread::Builder::new()
-        .name("dispatch-blocking".into())
-        .stack_size(mcp_agent_mail_core::worker_stack_size())
-        .spawn(move || {
-            let _permit_guard = SharedPermitGuard(worker_permit);
-            let result =
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(cancel))) {
-                    Ok(result) => result,
-                    Err(payload) => Err(dispatch_panic_error(&worker_method, payload.as_ref())),
-                };
-            let waker = {
-                let mut state = worker_state.lock().unwrap_or_else(|e| e.into_inner());
-                state.result = Some(result);
-                state.waker.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        });
+    let spawn_result = if let Some(pool) = blocking_pool {
+        // Reuse both the OS thread and FastMCP's per-thread bridge (GH#417).
+        pool.spawn(Box::new(worker))
+    } else {
+        mcp_agent_mail_core::worker_thread("dispatch-blocking")
+            .spawn(worker)
+            .map(|_| ())
+    };
 
     match spawn_result {
-        Ok(_) => Ok(DispatchThreadReceiver { state }),
+        Ok(()) => Ok(DispatchThreadReceiver { state }),
         Err(err) => {
             drop(
                 shared_permit
@@ -7233,6 +7382,7 @@ where
         method.clone(),
         cancel.clone(),
         Arc::clone(&shared_permit),
+        Some(dispatch_worker_pool()),
         work,
     )?;
     let mut cancellation_guard = DispatchCancellationGuard {
@@ -21368,6 +21518,414 @@ mod tests {
         });
     }
 
+    // GH#417: dispatch workers must not consume the runtime blocking capacity
+    // needed by nested operations such as the real archive ID-floor scan.
+    #[test]
+    fn blocking_dispatch_preserves_nested_request_blocking_capacity() {
+        with_serialized_dispatch_permits(|| {
+            let runtime = RuntimeBuilder::new()
+                .worker_threads(1)
+                .blocking_threads(1, 1)
+                .build()
+                .expect("one-worker runtime");
+            let dispatch_cx = runtime.request_cx_with_budget(Budget::INFINITE);
+            let worker_cx = dispatch_cx.clone();
+            let cancel = DispatchCancel::new();
+            let permit = DispatchPermit::try_acquire().expect("permit available");
+            let shared_permit = Arc::new(Mutex::new(Some(permit)));
+            let request_thread = std::thread::current().id();
+
+            let result = runtime.block_on(run_cancellable_blocking_dispatch(
+                "test/nested-blocking-capacity".to_string(),
+                5,
+                dispatch_cx.clone(),
+                cancel.clone(),
+                Arc::clone(&shared_permit),
+                move |cancel| {
+                    let dispatch_thread = std::thread::current().id();
+                    block_on(async move {
+                        dispatch_checkpoint(&worker_cx, &cancel)?;
+                        let mut nested = worker_cx
+                            .spawn_blocking(|child_cx| {
+                                child_cx.checkpoint().expect("live nested request");
+                                std::thread::current().id()
+                            })
+                            .map_err(|error| {
+                                McpError::new(
+                                    McpErrorCode::InternalError,
+                                    format!("nested blocking admission failed: {error:?}"),
+                                )
+                            })?;
+                        let nested_thread = nested.join(&worker_cx).await.map_err(|error| {
+                            McpError::new(
+                                McpErrorCode::InternalError,
+                                format!("nested blocking join failed: {error:?}"),
+                            )
+                        })?;
+                        Ok((dispatch_thread, nested_thread))
+                    })
+                },
+            ));
+
+            // Finish the owned runtime even if the result is an error. A
+            // same-pool regression must fail this bounded test, not orphan it.
+            let release_started = Instant::now();
+            while lock_mutex(&shared_permit).is_some()
+                && release_started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let permit_released = lock_mutex(&shared_permit).is_none();
+            let request_cancelled = cancel.is_requested() || dispatch_cx.is_cancel_requested();
+            drop(dispatch_cx);
+            let stopped = runtime.shutdown_timeout(Duration::from_secs(5));
+
+            let (dispatch_thread, nested_thread) =
+                result.expect("nested blocking task must retain independent runtime capacity");
+            assert_ne!(
+                dispatch_thread, request_thread,
+                "dispatch must run off-thread"
+            );
+            assert_ne!(
+                dispatch_thread, nested_thread,
+                "request-Cx blocking work must have capacity outside the dispatch worker"
+            );
+            assert!(permit_released, "completed dispatch must release its permit");
+            assert!(
+                !request_cancelled,
+                "successful dispatch must disarm cancellation"
+            );
+            assert!(stopped, "owned runtime must shut down within the test bound");
+        });
+    }
+
+    // Admission may complete after its requester has already been cancelled.
+    // Even a closure that never checks cancellation must not mutate anything.
+    #[test]
+    fn pre_cancelled_blocking_dispatch_never_enters_work() {
+        with_serialized_dispatch_permits(|| {
+            let dispatch_cx = runtime_request_cx(Budget::INFINITE);
+            let cancel = DispatchCancel::new();
+            cancel.request(&dispatch_cx);
+            let permit = DispatchPermit::try_acquire().expect("permit available");
+            let shared_permit = Arc::new(Mutex::new(Some(permit)));
+            let entered = Arc::new(AtomicBool::new(false));
+            let worker_entered = Arc::clone(&entered);
+
+            let error = block_on(run_cancellable_blocking_dispatch(
+                "test/cancelled-before-start".to_string(),
+                5,
+                dispatch_cx,
+                cancel,
+                Arc::clone(&shared_permit),
+                move |_cancel| {
+                    worker_entered.store(true, Ordering::Release);
+                    Ok(())
+                },
+            ))
+            .expect_err("pre-cancelled request must not execute");
+
+            assert!(format!("{error:?}").contains("Request cancelled"));
+            assert!(!entered.load(Ordering::Acquire));
+            let release_started = Instant::now();
+            while lock_mutex(&shared_permit).is_some()
+                && release_started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                lock_mutex(&shared_permit).is_none(),
+                "skipped work must still release admission capacity"
+            );
+        });
+    }
+
+    #[test]
+    fn pooled_dispatch_reuses_worker_and_nested_bridge_after_panic() {
+        with_serialized_dispatch_permits(|| {
+            let pool = DispatchWorkerPool::new(1, Duration::from_secs(30));
+            let observed_threads = Arc::new(Mutex::new(Vec::new()));
+            let request_thread = std::thread::current().id();
+
+            for outcome in ["first", "panic", "after-panic"] {
+                let cancel = DispatchCancel::new();
+                let permit = DispatchPermit::try_acquire().expect("permit available");
+                let shared_permit = Arc::new(Mutex::new(Some(permit)));
+                let worker_threads = Arc::clone(&observed_threads);
+                let receiver = spawn_dispatch_thread(
+                    format!("test/pooled-{outcome}"),
+                    cancel,
+                    Arc::clone(&shared_permit),
+                    Some(&pool),
+                    move |cancel| -> Result<u8, McpError> {
+                        lock_mutex(&worker_threads).push(std::thread::current().id());
+                        // The panic is deliberately inside the real per-thread
+                        // FastMCP bridge. Reusing the worker must also leave that
+                        // bridge usable after unwinding.
+                        block_on(async move {
+                            let cx = runtime_request_cx(Budget::INFINITE);
+                            dispatch_checkpoint(&cx, &cancel)?;
+                            await_timer_on_cx_driver(&cx, 1_000_000).await;
+                            if outcome == "panic" {
+                                std::panic::panic_any("pooled nested bridge panic");
+                            }
+                            dispatch_checkpoint(&cx, &cancel)?;
+                            Ok(7)
+                        })
+                    },
+                )
+                .expect("dispatch submitted");
+                let result = block_on(timeout(wall_now(), Duration::from_secs(5), receiver))
+                .expect("pooled dispatch completed within bound");
+
+                if outcome == "panic" {
+                    let error = format!("{:?}", result.expect_err("panic becomes MCP error"));
+                    assert!(error.contains("Blocking dispatch panicked"));
+                    assert!(error.contains("pooled nested bridge panic"));
+                } else {
+                    assert_eq!(result.expect("nested bridge remains healthy"), 7);
+                }
+
+                // Completion is published before the worker returns to its
+                // idle slot. Wait for that handoff instead of racing it.
+                let idle_started = Instant::now();
+                while lock_mutex(&pool.idle).is_empty()
+                    && idle_started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert_eq!(lock_mutex(&pool.idle).len(), 1, "worker returned to cache");
+                assert!(
+                    lock_mutex(&shared_permit).is_none(),
+                    "completed work releases admission before reuse"
+                );
+            }
+
+            let observed = lock_mutex(&observed_threads);
+            assert_eq!(observed.len(), 3);
+            assert_ne!(observed[0], request_thread, "dispatch never runs inline");
+            assert!(
+                observed.iter().all(|thread| *thread == observed[0]),
+                "all three requests must use the same cached worker: {observed:?}"
+            );
+        });
+    }
+
+    #[test]
+    fn pooled_dispatch_expires_idle_workers_and_accepts_later_work() {
+        with_serialized_dispatch_permits(|| {
+            let pool = DispatchWorkerPool::new(1, Duration::from_millis(250));
+            let mut worker_ids = Vec::new();
+
+            for _ in 0..2 {
+                let permit = DispatchPermit::try_acquire().expect("permit available");
+                let shared_permit = Arc::new(Mutex::new(Some(permit)));
+                let receiver = spawn_dispatch_thread(
+                    "test/idle-expiry".to_string(),
+                    DispatchCancel::new(),
+                    Arc::clone(&shared_permit),
+                    Some(&pool),
+                    |_cancel| Ok(std::thread::current().id()),
+                )
+                .expect("dispatch submitted");
+                let worker_id = block_on(timeout(wall_now(), Duration::from_secs(5), receiver))
+                .expect("dispatch completion deadline")
+                .expect("worker succeeds");
+                worker_ids.push(worker_id);
+
+                let idle_started = Instant::now();
+                while lock_mutex(&pool.idle).is_empty()
+                    && idle_started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert_eq!(lock_mutex(&pool.idle).len(), 1, "worker becomes idle");
+                assert!(lock_mutex(&shared_permit).is_none());
+
+                let expiry_started = Instant::now();
+                while !lock_mutex(&pool.idle).is_empty()
+                    && expiry_started.elapsed() < Duration::from_secs(5)
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                assert!(
+                    lock_mutex(&pool.idle).is_empty(),
+                    "idle worker must retire without another request"
+                );
+            }
+
+            assert_ne!(
+                worker_ids[0], worker_ids[1],
+                "expired workers are replaced on demand"
+            );
+        });
+    }
+
+    #[test]
+    fn discarded_dispatch_closure_wakes_request_and_releases_permit() {
+        with_serialized_dispatch_permits(|| {
+            #[derive(Default)]
+            struct WakeCounter(std::sync::atomic::AtomicUsize);
+
+            impl std::task::Wake for WakeCounter {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+
+                fn wake_by_ref(self: &Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            let permit = DispatchPermit::try_acquire().expect("permit available");
+            let shared_permit = Arc::new(Mutex::new(Some(permit)));
+            let state = Arc::new(Mutex::new(DispatchThreadState::<()> {
+                result: None,
+                waker: None,
+            }));
+            let mut receiver = Box::pin(DispatchThreadReceiver {
+                state: Arc::clone(&state),
+            });
+            let wakes = Arc::new(WakeCounter::default());
+            let waker = std::task::Waker::from(Arc::clone(&wakes));
+            let mut task_cx = Context::from_waker(&waker);
+            assert!(receiver.as_mut().poll(&mut task_cx).is_pending());
+
+            let permit_guard = SharedPermitGuard(Arc::clone(&shared_permit));
+            let mut completion = DispatchThreadCompletion {
+                state: Some(state),
+                method: "test/discarded-before-start".to_string(),
+            };
+            let submitted = move || {
+                let _permit_guard = permit_guard;
+                completion.finish(Ok(()));
+            };
+            // Model ownership of a submitted closure being discarded before
+            // entry, as on failed thread creation. Neither its body nor the
+            // receiver's deadline should be needed for cleanup.
+            drop(submitted);
+
+            assert!(lock_mutex(&shared_permit).is_none());
+            assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+            let Poll::Ready(Err(error)) = receiver.as_mut().poll(&mut task_cx) else {
+                panic!("discarded closure must publish a terminal error");
+            };
+            let expected = "Blocking dispatch ended before executing test/discarded-before-start";
+            assert!(format!("{error:?}").contains(expected));
+        });
+    }
+
+    #[test]
+    fn idle_dispatch_cache_does_not_queue_behind_a_busy_worker() {
+        with_serialized_dispatch_permits(|| {
+            let pool = DispatchWorkerPool::new(1, Duration::from_secs(30));
+            let first_permit = Arc::new(Mutex::new(Some(
+                DispatchPermit::try_acquire().expect("first permit"),
+            )));
+            let second_permit = Arc::new(Mutex::new(Some(
+                DispatchPermit::try_acquire().expect("second permit"),
+            )));
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let first = spawn_dispatch_thread(
+                "test/busy-cache-worker".to_string(),
+                DispatchCancel::new(),
+                Arc::clone(&first_permit),
+                Some(&pool),
+                move |_cancel| {
+                    let thread = std::thread::current().id();
+                    let _ = started_tx.send(thread);
+                    let _ = release_rx.recv_timeout(Duration::from_secs(15));
+                    Ok(thread)
+                },
+            )
+            .expect("first dispatch");
+            let busy_thread = started_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("first worker is busy");
+
+            let second = spawn_dispatch_thread(
+                "test/independent-cache-worker".to_string(),
+                DispatchCancel::new(),
+                Arc::clone(&second_permit),
+                Some(&pool),
+                |_cancel| Ok(std::thread::current().id()),
+            )
+            .expect("second dispatch");
+            let second_result = block_on(timeout(wall_now(), Duration::from_secs(5), second));
+
+            // Release the bounded blocker before making assertions, including
+            // when a queue regression made the second request time out.
+            let _ = release_tx.send(());
+            let first_result = block_on(timeout(wall_now(), Duration::from_secs(5), first));
+            let second_thread = second_result
+                .expect("busy worker must not delay independent admitted work")
+                .expect("second worker succeeds");
+            assert_ne!(busy_thread, second_thread);
+            assert_eq!(
+                first_result
+                    .expect("first worker finishes after release")
+                    .expect("first worker succeeds"),
+                busy_thread
+            );
+
+            let release_started = Instant::now();
+            while (lock_mutex(&first_permit).is_some() || lock_mutex(&second_permit).is_some())
+                && release_started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(lock_mutex(&first_permit).is_none());
+            assert!(lock_mutex(&second_permit).is_none());
+        });
+    }
+
+    #[test]
+    fn dispatch_idle_retirement_preserves_a_racing_handoff() {
+        let pool = DispatchWorkerPool::new(1, Duration::from_millis(100));
+        let (first_tx, first_rx) = std::sync::mpsc::channel();
+        pool.spawn(Box::new(move || {
+            let _ = first_tx.send(std::thread::current().id());
+        }))
+        .expect("first worker");
+        let first_thread = first_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first job completed");
+
+        let idle_started = Instant::now();
+        while lock_mutex(&pool.idle).is_empty() && idle_started.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let mut idle = lock_mutex(&pool.idle);
+        let worker = idle.pop().expect("first worker is registered as idle");
+        assert_eq!(worker.thread_id, first_thread);
+
+        // Hold the same lock used by spawn across the worker's idle deadline.
+        // Its retirement cannot inspect the registry until handoff completes.
+        std::thread::sleep(Duration::from_millis(250));
+        let executed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker_executed = Arc::clone(&executed);
+        let (handoff_tx, handoff_rx) = std::sync::mpsc::channel();
+        let delivered = worker
+            .sender
+            .try_send(Box::new(move || {
+                worker_executed.fetch_add(1, Ordering::Relaxed);
+                let _ = handoff_tx.send(std::thread::current().id());
+            }))
+            .is_ok();
+        drop(idle);
+        assert!(delivered, "handoff accepted while retirement was blocked");
+        assert_eq!(
+            handoff_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("expired wait must still consume an accepted handoff"),
+            first_thread,
+            "the raced job must execute on its original worker"
+        );
+        assert_eq!(executed.load(Ordering::Relaxed), 1);
+    }
+
     #[test]
     fn completed_dispatch_disarms_cancellation_for_success_error_and_panic() {
         with_serialized_dispatch_permits(|| {
@@ -21609,6 +22167,7 @@ mod tests {
                 "test/watchdog-completion".to_string(),
                 cancel.clone(),
                 Arc::clone(&shared_permit),
+                None,
                 move |cancel| -> Result<(), McpError> {
                     let _ = started_tx.send(());
                     // Sender disconnection or the bound also ends this real
