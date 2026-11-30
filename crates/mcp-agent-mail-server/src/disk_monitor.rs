@@ -911,7 +911,7 @@ mod tests {
         };
         let pool = mcp_agent_mail_db::pool::DbPool::new(&mcp_agent_mail_db::pool::DbPoolConfig {
             database_url: config.database_url.clone(),
-            storage_root: config.storage_root.clone(),
+            storage_root: Some(config.storage_root.clone()),
             min_connections: 0,
             max_connections: 32,
             ..Default::default()
