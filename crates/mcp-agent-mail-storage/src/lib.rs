@@ -6608,8 +6608,8 @@ pub struct CommitQueueStats {
     pub batch_size_histogram: BTreeMap<usize, u64>,
     pub queue_size: usize,
     pub errors: usize,
-    /// Requests retired after repeated failure while this repository made
-    /// commit progress. Their files remain on disk; these are not commits.
+    /// Requests transferred to the durable commit repair journal by this
+    /// process. Their working-tree files remain available for reconciliation.
     #[serde(default)]
     pub retired_requests: usize,
 }
@@ -6938,8 +6938,11 @@ struct CoalescerCommitFields {
 struct CoalescerRequestRetry {
     /// Failures attributed to this request's artifacts or captured author.
     failures: u32,
-    /// Isolated inconclusive failures corroborated by same-batch peer progress.
+    /// Isolated inconclusive failures corroborated by a change of Git tip.
     ambiguous_failures: u32,
+    /// Last tip sampled for this request. Consume each change at most once,
+    /// including when a healthy peer ran in a separate size-one batch.
+    last_inconclusive_head: Option<CoalescerRetryHead>,
     /// Repository progress before the first proven request/author failure.
     first_failure_commits: Option<u64>,
     /// Allocated on the first chargeable failure, before any repair handoff.
@@ -6954,6 +6957,25 @@ struct CoalescerRequestRetry {
     /// repeatedly force healthy neighbors through batch isolation. Unattempted
     /// outage suffixes and same-author failures retain their normal batching.
     isolate: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalescerRetryHead {
+    Unborn,
+    Published(git2::Oid),
+}
+
+impl CoalescerRetryHead {
+    /// A failed lookup supplies no evidence. Only an explicitly unborn branch
+    /// can establish the baseline before the first successful publication.
+    fn sample(root: &Path) -> Option<Self> {
+        let repo = Repository::open(root).ok()?;
+        match repo.head() {
+            Ok(head) => head.target().map(Self::Published),
+            Err(error) if error.code() == ErrorCode::UnbornBranch => Some(Self::Unborn),
+            Err(_) => None,
+        }
+    }
 }
 
 impl CoalescerRequestRetry {
@@ -7839,8 +7861,8 @@ impl CommitCoalescer {
     /// Block until this coalescer's active commit attempts drain or 30 seconds
     /// elapse. Global recovery publication belongs to `flush_async_commits`.
     ///
-    /// Retired request-specific failures are reported separately and are not
-    /// counted as successful commits. Their files remain available for repair.
+    /// Parked requests are reported separately. Their repair records survive
+    /// restart in the repository's Git directory.
     pub fn flush_sync(&self) {
         let status = wait_for_commit_flush(
             Some(self),
@@ -7886,7 +7908,7 @@ impl CommitCoalescer {
     }
 
     /// Current number of archive requests awaiting an active commit attempt.
-    /// Exhausted request-specific failures are counted separately in
+    /// Requests parked for operator reconciliation are counted separately in
     /// `stats().retired_requests`; draining this counter alone does not prove
     /// that every accepted request reached Git.
     #[must_use]
@@ -9675,6 +9697,7 @@ fn coalescer_commit_batch(
     let mut failed_requests = Vec::new();
     let mut deferred_requests = Vec::new();
     let mut inconclusive = Vec::new();
+    let first_inconclusive_head = std::cell::OnceCell::new();
     let mut repository_failure = false;
     'groups: for range in groups {
         let group = &requests[range.clone()];
@@ -9697,6 +9720,9 @@ fn coalescer_commit_batch(
                     ..Config::default()
                 };
                 let scope = coalescer_commit_failure_scope(repo_root, &config, &error);
+                if scope == CoalescerFailureScope::Unclassified {
+                    first_inconclusive_head.get_or_init(|| CoalescerRetryHead::sample(repo_root));
+                }
                 tracing::warn!(
                     requests = group.len(),
                     error = %error,
@@ -9766,6 +9792,8 @@ fn coalescer_commit_batch(
                                     failed_requests.push(request.after_failure(scope));
                                 }
                                 CoalescerFailureScope::Unclassified => {
+                                    first_inconclusive_head
+                                        .get_or_init(|| CoalescerRetryHead::sample(repo_root));
                                     let mut request = request.clone();
                                     request.retry.isolate = true;
                                     inconclusive.push(request);
@@ -9777,17 +9805,29 @@ fn coalescer_commit_batch(
             }
         }
     }
-    // Generic Git OS errors can also indicate an archive-wide write failure.
-    // Only fresh progress from another request in this batch corroborates a
-    // charge. An unattempted suffix or yesterday's commit proves nothing.
-    if committed_requests == 0 || repository_failure {
+    if repository_failure {
         deferred_requests.extend(inconclusive);
-    } else {
-        failed_requests.extend(
-            inconclusive
-                .iter()
-                .map(|request| request.after_failure(CoalescerFailureScope::Unclassified)),
-        );
+        for request in &mut deferred_requests {
+            request.retry.last_inconclusive_head = None;
+        }
+    } else if !inconclusive.is_empty() {
+        // A successful no-op cannot prove that Git published anything.
+        // Sample HEAD only on this slow path. One intervening publication is
+        // evidence for one failed turn, even if no more traffic ever arrives.
+        let now = CoalescerRetryHead::sample(repo_root);
+        let baseline = first_inconclusive_head.into_inner().flatten();
+        for mut request in inconclusive {
+            let previous = request.retry.last_inconclusive_head.or(baseline);
+            request.retry.last_inconclusive_head = now;
+            if matches!(now, Some(CoalescerRetryHead::Published(_)))
+                && previous.is_some()
+                && previous != now
+            {
+                failed_requests.push(request.after_failure(CoalescerFailureScope::Unclassified));
+            } else {
+                deferred_requests.push(request);
+            }
+        }
     }
     if !requests.is_empty() {
         mcp_agent_mail_core::global_metrics()
@@ -39279,6 +39319,64 @@ mod tests {
             assert_eq!(record["request_or_author_failures"], 0);
             assert_eq!(record["same_repo_progress_in_final_batch"], true);
         });
+    }
+
+    #[test]
+    fn coalescer_singleton_batch_consumes_each_peer_publication_once() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_singleton_batch_consumes_each_peer_publication_once",
+        ) {
+            return;
+        }
+        assert_eq!(configured_coalescer_batch_size(), 1);
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = Repository::init(root).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("core.autocrlf", "input").unwrap();
+            config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        let pass = || coalescer_test_process_pass(root, &rq, &stats, &sizes, &pending);
+        let submit = |path: &str| {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.into(), vec![path.into()]),
+                8,
+            );
+        };
+        fs::write(root.join("blocked.md"), b"rejected\r\n").unwrap();
+        submit("blocked.md");
+        assert!(pass());
+        for expected in 1..=COALESCER_REQUEST_FAILURE_LIMIT {
+            let peer = format!("peer-{expected}.md");
+            fs::write(root.join(&peer), b"published\n").unwrap();
+            pending.fetch_add(1, Ordering::Relaxed);
+            submit(&peer);
+            assert!(pass()); // Retained head yields behind the new peer.
+            assert!(!pass()); // The peer advances Git in its own batch.
+            assert!(pass());
+            if expected < COALESCER_REQUEST_FAILURE_LIMIT {
+                for _ in 0..3 {
+                    assert!(pass());
+                }
+                assert_eq!(rq.queue.lock().unwrap()[0].retry.ambiguous_failures, expected);
+                assert_eq!(pending.load(Ordering::Relaxed), 1);
+            }
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rq.metrics.drained_total.load(Ordering::Relaxed),
+            u64::from(COALESCER_REQUEST_FAILURE_LIMIT)
+        );
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("blocked.md")).is_err());
+        assert_eq!(tree.len(), usize::try_from(COALESCER_REQUEST_FAILURE_LIMIT).unwrap());
     }
 
     #[test]

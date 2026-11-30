@@ -31,7 +31,7 @@ Recent releases; the earlier version history continues below.
 
 ## Unreleased
 
-- The archive commit coalescer isolates failed batch members and lets retries yield to fresh queued and overflow work (GH#418). Commit messages render NUL bytes as `␀` before reaching Git. A request is retired after eight failures only if its own repository committed other work after its first failure; repository-wide failures without that progress retain their requests. Retirements preserve working-tree files, never count as successful commits, and appear in `health_check` as a separate counter and warning.
+- The archive commit coalescer isolates bad batch members, gives healthy work a turn, and renders NUL bytes in Git messages as `␀` (GH#418). After eight chargeable failures it writes a private repair record in the Git directory and releases the request. Repository outages retain their work. Inconclusive errors count only when Git's tip has advanced since that request's preceding observation. `health_check` reports parked requests separately from successful drains.
 - Archive-only recovery preserves read/ack receipts, contact decisions and recorded project/agent IDs through generation-bound recovery checkpoints and incremental archive records (GH#404). Cross-project messages resolve real archived identities before creating placeholders. Issued delivery cursors have a durable ceiling: a rebuilt ledger advances beyond it and explicitly expires old cursors; readable salvage retains its original ledger. Legacy archives without coordination records report their missing state, and malformed recovery metadata refuses promotion.
 - Reservation paths containing a NUL byte are rejected before any mailbox write. This landed after the v0.3.41 tag (`dab8ab6b`).
 
