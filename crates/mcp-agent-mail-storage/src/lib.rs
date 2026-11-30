@@ -6938,7 +6938,7 @@ struct CoalescerCommitFields {
 struct CoalescerRequestRetry {
     /// Failures attributed to this request's artifacts or captured author.
     failures: u32,
-    /// Isolated inconclusive failures corroborated by a change of Git tip.
+    /// Isolated inconclusive failures corroborated by forward Git history.
     ambiguous_failures: u32,
     /// Last tip sampled for this request. Consume each change at most once,
     /// including when a healthy peer ran in a separate size-one batch.
@@ -6949,7 +6949,7 @@ struct CoalescerRequestRetry {
     /// Distinguishes independently admitted requests with identical metadata.
     repair_sequence: u64,
     /// Frozen when the budget is exhausted; journal retries must be idempotent.
-    sibling_progress_at_limit: Option<bool>,
+    successful_peer_at_limit: Option<bool>,
     /// Deferred work yields to overflow even when its failure was not proven
     /// request-specific and therefore did not consume the retirement budget.
     yielded: bool,
@@ -6968,12 +6968,24 @@ enum CoalescerRetryHead {
 impl CoalescerRetryHead {
     /// A failed lookup supplies no evidence. Only an explicitly unborn branch
     /// can establish the baseline before the first successful publication.
-    fn sample(root: &Path) -> Option<Self> {
-        let repo = Repository::open(root).ok()?;
+    fn sample(repo: &Repository) -> Option<Self> {
         match repo.head() {
             Ok(head) => head.target().map(Self::Published),
             Err(error) if error.code() == ErrorCode::UnbornBranch => Some(Self::Unborn),
             Err(_) => None,
+        }
+    }
+
+    fn advances(self, previous: Self, repo: &Repository) -> bool {
+        let Self::Published(tip) = self else {
+            return false;
+        };
+        match previous {
+            Self::Unborn => repo.find_commit(tip).is_ok(),
+            Self::Published(old) if old != tip => {
+                repo.graph_descendant_of(tip, old).unwrap_or(false)
+            }
+            Self::Published(_) => false,
         }
     }
 }
@@ -8887,7 +8899,7 @@ fn record_coalescer_repair(repo_root: &Path, request: &CoalescerCommitFields) ->
         "request_or_author_failures": request.retry.failures,
         "unclassified_failures": request.retry.ambiguous_failures,
         "repo_commits_before_first_proven_failure": request.retry.first_failure_commits,
-        "same_repo_progress_in_final_batch": request.retry.sibling_progress_at_limit,
+        "successful_peer_group_in_final_batch": request.retry.successful_peer_at_limit,
     }))?;
     bytes.push(b'\n');
     directory.publish_immutable(&name, &bytes)?;
@@ -8914,7 +8926,7 @@ fn coalescer_retry_failed_requests(
         if !request.retry.exhausted() {
             return true;
         }
-        request.retry.sibling_progress_at_limit.get_or_insert_with(|| {
+        request.retry.successful_peer_at_limit.get_or_insert_with(|| {
             rq.metrics.commits_total.load(Ordering::Relaxed) > commits_before
         });
         if let Err(error) = record_coalescer_repair(repo_root, request) {
@@ -9697,6 +9709,12 @@ fn coalescer_commit_batch(
     let mut failed_requests = Vec::new();
     let mut deferred_requests = Vec::new();
     let mut inconclusive = Vec::new();
+    let observation_repo = std::cell::LazyCell::new(|| Repository::open(repo_root).ok());
+    let sample_head = || {
+        observation_repo
+            .as_ref()
+            .and_then(CoalescerRetryHead::sample)
+    };
     let first_inconclusive_head = std::cell::OnceCell::new();
     let mut repository_failure = false;
     'groups: for range in groups {
@@ -9721,7 +9739,7 @@ fn coalescer_commit_batch(
                 };
                 let scope = coalescer_commit_failure_scope(repo_root, &config, &error);
                 if scope == CoalescerFailureScope::Unclassified {
-                    first_inconclusive_head.get_or_init(|| CoalescerRetryHead::sample(repo_root));
+                    first_inconclusive_head.get_or_init(&sample_head);
                 }
                 tracing::warn!(
                     requests = group.len(),
@@ -9792,8 +9810,7 @@ fn coalescer_commit_batch(
                                     failed_requests.push(request.after_failure(scope));
                                 }
                                 CoalescerFailureScope::Unclassified => {
-                                    first_inconclusive_head
-                                        .get_or_init(|| CoalescerRetryHead::sample(repo_root));
+                                    first_inconclusive_head.get_or_init(&sample_head);
                                     let mut request = request.clone();
                                     request.retry.isolate = true;
                                     inconclusive.push(request);
@@ -9814,15 +9831,17 @@ fn coalescer_commit_batch(
         // A successful no-op cannot prove that Git published anything.
         // Sample HEAD only on this slow path. One intervening publication is
         // evidence for one failed turn, even if no more traffic ever arrives.
-        let now = CoalescerRetryHead::sample(repo_root);
+        let now = sample_head();
         let baseline = first_inconclusive_head.into_inner().flatten();
         for mut request in inconclusive {
             let previous = request.retry.last_inconclusive_head.or(baseline);
             request.retry.last_inconclusive_head = now;
-            if matches!(now, Some(CoalescerRetryHead::Published(_)))
-                && previous.is_some()
-                && previous != now
-            {
+            let advanced = now.zip(previous).is_some_and(|(tip, old)| {
+                observation_repo
+                    .as_ref()
+                    .is_some_and(|repo| tip.advances(old, repo))
+            });
+            if advanced {
                 failed_requests.push(request.after_failure(CoalescerFailureScope::Unclassified));
             } else {
                 deferred_requests.push(request);
@@ -39213,7 +39232,7 @@ mod tests {
             assert_eq!(record["rel_paths"], serde_json::json!(paths));
             assert_eq!(record["request_or_author_failures"], limit);
             assert_eq!(record["unclassified_failures"], 0);
-            assert_eq!(record["same_repo_progress_in_final_batch"], false);
+            assert_eq!(record["successful_peer_group_in_final_batch"], false);
         });
     }
 
@@ -39317,8 +39336,32 @@ mod tests {
                 serde_json::from_slice(&fs::read(entries[0].path()).unwrap()).unwrap();
             assert_eq!(record["unclassified_failures"], COALESCER_REQUEST_FAILURE_LIMIT);
             assert_eq!(record["request_or_author_failures"], 0);
-            assert_eq!(record["same_repo_progress_in_final_batch"], true);
+            assert_eq!(record["successful_peer_group_in_final_batch"], true);
         });
+    }
+
+    #[test]
+    fn coalescer_retry_witness_requires_forward_git_history() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let author = Signature::now("Witness", "test@example.com").unwrap();
+        let commit = |name: &str, parents: &[&git2::Commit<'_>]| {
+            repo.commit(None, &author, &author, name, &tree, parents).unwrap()
+        };
+        let first = repo.find_commit(commit("first", &[])).unwrap();
+        let next = CoalescerRetryHead::Published(commit("next", &[&first]));
+        let fork = CoalescerRetryHead::Published(commit("fork", &[&first]));
+        let unrelated = CoalescerRetryHead::Published(commit("unrelated", &[]));
+        let start = CoalescerRetryHead::Published(first.id());
+        assert!(start.advances(CoalescerRetryHead::Unborn, &repo));
+        assert!(next.advances(start, &repo));
+        assert!(!start.advances(start, &repo));
+        assert!(!start.advances(next, &repo));
+        assert!(!fork.advances(next, &repo));
+        assert!(!unrelated.advances(start, &repo));
+        assert!(!CoalescerRetryHead::Unborn.advances(start, &repo));
     }
 
     #[test]
