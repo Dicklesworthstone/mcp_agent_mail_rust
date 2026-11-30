@@ -1477,8 +1477,7 @@ mod tests {
                 .any(|(sql, _, _)| sql == inbox::RECIPIENT_NEXT_COUNT_SQL)
         );
         assert!(calls.iter().all(|(sql, _, _)| {
-            !sql.contains("FROM message_recipients WHERE agent_id = ?")
-                || !sql.contains("ORDER BY")
+            !sql.contains("FROM message_recipients WHERE agent_id = ?") || !sql.contains("ORDER BY")
         }));
         assert!(calls.iter().all(|(sql, _, rows)| !sql.contains("JOIN")
             && !sql.contains("UNION")

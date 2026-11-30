@@ -7013,7 +7013,8 @@ impl CoalescerCommitFields {
             }
             CoalescerFailureScope::Repository => unreachable!("outages are deferred as a group"),
         }
-        request.retry.isolate |= scope != CoalescerFailureScope::Author || request.retry.exhausted();
+        request.retry.isolate |=
+            scope != CoalescerFailureScope::Author || request.retry.exhausted();
         request
     }
 }
@@ -7879,12 +7880,8 @@ impl CommitCoalescer {
     /// Parked requests are reported separately. Their repair records survive
     /// restart in the repository's Git directory.
     pub fn flush_sync(&self) {
-        let status = wait_for_commit_flush(
-            Some(self),
-            Instant::now(),
-            Duration::from_secs(30),
-            false,
-        );
+        let status =
+            wait_for_commit_flush(Some(self), Instant::now(), Duration::from_secs(30), false);
         if status != AsyncCommitFlushStatus::Drained {
             tracing::warn!(?status, "commit coalescer flush incomplete");
         }
@@ -8630,7 +8627,12 @@ fn self_process_repo(
             if !chunk.is_empty() {
                 had_failure = true;
                 needs_backoff |= coalescer_retry_failed_requests(
-                    repo_root, rq, chunk, commits_before, pending_requests, stats,
+                    repo_root,
+                    rq,
+                    chunk,
+                    commits_before,
+                    pending_requests,
+                    stats,
                 );
             }
             if needs_backoff {
@@ -8929,9 +8931,12 @@ fn coalescer_retry_failed_requests(
         if !request.retry.exhausted() {
             return true;
         }
-        request.retry.successful_peer_at_limit.get_or_insert_with(|| {
-            rq.metrics.commits_total.load(Ordering::Relaxed) > commits_before
-        });
+        request
+            .retry
+            .successful_peer_at_limit
+            .get_or_insert_with(|| {
+                rq.metrics.commits_total.load(Ordering::Relaxed) > commits_before
+            });
         if let Err(error) = record_coalescer_repair(repo_root, request) {
             tracing::warn!(
                 repo = %repo_root.display(),
@@ -8946,7 +8951,9 @@ fn coalescer_retry_failed_requests(
             paths = request.rel_paths.len(),
             "[commit-coalescer] parked exhausted commit request for archive repair"
         );
-        rq.metrics.retired_requests_total.fetch_add(1, Ordering::Relaxed);
+        rq.metrics
+            .retired_requests_total
+            .fetch_add(1, Ordering::Relaxed);
         mcp_agent_mail_core::global_metrics()
             .storage
             .commit_retired_requests_total
@@ -9761,9 +9768,8 @@ fn coalescer_commit_batch(
                 if scope == CoalescerFailureScope::Author {
                     // Every member shares this author, but a later group may
                     // have a valid author and must still get its turn.
-                    failed_requests.extend(
-                        group.iter().map(|request| request.after_failure(scope)),
-                    );
+                    failed_requests
+                        .extend(group.iter().map(|request| request.after_failure(scope)));
                     continue;
                 }
                 if group.len() == 1 {
@@ -9805,7 +9811,9 @@ fn coalescer_commit_batch(
                                 }
                                 CoalescerFailureScope::Author => {
                                     failed_requests.extend(
-                                        group[offset..].iter().map(|item| item.after_failure(scope)),
+                                        group[offset..]
+                                            .iter()
+                                            .map(|item| item.after_failure(scope)),
                                     );
                                     continue 'groups;
                                 }
@@ -9848,16 +9856,19 @@ fn coalescer_commit_batch(
             // already observed history into fresh progress on a later pass.
             request.retry.last_inconclusive_head = if advanced { now } else { previous.or(now) };
             let fresh_progress = advanced
-                && request.retry.charged_inconclusive_head.is_none_or(|charged| {
-                    // The normal path has one ancestry query. After an outage
-                    // the observation baseline may be older than charged work.
-                    Some(charged) == previous
-                        || now.is_some_and(|tip| {
-                            observation_repo
-                                .as_ref()
-                                .is_some_and(|repo| tip.advances(charged, repo))
-                        })
-                });
+                && request
+                    .retry
+                    .charged_inconclusive_head
+                    .is_none_or(|charged| {
+                        // The normal path has one ancestry query. After an outage
+                        // the observation baseline may be older than charged work.
+                        Some(charged) == previous
+                            || now.is_some_and(|tip| {
+                                observation_repo
+                                    .as_ref()
+                                    .is_some_and(|repo| tip.advances(charged, repo))
+                            })
+                    });
             if fresh_progress {
                 request.retry.charged_inconclusive_head = now;
                 failed_requests.push(request.after_failure(CoalescerFailureScope::Unclassified));
@@ -10291,10 +10302,8 @@ fn publish_pending_recovery_state() -> bool {
         let Some(claim) = recovery_state::claim_archive_paths(&root) else {
             continue;
         };
-        let result = recovery_state::try_with_archive_publication(
-            &root,
-            claim.paths(),
-            |publication| {
+        let result =
+            recovery_state::try_with_archive_publication(&root, claim.paths(), |publication| {
                 let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
                 commit_paths_with_retry(
                     &root,
@@ -10303,8 +10312,7 @@ fn publish_pending_recovery_state() -> bool {
                     &references,
                 )
                 .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
-            },
-        );
+            });
         // Keep the claim visible until the fence's final persisted epoch
         // rewrite is complete, so a flush cannot outrun publication teardown.
         drop(mutation);
@@ -39226,7 +39234,10 @@ mod tests {
             assert_eq!(metrics.commit_attempts_total.load() - before, limit + 1);
             let tree = repo.head().unwrap().peel_to_tree().unwrap();
             let healthy = tree.get_path(Path::new("healthy.md")).unwrap();
-            assert_eq!(repo.find_blob(healthy.id()).unwrap().content(), b"published");
+            assert_eq!(
+                repo.find_blob(healthy.id()).unwrap().content(),
+                b"published"
+            );
             assert!(tree.get_path(Path::new("retained.md")).is_err());
 
             fs::rename(&journal, root.join("preserved-obstruction")).unwrap();
@@ -39237,7 +39248,10 @@ mod tests {
             assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
             assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 1);
             assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 1);
-            assert_eq!(fs::read(root.join("retained.md")).unwrap(), b"preserved bytes");
+            assert_eq!(
+                fs::read(root.join("retained.md")).unwrap(),
+                b"preserved bytes"
+            );
             let entries = fs::read_dir(&journal)
                 .unwrap()
                 .collect::<std::io::Result<Vec<_>>>()
@@ -39320,7 +39334,10 @@ mod tests {
             assert_eq!(pending.load(Ordering::Relaxed), 1);
             assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
             let isolated_attempts = metrics.commit_attempts_total.load() - before;
-            assert_eq!(isolated_attempts, u64::from(COALESCER_REQUEST_FAILURE_LIMIT) + 2);
+            assert_eq!(
+                isolated_attempts,
+                u64::from(COALESCER_REQUEST_FAILURE_LIMIT) + 2
+            );
             for turn in 0..COALESCER_REQUEST_FAILURE_LIMIT {
                 let path = format!("peer-{turn}.md");
                 fs::write(tmp.path().join(&path), format!("peer {turn}\n")).unwrap();
@@ -39352,7 +39369,10 @@ mod tests {
             assert_eq!(entries.len(), 1);
             let record: serde_json::Value =
                 serde_json::from_slice(&fs::read(entries[0].path()).unwrap()).unwrap();
-            assert_eq!(record["unclassified_failures"], COALESCER_REQUEST_FAILURE_LIMIT);
+            assert_eq!(
+                record["unclassified_failures"],
+                COALESCER_REQUEST_FAILURE_LIMIT
+            );
             assert_eq!(record["request_or_author_failures"], 0);
             assert_eq!(record["successful_peer_group_in_final_batch"], true);
         });
@@ -39366,7 +39386,8 @@ mod tests {
         let tree = repo.find_tree(tree_id).unwrap();
         let author = Signature::now("Witness", "test@example.com").unwrap();
         let commit = |name: &str, parents: &[&git2::Commit<'_>]| {
-            repo.commit(None, &author, &author, name, &tree, parents).unwrap()
+            repo.commit(None, &author, &author, name, &tree, parents)
+                .unwrap()
         };
         let first = repo.find_commit(commit("first", &[])).unwrap();
         let next = CoalescerRetryHead::Published(commit("next", &[&first]));
@@ -39425,7 +39446,10 @@ mod tests {
                 for _ in 0..3 {
                     assert!(pass());
                 }
-                assert_eq!(rq.queue.lock().unwrap()[0].retry.ambiguous_failures, expected);
+                assert_eq!(
+                    rq.queue.lock().unwrap()[0].retry.ambiguous_failures,
+                    expected
+                );
                 assert_eq!(pending.load(Ordering::Relaxed), 1);
             }
         }
@@ -39437,7 +39461,10 @@ mod tests {
         );
         let tree = repo.head().unwrap().peel_to_tree().unwrap();
         assert!(tree.get_path(Path::new("blocked.md")).is_err());
-        assert_eq!(tree.len(), usize::try_from(COALESCER_REQUEST_FAILURE_LIMIT).unwrap());
+        assert_eq!(
+            tree.len(),
+            usize::try_from(COALESCER_REQUEST_FAILURE_LIMIT).unwrap()
+        );
     }
 
     #[test]
@@ -44096,9 +44123,8 @@ mod tests {
                 .join("recovery-state/.git-pending.jsonl");
             let debt = fs::read(&pending).unwrap();
             assert!(!debt.is_empty());
-            let claim = claim_inflight.then(|| {
-                recovery_state::claim_archive_paths(&config.storage_root).unwrap()
-            });
+            let claim = claim_inflight
+                .then(|| recovery_state::claim_archive_paths(&config.storage_root).unwrap());
             let coalescer = get_commit_coalescer();
             coalescer.enqueue(
                 archive.repo_root.clone(),
@@ -44146,9 +44172,7 @@ mod tests {
                 Path::new("recovery-state/active.json")
             ));
             assert!(head_tree_contains(&repo, Path::new(ordinary)));
-            assert!(
-                !recovery_state::pending_archive_roots(true).contains(&config.storage_root)
-            );
+            assert!(!recovery_state::pending_archive_roots(true).contains(&config.storage_root));
         }
     }
 
@@ -44184,9 +44208,7 @@ mod tests {
         assert!(COMMIT_COALESCER.get().is_some());
         assert!(!config.storage_root.join(".git").exists());
         assert_eq!(fs::read(&pending).unwrap(), debt);
-        assert!(
-            recovery_state::pending_archive_roots(true).contains(&config.storage_root)
-        );
+        assert!(recovery_state::pending_archive_roots(true).contains(&config.storage_root));
 
         let archive = ensure_archive(&config, "created-after-flush").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -44203,9 +44225,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(fs::read(&pending).unwrap().is_empty());
-        assert!(
-            !recovery_state::pending_archive_roots(true).contains(&config.storage_root)
-        );
+        assert!(!recovery_state::pending_archive_roots(true).contains(&config.storage_root));
         assert!(head_tree_contains(
             &Repository::open(&archive.repo_root).unwrap(),
             Path::new("recovery-state/active.json")
@@ -44228,9 +44248,7 @@ mod tests {
             .spawn(|| flush_async_commits_with_timeout(Duration::from_secs(10)))
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while coalescer.active_flushes.load(Ordering::Acquire) == 0
-            && Instant::now() < deadline
-        {
+        while coalescer.active_flushes.load(Ordering::Acquire) == 0 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         let long_started = coalescer.active_flushes.load(Ordering::Acquire) == 1;
@@ -44253,7 +44271,10 @@ mod tests {
             short_status,
             Ok(AsyncCommitFlushStatus::TimedOut { .. })
         ));
-        assert!(long_still_urgent, "one timeout cleared another flush's urgency");
+        assert!(
+            long_still_urgent,
+            "one timeout cleared another flush's urgency"
+        );
         assert_eq!(long_status, AsyncCommitFlushStatus::Drained);
         assert_eq!(coalescer.active_flushes.load(Ordering::Acquire), 0);
     }

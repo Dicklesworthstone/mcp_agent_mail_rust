@@ -24077,7 +24077,10 @@ mod tests {
             )
             .unwrap();
         });
-        assert!(!can_clear(), "a concurrent direct delivery preserves its signal");
+        assert!(
+            !can_clear(),
+            "a concurrent direct delivery preserves its signal"
+        );
         runtime.block_on(async {
             let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
             conn.execute_raw(
@@ -24089,7 +24092,10 @@ mod tests {
             )
             .unwrap();
         });
-        assert!(!can_clear(), "a concurrent shared delivery preserves its signal");
+        assert!(
+            !can_clear(),
+            "a concurrent shared delivery preserves its signal"
+        );
         runtime.block_on(async {
             let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
             conn.execute_raw(
@@ -24097,7 +24103,10 @@ mod tests {
             )
             .unwrap();
         });
-        assert!(can_clear(), "both consumed inbox lanes permit signal removal");
+        assert!(
+            can_clear(),
+            "both consumed inbox lanes permit signal removal"
+        );
         assert_eq!(crate::write_barrier::active_writer_count(), 1);
         drop(can_clear);
         assert_eq!(crate::write_barrier::active_writer_count(), 0);
@@ -24146,7 +24155,10 @@ mod tests {
             matches!(recovery, Err(DbError::IntegrityCorruption { .. })),
             "a healthy source returns the established terminal parser-rejection error"
         );
-        assert!(read_pool.is_closed(), "recovery must retire the old read engine");
+        assert!(
+            read_pool.is_closed(),
+            "recovery must retire the old read engine"
+        );
         assert!(matches!(
             recovery_state_write_activity(&read_pool, "notification signal clear"),
             Err(DbError::ResourceBusy(_))

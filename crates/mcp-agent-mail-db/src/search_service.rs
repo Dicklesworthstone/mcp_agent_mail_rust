@@ -6899,7 +6899,11 @@ mod tests {
                 "historical engine semantics must remain opt-in"
             );
         }
-        for text in ["POL-358 rollout", "do not retry or restart", "'twasn't ready"] {
+        for text in [
+            "POL-358 rollout",
+            "do not retry or restart",
+            "'twasn't ready",
+        ] {
             let query = SearchQuery::messages(text, 1);
             assert_eq!(
                 engine_for_query(SearchEngine::Semantic, &query),
@@ -12858,7 +12862,12 @@ mod tests {
                 (2, 1, "auth timeout", "migration plan failed"),
                 (3, 1, "other", "auth migration delayed plan"),
                 (4, 1, "migration plan", "healthy worker flow"),
-                (5, 2, "auth migration plan", "foreign body must stay private"),
+                (
+                    5,
+                    2,
+                    "auth migration plan",
+                    "foreign body must stay private",
+                ),
             ] {
                 conn.execute_sync(
                     "INSERT INTO messages \

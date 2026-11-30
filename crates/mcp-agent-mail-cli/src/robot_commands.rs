@@ -7492,8 +7492,11 @@ fn shared_context_for_rows(
     project_id: i64,
     rows: &[sqlmodel_core::Row],
 ) -> Result<HashMap<i64, mcp_agent_mail_db::project_mailbox::SharedRecipientSummary>, CliError> {
-    let ids = rows.iter().map(|row| row.get_named::<i64>("id"))
-        .collect::<Result<Vec<_>, _>>().map_err(|error| CliError::Other(error.to_string()))?;
+    let ids = rows
+        .iter()
+        .map(|row| row.get_named::<i64>("id"))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| CliError::Other(error.to_string()))?;
     mcp_agent_mail_db::project_mailbox::shared_recipient_summaries(conn, project_id, &ids)
         .map_err(|error| CliError::Other(error.to_string()))
 }
@@ -7648,7 +7651,10 @@ fn build_thread(
         let mut to_names = load_recipient_display_names(conn, msg_id, "thread")?;
         let (recipient_count, acked_count) = if let Some(delivery) = shared.get(&msg_id) {
             delivery.add_address(&mut to_names);
-            (recipient_count + delivery.recipient_count, acked_count + delivery.acked_count)
+            (
+                recipient_count + delivery.recipient_count,
+                acked_count + delivery.acked_count,
+            )
         } else {
             (recipient_count, acked_count)
         };
@@ -27587,8 +27593,14 @@ mod tests {
              PRAGMA query_only=ON;",
         ).unwrap();
         let outbox = build_outbox_entries(&conn, 1, 1, 10, false).unwrap();
-        assert_eq!((&outbox[0].from[..], &outbox[0].ack_status[..]), ("Bob, cc: project:proj", "partial (1/2)"));
-        assert_eq!((&outbox[1].from[..], &outbox[1].ack_status[..]), ("project:proj", "done"));
+        assert_eq!(
+            (&outbox[0].from[..], &outbox[0].ack_status[..]),
+            ("Bob, cc: project:proj", "partial (1/2)")
+        );
+        assert_eq!(
+            (&outbox[1].from[..], &outbox[1].ack_status[..]),
+            ("project:proj", "done")
+        );
         let thread = build_thread(&conn, 1, "handoff", None, None, false).unwrap();
         assert_eq!(thread.messages[0].to, outbox[1].from);
         assert_eq!(thread.messages[1].ack, outbox[0].ack_status);

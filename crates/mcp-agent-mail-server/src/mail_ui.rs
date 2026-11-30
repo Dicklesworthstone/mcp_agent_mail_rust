@@ -2265,7 +2265,10 @@ mod utility_tests {
 
     #[test]
     fn parse_mail_search_field_scope_accepts_new_and_legacy_params() {
-        assert_eq!(parse_mail_search_field_scope("field=subject").unwrap(), "subject");
+        assert_eq!(
+            parse_mail_search_field_scope("field=subject").unwrap(),
+            "subject"
+        );
         assert_eq!(parse_mail_search_field_scope("scope=body").unwrap(), "body");
         assert_eq!(parse_mail_search_field_scope("field=both").unwrap(), "");
     }
@@ -2313,8 +2316,14 @@ mod utility_tests {
 
     #[test]
     fn mail_search_direction_needs_an_agent() {
-        assert_eq!(parse_mail_search_direction("direction=inbox", "").unwrap(), "");
-        assert_eq!(parse_mail_search_direction("direction=outbox", "").unwrap(), "");
+        assert_eq!(
+            parse_mail_search_direction("direction=inbox", "").unwrap(),
+            ""
+        );
+        assert_eq!(
+            parse_mail_search_direction("direction=outbox", "").unwrap(),
+            ""
+        );
         assert_eq!(
             parse_mail_search_direction("direction=inbox", "BlueLake").unwrap(),
             "inbox"
@@ -2393,7 +2402,9 @@ mod utility_tests {
         );
         for agent in ["", "BlueLake"] {
             assert_eq!(
-                parse_mail_search_direction("direction=bogus", agent).unwrap_err().0,
+                parse_mail_search_direction("direction=bogus", agent)
+                    .unwrap_err()
+                    .0,
                 400
             );
         }
@@ -4883,9 +4894,7 @@ fn parse_mail_search_field_scope(query: &str) -> Result<String, (u16, String)> {
             }
             // Saved searches also use `scope` for project/product scope. It
             // is not a text-field filter and must not override this route.
-            if key == "scope"
-                && matches!(raw.as_str(), "project" | "product" | "global")
-            {
+            if key == "scope" && matches!(raw.as_str(), "project" | "product" | "global") {
                 continue;
             }
             return Err(invalid_mail_search_filter(key, "subject, body or both"));
@@ -4915,16 +4924,16 @@ fn normalize_mail_search_order(value: &str) -> Option<&'static str> {
 /// Inbox/Outbox are relative to an agent. With "All agents" no search path
 /// applies them, so they are not kept as a filter: the form then shows
 /// "Any", which is what the results are.
-fn parse_mail_search_direction(
-    query: &str,
-    agent_filter: &str,
-) -> Result<String, (u16, String)> {
+fn parse_mail_search_direction(query: &str, agent_filter: &str) -> Result<String, (u16, String)> {
     let direction = extract_query_str(query, "direction").unwrap_or_default();
     match direction.as_str() {
         "" | "any" => Ok(String::new()),
         "inbox" | "outbox" if agent_filter.is_empty() => Ok(String::new()),
         "inbox" | "outbox" => Ok(direction),
-        _ => Err(invalid_mail_search_filter("direction", "inbox, outbox or any")),
+        _ => Err(invalid_mail_search_filter(
+            "direction",
+            "inbox, outbox or any",
+        )),
     }
 }
 

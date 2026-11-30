@@ -1790,7 +1790,10 @@ fn fetch_agent_list_rows(conn: &DbConn) -> Option<Vec<AgentListRow>> {
         ""
     };
     let roster_order = if has_last_active {
-        format!("{} DESC, a.id DESC", timestamp_sort_expr("a.last_active_ts"))
+        format!(
+            "{} DESC, a.id DESC",
+            timestamp_sort_expr("a.last_active_ts")
+        )
     } else {
         "a.id DESC".to_string()
     };

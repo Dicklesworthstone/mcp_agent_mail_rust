@@ -152,7 +152,9 @@ impl JournalDirectory {
                 Err(error) => return Err(error),
             };
             let mut prior = Vec::new();
-            (&file).take(bytes.len() as u64 + 1).read_to_end(&mut prior)?;
+            (&file)
+                .take(bytes.len() as u64 + 1)
+                .read_to_end(&mut prior)?;
             if prior != bytes {
                 return Err(invalid("conflicting immutable journal record"));
             }
@@ -469,7 +471,11 @@ mod tests {
         journal.publish_immutable("record.json", bytes).unwrap();
         assert!(!stage.exists());
         assert_eq!(std::fs::read(&destination).unwrap(), bytes);
-        assert!(journal.publish_immutable("record.json", b"changed").is_err());
+        assert!(
+            journal
+                .publish_immutable("record.json", b"changed")
+                .is_err()
+        );
         assert_eq!(std::fs::read(destination).unwrap(), bytes);
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
     }

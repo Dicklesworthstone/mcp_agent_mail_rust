@@ -636,7 +636,9 @@ ORDER BY row_kind, recipient_id";
             )
             .unwrap();
             drop(conn);
-            let error = prepare_message(cx, pool, 901).unwrap_err();
+            let Err(error) = prepare_message(cx, pool, 901) else {
+                panic!("mismatched immutable message identity was accepted");
+            };
             assert!(error.contains("immutable message identity"), "{error}");
             for (path, bytes) in &copies {
                 assert_eq!(&std::fs::read(path).unwrap(), bytes);
