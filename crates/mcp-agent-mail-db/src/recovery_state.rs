@@ -832,11 +832,11 @@ where
     // startup to reconcile from SQLite, even before any receipt file exists.
     let committed = commit()?;
     let manifest = checkpoint_locked(state, conn, root, generation)?;
-    #[cfg(test)]
-    if active
+    let activated_checkpoint = active
         .as_ref()
-        .is_none_or(|active| active.generation != manifest.generation)
-    {
+        .is_none_or(|active| active.generation != manifest.generation);
+    #[cfg(test)]
+    if activated_checkpoint {
         let hook = AFTER_CHECKPOINT_ACTIVATION_TEST_HOOK.with(|hook| hook.borrow_mut().take());
         if let Some(hook) = hook {
             hook();
@@ -852,11 +852,20 @@ where
         revision.inventory = Some(IncrementalInventory::empty(&manifest.generation));
         write_revision(state, &revision)?;
     }
-    if reconcile_pending {
+    if reconcile_pending || activated_checkpoint {
         // The expected inventory was verified before reconciliation. A later
         // successful write must neither hide missing old records nor forget an
         // earlier receipt/contact publication that stopped partway through.
-        reconcile_incomplete_publication(state, conn, root, generation, &mut revision)?;
+        // A new baseline contains live rows only: retained outbox snapshots
+        // also have to be published before this generation can be sealed.
+        reconcile_checkpoint_state(
+            state,
+            conn,
+            root,
+            generation,
+            &mut revision,
+            reconcile_pending,
+        )?;
     }
     let result = publish(&mut revision, committed)?;
     let manifest = read_manifest(&state.directory)?
@@ -2183,14 +2192,15 @@ fn checkpoint_locked(
     Ok(manifest)
 }
 
-/// Complete interrupted publications from one live database snapshot before
-/// any later writer can publish a reusable, authoritative revision.
-fn reconcile_incomplete_publication(
+/// Complete interrupted publications or carry retained state into a new
+/// checkpoint before publishing a reusable, authoritative revision.
+fn reconcile_checkpoint_state(
     state: &LockedState,
     conn: &impl SyncQuery,
     root: &Path,
     generation: &str,
     revision: &mut ReadRevision,
+    incomplete_publication: bool,
 ) -> DbResult<()> {
     checkpoint_locked(state, conn, root, generation)?;
     let directory = state.generation(generation, false)?;
@@ -2202,6 +2212,12 @@ fn reconcile_incomplete_publication(
         // state win within this same source snapshot. Only the bounded outbox
         // worker acknowledges versions; repairing a seal does not retire debt.
         let pending = inspect_pending_state_source(conn)?;
+        if !incomplete_publication && !pending.has_pending {
+            // The newly activated baseline already captured every live row.
+            // Without retained debt, do not scan and duplicate that history
+            // into incremental files on ordinary initialization or upgrades.
+            return Ok(());
+        }
         visit_pending_state(conn, &pending, |record| {
             write_record(state, root, &directory, generation, revision, record)
         })?;
@@ -4089,6 +4105,146 @@ mod tests {
         assert_eq!(retried.published, 2);
         assert!(!retried.more);
         assert_sealed_inventory(root.path());
+    }
+
+    fn assert_new_checkpoint_preserves_retained_state(
+        conn: &impl SyncQuery,
+        root: &Path,
+        replace_generation: bool,
+    ) {
+        let previous = replace_generation.then(|| ensure_checkpoint(&database(), root).unwrap());
+        populate_database(conn);
+        install_pending_state_schema(conn);
+        conn.execute_raw(
+            "BEGIN IMMEDIATE; \
+             UPDATE message_recipients SET read_ts=777, ack_ts=888; \
+             UPDATE project_mailbox_receipts SET read_ts=999, ack_ts=1111; \
+             UPDATE agent_links SET status='blocked', updated_ts=7; \
+             COMMIT; \
+             DELETE FROM message_recipients; DELETE FROM project_mailbox_receipts; \
+             DELETE FROM project_mailbox_deliveries; DELETE FROM messages; DELETE FROM agent_links",
+        )
+        .unwrap();
+
+        // There has been no archive publication in this source generation.
+        // Its first baseline has no live receipt/contact rows left to capture.
+        let manifest = ensure_checkpoint(conn, root).unwrap();
+        assert_eq!((manifest.receipts, manifest.contacts), (0, 0));
+        if let Some(previous) = previous {
+            assert_ne!(manifest.generation, previous.generation);
+        }
+        assert_sealed_inventory(root);
+        assert!(pending_state_exists(conn).unwrap());
+        assert_eq!(
+            query(
+                conn,
+                "SELECT COUNT(*) AS n FROM recovery_receipt_outbox",
+                &[]
+            )
+            .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            2,
+            "checkpoint publication must not acknowledge the worker's debt"
+        );
+
+        let recovered = database();
+        recovered
+            .execute_raw(
+                "CREATE UNIQUE INDEX recovery_contact_pair \
+                 ON agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id); \
+                 UPDATE message_recipients SET read_ts=NULL, ack_ts=NULL; \
+                 UPDATE project_mailbox_receipts SET read_ts=NULL, ack_ts=NULL; \
+                 DELETE FROM agent_links",
+            )
+            .unwrap();
+        crate::reconstruct_state::restore(&recovered, root, true, Some(&manifest)).unwrap();
+        for (table, read, ack) in [
+            ("message_recipients", 777, 888),
+            ("project_mailbox_receipts", 999, 1111),
+        ] {
+            let rows = query(
+                &recovered,
+                &format!("SELECT read_ts, ack_ts FROM {table}"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), read);
+            assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), ack);
+        }
+        let contacts = query(
+            &recovered,
+            "SELECT status, updated_ts FROM agent_links",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(contacts.len(), 1);
+        assert_eq!(
+            contacts[0].get_named::<String>("status").unwrap(),
+            "blocked"
+        );
+        assert_eq!(contacts[0].get_named::<i64>("updated_ts").unwrap(), 7);
+    }
+
+    #[test]
+    fn new_checkpoint_preserves_retained_state_on_both_database_engines() {
+        for replace_generation in [false, true] {
+            let canonical_root = tempfile::tempdir().unwrap();
+            assert_new_checkpoint_preserves_retained_state(
+                &crate::CanonicalDbConn::open_memory().unwrap(),
+                canonical_root.path(),
+                replace_generation,
+            );
+            let runtime_root = tempfile::tempdir().unwrap();
+            assert_new_checkpoint_preserves_retained_state(
+                &crate::DbConn::open_memory().unwrap(),
+                runtime_root.path(),
+                replace_generation,
+            );
+        }
+    }
+
+    #[test]
+    fn new_checkpoint_without_pending_state_does_not_duplicate_live_history() {
+        for with_outbox_schema in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let conn = database();
+            if with_outbox_schema {
+                install_pending_state_schema(&conn);
+                assert!(!pending_state_exists(&conn).unwrap());
+            }
+            let manifest = ensure_checkpoint(&conn, root.path()).unwrap();
+            assert_eq!((manifest.receipts, manifest.contacts), (2, 1));
+            assert_eq!(
+                assert_sealed_inventory(root.path()).count,
+                0,
+                "ordinary initialization must not duplicate live rows into incremental files"
+            );
+        }
+    }
+
+    #[test]
+    fn new_checkpoint_cannot_seal_invalid_retained_contact_debt() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        conn.execute_raw(
+            "UPDATE agent_links SET status='invalid' WHERE id=93; DELETE FROM agent_links",
+        )
+        .unwrap();
+        assert!(ensure_checkpoint(&conn, root.path()).is_err());
+        assert!(read_revision_witness(root.path()).unwrap().is_none());
+        assert!(pending_state_exists(&conn).unwrap());
+
+        conn.execute_raw("UPDATE recovery_contact_outbox SET status='blocked', updated_ts=7")
+            .unwrap();
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        assert_sealed_inventory(root.path());
+        assert!(records(root.path()).1.iter().any(|record| matches!(record,
+            RecoveryRecord::Contact(contact) if contact.status == "blocked" && contact.updated_ts == 7
+        )));
+        assert!(pending_state_exists(&conn).unwrap());
     }
 
     #[test]
