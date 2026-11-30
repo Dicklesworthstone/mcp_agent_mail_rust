@@ -7492,11 +7492,13 @@ fn shared_context_for_rows(
     project_id: i64,
     rows: &[sqlmodel_core::Row],
 ) -> Result<HashMap<i64, mcp_agent_mail_db::project_mailbox::SharedRecipientSummary>, CliError> {
-    let ids = rows
-        .iter()
-        .map(|row| row.get_named::<i64>("id"))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| CliError::Other(error.to_string()))?;
+    let mut ids = Vec::with_capacity(rows.len());
+    for row in rows {
+        ids.push(
+            row.get_named::<i64>("id")
+                .map_err(|error| CliError::Other(error.to_string()))?,
+        );
+    }
     mcp_agent_mail_db::project_mailbox::shared_recipient_summaries(conn, project_id, &ids)
         .map_err(|error| CliError::Other(error.to_string()))
 }
