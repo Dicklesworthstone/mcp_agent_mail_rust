@@ -31,13 +31,16 @@ impl SharedRecipientSummary {
         }
     }
 
+    #[must_use]
     pub fn display_bytes(&self) -> usize {
         self.address.len() + if self.cc { 4 } else { 0 }
     }
 }
 
 /// Fetch shared receipt counts for the supplied message IDs in the caller's
-/// read snapshot. Direct recipients are excluded by the ordinary inbox
+/// read snapshot.
+///
+/// Direct recipients are excluded by the ordinary inbox
 /// visibility predicate. A delivery with zero eligible agents still has a
 /// real project address.
 pub fn shared_recipient_summaries(
@@ -73,25 +76,24 @@ pub fn shared_recipient_summaries(
             {
                 return Err(DbError::Internal("invalid project mailbox delivery".into()));
             }
-            let address = match &address {
-                Some(address) => Arc::clone(address),
-                None => {
-                    let projects = conn
-                        .query_sync(
-                            "SELECT slug FROM projects WHERE id = ?",
-                            &[Value::BigInt(project_id)],
-                        )
-                        .map_err(db_error)?;
-                    let slug = projects
-                        .first()
-                        .ok_or_else(|| DbError::not_found("Project", project_id.to_string()))?
-                        .get_named::<String>("slug")
-                        .map_err(db_error)?;
-                    if slug.trim().is_empty() {
-                        return Err(DbError::Internal("empty project mailbox slug".into()));
-                    }
-                    Arc::clone(address.insert(Arc::from(project_mailbox_address(&slug))))
+            let address = if let Some(address) = &address {
+                Arc::clone(address)
+            } else {
+                let projects = conn
+                    .query_sync(
+                        "SELECT slug FROM projects WHERE id = ?",
+                        &[Value::BigInt(project_id)],
+                    )
+                    .map_err(db_error)?;
+                let slug = projects
+                    .first()
+                    .ok_or_else(|| DbError::not_found("Project", project_id.to_string()))?
+                    .get_named::<String>("slug")
+                    .map_err(db_error)?;
+                if slug.trim().is_empty() {
+                    return Err(DbError::Internal("empty project mailbox slug".into()));
                 }
+                Arc::clone(address.insert(Arc::from(project_mailbox_address(&slug))))
             };
             let id = row.get_named::<i64>("message_id").map_err(db_error)?;
             let summary = SharedRecipientSummary {

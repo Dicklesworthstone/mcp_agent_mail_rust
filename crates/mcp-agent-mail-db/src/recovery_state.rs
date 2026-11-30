@@ -129,6 +129,7 @@ pub fn note_pending_archive_paths(root: &Path, paths: impl IntoIterator<Item = S
     let entry = pending.entry(root.to_path_buf()).or_default();
     entry.waiting_for_repository = false;
     entry.paths.extend(paths);
+    drop(pending);
 }
 
 /// Take pending root-relative paths. A publisher must requeue failed groups.
@@ -194,6 +195,7 @@ fn try_archive_flush_state_inner(reset_deferrals: bool) -> Option<ArchiveFlushSt
 }
 
 /// Begin a flush without waiting for a publisher or performing filesystem I/O.
+///
 /// Previous no-repository observations are invalidated so each flush requests
 /// a fresh worker attempt. Durable debt and active claims remain untouched.
 #[must_use]
@@ -208,6 +210,7 @@ pub fn try_archive_flush_state() -> Option<ArchiveFlushState> {
 }
 
 /// Record a worker's no-repository observation without acknowledging any debt.
+///
 /// A concurrent repository creation may make the observation stale; callers
 /// must treat deferral as incomplete publication and retry on their next flush.
 pub fn defer_archive_until_repository(root: &Path) {
@@ -241,9 +244,11 @@ pub fn claim_archive_paths(root: &Path) -> Option<ArchivePublicationClaim<'_>> {
     }
     entry.claimed = true;
     entry.waiting_for_repository = false;
+    let paths = std::mem::take(&mut entry.paths).into_iter().collect();
+    drop(pending);
     Some(ArchivePublicationClaim {
         root,
-        paths: std::mem::take(&mut entry.paths).into_iter().collect(),
+        paths,
         completed: false,
     })
 }
@@ -1094,8 +1099,10 @@ fn assignment_from_message_row(row: &Row) -> DbResult<Option<ThreadAssignmentRec
 }
 
 /// Return the original archive thread only when the same observation proves
-/// the explicit assignment still belongs to the live message. The projection
-/// retains both logical thread and assignment bytes for retention's recheck.
+/// the explicit assignment still belongs to the live message.
+///
+/// The projection retains both logical thread and assignment bytes for
+/// retention's recheck.
 pub fn archive_thread_id(row: &Row) -> DbResult<Option<String>> {
     if let Some(assignment) = assignment_from_message_row(row)? {
         Ok(assignment.original_thread_id)
@@ -1131,8 +1138,10 @@ pub(crate) fn store_thread_assignment(
 }
 
 /// Record a guarded move inside the caller's existing write transaction,
-/// immediately before updating `messages.thread_id`. Repeated moves preserve
-/// the first exact envelope thread, including NULL and whitespace.
+/// immediately before updating `messages.thread_id`.
+///
+/// Repeated moves preserve the first exact envelope thread, including NULL
+/// and whitespace.
 pub fn record_thread_assignment(
     conn: &impl SyncQuery,
     message_id: i64,
@@ -2346,6 +2355,7 @@ pub fn with_archive_publication<T>(
 }
 
 /// Attempt publication without waiting behind a receipt or checkpoint writer.
+///
 /// `None` means the state lock was contended; the callback did not run and
 /// all durable publication debt remains owed. Other errors stay errors.
 pub fn try_with_archive_publication<T>(
@@ -2743,6 +2753,7 @@ fn retire_pending_state(
 }
 
 /// Reconcile an already-checked-out live connection under recovery admission.
+///
 /// Checkout must precede this call: initializing a cold pool can itself need
 /// exclusive recovery admission. The lease spans publication and retirement.
 pub fn try_reconcile_pending_state_for_pool(
@@ -3119,8 +3130,10 @@ pub fn persist_contact(
 }
 
 /// Publish the latest committed assignment under the journal's inter-process
-/// lock. A delayed caller rereads current state, so it cannot overwrite a newer
-/// move. Calling this after an unchanged retry also completes prior disk debt.
+/// lock.
+///
+/// A delayed caller rereads current state, so it cannot overwrite a newer move.
+/// Calling this after an unchanged retry also completes prior disk debt.
 pub fn persist_thread_assignment(
     conn: &impl SyncQuery,
     root: &Path,
@@ -3411,7 +3424,41 @@ mod tests {
              UPDATE agent_links SET status = 'blocked', updated_ts = 7 WHERE id = 94; \
              COMMIT",
         )
-        .unwrap();
+        .unwrap_or_else(|error| {
+            let observations = [
+                (
+                    "agents",
+                    "SELECT COUNT(*) AS n FROM agents \
+                     WHERE (id = 17 AND project_id = 7) OR (id = 29 AND project_id = 19)",
+                ),
+                (
+                    "projects",
+                    "SELECT COUNT(*) AS n FROM projects WHERE id IN (7,19)",
+                ),
+                (
+                    "replacement contact",
+                    "SELECT COUNT(*) AS n FROM agent_links WHERE id = 94",
+                ),
+                (
+                    "literal contact source",
+                    "SELECT COUNT(*) AS n FROM agents a \
+                     JOIN projects ap ON ap.id = a.project_id \
+                     JOIN agents b ON b.id = 29 AND b.project_id = 19 \
+                     JOIN projects bp ON bp.id = b.project_id \
+                     WHERE a.id = 17 AND a.project_id = 7",
+                ),
+            ]
+            .map(|(label, sql)| {
+                (
+                    label,
+                    query(conn, sql, &[]).map(|rows| rows[0].get_named::<i64>("n")),
+                )
+            });
+            panic!(
+                "{} pending-state mutation failed: {error:?}; {observations:?}",
+                std::any::type_name_of_val(conn)
+            );
+        });
         // Model a process exit before any filesystem publication, followed by
         // retention or metadata cleanup. Only the committed outbox survives.
         conn.execute_raw(

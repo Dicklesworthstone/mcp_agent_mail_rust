@@ -6433,8 +6433,10 @@ fn changed_session_incarnation() -> DbError {
 }
 
 /// Register or refresh an identity without applying an authorized refresh to
-/// a replacement row. The optional canonical identity is checked in the same
-/// transaction as the profile update, including on every contention retry.
+/// a replacement row.
+///
+/// The optional canonical identity is checked in the same transaction as the
+/// profile update, including on every contention retry.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn register_agent_guarded(
     cx: &Cx,
@@ -6668,8 +6670,10 @@ pub async fn update_agent_registration_token(
 }
 
 /// Persist a registration's new token only for the exact identity returned by
-/// registration. A recovery/replacement between the profile commit and this
-/// write must not receive the old registration's credential.
+/// registration.
+///
+/// A recovery/replacement between the profile commit and this write must not
+/// receive the old registration's credential.
 pub async fn update_agent_registration_token_guarded(
     cx: &Cx,
     pool: &DbPool,

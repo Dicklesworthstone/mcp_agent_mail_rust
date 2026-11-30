@@ -1729,6 +1729,7 @@ fn apply_direct_read_receipts(
 }
 
 /// Consume a materialized inbox page with one transaction and recovery witness.
+///
 /// A shared receipt must not commit if the direct lane subsequently refuses:
 /// unread-only retries need to see the entire failed page again.
 pub fn mark_inbox_read_batch_sync_if_live(

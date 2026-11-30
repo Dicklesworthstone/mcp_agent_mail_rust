@@ -14135,7 +14135,7 @@ struct NativeHealthDestinationError(#[source] std::io::Error);
 fn is_native_health_destination_error(error: &std::io::Error) -> bool {
     error
         .get_ref()
-        .is_some_and(|cause| cause.is::<NativeHealthDestinationError>())
+        .is_some_and(<dyn std::error::Error + Send + Sync>::is::<NativeHealthDestinationError>)
 }
 
 #[cfg(unix)]
@@ -14691,7 +14691,7 @@ struct HealthProbeContention {
 }
 
 fn is_health_probe_contention(error: &SqlError) -> bool {
-    matches!(error, SqlError::Io(io) if io.get_ref().is_some_and(|cause| cause.is::<HealthProbeContention>()))
+    matches!(error, SqlError::Io(io) if io.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<HealthProbeContention>))
 }
 
 #[allow(clippy::result_large_err)]
