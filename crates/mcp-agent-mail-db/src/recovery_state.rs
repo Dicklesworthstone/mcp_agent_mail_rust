@@ -3866,6 +3866,12 @@ mod tests {
 
         let (manifest, _) = records(root);
         let recovered = database();
+        recovered
+            .execute_raw(
+                "CREATE UNIQUE INDEX recovery_contact_pair \
+                 ON agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id)",
+            )
+            .unwrap();
         crate::reconstruct_state::restore(&recovered, root, true, Some(&manifest)).unwrap();
         let rows = query(
             &recovered,
