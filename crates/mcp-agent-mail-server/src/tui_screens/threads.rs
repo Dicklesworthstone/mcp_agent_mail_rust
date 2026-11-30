@@ -1339,7 +1339,9 @@ impl ThreadExplorerScreen {
                 active.hovered_thread_id.as_deref().map_or_else(
                     || Cmd::None,
                     |target_thread_id| {
-                        if !target_thread_id.is_empty() {
+                        if target_thread_id.is_empty() {
+                            Cmd::None
+                        } else {
                             Cmd::msg(MailScreenMsg::RethreadMessage(
                                 mcp_agent_mail_db::sync::MessageThreadMove {
                                     message_id: active.message_id,
@@ -1352,8 +1354,6 @@ impl ThreadExplorerScreen {
                                     target_thread_id: target_thread_id.to_string(),
                                 },
                             ))
-                        } else {
-                            Cmd::None
                         }
                     },
                 )

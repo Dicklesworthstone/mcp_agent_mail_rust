@@ -160,7 +160,7 @@ fn run_batch(
         }
         try_reconcile_pending_state_for_pool(
             pool,
-            &*conn,
+            &conn,
             &mut cursor.pending,
             RECORDS_PER_BATCH,
             &|| {

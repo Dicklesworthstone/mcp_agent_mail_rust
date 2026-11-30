@@ -7454,8 +7454,10 @@ impl DispatchWorkerPool {
                 // or an already-delivered job before deciding to retire.
                 match worker.sender.try_send(work) {
                     Ok(()) => return Ok(()),
-                    Err(std::sync::mpsc::TrySendError::Disconnected(returned))
-                    | Err(std::sync::mpsc::TrySendError::Full(returned)) => {
+                    Err(
+                        std::sync::mpsc::TrySendError::Disconnected(returned)
+                        | std::sync::mpsc::TrySendError::Full(returned),
+                    ) => {
                         work = returned;
                     }
                 }
