@@ -1226,65 +1226,52 @@ fn inbox_delivery_events_in_snapshot(
             "inbox event limit is too large",
         ))
     })?;
-    let limit_i64 = i64::try_from(limit_with_probe).map_err(|_| {
+    i64::try_from(limit_with_probe).map_err(|_| {
         InboxDeliveryEventError::Database(DbError::invalid(
             "limit",
             "inbox event limit exceeds i64::MAX",
         ))
     })?;
 
-    let range_rows = conn
-        .query_sync(
-            // The retained range is useful page metadata, but cannot prove
-            // loss: gaps in global seq usually belong to other recipients.
-            "SELECT MIN(seq) AS oldest_cursor \
-             FROM inbox_delivery_events WHERE project_id = ? \
-               AND (agent_id = ? OR (agent_id IS NULL AND kind = 'project'))",
-            &[Value::BigInt(project_id), Value::BigInt(agent_id)],
-        )
-        .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))?;
-    let oldest_available_cursor = range_rows
-        .first()
-        .map(|row| {
-            row.get_named::<Option<i64>>("oldest_cursor")
-                .map_err(|error| {
-                    InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-                })
-        })
-        .transpose()?
-        .flatten();
-    let state_rows = conn
-        .query_sync(
-            "SELECT COALESCE(MAX(tail_seq), 0) AS tail_cursor, \
-                    COALESCE(MAX(CASE WHEN scope = 'agent' THEN pruned_through_seq ELSE 0 END), 0) AS pruned_through_cursor \
-             FROM inbox_delivery_cursor_state WHERE project_id = ? \
-               AND ((scope = 'agent' AND scope_id = ?) OR (scope = 'project' AND scope_id = ?))",
-            &[
-                Value::BigInt(project_id),
-                Value::BigInt(agent_id),
-                Value::BigInt(project_id),
-            ],
-        )
-        .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))?;
-    let (tail_cursor, pruned_through_cursor) = state_rows
-        .first()
-        .map(|row| -> Result<(i64, i64), InboxDeliveryEventError> {
+    // Retained bounds are metadata, never proof of loss: gaps in global seq
+    // usually belong to other recipients. Probe each indexed scope separately
+    // so a tail poll does not aggregate unrelated delivery history.
+    let oldest_available_cursor = inbox::oldest_delivery_cursor(conn, project_id, agent_id)
+        .map_err(InboxDeliveryEventError::Database)?;
+
+    let mut tail_cursor = 0;
+    let mut pruned_through_cursor = 0;
+    for (scope, scope_id) in [("agent", agent_id), ("project", project_id)] {
+        let rows = conn
+            .query_sync(
+                "SELECT tail_seq AS tail_cursor, pruned_through_seq AS pruned_through_cursor \
+                 FROM inbox_delivery_cursor_state \
+                 WHERE project_id = ?1 AND scope = ?2 AND scope_id = ?3",
+                &[
+                    Value::BigInt(project_id),
+                    Value::Text(scope.to_string()),
+                    Value::BigInt(scope_id),
+                ],
+            )
+            .map_err(|error| {
+                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
+            })?;
+        if let Some(row) = rows.first() {
             let tail = row.get_named::<i64>("tail_cursor").map_err(|error| {
                 InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
             })?;
-            let pruned = row
-                .get_named::<i64>("pruned_through_cursor")
-                .map_err(|error| {
-                    InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-                })?;
-            Ok((tail, pruned))
-        })
-        .transpose()?
-        .ok_or_else(|| {
-            InboxDeliveryEventError::Database(DbError::Sqlite(
-                "inbox delivery cursor state aggregate returned no row".to_string(),
-            ))
-        })?;
+            tail_cursor = tail_cursor.max(tail);
+            // Only the recipient's loss watermark proves that this viewer
+            // missed an event. Invisible project deliveries cannot expire it.
+            if scope == "agent" {
+                pruned_through_cursor =
+                    row.get_named::<i64>("pruned_through_cursor")
+                        .map_err(|error| {
+                            InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
+                        })?;
+            }
+        }
+    }
 
     if let Some(after) = after {
         // AFTER is the last processed event, so losing that event is harmless.
@@ -1310,85 +1297,9 @@ fn inbox_delivery_events_in_snapshot(
     }
 
     let cursor = after.unwrap_or(0);
-    let mut rows = conn
-        .query_sync(
-            "SELECT e.seq, e.message_id, e.kind, e.delivered_ts, m.subject, \
-                    COALESCE(sender.name, ?) AS sender_name, m.importance, m.ack_required \
-             FROM inbox_delivery_events AS e \
-             JOIN messages AS m ON m.id = e.message_id \
-             LEFT JOIN agents AS sender ON sender.id = m.sender_id \
-             WHERE e.project_id = ? AND e.agent_id = ? AND e.seq > ? \
-             ORDER BY e.seq ASC LIMIT ?",
-            &[
-                Value::Text(UNKNOWN_SENDER_DISPLAY.to_string()),
-                Value::BigInt(project_id),
-                Value::BigInt(agent_id),
-                Value::BigInt(cursor),
-                Value::BigInt(limit_i64),
-            ],
-        )
-        .map_err(|error| InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string())))?;
-    // GH#282: this agent's view of the project's shared-mailbox deliveries.
-    match conn.query_sync(
-        &crate::project_mailbox::visible_events_sql(),
-        &[
-            Value::Text(UNKNOWN_SENDER_DISPLAY.to_string()),
-            Value::BigInt(agent_id),
-            Value::BigInt(project_id),
-            Value::BigInt(cursor),
-            Value::BigInt(limit_i64),
-        ],
-    ) {
-        Ok(shared) => rows.extend(shared),
-        Err(error)
-            if crate::project_mailbox::is_missing_project_mailbox_table_error(
-                &error.to_string(),
-            ) =>
-        {
-            // Use the same global schema authority as snapshot inboxes and
-            // receipt writers. A partial page must never let a monitor advance
-            // its cursor past shared delivery history whose tables are gone.
-            crate::project_mailbox::allow_absent_shared_schema(conn, &error.to_string())
-                .map_err(InboxDeliveryEventError::Database)?;
-        }
-        Err(error) => {
-            return Err(InboxDeliveryEventError::Database(DbError::Sqlite(
-                error.to_string(),
-            )));
-        }
-    }
-
-    let mut events = Vec::with_capacity(rows.len().min(limit));
-    for row in rows {
-        events.push(InboxDeliveryEvent {
-            seq: row.get_named("seq").map_err(|error| {
-                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-            })?,
-            message_id: row.get_named("message_id").map_err(|error| {
-                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-            })?,
-            kind: row.get_named("kind").map_err(|error| {
-                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-            })?,
-            delivered_ts: row.get_named("delivered_ts").map_err(|error| {
-                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-            })?,
-            subject: row.get_named("subject").map_err(|error| {
-                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-            })?,
-            sender_name: row.get_named("sender_name").map_err(|error| {
-                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-            })?,
-            importance: row.get_named("importance").map_err(|error| {
-                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-            })?,
-            ack_required: row.get_named::<i64>("ack_required").map_err(|error| {
-                InboxDeliveryEventError::Database(DbError::Sqlite(error.to_string()))
-            })? != 0,
-        });
-    }
-    events.sort_by_key(|event| event.seq);
-    events.truncate(limit_with_probe);
+    let mut events =
+        inbox::fetch_delivery_events(conn, project_id, agent_id, cursor, limit_with_probe)
+            .map_err(InboxDeliveryEventError::Database)?;
     let has_more = events.len() > limit;
     let next_unreturned = if has_more {
         events.pop().map(|event| event.seq)
@@ -3475,6 +3386,291 @@ mod tests {
             assert_eq!(after.events.len(), 1);
             assert_eq!(after.events[0].kind, "to");
         });
+    }
+
+    struct ObservedCursorRead<'a> {
+        conn: &'a DbConn,
+        calls: std::cell::RefCell<Vec<(String, Vec<Value>, usize)>>,
+    }
+
+    impl crate::pool::SyncQuery for ObservedCursorRead<'_> {
+        fn query_sync(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
+            let rows = self.conn.query_sync(sql, params)?;
+            self.calls
+                .borrow_mut()
+                .push((sql.to_string(), params.to_vec(), rows.len()));
+            Ok(rows)
+        }
+
+        fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+            self.conn.execute_raw(sql)
+        }
+    }
+
+    fn seed_unrelated_cursor_history(conn: &DbConn, project: i64, first: i64, last: i64) {
+        conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+        for start in (first..=last).step_by(128) {
+            let end = (start + 127).min(last);
+            let agents = (start..=end)
+                .map(|id| format!("({id},{project},'Noise{id}','test','test',1000000,1000000)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_raw(&format!(
+                "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES {agents}"
+            ))
+            .unwrap();
+            let messages = (start..=end)
+                .map(|id| {
+                    format!("({id},{project},{id},'unrelated {id}','unrelated body',1000000)")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_raw(&format!(
+                "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES {messages}"
+            ))
+            .unwrap();
+            let recipients = (start..=end)
+                .map(|id| format!("({id},{id},'to')"))
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_raw(&format!(
+                "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES {recipients}"
+            ))
+            .unwrap();
+        }
+        conn.execute_raw("COMMIT").unwrap();
+    }
+
+    #[test]
+    fn delivery_cursor_tail_poll_does_not_hydrate_unrelated_history() {
+        event_snapshot_fixture(|reader, _, project, viewer| {
+            let baseline =
+                inbox_delivery_events_from_conn(reader, project, viewer, None, 10).unwrap();
+            assert_eq!(baseline.events.len(), 2);
+            let mut call_counts = Vec::new();
+            for (first, last) in [(10_000, 10_031), (10_032, 11_023)] {
+                seed_unrelated_cursor_history(reader, project, first, last);
+                let observed = ObservedCursorRead {
+                    conn: reader,
+                    calls: std::cell::RefCell::new(Vec::new()),
+                };
+                let page = inbox_delivery_events_from_conn(
+                    &observed,
+                    project,
+                    viewer,
+                    Some(baseline.tail_cursor),
+                    10,
+                )
+                .unwrap();
+                assert!(page.events.is_empty());
+                assert!(!page.has_more);
+                assert_eq!(page.next_cursor, baseline.tail_cursor);
+                assert_eq!(page.tail_cursor, baseline.tail_cursor);
+                assert_eq!(
+                    page.oldest_available_cursor,
+                    baseline.oldest_available_cursor
+                );
+                let calls = observed.calls.into_inner();
+                assert!(
+                    calls.iter().all(|(sql, params, rows)| {
+                        !sql.contains("FROM messages")
+                            && !sql.contains("JOIN messages")
+                            && !sql.contains("body_md")
+                            && params.len() <= 5
+                            && *rows <= 8
+                    }),
+                    "an empty tail must not read message history: {calls:?}"
+                );
+                for (sql, params, _) in calls.iter().filter(|(sql, _, _)| {
+                    sql.contains("FROM inbox_delivery_events")
+                        || sql.contains("FROM inbox_delivery_cursor_state")
+                }) {
+                    if sql.contains("FROM inbox_delivery_events") {
+                        assert!(
+                            sql.contains("e.cursor_seq ")
+                                && sql.contains("ORDER BY e.cursor_seq ASC, e.seq ASC"),
+                            "event probes must seek the generated cursor in order: {sql}"
+                        );
+                    }
+                    // EXPLAIN QUERY PLAN can label a bounded covering seek as
+                    // SCAN on the pinned engine. Inspect the executed query's
+                    // bytecode instead of accepting that ambiguous label.
+                    let program = reader
+                        .query_sync(&format!("EXPLAIN {sql}"), params)
+                        .unwrap();
+                    let opcodes = program
+                        .iter()
+                        .map(|row| row.get_as::<String>(1).unwrap())
+                        .collect::<Vec<_>>();
+                    assert!(
+                        opcodes
+                            .iter()
+                            .any(|op| matches!(op.as_str(), "SeekGE" | "SeekGT")),
+                        "cursor scope must begin with an index seek: {sql}: {opcodes:?}"
+                    );
+                    // The engine retains a scan fallback for noninteger
+                    // range keys. Our bound cursors are integers, so only
+                    // scans outside that guarded fallback are regressions.
+                    let fallback = opcodes.iter().position(|op| op == "IsType");
+                    assert!(
+                        opcodes.iter().enumerate().all(|(at, op)| {
+                            !matches!(op.as_str(), "Rewind" | "Last")
+                                || fallback.is_some_and(|guard| guard < at)
+                        }),
+                        "cursor scope must not walk the ledger for integer keys: {sql}: {opcodes:?}"
+                    );
+                }
+                call_counts.push(calls.len());
+            }
+            assert_eq!(call_counts[0], call_counts[1]);
+            assert!(call_counts[0] <= 16, "bounded tail probes: {call_counts:?}");
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn delivery_cursor_pages_past_invisible_and_dangling_candidates() {
+        let conn = test_conn();
+        let project = insert_project(&conn);
+        let sender = insert_agent(&conn, project, "Sender");
+        let viewer = insert_agent(&conn, project, "Viewer");
+        // Retain broken imported references as candidates: the former JOIN
+        // omitted these, and a bounded reader must continue past them too.
+        conn.execute_raw("PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE")
+            .unwrap();
+        for first in (1..=600).step_by(128) {
+            let last = (first + 127).min(600);
+            let messages = (first..=last)
+                .map(|id| {
+                    format!("({id},{project},{sender},'before membership','private body',999999)")
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_raw(&format!(
+                "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES {messages}"
+            ))
+            .unwrap();
+        }
+        conn.execute_raw(&format!(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,project_id,'to',created_ts FROM messages; \
+             INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+             SELECT project_id,NULL,id,'project',created_ts FROM messages ORDER BY id; \
+             INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+             VALUES({project},{viewer},10000,'to',1000000), \
+                   ({project},NULL,10001,'project',1000000); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(10001,{project},'to',1000000)"
+        ))
+        .unwrap();
+        let mut expected = Vec::new();
+        for (id, kind, direct, author) in [
+            (601, "bcc", true, sender),
+            (602, "project", false, sender),
+            (603, "to", true, sender),
+            (604, "project", false, viewer),
+            (605, "project", false, sender),
+        ] {
+            conn.execute_sync(
+                "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(?,?,?,'visible subject','body must not be fetched',1000000)",
+                &[
+                    Value::BigInt(id),
+                    Value::BigInt(project),
+                    Value::BigInt(author),
+                ],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+                 VALUES(?,?,'to',1000000)",
+                &[Value::BigInt(id), Value::BigInt(project)],
+            )
+            .unwrap();
+            conn.execute_sync(
+                crate::project_mailbox::INSERT_PROJECT_MAILBOX_EVENT_SQL,
+                &[
+                    Value::BigInt(project),
+                    Value::BigInt(id),
+                    Value::BigInt(1_000_000),
+                ],
+            )
+            .unwrap();
+            if direct {
+                conn.execute_sync(
+                    "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(?,?,?)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(viewer),
+                        Value::Text(kind.to_string()),
+                    ],
+                )
+                .unwrap();
+            }
+            if author != viewer {
+                expected.push((id, kind.to_string()));
+            }
+        }
+        conn.execute_raw("COMMIT; PRAGMA query_only=ON").unwrap();
+        let observed = ObservedCursorRead {
+            conn: &conn,
+            calls: std::cell::RefCell::new(Vec::new()),
+        };
+        let first = inbox_delivery_events_from_conn(&observed, project, viewer, Some(0), 2)
+            .expect("invisible pages do not end the cursor stream");
+        assert_eq!(
+            first
+                .events
+                .iter()
+                .map(|event| (event.message_id, event.kind.clone()))
+                .collect::<Vec<_>>(),
+            expected[..2]
+        );
+        assert!(first.has_more);
+        assert_eq!(first.next_cursor, first.events[1].seq);
+        let second =
+            inbox_delivery_events_from_conn(&observed, project, viewer, Some(first.next_cursor), 2)
+                .expect("resume after the processed page only");
+        assert_eq!(
+            second
+                .events
+                .iter()
+                .map(|event| (event.message_id, event.kind.clone()))
+                .collect::<Vec<_>>(),
+            expected[2..]
+        );
+        assert!(!second.has_more);
+        assert_eq!(second.tail_cursor, first.tail_cursor);
+        assert_eq!(second.next_cursor, first.tail_cursor);
+        assert!(second.events[0].seq > first.next_cursor);
+        assert!(
+            first
+                .events
+                .iter()
+                .chain(&second.events)
+                .all(|event| event.subject == "visible subject" && event.sender_name == "Sender")
+        );
+        let calls = observed.calls.into_inner();
+        assert!(
+            calls.iter().all(|(sql, params, rows)| {
+                !sql.contains("body_md") && params.len() <= 257 && *rows <= 256
+            }),
+            "candidate hydration must remain page-bounded and body-free: {calls:?}"
+        );
+        let event_pages = calls
+            .iter()
+            .filter(|(sql, _, _)| {
+                sql.contains("FROM inbox_delivery_events") && sql.contains("seq >")
+            })
+            .count();
+        assert!(event_pages >= 3, "the fixture must cross candidate pages");
     }
 
     #[test]

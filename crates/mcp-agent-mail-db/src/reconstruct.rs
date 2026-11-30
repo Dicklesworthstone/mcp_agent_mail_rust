@@ -301,6 +301,12 @@ fn reconstruct_migration_preflight_already_satisfied(
     conn: &DbConn,
     migration: &Migration,
 ) -> DbResult<bool> {
+    // An existing first column cannot establish that every step of an
+    // authored batch is complete. Keep the full checked batch and its ledger
+    // entry inside the reconstruction savepoint.
+    if schema::migration_sql_statements(migration).len() > 1 {
+        return Ok(false);
+    }
     let Some((table, column)) = parse_alter_table_add_column(&migration.up) else {
         return Ok(false);
     };
@@ -9692,6 +9698,9 @@ mod tests {
         let migration = mixed.remove(index);
         // Deliberately install later cursor authority without its historical
         // predecessor. This is a refusal control, not the pre-v33 retry fixture.
+        // Keep the newer generated-column index migration out so the refusal
+        // still exercises the retained cursor triggers this test protects.
+        mixed.retain(|migration| migration.id != "v40_inbox_delivery_cursor_seek");
         apply_snapshot_migrations(&conn, mixed, "mixed-epoch fixture").unwrap();
         for sql in [
             "PRAGMA foreign_keys = OFF",

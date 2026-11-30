@@ -764,6 +764,7 @@ mod tests {
             if migration.id.starts_with("v25_")
                 || migration.id == "v33_project_scoped_inbox_delivery_events"
                 || migration.id.starts_with("v34_")
+                || migration.id == "v40_inbox_delivery_cursor_seek"
             {
                 conn.execute_raw(&migration.up).unwrap();
             }

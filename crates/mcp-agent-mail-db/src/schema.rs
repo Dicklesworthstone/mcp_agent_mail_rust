@@ -890,6 +890,16 @@ pub(crate) const PROJECT_EVENT_SCOPE_STATEMENTS: &[&str] = &[
      END",
 ];
 
+const INBOX_DELIVERY_CURSOR_SEEK_MIGRATION: &str = "v40_inbox_delivery_cursor_seek";
+const INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS: [&str; 3] = [
+    "ALTER TABLE inbox_delivery_events \
+     ADD COLUMN cursor_seq INTEGER GENERATED ALWAYS AS (seq) VIRTUAL",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_delivery_events_agent_cursor_seq \
+     ON inbox_delivery_events(agent_id, cursor_seq)",
+    "CREATE INDEX IF NOT EXISTS idx_inbox_delivery_events_project_kind_cursor_seq \
+     ON inbox_delivery_events(project_id, kind, cursor_seq)",
+];
+
 const V28_AGENT_DEREGISTRATION_BACKFILL: &str = "v28_backfill_agent_deregistrations";
 
 // This definition has already been recorded in migration ledgers. Keep its
@@ -928,6 +938,8 @@ pub(crate) fn migration_sql_statements(migration: &Migration) -> Vec<&str> {
         SHARED_CURSOR_LIFECYCLE_STATEMENTS.to_vec()
     } else if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
         RELEVANT_LEXICAL_IDENTITY_STATEMENTS.to_vec()
+    } else if migration.id == INBOX_DELIVERY_CURSOR_SEEK_MIGRATION {
+        INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS.to_vec()
     } else if migration.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
         && migration.up == RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n")
     {
@@ -1093,6 +1105,14 @@ pub(crate) fn validate_multi_statement_migration_schema(
         if migration.up != RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n") {
             return Err(SqlError::Custom(
                 "contact recovery source migration definition differs from its checked statements"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    } else if migration.id == INBOX_DELIVERY_CURSOR_SEEK_MIGRATION {
+        if migration.up != INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS.join(";\n") {
+            return Err(SqlError::Custom(
+                "inbox cursor seek migration definition differs from its checked statements"
                     .to_string(),
             ));
         }
@@ -3357,6 +3377,17 @@ pub fn schema_migrations() -> Vec<Migration> {
         String::new(),
     ));
 
+    // The runtime engine excludes INTEGER PRIMARY KEY aliases from composite
+    // index ranges. A generated alias keeps seq as the only event authority
+    // while allowing recipient/project equality plus a cursor seek. Use kind
+    // for shared equality because IS NULL is a residual planner predicate.
+    migrations.push(Migration::new(
+        INBOX_DELIVERY_CURSOR_SEEK_MIGRATION.to_string(),
+        "seek inbox event cursors within recipient and project indexes".to_string(),
+        INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
+
     // These indexes are also present in the latest static DDL, which gives
     // them generated v1 migration IDs. On an existing pre-v27/v28 database,
     // however, their columns do not exist until the explicit evolution
@@ -4042,6 +4073,8 @@ pub async fn validate_startup_schema_gate<C: Connection>(
         "idx_mr_ack_message",
         "idx_inbox_delivery_events_agent_seq",
         "idx_inbox_delivery_events_project_message",
+        "idx_inbox_delivery_events_agent_cursor_seq",
+        "idx_inbox_delivery_events_project_kind_cursor_seq",
         "idx_message_delivery_signal_receipts_message",
         "idx_file_reservations_released_expires_id",
         "idx_file_reservation_releases_ts",
@@ -4536,9 +4569,10 @@ async fn migration_preflight_already_satisfied<C: Connection>(
     conn: &C,
     migration: &Migration,
 ) -> Outcome<bool, SqlError> {
-    // The first index is only one step of this checked transaction. Its
-    // presence cannot establish that all six owned triggers were upgraded.
-    if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
+    // The first statement cannot establish that an entire checked batch was
+    // applied. Only its transactional migration ledger proves completion.
+    // In particular, a generated cursor column alone cannot prove both indexes.
+    if migration_sql_statements(migration).len() > 1 {
         return Outcome::Ok(false);
     }
     if let Some((table, column)) = parse_alter_table_add_column(&migration.up) {
@@ -5257,6 +5291,7 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
                 | SHARED_CURSOR_LIFECYCLE_MIGRATION
                 | RELEVANT_LEXICAL_IDENTITY_MIGRATION
                 | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                | INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
         ) {
             match migration_set_is_complete(cx, conn, std::slice::from_ref(migration)).await {
                 Outcome::Ok(false) => {}
@@ -5324,6 +5359,7 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
                         | SHARED_CURSOR_LIFECYCLE_MIGRATION
                         | RELEVANT_LEXICAL_IDENTITY_MIGRATION
                         | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                        | INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
                 ) {
                     execute_checked_multi_statement_migration(cx, conn, migration).await
                 } else {
@@ -5789,6 +5825,145 @@ mod tests {
     use crate::DbConn;
     use asupersync::runtime::RuntimeBuilder;
     use sqlmodel_core::Value;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn delivery_cursor_index_upgrade_preserves_events_and_retention_state() {
+        let conn = crate::guard_db_conn(
+            DbConn::open_memory().unwrap(),
+            "delivery cursor index upgrade",
+        );
+        conn.execute_raw(PRAGMA_DB_INIT_SQL).unwrap();
+        let index_migration = "v40_inbox_delivery_cursor_seek";
+        block_on({
+            let conn = &*conn;
+            move |cx| async move {
+                init_migrations_table(&cx, conn)
+                    .await
+                    .into_result()
+                    .unwrap();
+                let historical = schema_migrations_base()
+                    .into_iter()
+                    .filter(|migration| migration.id != index_migration)
+                    .collect();
+                run_specific_migrations(&cx, conn, historical)
+                    .await
+                    .into_result()
+                    .unwrap();
+            }
+        });
+        conn.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'cursor','/cursor',1); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+             VALUES(1,1,'Sender','test','test',1,1),(2,1,'Viewer','test','test',1,1); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+             VALUES(1,1,1,'direct','direct body',2),(2,1,1,'shared','shared body',3); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to'); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(2,1,'to',3); \
+             INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+             VALUES(1,NULL,2,'project',3); \
+             DELETE FROM inbox_delivery_events WHERE agent_id=2",
+        )
+        .unwrap();
+        // The historical schema has no cursor_seq column, so snapshot its
+        // authoritative ledger and retention state before using the new reader.
+        let retained = || {
+            conn.query_sync(
+                "SELECT seq, message_id, kind, delivered_ts FROM inbox_delivery_events \
+                 ORDER BY seq",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get_named::<i64>("seq").unwrap(),
+                    row.get_named::<i64>("message_id").unwrap(),
+                    row.get_named::<String>("kind").unwrap(),
+                    row.get_named::<i64>("delivered_ts").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        let retention = || {
+            conn.query_sync(
+                "SELECT scope, scope_id, tail_seq, pruned_through_seq \
+                 FROM inbox_delivery_cursor_state ORDER BY scope, scope_id",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| {
+                (
+                    row.get_named::<String>("scope").unwrap(),
+                    row.get_named::<i64>("scope_id").unwrap(),
+                    row.get_named::<i64>("tail_seq").unwrap(),
+                    row.get_named::<i64>("pruned_through_seq").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+        };
+        let before_events = retained();
+        let before_retention = retention();
+
+        let applied = block_on({
+            let conn = &*conn;
+            move |cx| async move {
+                migrate_to_latest_base(&cx, conn)
+                    .await
+                    .into_result()
+                    .unwrap()
+            }
+        });
+        assert_eq!(applied, vec![index_migration.to_string()]);
+        assert_eq!(retained(), before_events);
+        assert_eq!(retention(), before_retention);
+        let page = crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 2, None, 10).unwrap();
+        assert_eq!(page.events.len(), 1);
+        assert_eq!(page.events[0].message_id, 2);
+        assert_eq!(page.events[0].seq, 2);
+        assert_eq!(page.oldest_available_cursor, Some(2));
+        assert_eq!(page.next_cursor, 2);
+        assert_eq!(page.tail_cursor, 2);
+        assert!(!page.has_more);
+        assert!(matches!(
+            crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 2, Some(0), 10),
+            Err(crate::sync::InboxDeliveryEventError::CursorExpired { .. })
+        ));
+        let columns = conn
+            .query_sync(
+                "PRAGMA index_info(idx_inbox_delivery_events_project_kind_cursor_seq)",
+                &[],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get_named::<String>("name").unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(columns, ["project_id", "kind", "cursor_seq"]);
+        conn.execute_raw(
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+             VALUES(3,1,1,'after upgrade','future body',4); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(3,2,'to')",
+        )
+        .unwrap();
+        let future =
+            crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 2, Some(2), 10).unwrap();
+        assert_eq!(future.events.len(), 1);
+        assert_eq!(future.events[0].message_id, 3);
+        assert_eq!(future.events[0].seq, 3);
+        assert_eq!(future.tail_cursor, 3);
+        let repeated = block_on({
+            let conn = &*conn;
+            move |cx| async move {
+                migrate_to_latest_base(&cx, conn)
+                    .await
+                    .into_result()
+                    .unwrap()
+            }
+        });
+        assert!(repeated.is_empty());
+    }
 
     #[test]
     fn recovery_contact_source_join_preserves_v38_checksums() {
@@ -6798,7 +6973,9 @@ mod tests {
             .expect("v33 migration");
         let migration = migrations.remove(position);
         migrations.retain(|migration| {
-            !migration.id.starts_with("v34_") && migration.id != SHARED_CURSOR_LIFECYCLE_MIGRATION
+            !migration.id.starts_with("v34_")
+                && migration.id != SHARED_CURSOR_LIFECYCLE_MIGRATION
+                && migration.id != INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
         });
         run_specific_migrations(cx, conn, migrations)
             .await
@@ -6857,6 +7034,7 @@ mod tests {
             .filter(|migration| {
                 migration.id.starts_with("v34_")
                     || migration.id == SHARED_CURSOR_LIFECYCLE_MIGRATION
+                    || migration.id == INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
             })
             .collect();
         run_specific_migrations(cx, conn, cursor_migrations.clone())
