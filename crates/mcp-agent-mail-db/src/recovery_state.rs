@@ -3668,6 +3668,38 @@ mod tests {
         );
     }
 
+    fn assert_single_contact_source_row(conn: &impl SyncQuery) {
+        let links = query(conn, "SELECT * FROM agent_links ORDER BY id", &[]).unwrap();
+        assert_eq!(links.len(), 1, "rejected mutation left another contact");
+        let row = &links[0];
+        assert_eq!(
+            [
+                "id",
+                "a_project_id",
+                "a_agent_id",
+                "b_project_id",
+                "b_agent_id"
+            ]
+            .map(|name| row.get_named::<i64>(name).unwrap()),
+            [93, 7, 17, 19, 29]
+        );
+        assert_eq!(row.get_named::<String>("status").unwrap(), "blocked");
+        assert_eq!(
+            row.get_named::<String>("reason").unwrap(),
+            "guarded snapshot"
+        );
+        assert_eq!(row.get_named::<i64>("created_ts").unwrap(), 10);
+        assert_eq!(row.get_named::<i64>("updated_ts").unwrap(), 7);
+        assert_eq!(row.get_named::<Option<i64>>("expires_ts").unwrap(), None);
+        let queued = query(
+            conn,
+            "SELECT COUNT(*) AS n FROM recovery_contact_outbox",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(queued[0].get_named::<i64>("n").unwrap(), 1);
+    }
+
     fn assert_contact_source_guards(conn: &impl SyncQuery) {
         populate_database(conn);
         install_pending_state_schema(conn);
@@ -3715,6 +3747,7 @@ mod tests {
                 expires_ts: None,
             }
         );
+        assert_single_contact_source_row(conn);
         for invalid in [
             "INSERT INTO agent_links VALUES(94,7,999,19,29,'pending','missing sender',30,40,NULL)",
             "INSERT INTO agent_links VALUES(94,7,17,19,999,'pending','missing recipient',30,40,NULL)",
@@ -3730,6 +3763,7 @@ mod tests {
                     .contains("recovery contact source identity is missing")
             );
             assert_eq!(observe(), before, "rejected mutation changed queued truth");
+            assert_single_contact_source_row(conn);
         }
         for (id, slug, key) in [
             (7, "sender-project", "/work/sender"),
@@ -3746,6 +3780,7 @@ mod tests {
                     .contains("recovery contact source identity is missing")
             );
             assert_eq!(observe(), before);
+            assert_single_contact_source_row(conn);
             conn.execute_raw(&format!(
                 "INSERT INTO projects VALUES({id},'{slug}','{key}')"
             ))
