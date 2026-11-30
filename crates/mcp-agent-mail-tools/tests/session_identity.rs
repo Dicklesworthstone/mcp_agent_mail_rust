@@ -481,10 +481,51 @@ fn registering_existing_agent_with_reused_id_does_not_bind_it() {
     });
 }
 
-#[test]
-fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
+async fn replace_incarnation_and_reject_stale_token(
+    cx: &Cx,
+    pool: &mcp_agent_mail_db::DbPool,
+    project: &str,
+    agent: &str,
+    original: &mcp_agent_mail_db::AgentRow,
+) -> mcp_agent_mail_db::AgentRow {
     use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
 
+    // Model recovery assigning the same numeric id and canonical name
+    // to a later identity. The real database, cache, session contexts
+    // and tool dispatch remain in use; no row is deleted.
+    let conn = pool.acquire(cx).await.into_result().expect("connection");
+    conn.execute_sync(
+        "UPDATE agents SET inception_ts = ? WHERE id = ?",
+        &[
+            SqlValue::BigInt(original.inception_ts + 1),
+            SqlValue::BigInt(original.id.unwrap()),
+        ],
+    )
+    .expect("new canonical incarnation");
+    drop(conn);
+    let replacement = stored_agent(cx, project, agent).await;
+    assert_eq!(replacement.inception_ts, original.inception_ts + 1);
+    let token_update = mcp_agent_mail_db::queries::update_agent_registration_token_guarded(
+        cx,
+        pool,
+        original,
+        "must-not-become-the-replacement-credential",
+    )
+    .await
+    .into_result()
+    .expect_err("a delayed registration token write cannot change the replacement");
+    assert!(matches!(
+        token_update,
+        asupersync::OutcomeError::Err(mcp_agent_mail_db::DbError::InvalidArgument {
+            field: "session_identity_mismatch",
+            ..
+        })
+    ));
+    replacement
+}
+
+#[test]
+fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
     for fail_closed in [false, true] {
         run_with_session_identity(true, fail_closed, |cx| async move {
             let owner = McpContext::with_state(cx.clone(), 1, SessionState::new());
@@ -503,37 +544,9 @@ fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
             let read_pool = mcp_agent_mail_db::get_or_create_live_query_only_pool(&read_config)
                 .expect("live read pool");
 
-            // Model recovery assigning the same numeric id and canonical name
-            // to a later identity. The real database, cache, session contexts
-            // and tool dispatch remain in use; no row is deleted.
-            let conn = pool.acquire(&cx).await.into_result().expect("connection");
-            conn.execute_sync(
-                "UPDATE agents SET inception_ts = ? WHERE id = ?",
-                &[
-                    SqlValue::BigInt(original.inception_ts + 1),
-                    SqlValue::BigInt(original.id.unwrap()),
-                ],
-            )
-            .expect("new canonical incarnation");
-            drop(conn);
-            let replacement = stored_agent(&cx, &project, &alice).await;
-            assert_eq!(replacement.inception_ts, original.inception_ts + 1);
-            let token_update = mcp_agent_mail_db::queries::update_agent_registration_token_guarded(
-                &cx,
-                &pool,
-                &original,
-                "must-not-become-the-replacement-credential",
-            )
-            .await
-            .into_result()
-            .expect_err("a delayed registration token write cannot change the replacement");
-            assert!(matches!(
-                token_update,
-                asupersync::OutcomeError::Err(mcp_agent_mail_db::DbError::InvalidArgument {
-                    field: "session_identity_mismatch",
-                    ..
-                })
-            ));
+            let replacement =
+                replace_incarnation_and_reject_stale_token(&cx, &pool, &project, &alice, &original)
+                    .await;
             send_as(&other, &project, &bob, &alice)
                 .await
                 .expect("mail for the replacement identity");
@@ -609,7 +622,10 @@ fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
                 &owner,
                 &replacement
             ));
-            assert!(inbox(&other, &project, &bob).await.unwrap().is_empty());
+            assert_eq!(
+                inbox(&other, &project, &bob).await.unwrap(),
+                Vec::<Value>::new()
+            );
         });
     }
 }
