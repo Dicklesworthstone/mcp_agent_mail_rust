@@ -3118,90 +3118,136 @@ impl DbPoolConfig {
     }
 }
 
-#[derive(Debug)]
-struct DbPoolStatsSampler {
-    last_sample_us: AtomicU64,
-    last_peak_reset_us: AtomicU64,
+#[derive(Debug, Default)]
+struct DbPoolStatsCensus {
+    pools: u64,
+    max_connections: u64,
+    total: u64,
+    idle: u64,
+    active: u64,
+    pending: u64,
+    utilization_pct: u64,
 }
 
-impl DbPoolStatsSampler {
-    const SAMPLE_INTERVAL_US: u64 = 250_000; // 250ms
-    const PEAK_WINDOW_US: u64 = 60_000_000; // 60s
-
-    #[must_use]
-    pub const fn new() -> Self {
-        Self {
-            last_sample_us: AtomicU64::new(0),
-            last_peak_reset_us: AtomicU64::new(0),
-        }
-    }
-
-    pub fn sample_now(&self, pool: &Pool<DbConn>) {
-        let now_us = u64::try_from(crate::now_micros()).unwrap_or(0);
-        self.sample_inner(pool, now_us, true);
-    }
-
-    pub fn maybe_sample(&self, pool: &Pool<DbConn>) {
-        let now_us = u64::try_from(crate::now_micros()).unwrap_or(0);
-        self.sample_inner(pool, now_us, false);
-    }
-
-    fn sample_inner(&self, pool: &Pool<DbConn>, now_us: u64, force: bool) {
-        if force {
-            self.last_sample_us.store(now_us, Ordering::Relaxed);
-        } else {
-            let last = self.last_sample_us.load(Ordering::Relaxed);
-            if now_us.saturating_sub(last) < Self::SAMPLE_INTERVAL_US {
-                return;
-            }
-            if self
-                .last_sample_us
-                .compare_exchange(last, now_us, Ordering::Relaxed, Ordering::Relaxed)
-                .is_err()
-            {
-                return;
-            }
-        }
-
-        let stats = pool.stats();
-        let metrics = mcp_agent_mail_core::global_metrics();
-
-        let total = u64::try_from(stats.total_connections).unwrap_or(0);
-        let idle = u64::try_from(stats.idle_connections).unwrap_or(0);
-        let active = u64::try_from(stats.active_connections).unwrap_or(0);
-        let pending = u64::try_from(stats.pending_requests).unwrap_or(0);
-
-        metrics.db.pool_total_connections.set(total);
-        metrics.db.pool_idle_connections.set(idle);
-        metrics.db.pool_active_connections.set(active);
-        metrics.db.pool_pending_requests.set(pending);
-
-        // Peak is a rolling 60s high-water mark (best-effort; updated on sampling).
-        let reset_last = self.last_peak_reset_us.load(Ordering::Relaxed);
-        if (reset_last == 0 || now_us.saturating_sub(reset_last) >= Self::PEAK_WINDOW_US)
-            && self
-                .last_peak_reset_us
-                .compare_exchange(reset_last, now_us, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-        {
-            metrics.db.pool_peak_active_connections.set(active);
-        }
-        metrics.db.pool_peak_active_connections.fetch_max(active);
-
-        // Track "pool has been >= 80% utilized" duration (in micros since epoch).
-        let util_pct = if total == 0 {
-            0
-        } else {
-            active.saturating_mul(100).saturating_div(total)
+/// Take one census of the engine pools, including the independent live read
+/// lane. The allocator registry already deduplicates wrappers by engine Arc.
+/// Copy only weak handles while holding its lock: neither pool inspection nor
+/// the possible final strong-owner drop may run under the registry lock.
+fn collect_registered_pool_stats() -> DbPoolStatsCensus {
+    let pools: Vec<_> = MESSAGE_ID_ALLOCATORS
+        .get()
+        .map_or_else(Vec::new, |registry| {
+            registry
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .map(|entry| entry.pool.clone())
+                .collect()
+        });
+    let mut census = DbPoolStatsCensus::default();
+    for weak in pools {
+        let Some(pool) = weak.upgrade() else {
+            continue;
         };
-        if util_pct >= 80 {
-            if metrics.db.pool_over_80_since_us.load() == 0 {
-                metrics.db.pool_over_80_since_us.set(now_us);
-            }
-        } else {
-            metrics.db.pool_over_80_since_us.set(0);
+        let stats = pool.stats();
+        // Closed pools can still own active connections while retiring. Keep
+        // that real work visible until the underlying pool reports it drained.
+        if pool.is_closed()
+            && stats.total_connections == 0
+            && stats.active_connections == 0
+            && stats.idle_connections == 0
+            && stats.pending_requests == 0
+        {
+            continue;
         }
+        let capacity = u64::try_from(pool.config().max_connections).unwrap_or(u64::MAX);
+        let active = u64::try_from(stats.active_connections).unwrap_or(u64::MAX);
+        census.pools = census.pools.saturating_add(1);
+        census.max_connections = census.max_connections.saturating_add(capacity);
+        census.total = census
+            .total
+            .saturating_add(u64::try_from(stats.total_connections).unwrap_or(u64::MAX));
+        census.idle = census
+            .idle
+            .saturating_add(u64::try_from(stats.idle_connections).unwrap_or(u64::MAX));
+        census.active = census.active.saturating_add(active);
+        census.pending = census
+            .pending
+            .saturating_add(u64::try_from(stats.pending_requests).unwrap_or(u64::MAX));
+        // An unused slot in a different pool cannot serve this pool's waiters.
+        // Conversely, a lazily opened first connection is not 100% pressure
+        // when the same pool can still grow to its configured limit.
+        let utilization = if capacity == 0 {
+            u64::from(active > 0) * 100
+        } else {
+            u64::try_from((u128::from(active) * 100 / u128::from(capacity)).min(100)).unwrap_or(100)
+        };
+        census.utilization_pct = census.utilization_pct.max(utilization);
     }
+    census
+}
+
+static POOL_STATS_SAMPLING: AtomicBool = AtomicBool::new(false);
+static POOL_STATS_LAST_PEAK_RESET_US: AtomicU64 = AtomicU64::new(0);
+
+struct PoolStatsSamplingGuard;
+
+impl Drop for PoolStatsSamplingGuard {
+    fn drop(&mut self) {
+        POOL_STATS_SAMPLING.store(false, Ordering::Release);
+    }
+}
+
+/// Refresh process-wide pool gauges from every registered engine pool.
+///
+/// Run on a background worker (the server resource monitor owns the cadence),
+/// never from a request or metrics snapshot. Upgrading a weak pool reference
+/// can make this sampler the final owner; its drop may retire connections.
+/// Concurrent refreshes are coalesced, and snapshots only read atomic gauges.
+pub fn sample_registered_pool_stats() {
+    if POOL_STATS_SAMPLING
+        .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    let _sampling = PoolStatsSamplingGuard;
+    // Date the observation before collection so a slow inspection or final
+    // owner drop cannot publish old evidence with a deceptively fresh time.
+    let now_us = u64::try_from(crate::now_micros_raw()).unwrap_or(0);
+    let census = collect_registered_pool_stats();
+    let metrics = &mcp_agent_mail_core::global_metrics().db;
+    metrics.pool_count.set(census.pools);
+    metrics.pool_max_connections.set(census.max_connections);
+    metrics.pool_total_connections.set(census.total);
+    metrics.pool_idle_connections.set(census.idle);
+    metrics.pool_active_connections.set(census.active);
+    metrics.pool_pending_requests.set(census.pending);
+    metrics.pool_utilization_pct.set(census.utilization_pct);
+
+    // One process-wide 60s high-water window, not competing per-pool resets.
+    let reset_last = POOL_STATS_LAST_PEAK_RESET_US.load(Ordering::Relaxed);
+    if reset_last == 0 || now_us < reset_last || now_us.saturating_sub(reset_last) >= 60_000_000 {
+        POOL_STATS_LAST_PEAK_RESET_US.store(now_us, Ordering::Relaxed);
+        metrics.pool_peak_active_connections.set(census.active);
+    }
+    metrics
+        .pool_peak_active_connections
+        .fetch_max(census.active);
+    if census.utilization_pct >= 80 {
+        let previous_sample_us = metrics.pool_last_sample_us.load();
+        if metrics.pool_over_80_since_us.load() == 0
+            || previous_sample_us == 0
+            || now_us < previous_sample_us
+            || now_us.saturating_sub(previous_sample_us)
+                > mcp_agent_mail_core::metrics::POOL_STATS_STALE_AFTER_US
+        {
+            metrics.pool_over_80_since_us.set(now_us);
+        }
+    } else {
+        metrics.pool_over_80_since_us.set(0);
+    }
+    metrics.pool_last_sample_us.set(now_us);
 }
 
 /// A configured `SQLite` connection pool with schema initialization.
@@ -3256,7 +3302,6 @@ pub struct DbPool {
     run_migrations: bool,
     skip_startup_init: bool,
     open_mode: DbPoolOpenMode,
-    stats_sampler: Arc<DbPoolStatsSampler>,
     /// Shared, process-wide monotonic message-id allocator for this database
     /// (mcp_agent_mail#176). File-backed pools resolve by normalized SQLite
     /// identity; `:memory:` pools resolve by their underlying pool `Arc`. See
@@ -3702,7 +3747,6 @@ impl DbPool {
             false,
             checked_journal_size_limit(journal_size_limit)?,
         );
-        let stats_sampler = Arc::new(DbPoolStatsSampler::new());
         let (message_id_state, cache_generation) = shared_message_id_allocator(
             &pool,
             authority.sqlite_identity.as_deref(),
@@ -3725,7 +3769,6 @@ impl DbPool {
             run_migrations: config.run_migrations,
             skip_startup_init,
             open_mode: DbPoolOpenMode::Recovering,
-            stats_sampler,
             message_id_state,
             search_identity_path: None,
             proactive_backup: Arc::new(Mutex::new(None)),
@@ -3751,7 +3794,6 @@ impl DbPool {
         let atc_experience_max_rows = core_config.atc_experience_max_rows;
         let configured_journal_size_limit =
             checked_journal_size_limit(core_config.db_journal_size_limit_bytes)?;
-        let stats_sampler = Arc::new(DbPoolStatsSampler::new());
 
         let pool_config = PoolConfig::new(config.max_connections)
             .min_connections(config.min_connections)
@@ -3790,7 +3832,6 @@ impl DbPool {
             } else {
                 DbPoolOpenMode::Recovering
             },
-            stats_sampler,
             message_id_state,
             search_identity_path: None,
             proactive_backup: Arc::new(Mutex::new(None)),
@@ -4179,8 +4220,18 @@ impl DbPool {
         )
     }
 
+    /// Inspect this engine pool without publishing process-wide gauges.
+    #[must_use]
+    pub fn pool_stats(&self) -> sqlmodel_pool::PoolStats {
+        self.pool.stats()
+    }
+
+    /// Explicit diagnostic/test refresh of process-wide pool gauges.
+    /// Publishes a census of all pools, not just this wrapper. Like
+    /// [`sample_registered_pool_stats`], this must stay off request paths.
+    #[allow(clippy::unused_self)]
     pub fn sample_pool_stats_now(&self) {
-        self.stats_sampler.sample_now(&self.pool);
+        sample_registered_pool_stats();
     }
 
     fn retire_runtime_state_after_recovery(&self, trigger_error: &str) {
@@ -4262,7 +4313,6 @@ impl DbPool {
             metrics.db.pool_acquires_total.inc();
             metrics.db.pool_acquire_latency_us.record(dur_us);
             metrics.db.pool_acquire_errors_total.inc();
-            self.stats_sampler.maybe_sample(&self.pool);
             return Outcome::Err(SqlError::Custom(error.to_string()));
         }
         let sqlite_path = self.sqlite_path.clone();
@@ -4589,9 +4639,6 @@ impl DbPool {
         } else {
             metrics.db.pool_acquire_errors_total.inc();
         }
-
-        // Best-effort sampling for pool utilization gauges (bounded frequency).
-        self.stats_sampler.maybe_sample(&self.pool);
 
         out
     }
@@ -34746,6 +34793,152 @@ mod tests {
         assert!(
             total >= 1,
             "pool_total_connections should be >= 1 after acquire + sample, got {total}"
+        );
+    }
+
+    /// Exercise real independent write/read engine pools and the production
+    /// registry census. A process boundary isolates the global registry, not
+    /// the driver, acquisition future, or connection-return accounting.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pool_census_uses_capacity_and_preserves_independent_read_pressure() {
+        use asupersync::runtime::RuntimeBuilder;
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+
+        const CHILD: &str = "MCP_AGENT_MAIL_POOL_CENSUS_CHILD";
+        const TEST: &str =
+            "pool_impl::tests::pool_census_uses_capacity_and_preserves_independent_read_pressure";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated real-pool census test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbPoolConfig {
+            database_url: format!("sqlite:///{}", dir.path().join("census.db").display()),
+            storage_root: dir.path().join("archive"),
+            min_connections: 0,
+            max_connections: 32,
+            ..Default::default()
+        };
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let write_pool = DbPool::new(&config).unwrap();
+        let write_clone = with_fresh_cache_generation(write_pool.clone());
+        let write_lease = runtime
+            .block_on(write_pool.acquire(&cx))
+            .into_result()
+            .unwrap();
+        sample_registered_pool_stats();
+        let metrics = &mcp_agent_mail_core::global_metrics().db;
+        let lazy = metrics.snapshot();
+        assert_eq!((lazy.pool_count, lazy.pool_max_connections), (1, 32));
+        assert_eq!(
+            (lazy.pool_total_connections, lazy.pool_active_connections),
+            (1, 1)
+        );
+        assert_eq!(
+            lazy.pool_utilization_pct, 3,
+            "one lazy connection is not the pool's limit"
+        );
+        drop(write_lease);
+
+        let read_config = DbPoolConfig {
+            max_connections: 1,
+            run_migrations: false,
+            ..config
+        };
+        let read_pool = DbPool::new_query_only(&read_config).unwrap();
+        let read_clone = with_fresh_cache_generation(read_pool.clone());
+        let read_lease = runtime
+            .block_on(read_clone.acquire(&cx))
+            .into_result()
+            .unwrap();
+        let mut waiting = Box::pin(read_pool.acquire(&cx));
+        runtime.block_on(poll_fn(|task_cx| {
+            assert!(matches!(waiting.as_mut().poll(task_cx), Poll::Pending));
+            Poll::Ready(())
+        }));
+
+        // Sampling the idle write wrapper must not erase the saturated live
+        // read pool or its real registered waiter, as the old sampler did.
+        write_pool.sample_pool_stats_now();
+        let saturated = metrics.snapshot();
+        assert_eq!(
+            (saturated.pool_count, saturated.pool_max_connections),
+            (2, 33)
+        );
+        assert_eq!(
+            (
+                saturated.pool_total_connections,
+                saturated.pool_active_connections,
+                saturated.pool_idle_connections,
+                saturated.pool_pending_requests
+            ),
+            (2, 1, 1, 1)
+        );
+        assert_eq!(saturated.pool_utilization_pct, 100);
+        let snapshot = mcp_agent_mail_core::GlobalMetricsSnapshot {
+            db: saturated,
+            ..Default::default()
+        };
+        assert_eq!(
+            mcp_agent_mail_core::HealthSignals::from_snapshot(
+                &snapshot,
+                snapshot.db.pool_last_sample_us,
+            )
+            .classify(),
+            mcp_agent_mail_core::HealthLevel::Red
+        );
+
+        drop(waiting);
+        assert_eq!(read_pool.pool_stats().pending_requests, 0);
+        read_pool.pool.close();
+        sample_registered_pool_stats();
+        assert_eq!(
+            metrics.pool_active_connections.load(),
+            1,
+            "closing admission cannot hide a still-held real connection"
+        );
+        drop(read_lease);
+        sample_registered_pool_stats();
+        let drained = metrics.snapshot();
+        assert_eq!((drained.pool_count, drained.pool_max_connections), (1, 32));
+        assert_eq!(
+            (
+                drained.pool_total_connections,
+                drained.pool_idle_connections
+            ),
+            (1, 1)
+        );
+        assert_eq!(drained.pool_active_connections, 0);
+        assert_eq!(drained.pool_pending_requests, 0);
+        assert_eq!(drained.pool_utilization_pct, 0);
+        assert_eq!(drained.pool_over_80_since_us, 0);
+
+        drop((read_clone, read_pool, write_clone, write_pool));
+        sample_registered_pool_stats();
+        let empty = metrics.snapshot();
+        assert_eq!((empty.pool_count, empty.pool_max_connections), (0, 0));
+        assert_eq!(
+            (empty.pool_total_connections, empty.pool_active_connections),
+            (0, 0)
+        );
+        assert_eq!(empty.pool_utilization_pct, 0);
+        assert!(
+            empty.pool_last_sample_us > 0,
+            "an empty census is still an observation"
         );
     }
 

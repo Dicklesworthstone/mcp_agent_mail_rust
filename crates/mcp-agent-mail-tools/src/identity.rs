@@ -2176,12 +2176,21 @@ impl BackupStagingHealthResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PoolUtilizationResponse {
+    #[serde(default)]
+    pub pool_count: u64,
+    #[serde(default)]
+    pub max_connections: u64,
     pub active: u64,
     pub idle: u64,
     pub total: u64,
     pub pending: u64,
     pub peak_active: u64,
+    /// Highest active/configured-capacity percentage among observed pools.
     pub utilization_pct: u64,
+    #[serde(default)]
+    pub last_sample_us: u64,
+    #[serde(default)]
+    pub sample_stale: bool,
     pub acquire_p50_ms: u64,
     pub acquire_p95_ms: u64,
     pub acquire_p99_ms: u64,
@@ -2699,10 +2708,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         None
     } else {
         match get_authoritative_live_db_pool() {
-            Ok(pool) => {
-                pool.sample_pool_stats_now();
-                Some(pool)
-            }
+            Ok(pool) => Some(pool),
             Err(error) => {
                 semantic_readiness = semantic_readiness_response(
                     "fail",
@@ -2734,14 +2740,9 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     } else {
         mcp_agent_mail_core::HealthLevel::Green
     };
-    let now_us = u64::try_from(mcp_agent_mail_db::now_micros()).unwrap_or(0);
-    let over_80_for_s = if metrics.db.pool_over_80_since_us == 0 {
-        0
-    } else {
-        now_us
-            .saturating_sub(metrics.db.pool_over_80_since_us)
-            .saturating_div(1_000_000)
-    };
+    // Match the resource census and core health classifier's wall clock. The
+    // monotonic message-timestamp allocator intentionally clamps clock skew.
+    let now_us = u64::try_from(mcp_agent_mail_db::now_micros_raw()).unwrap_or(0);
 
     // Ack-fast archive-materialization lag (br-ack-fast-storage-commit-reply-3ac88):
     // tool replies are decoupled from git-archive materialization, so this is the
@@ -2764,6 +2765,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     // br-kp1in.44: an idle pool must not hide memory-driven red. Classify,
     // cache and explain one observation rather than taking another snapshot.
     let pressure_signals = mcp_agent_mail_core::HealthSignals::from_snapshot(&metrics, now_us);
+    let over_80_for_s = pressure_signals.pool_over_80_for_s;
     let (pressure_level, _changed) =
         mcp_agent_mail_core::backpressure::refresh_health_level_from_snapshot(&metrics, now_us);
 
@@ -2967,12 +2969,16 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         mvcc_retries: Some(mcp_agent_mail_db::mvcc_retry_metrics()),
         semantic_readiness,
         pool_utilization: pool.as_ref().map(|_| PoolUtilizationResponse {
+            pool_count: metrics.db.pool_count,
+            max_connections: metrics.db.pool_max_connections,
             active: metrics.db.pool_active_connections,
             idle: metrics.db.pool_idle_connections,
             total: metrics.db.pool_total_connections,
             pending: metrics.db.pool_pending_requests,
             peak_active: metrics.db.pool_peak_active_connections,
             utilization_pct: metrics.db.pool_utilization_pct,
+            last_sample_us: metrics.db.pool_last_sample_us,
+            sample_stale: pressure_signals.pool_sample_stale,
             acquire_p50_ms: us_to_ms_ceil(metrics.db.pool_acquire_latency_us.p50),
             acquire_p95_ms: us_to_ms_ceil(metrics.db.pool_acquire_latency_us.p95),
             acquire_p99_ms: us_to_ms_ceil(metrics.db.pool_acquire_latency_us.p99),

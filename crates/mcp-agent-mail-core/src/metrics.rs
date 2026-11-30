@@ -539,17 +539,36 @@ impl ToolsMetrics {
     }
 }
 
+/// The background pool census normally runs every 250ms. Missing twenty
+/// observations is degraded visibility, never proof of an idle database.
+pub const POOL_STATS_STALE_AFTER_US: u64 = 5_000_000;
+
 #[derive(Debug)]
 pub struct DbMetrics {
     pub pool_acquires_total: Counter,
     pub pool_acquire_latency_us: Log2Histogram,
     pub pool_acquire_errors_total: Counter,
+    /// Distinct engine pools in the last background census. Closed pools are
+    /// retained until their actual connections and waiters have drained.
+    /// Leases outliving their final engine-pool owner are outside this census.
+    pub pool_count: GaugeU64,
+    /// Sum of configured limits, separate from lazily opened connections.
+    pub pool_max_connections: GaugeU64,
     pub pool_total_connections: GaugeU64,
     pub pool_idle_connections: GaugeU64,
     pub pool_active_connections: GaugeU64,
     pub pool_pending_requests: GaugeU64,
     pub pool_peak_active_connections: GaugeU64,
+    /// Highest active/configured-capacity percentage of any observed pool.
+    /// Spare capacity in another pool cannot satisfy a saturated pool's waiters.
+    pub pool_utilization_pct: GaugeU64,
     pub pool_over_80_since_us: GaugeU64,
+    /// Monitor startup time, so a blocked first census is distinguishable
+    /// from a library caller that never starts background monitoring.
+    pub pool_sampler_started_us: GaugeU64,
+    /// Start time of the last completed background census, in epoch micros.
+    /// Zero means no census has been published in this process.
+    pub pool_last_sample_us: GaugeU64,
     pub integrity_failures_total: Counter,
     /// First background check's scheduled wall-clock time in microseconds.
     /// Zero means no live integrity worker has published a schedule.
@@ -599,6 +618,8 @@ pub struct DbMetricsSnapshot {
     pub pool_acquires_total: u64,
     pub pool_acquire_errors_total: u64,
     pub pool_acquire_latency_us: HistogramSnapshot,
+    pub pool_count: u64,
+    pub pool_max_connections: u64,
     pub pool_total_connections: u64,
     pub pool_idle_connections: u64,
     pub pool_active_connections: u64,
@@ -606,6 +627,8 @@ pub struct DbMetricsSnapshot {
     pub pool_peak_active_connections: u64,
     pub pool_utilization_pct: u64,
     pub pool_over_80_since_us: u64,
+    pub pool_sampler_started_us: u64,
+    pub pool_last_sample_us: u64,
     pub integrity_failures_total: u64,
     pub integrity_guard_first_check_due_us: u64,
     pub bespoke_parser_only_rejections_total: u64,
@@ -630,12 +653,17 @@ impl Default for DbMetrics {
             pool_acquires_total: Counter::new(),
             pool_acquire_latency_us: Log2Histogram::new(),
             pool_acquire_errors_total: Counter::new(),
+            pool_count: GaugeU64::new(),
+            pool_max_connections: GaugeU64::new(),
             pool_total_connections: GaugeU64::new(),
             pool_idle_connections: GaugeU64::new(),
             pool_active_connections: GaugeU64::new(),
             pool_pending_requests: GaugeU64::new(),
             pool_peak_active_connections: GaugeU64::new(),
+            pool_utilization_pct: GaugeU64::new(),
             pool_over_80_since_us: GaugeU64::new(),
+            pool_sampler_started_us: GaugeU64::new(),
+            pool_last_sample_us: GaugeU64::new(),
             integrity_failures_total: Counter::new(),
             integrity_guard_first_check_due_us: GaugeU64::new(),
             bespoke_parser_only_rejections_total: Counter::new(),
@@ -657,24 +685,29 @@ impl Default for DbMetrics {
 }
 
 impl DbMetrics {
+    /// Record monitor startup without inspecting or retaining any pool.
+    pub fn mark_pool_sampler_started(&self) {
+        self.pool_sampler_started_us
+            .set(u64::try_from(crate::now_micros_raw()).unwrap_or(0));
+    }
+
     #[must_use]
     pub fn snapshot(&self) -> DbMetricsSnapshot {
-        let pool_total_connections = self.pool_total_connections.load();
-        let pool_active_connections = self.pool_active_connections.load();
-        let pool_utilization_pct =
-            percentage_clamped(pool_active_connections, pool_total_connections);
-
         DbMetricsSnapshot {
             pool_acquires_total: self.pool_acquires_total.load(),
             pool_acquire_errors_total: self.pool_acquire_errors_total.load(),
             pool_acquire_latency_us: self.pool_acquire_latency_us.snapshot(),
-            pool_total_connections,
+            pool_count: self.pool_count.load(),
+            pool_max_connections: self.pool_max_connections.load(),
+            pool_total_connections: self.pool_total_connections.load(),
             pool_idle_connections: self.pool_idle_connections.load(),
-            pool_active_connections,
+            pool_active_connections: self.pool_active_connections.load(),
             pool_pending_requests: self.pool_pending_requests.load(),
             pool_peak_active_connections: self.pool_peak_active_connections.load(),
-            pool_utilization_pct,
+            pool_utilization_pct: self.pool_utilization_pct.load().min(100),
             pool_over_80_since_us: self.pool_over_80_since_us.load(),
+            pool_sampler_started_us: self.pool_sampler_started_us.load(),
+            pool_last_sample_us: self.pool_last_sample_us.load(),
             integrity_failures_total: self.integrity_failures_total.load(),
             integrity_guard_first_check_due_us: self.integrity_guard_first_check_due_us.load(),
             bespoke_parser_only_rejections_total: self.bespoke_parser_only_rejections_total.load(),
@@ -3691,16 +3724,23 @@ mod tests {
     #[test]
     fn db_metrics_snapshot_utilization_pct() {
         let m = DbMetrics::default();
-        m.pool_total_connections.set(100);
-        m.pool_active_connections.set(75);
+        m.pool_count.set(2);
+        m.pool_max_connections.set(33);
+        m.pool_total_connections.set(2);
+        m.pool_active_connections.set(1);
+        m.pool_utilization_pct.set(100);
+        m.pool_last_sample_us.set(123_456);
         let snap = m.snapshot();
-        assert_eq!(snap.pool_utilization_pct, 75);
+        assert_eq!(snap.pool_count, 2);
+        assert_eq!(snap.pool_max_connections, 33);
+        assert_eq!(snap.pool_last_sample_us, 123_456);
+        assert_eq!(snap.pool_utilization_pct, 100);
     }
 
     #[test]
     fn db_metrics_snapshot_utilization_zero_total() {
         let m = DbMetrics::default();
-        // total_connections = 0 → no division by zero
+        // No background census has published any pressure yet.
         let snap = m.snapshot();
         assert_eq!(snap.pool_utilization_pct, 0);
     }
@@ -3709,13 +3749,7 @@ mod tests {
     fn db_metrics_snapshot_utilization_handles_large_values() {
         let m = DbMetrics::default();
 
-        m.pool_total_connections.set(u64::MAX);
-        m.pool_active_connections.set(u64::MAX);
-        let snap = m.snapshot();
-        assert_eq!(snap.pool_utilization_pct, 100);
-
-        m.pool_total_connections.set(1);
-        m.pool_active_connections.set(u64::MAX);
+        m.pool_utilization_pct.set(u64::MAX);
         let snap = m.snapshot();
         assert_eq!(snap.pool_utilization_pct, 100);
     }

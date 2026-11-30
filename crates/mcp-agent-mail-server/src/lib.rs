@@ -7295,8 +7295,10 @@ impl DispatchWorkerReaper {
                     if state.closed && state.workers.is_empty() && state.helpers == 0 {
                         return;
                     }
-                    let has_finished =
-                        state.workers.iter().any(|worker| worker.thread.is_finished());
+                    let has_finished = state
+                        .workers
+                        .iter()
+                        .any(|worker| worker.thread.is_finished());
                     if has_finished {
                         // Only this coordinator polls native completion. Idle
                         // helpers sleep without a timer, even after a burst
@@ -7337,7 +7339,10 @@ impl DispatchWorkerReaper {
             let mut state = lock_mutex(&self.state);
             if state.helpers != state.joining
                 || state.helpers >= MAX_PHYSICAL_DISPATCH_WORKERS
-                || !state.workers.iter().any(|worker| worker.thread.is_finished())
+                || !state
+                    .workers
+                    .iter()
+                    .any(|worker| worker.thread.is_finished())
             {
                 return Ok(());
             }
@@ -21308,6 +21313,7 @@ mod tests {
         metrics.db.pool_total_connections.set(100);
         metrics.db.pool_idle_connections.set(100);
         metrics.db.pool_active_connections.set(0);
+        metrics.db.pool_utilization_pct.set(0);
         metrics.db.pool_pending_requests.set(0);
         metrics.db.pool_over_80_since_us.set(0);
         mcp_agent_mail_core::set_shedding_enabled(true);
@@ -21345,6 +21351,10 @@ mod tests {
             .db
             .pool_active_connections
             .set(old.db.pool_active_connections);
+        metrics
+            .db
+            .pool_utilization_pct
+            .set(old.db.pool_utilization_pct);
         metrics
             .db
             .pool_pending_requests
@@ -22527,7 +22537,10 @@ mod tests {
             blocked.release();
             let all_released = wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 0);
             assert!(!blocked.timed_out.load(Ordering::Acquire));
-            assert!(still_blocked, "the test must not silently unblock its fault");
+            assert!(
+                still_blocked,
+                "the test must not silently unblock its fault"
+            );
             assert!(
                 reclaimed,
                 "the unrelated worker's reservation stayed charged: {held_before_release}"
@@ -22585,7 +22598,10 @@ mod tests {
                 "healthy retirement stopped behind TLS teardown: {held_before_release} slots held"
             );
             assert_eq!(completed_jobs.load(Ordering::Relaxed), 3);
-            assert!(all_released, "cleanup must release every physical reservation");
+            assert!(
+                all_released,
+                "cleanup must release every physical reservation"
+            );
         }
     }
 
