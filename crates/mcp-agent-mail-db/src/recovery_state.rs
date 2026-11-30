@@ -3872,7 +3872,9 @@ mod tests {
         recovered
             .execute_raw(
                 "CREATE UNIQUE INDEX recovery_contact_pair \
-                 ON agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id)",
+                 ON agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id); \
+                 UPDATE message_recipients SET read_ts=NULL, ack_ts=NULL \
+                 WHERE message_id=41 AND agent_id=29",
             )
             .unwrap();
         crate::reconstruct_state::restore(&recovered, root, true, Some(&manifest)).unwrap();
@@ -3887,24 +3889,33 @@ mod tests {
         assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), 999);
     }
 
+    fn prepare_retirement_database(conn: &impl SyncQuery, root: &Path) {
+        populate_database(conn);
+        // Ordinary consuming fetch preserves the first read timestamp. Start
+        // unread before sealing the baseline so 444 is a real first read.
+        conn.execute_raw(
+            "UPDATE message_recipients SET read_ts=NULL, ack_ts=NULL \
+             WHERE message_id=41 AND agent_id=29",
+        )
+        .unwrap();
+        install_pending_state_schema(conn);
+        ensure_checkpoint(conn, root).unwrap();
+    }
+
     #[test]
     fn pending_state_retirement_releases_archive_lock_before_sql_acknowledgement() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("canonical.sqlite3");
         let root = temporary.path().join("canonical-archive");
         let conn = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
-        populate_database(&conn);
-        install_pending_state_schema(&conn);
-        ensure_checkpoint(&conn, &root).unwrap();
+        prepare_retirement_database(&conn, &root);
         let peer = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
         assert_retirement_allows_receipt_publication(&conn, &peer, &root);
 
         let path = temporary.path().join("native.sqlite3");
         let root = temporary.path().join("native-archive");
         let conn = crate::DbConn::open_file(path.to_str().unwrap()).unwrap();
-        populate_database(&conn);
-        install_pending_state_schema(&conn);
-        ensure_checkpoint(&conn, &root).unwrap();
+        prepare_retirement_database(&conn, &root);
         let peer = crate::DbConn::open_file(path.to_str().unwrap()).unwrap();
         assert_retirement_allows_receipt_publication(&conn, &peer, &root);
     }
