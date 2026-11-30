@@ -7604,6 +7604,11 @@ mod tests {
                 )).unwrap();
                 let generation = conn.query_sync("SELECT generation_id FROM db_identity", &[])
                     .unwrap()[0].get_named::<String>("generation_id").unwrap();
+                let outbox_before = conn.query_sync(
+                    "SELECT COUNT(*) AS n FROM recovery_receipt_outbox WHERE agent_id=?",
+                    &[sqlmodel_core::Value::BigInt(agent_id)],
+                ).unwrap()[0].get_named::<i64>("n").unwrap();
+                assert_eq!(outbox_before, 0);
                 drop(conn);
                 let witness = mailbox.storage_root.join("recovery-state/read-revision.json");
                 let before = std::fs::read(&witness).unwrap();
@@ -7617,6 +7622,11 @@ mod tests {
                 assert_eq!(direct[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
                 assert_eq!(direct[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
                 assert!(conn.query_sync("SELECT message_id FROM project_mailbox_receipts WHERE agent_id=?", &[sqlmodel_core::Value::BigInt(agent_id)]).unwrap().is_empty(), "failed fetch must leave shared mail unread for the same retry");
+                assert_eq!(conn.query_sync(
+                    "SELECT COUNT(*) AS n FROM recovery_receipt_outbox WHERE agent_id=?",
+                    &[sqlmodel_core::Value::BigInt(agent_id)],
+                ).unwrap()[0].get_named::<i64>("n").unwrap(), outbox_before,
+                    "a refused page must roll back both trigger-created outbox snapshots");
                 assert_eq!(std::fs::read(&witness).unwrap(), before);
                 conn.execute_raw("UPDATE receipt_fault_control SET enabled=0").unwrap();
                 drop(conn);

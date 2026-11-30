@@ -20,7 +20,7 @@
 //! File-backed mailboxes enable it by default; set
 //! `AM_MESSAGE_ARCHIVE_RECONCILE_ENABLED=false` to disable it. Bounded recent
 //! catch-up and rotating history passes run once per minute in steady state.
-//! Successful, uncontended catch-up batches run in finite bursts. All three
+//! Successful, uncontended catch-up batches run in finite bursts. All repair
 //! lanes share a cooperative 250 ms quantum; actual active wall time, including
 //! slow batches and observers, earns four times as much rest for a 20% worker
 //! duty target. This is not a hard I/O deadline or a limit on other threads.
@@ -45,6 +45,12 @@
 //! slow lane from monopolizing every turn without bypassing per-ID cooldowns
 //! or publication locks.
 //!
+//! Committed receipt and contact changes have an independent durable outbox.
+//! Its default-on lane finishes publication after crashes or archive failures,
+//! including when no later client request arrives. Set
+//! `AM_RECOVERY_STATE_RECONCILE_ENABLED=false` to pause this lane. Each pass
+//! publishes at most 32 records per batch within the same shared work quantum.
+//!
 //! The worker runs on a dedicated OS thread with `std::thread::sleep` between
 //! iterations, matching the pattern in `cleanup.rs` and `ack_ttl.rs`.
 //! Unwinding runs restart on that same owned thread after bounded backoff.
@@ -57,6 +63,7 @@ mod agent_catch_up;
 mod catch_up;
 mod reservation_catch_up;
 mod schedule;
+mod state_catch_up;
 mod supervisor;
 
 use asupersync::Cx;
@@ -106,6 +113,7 @@ fn maintenance_worker_enabled(config: &Config) -> bool {
         || message_archive_reconcile::enabled(config)
         || agent_reconcile::enabled(config)
         || reservation_reconcile::enabled(config)
+        || state_catch_up::enabled(config)
 }
 
 fn maintenance_poll_interval(report_interval: Duration, repair_enabled: bool) -> Duration {
@@ -253,14 +261,20 @@ fn retention_loop(config: &Config, settled_before_us: i64, last_report: &mut Opt
     let message_repair_enabled = message_archive_reconcile::enabled(config);
     let agent_repair_enabled = agent_reconcile::enabled(config);
     let reservation_repair_enabled = reservation_reconcile::enabled(config);
-    let repair_enabled =
-        message_repair_enabled || agent_repair_enabled || reservation_repair_enabled;
+    let state_repair_enabled = state_catch_up::enabled(config);
+    let repair_enabled = message_repair_enabled
+        || agent_repair_enabled
+        || reservation_repair_enabled
+        || state_repair_enabled;
     let poll_interval = maintenance_poll_interval(interval, repair_enabled);
     let mut repair_schedule = schedule::RepairSchedule::new(
         poll_interval,
-        message_repair_enabled,
-        agent_repair_enabled,
-        reservation_repair_enabled,
+        [
+            message_repair_enabled,
+            agent_repair_enabled,
+            reservation_repair_enabled,
+            state_repair_enabled,
+        ],
     );
     let startup_delay = poll_interval.min(Duration::from_secs(10));
     let needs_db = message_retention_needs_db(config) || repair_enabled;
@@ -268,6 +282,7 @@ fn retention_loop(config: &Config, settled_before_us: i64, last_report: &mut Opt
     let mut cursor = ReconcileCursor::settled_before(settled_before_us);
     let mut agent_cursor = AgentReconcileCursor::default();
     let mut reservation_cursor = ReservationReconcileCursor::default();
+    let mut state_cursor = state_catch_up::Cursor::default();
     let mut reservation_last_repair_us: Option<i64> = None;
     let mut reservation_progress_warned = false;
     let mut prune_cursor = ArchivePruneCursor::default();
@@ -278,6 +293,7 @@ fn retention_loop(config: &Config, settled_before_us: i64, last_report: &mut Opt
         message_archive_reconcile_enabled = message_repair_enabled,
         agent_archive_reconcile_enabled = agent_repair_enabled,
         reservation_release_reconcile_enabled = reservation_repair_enabled,
+        recovery_state_reconcile_enabled = state_repair_enabled,
         retention_enabled = config.retention_report_enabled,
         quota_enabled = config.quota_enabled,
         messages_retention_days = config.messages_retention_days,
@@ -331,9 +347,9 @@ fn retention_loop(config: &Config, settled_before_us: i64, last_report: &mut Opt
         // deadline before borrowing the pool, creating a Cx or reading SQL.
         // Missing pools and errors get the normal retry delay, without a
         // fabricated successful storage report or a discarded repair cursor.
-        // All three lanes spend one shared quantum. Rotate the starting lane
+        // All repair lanes spend one shared quantum. Rotate the starting lane
         // after actual admission so a slow message/Git operation cannot starve
-        // profiles or releases. Skipped deadlines consume no turn or source I/O.
+        // profiles, releases or receipts. Skipped deadlines consume no source I/O.
         for lane in repair_schedule.lane_order() {
             if SHUTDOWN.load(Ordering::Acquire) || turn.exhausted(Instant::now()) {
                 break;
@@ -501,6 +517,33 @@ fn retention_loop(config: &Config, settled_before_us: i64, last_report: &mut Opt
                 error = %error, "reservation release reconciliation refused; retrying next cycle");
             pool = None;
         }
+                }
+
+                schedule::Lane::RecoveryState => {
+                    if let Some(Err(error)) = repair_schedule.run_in_turn_if_due(
+                        &turn,
+                        schedule::Lane::RecoveryState,
+                        Instant::now,
+                        || {
+                            if SHUTDOWN.load(Ordering::Acquire) {
+                                return None;
+                            }
+                            let live_pool = pool.as_ref()?;
+                            let cx = worker_cx();
+                            Some(state_catch_up::run(
+                                &cx,
+                                live_pool,
+                                config,
+                                &mut state_cursor,
+                                &SHUTDOWN,
+                                &turn,
+                            ))
+                        },
+                    ) {
+                        warn!(target: "maintenance", event = "recovery_state_source_unavailable",
+                            error = %error, "receipt and contact recovery deferred; retrying next cycle");
+                        pool = None;
+                    }
                 }
             }
         }
@@ -1509,37 +1552,42 @@ mod tests {
     #[test]
     fn archive_repair_starts_without_enabling_destructive_retention() {
         let config = Config::default();
-        for messages in [false, true] {
-            for agents in [false, true] {
-                for reservations in [false, true] {
-                    mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-                        &[
-                            (
-                                "AM_MESSAGE_ARCHIVE_RECONCILE_ENABLED",
-                                if messages { "true" } else { "false" },
-                            ),
-                            (
-                                "AM_AGENT_ARCHIVE_RECONCILE_ENABLED",
-                                if agents { "true" } else { "false" },
-                            ),
-                            (
-                                "AM_RESERVATION_ARCHIVE_RECONCILE_ENABLED",
-                                if reservations { "true" } else { "false" },
-                            ),
-                        ],
-                        || {
-                            assert_eq!(message_archive_reconcile::enabled(&config), messages);
-                            assert_eq!(agent_reconcile::enabled(&config), agents);
-                            assert_eq!(reservation_reconcile::enabled(&config), reservations);
-                            assert_eq!(
-                                maintenance_worker_enabled(&config),
-                                messages || agents || reservations,
-                                "messages={messages}, agents={agents}, reservations={reservations}",
-                            );
-                        },
+        for mask in 0..16 {
+            let messages = mask & 1 != 0;
+            let agents = mask & 2 != 0;
+            let reservations = mask & 4 != 0;
+            let state = mask & 8 != 0;
+            mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+                &[
+                    (
+                        "AM_MESSAGE_ARCHIVE_RECONCILE_ENABLED",
+                        if messages { "true" } else { "false" },
+                    ),
+                    (
+                        "AM_AGENT_ARCHIVE_RECONCILE_ENABLED",
+                        if agents { "true" } else { "false" },
+                    ),
+                    (
+                        "AM_RESERVATION_ARCHIVE_RECONCILE_ENABLED",
+                        if reservations { "true" } else { "false" },
+                    ),
+                    (
+                        "AM_RECOVERY_STATE_RECONCILE_ENABLED",
+                        if state { "true" } else { "false" },
+                    ),
+                ],
+                || {
+                    assert_eq!(message_archive_reconcile::enabled(&config), messages);
+                    assert_eq!(agent_reconcile::enabled(&config), agents);
+                    assert_eq!(reservation_reconcile::enabled(&config), reservations);
+                    assert_eq!(state_catch_up::enabled(&config), state);
+                    assert_eq!(
+                        maintenance_worker_enabled(&config),
+                        mask != 0,
+                        "mask={mask}"
                     );
-                }
-            }
+                },
+            );
         }
         assert!(!message_retention_needs_db(&config));
         let selected = retention_pool_config(&config);
@@ -1559,6 +1607,7 @@ mod tests {
                 ("AM_MESSAGE_ARCHIVE_RECONCILE_ENABLED", "false"),
                 ("AM_AGENT_ARCHIVE_RECONCILE_ENABLED", "false"),
                 ("AM_RESERVATION_ARCHIVE_RECONCILE_ENABLED", "false"),
+                ("AM_RECOVERY_STATE_RECONCILE_ENABLED", "false"),
             ],
             || {
                 assert!(!maintenance_worker_enabled(&Config::default()));

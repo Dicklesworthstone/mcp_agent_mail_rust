@@ -39,8 +39,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 
-fn cache_scope_for_pool(pool: &DbPool) -> String {
-    pool.sqlite_identity_key()
+fn cache_scope_for_pool(pool: &DbPool) -> crate::cache::ReadCacheScope {
+    pool.read_cache_scope()
 }
 
 /// Keep a committed mutation and its recovery publication on one side of the
@@ -4259,7 +4259,7 @@ async fn cleanup_committed_agent_after_consistency_failure(
     try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
     drop(conn);
     crate::cache::read_cache().invalidate_agent_scoped(
-        &cache_scope_for_pool(pool),
+        cache_scope_for_pool(pool),
         project_id,
         agent_name,
         Some(agent_id),
@@ -4352,6 +4352,10 @@ async fn cleanup_committed_message_after_consistency_failure(
     for table in [
         "message_delivery_signal_receipts",
         "inbox_delivery_events",
+        // Failed-send compensation removes the message's archive authority,
+        // unlike ordinary retention. Remove queued receipt retries for this
+        // rejected message along with the source rows they describe.
+        "recovery_receipt_outbox",
         "project_mailbox_receipts",
         "project_mailbox_deliveries",
     ] {
@@ -4435,7 +4439,7 @@ async fn cleanup_committed_message_after_consistency_failure(
     let cache = crate::cache::read_cache();
     let cache_scope = cache_scope_for_pool(pool);
     for agent_id in affected_agent_ids {
-        cache.invalidate_inbox_stats_scoped(&cache_scope, agent_id);
+        cache.invalidate_inbox_stats_scoped(cache_scope, agent_id);
     }
     Outcome::Ok(())
 }
@@ -4855,7 +4859,7 @@ pub async fn ensure_project(
     let cache_scope = cache_scope_for_pool(pool);
 
     // Fast path: check cache first
-    if let Some(cached) = crate::cache::read_cache().get_project_scoped(&cache_scope, &slug) {
+    if let Some(cached) = crate::cache::read_cache().get_project_scoped(cache_scope, &slug) {
         return Outcome::Ok(cached);
     }
 
@@ -4877,7 +4881,7 @@ pub async fn ensure_project(
             if let Some(r) = rows.first() {
                 match decode_project_row(r) {
                     Ok(row) => {
-                        crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                        crate::cache::read_cache().put_project_scoped(cache_scope, &row);
                         return Outcome::Ok(row);
                     }
                     Err(e) => return Outcome::Err(e),
@@ -4898,7 +4902,7 @@ pub async fn ensure_project(
     .await
     {
         Outcome::Ok(Some(row)) => {
-            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+            crate::cache::read_cache().put_project_scoped(cache_scope, &row);
             return Outcome::Ok(row);
         }
         Outcome::Ok(None) => {}
@@ -5013,7 +5017,7 @@ pub async fn ensure_project(
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     };
-    crate::cache::read_cache().put_project_scoped(&cache_scope, &fresh);
+    crate::cache::read_cache().put_project_scoped(cache_scope, &fresh);
     Outcome::Ok(fresh)
 }
 
@@ -5024,7 +5028,7 @@ pub async fn get_project_by_slug(
     slug: &str,
 ) -> Outcome<ProjectRow, DbError> {
     let cache_scope = cache_scope_for_pool(pool);
-    if let Some(cached) = crate::cache::read_cache().get_project_scoped(&cache_scope, slug) {
+    if let Some(cached) = crate::cache::read_cache().get_project_scoped(cache_scope, slug) {
         return Outcome::Ok(cached);
     }
 
@@ -5049,7 +5053,7 @@ pub async fn get_project_by_slug(
                 if let Some(row) = rows.first() {
                     match decode_project_row(row) {
                         Ok(row) => {
-                            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                            crate::cache::read_cache().put_project_scoped(cache_scope, &row);
                             Outcome::Ok(row)
                         }
                         Err(e) => Outcome::Err(e),
@@ -5064,7 +5068,7 @@ pub async fn get_project_by_slug(
                     .await
                     {
                         Outcome::Ok(Some(row)) => {
-                            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                            crate::cache::read_cache().put_project_scoped(cache_scope, &row);
                             Outcome::Ok(row)
                         }
                         Outcome::Ok(None) => Outcome::Err(DbError::not_found("Project", slug)),
@@ -5097,7 +5101,7 @@ pub async fn get_project_by_human_key_exact(
 ) -> Outcome<ProjectRow, DbError> {
     let cache_scope = cache_scope_for_pool(pool);
     if let Some(cached) =
-        crate::cache::read_cache().get_project_by_human_key_scoped(&cache_scope, human_key)
+        crate::cache::read_cache().get_project_by_human_key_scoped(cache_scope, human_key)
     {
         return Outcome::Ok(cached);
     }
@@ -5121,7 +5125,7 @@ pub async fn get_project_by_human_key_exact(
                 if let Some(row) = rows.first() {
                     match decode_project_row(row) {
                         Ok(row) => {
-                            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                            crate::cache::read_cache().put_project_scoped(cache_scope, &row);
                             Outcome::Ok(row)
                         }
                         Err(e) => Outcome::Err(e),
@@ -5136,7 +5140,7 @@ pub async fn get_project_by_human_key_exact(
                     .await
                     {
                         Outcome::Ok(Some(row)) => {
-                            crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                            crate::cache::read_cache().put_project_scoped(cache_scope, &row);
                             Outcome::Ok(row)
                         }
                         Outcome::Ok(None) => Outcome::Err(DbError::not_found("Project", human_key)),
@@ -5210,7 +5214,7 @@ pub async fn get_project_by_id(
             if let Some(row) = rows.first() {
                 match decode_project_row(row) {
                     Ok(row) => {
-                        crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                        crate::cache::read_cache().put_project_scoped(cache_scope, &row);
                         Outcome::Ok(row)
                     }
                     Err(e) => Outcome::Err(e),
@@ -5222,7 +5226,7 @@ pub async fn get_project_by_id(
                 .await
                 {
                     Outcome::Ok(Some(row)) => {
-                        crate::cache::read_cache().put_project_scoped(&cache_scope, &row);
+                        crate::cache::read_cache().put_project_scoped(cache_scope, &row);
                         Outcome::Ok(row)
                     }
                     Outcome::Ok(None) => {
@@ -6632,7 +6636,7 @@ pub async fn register_agent_guarded(
         );
     }
 
-    crate::cache::read_cache().put_agent_scoped(&cache_scope_for_pool(pool), &final_agent);
+    crate::cache::read_cache().put_agent_scoped(cache_scope_for_pool(pool), &final_agent);
     Outcome::Ok(final_agent)
 }
 
@@ -6853,7 +6857,7 @@ pub async fn compare_and_swap_agent_registration_token(
         // Invalidate rather than repopulate: another credential operation may
         // already have committed after ours. Never install an older secret.
         crate::cache::read_cache().invalidate_agent_scoped(
-            &cache_scope_for_pool(pool),
+            cache_scope_for_pool(pool),
             agent.project_id,
             &agent.name,
             agent.id,
@@ -7071,7 +7075,7 @@ pub async fn create_agent(
         );
     }
 
-    crate::cache::read_cache().put_agent_scoped(&cache_scope_for_pool(pool), &final_agent);
+    crate::cache::read_cache().put_agent_scoped(cache_scope_for_pool(pool), &final_agent);
     Outcome::Ok(final_agent)
 }
 
@@ -7083,7 +7087,7 @@ pub async fn get_agent(
     name: &str,
 ) -> Outcome<AgentRow, DbError> {
     if let Some(cached) =
-        crate::cache::read_cache().get_agent_scoped(&cache_scope_for_pool(pool), project_id, name)
+        crate::cache::read_cache().get_agent_scoped(cache_scope_for_pool(pool), project_id, name)
     {
         return Outcome::Ok(cached);
     }
@@ -7120,8 +7124,7 @@ pub async fn get_agent(
                 || Outcome::Err(DbError::not_found("Agent", format!("{project_id}:{name}"))),
                 |row| {
                     let agent = decode_agent_row_indexed(row);
-                    crate::cache::read_cache()
-                        .put_agent_scoped(&cache_scope_for_pool(pool), &agent);
+                    crate::cache::read_cache().put_agent_scoped(cache_scope_for_pool(pool), &agent);
                     Outcome::Ok(agent)
                 },
             ),
@@ -7136,7 +7139,7 @@ pub async fn get_agent(
 /// Get agent by id (cache-first).
 pub async fn get_agent_by_id(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<AgentRow, DbError> {
     if let Some(cached) =
-        crate::cache::read_cache().get_agent_by_id_scoped(&cache_scope_for_pool(pool), agent_id)
+        crate::cache::read_cache().get_agent_by_id_scoped(cache_scope_for_pool(pool), agent_id)
     {
         return Outcome::Ok(cached);
     }
@@ -7162,7 +7165,7 @@ pub async fn get_agent_by_id(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<A
             || Outcome::Err(DbError::not_found("Agent", agent_id.to_string())),
             |row| {
                 let agent = decode_agent_row_indexed(row);
-                crate::cache::read_cache().put_agent_scoped(&cache_scope_for_pool(pool), &agent);
+                crate::cache::read_cache().put_agent_scoped(cache_scope_for_pool(pool), &agent);
                 Outcome::Ok(agent)
             },
         ),
@@ -7658,7 +7661,7 @@ pub async fn get_agents_by_ids(
     let cache = crate::cache::read_cache();
     let cache_scope = cache_scope_for_pool(pool);
     for id in agent_ids {
-        if let Some(cached) = cache.get_agent_by_id_scoped(&cache_scope, *id) {
+        if let Some(cached) = cache.get_agent_by_id_scoped(cache_scope, *id) {
             out.push(cached);
         } else {
             missing_ids.push(*id);
@@ -7696,7 +7699,7 @@ pub async fn get_agents_by_ids(
             Outcome::Ok(rows) => {
                 for row in rows {
                     let agent = decode_agent_row_indexed(&row);
-                    crate::cache::read_cache().put_agent_scoped(&cache_scope, &agent);
+                    crate::cache::read_cache().put_agent_scoped(cache_scope, &agent);
                     out.push(agent);
                 }
             }
@@ -7850,13 +7853,8 @@ pub async fn touch_agent(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<bool,
             // policy change). This costs one re-read per agent per interval.
             let cache = crate::cache::read_cache();
             let scope = cache_scope_for_pool(pool);
-            if let Some(agent) = cache.get_agent_by_id_scoped(&scope, agent_id) {
-                cache.invalidate_agent_scoped(
-                    &scope,
-                    agent.project_id,
-                    &agent.name,
-                    Some(agent_id),
-                );
+            if let Some(agent) = cache.get_agent_by_id_scoped(scope, agent_id) {
+                cache.invalidate_agent_scoped(scope, agent.project_id, &agent.name, Some(agent_id));
             }
             Outcome::Ok(true)
         }
@@ -7878,7 +7876,7 @@ pub async fn flush_deferred_touches(cx: &Cx, pool: &DbPool) -> Outcome<(), DbErr
     if !read_cache.has_pending_touches() {
         return Outcome::Ok(());
     }
-    let pending = read_cache.drain_touches_scoped(&cache_scope);
+    let pending = read_cache.drain_touches_scoped(cache_scope);
     if pending.is_empty() {
         return Outcome::Ok(());
     }
@@ -7957,22 +7955,25 @@ pub async fn flush_deferred_touches(cx: &Cx, pool: &DbPool) -> Outcome<(), DbErr
     match flush_outcome {
         Outcome::Ok(()) => Outcome::Ok(()),
         Outcome::Err(e) => {
-            re_enqueue_touches(&cache_scope, &pending);
+            re_enqueue_touches(cache_scope, &pending);
             Outcome::Err(e)
         }
         Outcome::Cancelled(r) => {
-            re_enqueue_touches(&cache_scope, &pending);
+            re_enqueue_touches(cache_scope, &pending);
             Outcome::Cancelled(r)
         }
         Outcome::Panicked(p) => {
-            re_enqueue_touches(&cache_scope, &pending);
+            re_enqueue_touches(cache_scope, &pending);
             Outcome::Panicked(p)
         }
     }
 }
 
 /// Re-enqueue touches that failed to flush, so they aren't lost.
-fn re_enqueue_touches(scope: &str, pending: &std::collections::HashMap<i64, i64>) {
+fn re_enqueue_touches(
+    scope: crate::cache::ReadCacheScope,
+    pending: &std::collections::HashMap<i64, i64>,
+) {
     let cache = crate::cache::read_cache();
     for (&agent_id, &ts) in pending {
         cache.enqueue_touch_scoped(scope, agent_id, ts);
@@ -8155,7 +8156,7 @@ pub async fn set_agent_contact_policy(
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     };
-    crate::cache::read_cache().put_agent_scoped(&cache_scope_for_pool(pool), &agent);
+    crate::cache::read_cache().put_agent_scoped(cache_scope_for_pool(pool), &agent);
     Outcome::Ok(agent)
 }
 
@@ -8422,8 +8423,8 @@ pub async fn set_agent_reaper_exempt(
         let cache = crate::cache::read_cache();
         let scope = cache_scope_for_pool(pool);
         let agent = &update.agent;
-        cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
-        cache.put_agent_scoped(&scope, agent);
+        cache.invalidate_agent_scoped(scope, agent.project_id, &agent.name, agent.id);
+        cache.put_agent_scoped(scope, agent);
     }
     Outcome::Ok(update)
 }
@@ -8544,8 +8545,8 @@ pub async fn set_agent_retired_at_guarded(
 
     let cache = crate::cache::read_cache();
     let scope = cache_scope_for_pool(pool);
-    cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
-    cache.put_agent_scoped(&scope, &agent);
+    cache.invalidate_agent_scoped(scope, agent.project_id, &agent.name, agent.id);
+    cache.put_agent_scoped(scope, &agent);
     Outcome::Ok(agent)
 }
 
@@ -8643,8 +8644,8 @@ pub async fn retire_agent_if_stale(
     if let Some(agent) = &changed {
         let cache = crate::cache::read_cache();
         let scope = cache_scope_for_pool(pool);
-        cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
-        cache.put_agent_scoped(&scope, agent);
+        cache.invalidate_agent_scoped(scope, agent.project_id, &agent.name, agent.id);
+        cache.put_agent_scoped(scope, agent);
     }
     Outcome::Ok(changed)
 }
@@ -8783,8 +8784,8 @@ pub async fn deregister_agent_guarded(
 
     let cache = crate::cache::read_cache();
     let scope = cache_scope_for_pool(pool);
-    cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, agent.id);
-    cache.put_agent_scoped(&scope, &agent);
+    cache.invalidate_agent_scoped(scope, agent.project_id, &agent.name, agent.id);
+    cache.put_agent_scoped(scope, &agent);
     Outcome::Ok(agent)
 }
 
@@ -8891,7 +8892,7 @@ pub async fn set_agent_contact_policy_by_name(
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     };
-    crate::cache::read_cache().put_agent_scoped(&cache_scope_for_pool(pool), &agent);
+    crate::cache::read_cache().put_agent_scoped(cache_scope_for_pool(pool), &agent);
     Outcome::Ok(agent)
 }
 
@@ -10248,7 +10249,7 @@ pub async fn create_message_with_recipients_with_sender_proof(
     let cache = crate::cache::read_cache();
     let cache_scope = cache_scope_for_pool(pool);
     for agent_id in &recipient_agent_ids {
-        cache.invalidate_inbox_stats_scoped(&cache_scope, *agent_id);
+        cache.invalidate_inbox_stats_scoped(cache_scope, *agent_id);
     }
     Outcome::Ok(IdempotentOutcome::Fresh(row))
 }
@@ -13129,39 +13130,55 @@ pub async fn fetch_inbox_unread_metadata(
 /// Acquire the live connection before the caller locks the notification.
 ///
 /// The returned callback checks both inbox lanes synchronously, without
-/// retries, and authorizes clearing only after a successful empty read.
+/// retries, and authorizes clearing only after a successful empty read. It owns
+/// recovery admission until dropped: callers must keep it alive through signal
+/// removal by borrowing it in their clear predicate.
 pub async fn prepare_inbox_drain_check<'a>(
     cx: &'a Cx,
     pool: &DbPool,
     project_id: i64,
     agent_id: i64,
 ) -> Outcome<impl Fn() -> bool + use<'a>, DbError> {
-    acquire_conn(cx, pool).await.map(|conn| {
-        move || {
-            // Failed or interrupted snapshot cleanup must retire the checkout.
-            conn.retire_on_drop.store(true, Ordering::Release);
-            let result = crate::sync::fetch_inbox_filtered_rows_with_cx(
-                cx,
-                &**conn,
-                project_id,
-                agent_id,
-                None,
-                1,
-                crate::sync::InboxFetchOptions {
-                    urgent_only: false,
-                    unread_only: true,
-                    ack_required_only: false,
-                    ack_overdue_before: None,
-                    topic: None,
-                    body_policy: crate::sync::InboxBodyPolicy::MetadataOnly,
-                },
-            );
-            if let Outcome::Ok(rows) = result {
-                conn.retire_on_drop.store(false, Ordering::Release);
-                rows.is_empty() && !cx.is_cancel_requested()
-            } else {
-                false
-            }
+    let conn = match acquire_conn(cx, pool).await {
+        Outcome::Ok(conn) => conn,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    // Checkout can initialize a cold pool and must precede admission. An old
+    // checkout can survive recovery; it must not clear a newer generation's
+    // wakeup after observing its own now-obsolete inbox as empty.
+    let recovery_write = match recovery_state_write_activity(pool, "notification signal clear") {
+        Ok(guard) => guard,
+        Err(error) => return Outcome::Err(error),
+    };
+    Outcome::Ok(move || {
+        // Capture ownership in the callback, not merely during this read. The
+        // caller still needs this lease when it removes the signal afterward.
+        let _recovery_write = &recovery_write;
+        // Failed or interrupted snapshot cleanup must retire the checkout.
+        conn.retire_on_drop.store(true, Ordering::Release);
+        let result = crate::sync::fetch_inbox_filtered_rows_with_cx(
+            cx,
+            &**conn,
+            project_id,
+            agent_id,
+            None,
+            1,
+            crate::sync::InboxFetchOptions {
+                urgent_only: false,
+                unread_only: true,
+                ack_required_only: false,
+                ack_overdue_before: None,
+                topic: None,
+                body_policy: crate::sync::InboxBodyPolicy::MetadataOnly,
+            },
+        );
+        if let Outcome::Ok(rows) = result {
+            conn.retire_on_drop.store(false, Ordering::Release);
+            rows.is_empty() && !cx.is_cancel_requested()
+        } else {
+            false
         }
     })
 }
@@ -14899,7 +14916,7 @@ pub async fn mark_message_read(
         // unread/ack counts for a full TTL. Matches the post-commit pattern
         // already used by the message create/delete paths.
         crate::cache::read_cache()
-            .invalidate_inbox_stats_scoped(&cache_scope_for_pool(pool), agent_id);
+            .invalidate_inbox_stats_scoped(cache_scope_for_pool(pool), agent_id);
         if let Err(error) = archive_receipts_after_commit(pool, &conn, agent_id, &[message_id]) {
             return Outcome::Err(error);
         }
@@ -14974,7 +14991,7 @@ pub async fn mark_messages_read_batch(
         // Post-commit invalidation — see mark_message_read (an in-tx
         // invalidate lets a concurrent reader repopulate stale counts).
         crate::cache::read_cache()
-            .invalidate_inbox_stats_scoped(&cache_scope_for_pool(pool), agent_id);
+            .invalidate_inbox_stats_scoped(cache_scope_for_pool(pool), agent_id);
         if let Err(error) = archive_receipts_after_commit(pool, &conn, agent_id, message_ids) {
             return Outcome::Err(error);
         }
@@ -15281,7 +15298,7 @@ pub async fn mark_messages_read_bulk(
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         // Post-commit invalidation — see mark_message_read.
         crate::cache::read_cache()
-            .invalidate_inbox_stats_scoped(&cache_scope_for_pool(pool), agent_id);
+            .invalidate_inbox_stats_scoped(cache_scope_for_pool(pool), agent_id);
 
         // Include already-read receipts: a prior call may have committed its
         // database changes but failed archive publication, leaving this retry
@@ -15821,7 +15838,7 @@ pub async fn prune_verified_settled_messages(
         // counts (see mark_message_read).
         let scope = cache_scope_for_pool(pool);
         for agent_id in chunk_agents {
-            crate::cache::read_cache().invalidate_inbox_stats_scoped(&scope, agent_id);
+            crate::cache::read_cache().invalidate_inbox_stats_scoped(scope, agent_id);
         }
     }
 
@@ -16117,7 +16134,7 @@ async fn acknowledge_message_impl(
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         // Post-commit invalidation — see mark_message_read.
         crate::cache::read_cache()
-            .invalidate_inbox_stats_scoped(&cache_scope_for_pool(pool), agent_id);
+            .invalidate_inbox_stats_scoped(cache_scope_for_pool(pool), agent_id);
         if let Err(error) = archive_receipts_after_commit(pool, &conn, agent_id, &[message_id]) {
             return Outcome::Err(error);
         }
@@ -16269,7 +16286,7 @@ pub async fn acknowledge_messages_batch(
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         // Post-commit invalidation — see mark_message_read.
         crate::cache::read_cache()
-            .invalidate_inbox_stats_scoped(&cache_scope_for_pool(pool), agent_id);
+            .invalidate_inbox_stats_scoped(cache_scope_for_pool(pool), agent_id);
         if let Err(error) =
             archive_receipts_after_commit(pool, &conn, agent_id, &unique_message_ids)
         {
@@ -16295,8 +16312,7 @@ pub async fn get_inbox_stats(
 ) -> Outcome<Option<InboxStatsRow>, DbError> {
     // Check cache first (30s TTL).
     let cache_scope = cache_scope_for_pool(pool);
-    if let Some(cached) = crate::cache::read_cache().get_inbox_stats_scoped(&cache_scope, agent_id)
-    {
+    if let Some(cached) = crate::cache::read_cache().get_inbox_stats_scoped(cache_scope, agent_id) {
         return Outcome::Ok(Some(cached));
     }
 
@@ -16343,7 +16359,7 @@ pub async fn get_inbox_stats(
                     },
                 };
                 // Populate cache for next lookup.
-                crate::cache::read_cache().put_inbox_stats_scoped(&cache_scope, &stats);
+                crate::cache::read_cache().put_inbox_stats_scoped(cache_scope, &stats);
                 Outcome::Ok(Some(stats))
             }
         }
@@ -16671,7 +16687,7 @@ pub async fn rebuild_all_inbox_stats(cx: &Cx, pool: &DbPool) -> Outcome<(), DbEr
 
     try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
 
-    crate::cache::read_cache().invalidate_all_inbox_stats_scoped(&cache_scope_for_pool(pool));
+    crate::cache::read_cache().invalidate_all_inbox_stats_scoped(cache_scope_for_pool(pool));
 
     Outcome::Ok(())
 }
@@ -17143,8 +17159,8 @@ async fn record_reservation_activity_in_tx(
 fn invalidate_reservation_holder_cache(pool: &DbPool, agent_id: i64) {
     let cache = crate::cache::read_cache();
     let scope = cache_scope_for_pool(pool);
-    if let Some(agent) = cache.get_agent_by_id_scoped(&scope, agent_id) {
-        cache.invalidate_agent_scoped(&scope, agent.project_id, &agent.name, Some(agent_id));
+    if let Some(agent) = cache.get_agent_by_id_scoped(scope, agent_id) {
+        cache.invalidate_agent_scoped(scope, agent.project_id, &agent.name, Some(agent_id));
     }
 }
 
@@ -21945,7 +21961,7 @@ pub async fn insert_system_agent(
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     };
-    crate::cache::read_cache().put_agent_scoped(&cache_scope_for_pool(pool), &found);
+    crate::cache::read_cache().put_agent_scoped(cache_scope_for_pool(pool), &found);
     Outcome::Ok(found)
 }
 
@@ -23986,6 +24002,165 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inbox_drain_check_keeps_recovery_admission_until_callback_drop() {
+        // Promotion admission is process-global. Keep this real database and
+        // barrier schedule out of unrelated tests' pool bootstrap paths.
+        const CHILD: &str = "AM_TEST_INBOX_DRAIN_PROMOTION_CHILD";
+        let thread = std::thread::current();
+        let name = thread.name().expect("named test");
+        if std::env::var(CHILD).as_deref() != Ok(name) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, name)
+                .output()
+                .expect("run isolated inbox drain admission test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "inbox drain admission failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = crate::pool::DbPoolConfig {
+            database_url: format!("sqlite:///{}", directory.path().join("mail.db").display()),
+            storage_root: Some(directory.path().join("archive")),
+            min_connections: 1,
+            max_connections: 2,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let writer_pool = crate::get_or_create_pool(&config).expect("create inbox test pool");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects(id,slug,human_key,created_at) \
+                 VALUES(1,'inbox-drain','/inbox-drain',1); \
+                 INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(1,1,'Sender','test','test',1,1), \
+                       (2,1,'BlueLake','test','test',1,1)",
+            )
+            .unwrap();
+        });
+        let read_pool =
+            crate::get_or_create_live_query_only_pool(&config).expect("live query-only inbox pool");
+        let can_clear = runtime
+            .block_on(prepare_inbox_drain_check(&cx, &read_pool, 1, 2))
+            .into_result()
+            .expect("prepare empty inbox check");
+        assert_eq!(crate::write_barrier::active_writer_count(), 1);
+        assert!(crate::write_barrier::try_acquire_promotion_barrier_if_idle().is_none());
+        // The tool passes a borrowed predicate to signal removal. Returning
+        // true must not release its prepared callback's generation lease.
+        let clear_predicate = &can_clear;
+        assert!(clear_predicate());
+        assert_eq!(crate::write_barrier::active_writer_count(), 1);
+        assert!(
+            crate::write_barrier::try_acquire_promotion_barrier_if_idle().is_none(),
+            "recovery must remain excluded between the empty read and signal removal"
+        );
+
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(1,1,1,'direct delivery','body',10); \
+                 INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to')",
+            )
+            .unwrap();
+        });
+        assert!(!can_clear(), "a concurrent direct delivery preserves its signal");
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "UPDATE message_recipients SET read_ts = 11 WHERE message_id = 1 AND agent_id = 2; \
+                 INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(2,1,1,'shared delivery','body',20); \
+                 INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+                 VALUES(2,1,'to',20)",
+            )
+            .unwrap();
+        });
+        assert!(!can_clear(), "a concurrent shared delivery preserves its signal");
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts) VALUES(2,2,21)",
+            )
+            .unwrap();
+        });
+        assert!(can_clear(), "both consumed inbox lanes permit signal removal");
+        assert_eq!(crate::write_barrier::active_writer_count(), 1);
+        drop(can_clear);
+        assert_eq!(crate::write_barrier::active_writer_count(), 0);
+
+        let owner = crate::write_barrier::try_acquire_promotion_barrier_if_idle()
+            .expect("dropping the callback releases promotion admission");
+        let blocked_pool = read_pool.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let blocked_reader = std::thread::spawn(move || {
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            let cx = Cx::for_testing();
+            let refused = matches!(
+                runtime.block_on(prepare_inbox_drain_check(&cx, &blocked_pool, 1, 2)),
+                Outcome::Err(DbError::ResourceBusy(_))
+            );
+            done_tx.send(refused).unwrap();
+        });
+        let refused = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let writers_while_promoting = crate::write_barrier::active_writer_count();
+        drop(owner);
+        blocked_reader.join().expect("blocked inbox reader exits");
+        assert!(
+            refused.expect("notification preparation must promptly refuse promotion"),
+            "active promotion must not produce a clear predicate"
+        );
+        assert_eq!(writers_while_promoting, 0);
+        let can_clear = runtime
+            .block_on(prepare_inbox_drain_check(&cx, &read_pool, 1, 2))
+            .into_result()
+            .expect("retry after promotion");
+        assert!(can_clear());
+        drop(can_clear);
+        assert_eq!(crate::write_barrier::active_writer_count(), 0);
+
+        // Runtime recovery retires even a healthy file's engine after a
+        // parser-only rejection. Its already-held checkout is not permission
+        // to clear a replacement generation's signal.
+        let stale_checkout = runtime
+            .block_on(acquire_conn(&cx, &read_pool))
+            .into_result()
+            .expect("retain the pre-recovery checkout");
+        let recovery = writer_pool.try_recover_from_corruption("database disk image is malformed");
+        assert!(
+            matches!(recovery, Err(DbError::IntegrityCorruption { .. })),
+            "a healthy source returns the established terminal parser-rejection error"
+        );
+        assert!(read_pool.is_closed(), "recovery must retire the old read engine");
+        assert!(matches!(
+            recovery_state_write_activity(&read_pool, "notification signal clear"),
+            Err(DbError::ResourceBusy(_))
+        ));
+        assert_eq!(crate::write_barrier::active_writer_count(), 0);
+        drop(stale_checkout);
+        assert!(matches!(
+            runtime.block_on(prepare_inbox_drain_check(&cx, &read_pool, 1, 2)),
+            Outcome::Err(_)
+        ));
+        assert_eq!(crate::write_barrier::active_writer_count(), 0);
+    }
+
+    #[test]
     fn reservation_snapshot_is_complete_readonly_and_preserves_retired_holders() {
         let (cx, pool, _dir) = setup_test_pool("reservation_snapshot.db");
         let rt = asupersync::runtime::RuntimeBuilder::current_thread()
@@ -25946,6 +26121,20 @@ mod tests {
         let pool_b = DbPool::new(&config).expect("pool b");
 
         assert_ne!(cache_scope_for_pool(&pool_a), cache_scope_for_pool(&pool_b));
+        assert_ne!(
+            cache_scope_for_pool(&pool_a),
+            crate::cache::ReadCacheScope::BYPASS
+        );
+        let live = crate::get_or_create_live_query_only_pool(&config).expect("live memory pool");
+        let cloned = live.clone();
+        assert_eq!(
+            cache_scope_for_pool(&cloned),
+            crate::cache::ReadCacheScope::BYPASS
+        );
+        assert_eq!(
+            cache_scope_for_pool(&live),
+            crate::cache::ReadCacheScope::BYPASS
+        );
     }
 
     #[test]
@@ -27531,7 +27720,7 @@ mod tests {
             }
             let cache = crate::cache::read_cache();
             let scope = cache_scope_for_pool(&read_pool);
-            cache.put_agent_scoped(&scope, &original);
+            cache.put_agent_scoped(scope, &original);
             let (actual, deregistered_at) =
                 get_agent_for_operator(&cx, &read_pool, project_id, "bluelake")
                     .await
@@ -27547,7 +27736,7 @@ mod tests {
                 serde_json::to_value(expected).unwrap()
             );
             assert_eq!(
-                serde_json::to_value(cache.get_agent_by_id_scoped(&scope, agent_id).unwrap())
+                serde_json::to_value(cache.get_agent_by_id_scoped(scope, agent_id).unwrap())
                     .unwrap(),
                 serde_json::to_value(original).unwrap(),
                 "operator previews must bypass and leave the read cache untouched"
@@ -39557,6 +39746,22 @@ mod tests {
                 )
                 .expect("verify recipient precondition");
             assert_eq!(recipients[0].get_as::<i64>(0).expect("recipient count"), 1);
+            // A monitor can consume the committed row while the sender's
+            // independent visibility probe is still deciding whether to fail.
+            conn.execute_raw(
+                "UPDATE message_recipients SET read_ts = 200 WHERE message_id = 1 AND agent_id = 2",
+            )
+            .expect("capture the concurrent receipt in the durable outbox");
+            assert_eq!(
+                conn.query_sync(
+                    "SELECT COUNT(*) AS count FROM recovery_receipt_outbox WHERE message_id = 1",
+                    &[],
+                )
+                .unwrap()[0]
+                    .get_named::<i64>("count")
+                    .unwrap(),
+                1
+            );
             drop(conn);
             cleanup_committed_message_after_consistency_failure(&cx, &pool, &message, &[2], None)
                 .await
@@ -39591,6 +39796,18 @@ mod tests {
             recipient_rows[0].get_named::<i64>("count").unwrap_or(-1),
             0,
             "cleanup must delete recipient rows for the failed message"
+        );
+        assert_eq!(
+            verify_conn
+                .query_sync(
+                    "SELECT COUNT(*) AS count FROM recovery_receipt_outbox WHERE message_id = 1",
+                    &[],
+                )
+                .unwrap()[0]
+                .get_named::<i64>("count")
+                .unwrap(),
+            0,
+            "compensation must not leave debt for an unarchived rejected message"
         );
         assert_eq!(
             stats_rows[0].get_named::<i64>("count").unwrap_or(-1),
@@ -41146,7 +41363,7 @@ mod tests {
                     ));
                     assert!(
                         crate::cache::read_cache()
-                            .get_agent_scoped(&cache_scope_for_pool(&pool), project_id, "BlueLake")
+                            .get_agent_scoped(cache_scope_for_pool(&pool), project_id, "BlueLake")
                             .is_none()
                     );
                 } else {
@@ -42589,7 +42806,7 @@ mod tests {
                     }
                     .into_result()
                     .expect("lifecycle transition");
-                    crate::read_cache().put_agent_scoped(&cache_scope_for_pool(&pool), &active);
+                    crate::read_cache().put_agent_scoped(cache_scope_for_pool(&pool), &active);
                     drop(held);
                     let error = asupersync::time::timeout(
                         cx.now(),
@@ -47035,7 +47252,7 @@ mod tests {
                 "intentional orphan fixture must keep the message_recipients row"
             );
             crate::cache::read_cache().invalidate_agent_scoped(
-                &cache_scope_for_pool(&pool),
+                cache_scope_for_pool(&pool),
                 project_id,
                 "BlueLake",
                 Some(recipient_id),
@@ -47866,7 +48083,7 @@ mod tests {
 
             // Seed the touch cache and verify flush works
             crate::cache::read_cache().enqueue_touch_scoped(
-                &cache_scope_for_pool(&pool),
+                cache_scope_for_pool(&pool),
                 agent_id,
                 now_micros(),
             );
@@ -47994,7 +48211,7 @@ mod tests {
             set_agent_last_active_for_test(&cx, &pool_b, second_agent_id, 0).await;
 
             crate::cache::read_cache().enqueue_touch_scoped(
-                &cache_scope_for_pool(&pool_a),
+                cache_scope_for_pool(&pool_a),
                 first_agent_id,
                 now_micros(),
             );
@@ -48082,7 +48299,7 @@ mod tests {
                     let scope = cache_scope_for_pool(&pool);
                     if deferred {
                         for id in [agent_id, peer_id] {
-                            crate::read_cache().enqueue_touch_scoped(&scope, id, now_micros());
+                            crate::read_cache().enqueue_touch_scoped(scope, id, now_micros());
                         }
                     }
                     drop(
@@ -48116,7 +48333,7 @@ mod tests {
                     }
                     .into_result()
                     .expect("lifecycle commits before activity admission");
-                    crate::read_cache().put_agent_scoped(&scope, &active);
+                    crate::read_cache().put_agent_scoped(scope, &active);
                     drop(held);
                     asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(5), waiting)
                         .await
@@ -48135,7 +48352,7 @@ mod tests {
                     if !deferred {
                         assert!(
                             crate::read_cache()
-                                .get_agent_by_id_scoped(&scope, agent_id)
+                                .get_agent_by_id_scoped(scope, agent_id)
                                 .is_none(),
                             "write-through must evict a stale active cache entry"
                         );
@@ -48154,11 +48371,7 @@ mod tests {
                             .into_result()
                             .expect("explicit unretire");
                         if deferred {
-                            crate::read_cache().enqueue_touch_scoped(
-                                &scope,
-                                agent_id,
-                                now_micros(),
-                            );
+                            crate::read_cache().enqueue_touch_scoped(scope, agent_id, now_micros());
                             flush_deferred_touches(&cx, &pool)
                                 .await
                                 .into_result()
@@ -48238,7 +48451,7 @@ mod tests {
             );
             assert!(
                 crate::cache::read_cache()
-                    .get_agent_by_id_scoped(&cache_scope_for_pool(&pool), agent_id)
+                    .get_agent_by_id_scoped(cache_scope_for_pool(&pool), agent_id)
                     .is_none(),
                 "the cached row with the old timestamp must be evicted"
             );

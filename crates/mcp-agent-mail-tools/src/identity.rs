@@ -2346,8 +2346,8 @@ pub struct CommitCoalescerHealthResponse {
     pub enqueued_total: u64,
     pub drained_total: u64,
     pub errors_total: u64,
-    /// Requests removed from active retries without a confirmed Git commit.
-    /// This lifetime count is distinct from successfully drained requests.
+    /// Requests this process transferred to durable archive repair records.
+    /// The journal persists across restarts and can include older requests.
     #[serde(default)]
     pub retired_requests_total: u64,
     pub sync_fallbacks_total: u64,
@@ -2911,12 +2911,12 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
             name: "coalescer_retirements".to_string(),
             level: coalescer_retirement_level.to_string(),
             detail: if metrics.storage.commit_retired_requests_total == 0 {
-                "no commit requests retired after repeated failures".to_string()
+                "no commit requests parked in this process".to_string()
             } else {
                 format!(
-                    "{} commit requests retired after repeated failures in this process; \
-                     files remain on disk, but these requests had no confirmed Git commit; \
-                     inspect and reconcile the archive from the authoritative database",
+                    "{} commit requests parked in this process without a confirmed Git commit. \
+                     From the affected archive, use git rev-parse --git-path agent-mail-commit-repair \
+                     to locate repair records and reconcile the listed artifacts with the database.",
                     metrics.storage.commit_retired_requests_total
                 )
             },
@@ -8583,6 +8583,12 @@ body
                         .as_str()
                         .unwrap()
                         .contains("2 commit requests")
+                );
+                assert!(
+                    contributor["detail"]
+                        .as_str()
+                        .unwrap()
+                        .contains("git rev-parse --git-path agent-mail-commit-repair")
                 );
                 assert_not_started();
 

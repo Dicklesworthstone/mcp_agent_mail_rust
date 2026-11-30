@@ -6608,6 +6608,11 @@ static READINESS_SEMANTIC_CACHE: std::sync::LazyLock<Mutex<ReadinessSemanticCach
 /// blocking worker handoff backs up behind a timeout.
 const MAX_CONCURRENT_DISPATCHES: u32 = 128;
 
+// Zombie TTL may restore request admission, but cannot make a stuck native
+// thread disappear. Allow one additional cohort of replacements, then fail
+// fast rather than growing workers and their TLS runtimes without bound.
+const MAX_PHYSICAL_DISPATCH_WORKERS: usize = MAX_CONCURRENT_DISPATCHES as usize * 2;
+
 /// Atomic counter tracking in-flight blocking dispatches (permits whose work
 /// is still within its timeout window and accounted as a live dispatch).
 static DISPATCH_INFLIGHT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -7201,13 +7206,112 @@ struct IdleDispatchWorker {
     sender: std::sync::mpsc::SyncSender<DispatchWork>,
 }
 
+/// A physical slot belongs to a native thread until its join completes,
+/// including FastMCP's thread-local runtime destruction. Releasing it from
+/// the worker closure would permit replacements while TLS teardown still runs.
+struct DispatchWorkerSlot(Arc<std::sync::atomic::AtomicUsize>);
+
+impl Drop for DispatchWorkerSlot {
+    fn drop(&mut self) {
+        let previous = self.0.fetch_sub(1, Ordering::Release);
+        debug_assert!(previous > 0, "physical dispatch slot released twice");
+    }
+}
+
+struct OwnedDispatchWorker {
+    thread: JoinHandle<()>,
+    slot: DispatchWorkerSlot,
+}
+
+#[derive(Default)]
+struct DispatchWorkerReaperState {
+    started: bool,
+    closed: bool,
+    workers: Vec<OwnedDispatchWorker>,
+}
+
+/// Owns joins separately from the pool so a blocked TLS destructor cannot
+/// hold the idle-handoff lock or retain the pool itself. At most one reaper
+/// runs per pool; its handle collection is bounded by physical reservations.
+#[derive(Default)]
+struct DispatchWorkerReaper {
+    state: Mutex<DispatchWorkerReaperState>,
+    changed: Condvar,
+}
+
+impl DispatchWorkerReaper {
+    fn ensure_started(self: &Arc<Self>) -> std::io::Result<()> {
+        let mut state = lock_mutex(&self.state);
+        if !state.started {
+            let reaper = Arc::clone(self);
+            // This thread only joins workers; it never executes mailbox work.
+            let _reaper = std::thread::Builder::new()
+                .name("dispatch-reaper".to_string())
+                .spawn(move || reaper.run())?;
+            state.started = true;
+        }
+        Ok(())
+    }
+
+    fn register(&self, thread: JoinHandle<()>, slot: DispatchWorkerSlot) {
+        lock_mutex(&self.state)
+            .workers
+            .push(OwnedDispatchWorker { thread, slot });
+        self.changed.notify_one();
+    }
+
+    fn close(&self) {
+        lock_mutex(&self.state).closed = true;
+        self.changed.notify_one();
+    }
+
+    fn run(self: Arc<Self>) {
+        loop {
+            let completed = {
+                let mut state = lock_mutex(&self.state);
+                loop {
+                    if let Some(index) = state
+                        .workers
+                        .iter()
+                        .position(|worker| worker.thread.is_finished())
+                    {
+                        break Some(state.workers.swap_remove(index));
+                    }
+                    if state.closed && state.workers.is_empty() {
+                        break None;
+                    }
+                    let (next, _) = self
+                        .changed
+                        .wait_timeout(state, Duration::from_millis(100))
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    state = next;
+                }
+            };
+            let Some(OwnedDispatchWorker { thread, slot }) = completed else {
+                return;
+            };
+            // is_finished alone does not prove TLS cleanup has finished.
+            // Join off the request path and outside both registry locks.
+            // A stuck destructor conservatively keeps its slot charged.
+            let outcome = thread.join();
+            drop(slot);
+            // A user-defined panic payload may itself panic when dropped.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome)));
+        }
+    }
+}
+
 /// Reuse idle dispatch threads without consuming the request runtime's
 /// blocking pool. Tools can synchronously await nested work on that pool.
-/// Admission still owns the active-worker limit, including zombie expiry;
-/// a cache of idle workers must not prevent replacement of a stuck worker.
+/// Normal admission remains capped at 128. A separate physical limit allows
+/// a finite replacement cohort after zombie expiry, then refuses new work
+/// until a native worker actually exits. No work queues behind a busy worker.
 struct DispatchWorkerPool {
     idle: Mutex<Vec<IdleDispatchWorker>>,
     max_idle: usize,
+    max_physical_workers: usize,
+    physical_workers: Arc<std::sync::atomic::AtomicUsize>,
+    reaper: Arc<DispatchWorkerReaper>,
     idle_timeout: Duration,
 }
 
@@ -7216,12 +7320,25 @@ impl DispatchWorkerPool {
         Arc::new(Self {
             idle: Mutex::new(Vec::new()),
             max_idle,
+            max_physical_workers: MAX_PHYSICAL_DISPATCH_WORKERS,
+            physical_workers: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            reaper: Arc::new(DispatchWorkerReaper::default()),
             idle_timeout,
         })
     }
 
-    fn spawn(self: &Arc<Self>, mut work: DispatchWork) -> std::io::Result<()> {
-        {
+    fn spawn(self: &Arc<Self>, work: DispatchWork) -> std::io::Result<()> {
+        self.spawn_with(work, |worker| {
+            // Preserve the archive reconstruction headroom required by GH#202.
+            mcp_agent_mail_core::worker_thread("dispatch-blocking").spawn(worker)
+        })
+    }
+
+    fn spawn_with<S>(self: &Arc<Self>, mut work: DispatchWork, spawn: S) -> std::io::Result<()>
+    where
+        S: FnOnce(DispatchWork) -> std::io::Result<JoinHandle<()>>,
+    {
+        let slot = {
             let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
             while let Some(worker) = idle.pop() {
                 // Hold the registry lock through handoff. A worker whose idle
@@ -7235,15 +7352,29 @@ impl DispatchWorkerPool {
                     }
                 }
             }
-        }
+            // Serialize reservation with handoff and every competing spawn.
+            // Expiring a zombie's admission charge cannot free this slot.
+            if self.physical_workers.load(Ordering::Acquire) >= self.max_physical_workers {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "Server overloaded, blocking dispatch worker capacity exhausted (limit={})",
+                        self.max_physical_workers
+                    ),
+                ));
+            }
+            self.physical_workers.fetch_add(1, Ordering::Relaxed);
+            DispatchWorkerSlot(Arc::clone(&self.physical_workers))
+        };
 
+        // Both failure paths drop the reservation and the unexecuted work.
+        // Its completion/permit guards still wake and release the requester.
+        self.reaper.ensure_started()?;
         let pool = Arc::downgrade(self);
         let idle_timeout = self.idle_timeout;
-        // The runtime's general blocking pool cannot configure this stack.
-        // Preserve the archive reconstruction headroom required by GH#202.
-        mcp_agent_mail_core::worker_thread("dispatch-blocking")
-            .spawn(move || Self::run_worker(pool, work, idle_timeout))
-            .map(|_| ())
+        let thread = spawn(Box::new(move || Self::run_worker(pool, work, idle_timeout)))?;
+        self.reaper.register(thread, slot);
+        Ok(())
     }
 
     fn run_worker(pool: std::sync::Weak<Self>, mut work: DispatchWork, idle_timeout: Duration) {
@@ -7274,9 +7405,8 @@ impl DispatchWorkerPool {
                         return;
                     };
                     let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(index) = idle
-                        .iter()
-                        .position(|worker| worker.thread_id == thread_id)
+                    if let Some(index) =
+                        idle.iter().position(|worker| worker.thread_id == thread_id)
                     {
                         idle.swap_remove(index);
                         return;
@@ -7292,6 +7422,15 @@ impl DispatchWorkerPool {
                 }
             };
         }
+    }
+}
+
+impl Drop for DispatchWorkerPool {
+    fn drop(&mut self) {
+        // Dropping idle senders wakes idle workers; busy workers already hold
+        // only a Weak pool reference and retire after their current work.
+        // The reaper retains joins and slots until those threads fully exit.
+        self.reaper.close();
     }
 }
 
@@ -7358,10 +7497,12 @@ where
                     .unwrap_or_else(|e| e.into_inner())
                     .take(),
             );
-            Err(McpError::new(
-                McpErrorCode::InternalError,
-                format!("Failed to spawn blocking dispatch thread for {method}: {err}"),
-            ))
+            let message = if err.kind() == std::io::ErrorKind::WouldBlock {
+                err.to_string()
+            } else {
+                format!("Failed to spawn blocking dispatch thread for {method}: {err}")
+            };
+            Err(McpError::new(McpErrorCode::InternalError, message))
         }
     }
 }
@@ -21590,12 +21731,18 @@ mod tests {
                 dispatch_thread, nested_thread,
                 "request-Cx blocking work must have capacity outside the dispatch worker"
             );
-            assert!(permit_released, "completed dispatch must release its permit");
+            assert!(
+                permit_released,
+                "completed dispatch must release its permit"
+            );
             assert!(
                 !request_cancelled,
                 "successful dispatch must disarm cancellation"
             );
-            assert!(stopped, "owned runtime must shut down within the test bound");
+            assert!(
+                stopped,
+                "owned runtime must shut down within the test bound"
+            );
         });
     }
 
@@ -21676,7 +21823,7 @@ mod tests {
                 )
                 .expect("dispatch submitted");
                 let result = block_on(timeout(wall_now(), Duration::from_secs(5), receiver))
-                .expect("pooled dispatch completed within bound");
+                    .expect("pooled dispatch completed within bound");
 
                 if outcome == "panic" {
                     let error = format!("{:?}", result.expect_err("panic becomes MCP error"));
@@ -21729,8 +21876,8 @@ mod tests {
                 )
                 .expect("dispatch submitted");
                 let worker_id = block_on(timeout(wall_now(), Duration::from_secs(5), receiver))
-                .expect("dispatch completion deadline")
-                .expect("worker succeeds");
+                    .expect("dispatch completion deadline")
+                    .expect("worker succeeds");
                 worker_ids.push(worker_id);
 
                 let idle_started = Instant::now();
@@ -21893,8 +22040,7 @@ mod tests {
             .expect("first job completed");
 
         let idle_started = Instant::now();
-        while lock_mutex(&pool.idle).is_empty() && idle_started.elapsed() < Duration::from_secs(5)
-        {
+        while lock_mutex(&pool.idle).is_empty() && idle_started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut idle = lock_mutex(&pool.idle);
@@ -21924,6 +22070,265 @@ mod tests {
             "the raced job must execute on its original worker"
         );
         assert_eq!(executed.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn dispatch_physical_cap_rejects_work_and_reuses_idle_capacity() {
+        with_serialized_dispatch_permits(|| {
+            let mut pool = DispatchWorkerPool::new(2, Duration::from_secs(30));
+            Arc::get_mut(&mut pool)
+                .expect("unique pool")
+                .max_physical_workers = 2;
+            let physical_workers = Arc::clone(&pool.physical_workers);
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let mut releases = Vec::new();
+            let mut receivers = Vec::new();
+            let mut permits = Vec::new();
+
+            for index in 0..2 {
+                let permit = Arc::new(Mutex::new(Some(
+                    DispatchPermit::try_acquire().expect("normal admission available"),
+                )));
+                let (release_tx, release_rx) = std::sync::mpsc::channel();
+                let started = started_tx.clone();
+                let receiver = spawn_dispatch_thread(
+                    format!("test/physical-cap-{index}"),
+                    DispatchCancel::new(),
+                    Arc::clone(&permit),
+                    Some(&pool),
+                    move |_cancel| {
+                        let thread = std::thread::current().id();
+                        let _ = started.send((index, thread));
+                        let _ = release_rx.recv_timeout(Duration::from_secs(15));
+                        Ok(thread)
+                    },
+                )
+                .expect("worker within physical cap");
+                releases.push(release_tx);
+                receivers.push(receiver);
+                permits.push(permit);
+            }
+            let mut started = [
+                started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("first worker started"),
+                started_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("second worker started"),
+            ];
+            started.sort_by_key(|(index, _)| *index);
+            assert_ne!(started[0].1, started[1].1, "two independent native workers");
+
+            // Admission is deliberately still available. Physical capacity
+            // must independently reject work, as it does after zombie expiry.
+            let refused_permit = Arc::new(Mutex::new(Some(
+                DispatchPermit::try_acquire().expect("admission is not the physical bound"),
+            )));
+            let entered = Arc::new(AtomicBool::new(false));
+            let worker_entered = Arc::clone(&entered);
+            let refusal_started = Instant::now();
+            let refusal = spawn_dispatch_thread(
+                "test/physical-cap-refusal".to_string(),
+                DispatchCancel::new(),
+                Arc::clone(&refused_permit),
+                Some(&pool),
+                move |_cancel| {
+                    worker_entered.store(true, Ordering::Release);
+                    Ok(())
+                },
+            );
+            let refusal_elapsed = refusal_started.elapsed();
+            let refusal_message = refusal.err().map(|error| error.to_string());
+
+            releases.remove(0).send(()).expect("release first worker");
+            let first = block_on(timeout(
+                wall_now(),
+                Duration::from_secs(5),
+                receivers.remove(0),
+            ))
+            .expect("first completion deadline")
+            .expect("first worker succeeds");
+            let idle_started = Instant::now();
+            while lock_mutex(&pool.idle).is_empty()
+                && idle_started.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let reused_permit = Arc::new(Mutex::new(Some(
+                DispatchPermit::try_acquire().expect("replacement admission"),
+            )));
+            let reused = spawn_dispatch_thread(
+                "test/physical-cap-idle-reuse".to_string(),
+                DispatchCancel::new(),
+                Arc::clone(&reused_permit),
+                Some(&pool),
+                |_cancel| Ok(std::thread::current().id()),
+            )
+            .expect("an idle worker remains usable at the physical cap");
+            let reused_thread = block_on(timeout(wall_now(), Duration::from_secs(5), reused))
+                .expect("reuse completion deadline")
+                .expect("reused worker succeeds");
+            releases.remove(0).send(()).expect("release second worker");
+            let _ = block_on(timeout(
+                wall_now(),
+                Duration::from_secs(5),
+                receivers.remove(0),
+            ))
+            .expect("second completion deadline")
+            .expect("second worker succeeds");
+
+            assert!(
+                refusal_message.is_some_and(|message| message.contains("Server overloaded")),
+                "physical exhaustion must return an overload error"
+            );
+            assert!(
+                refusal_elapsed < Duration::from_secs(1),
+                "refusal must not wait for workers"
+            );
+            assert!(
+                !entered.load(Ordering::Acquire),
+                "rejected work must not execute"
+            );
+            assert!(
+                lock_mutex(&refused_permit).is_none(),
+                "refusal must release admission"
+            );
+            assert_eq!(first, reused_thread, "reuse must not spawn a replacement");
+            assert_eq!(physical_workers.load(Ordering::Acquire), 2);
+
+            // Private-pool destruction wakes idle workers, then the independent
+            // reaper releases their slots only after joining them.
+            drop(pool);
+            let stopped = Instant::now();
+            while physical_workers.load(Ordering::Acquire) != 0
+                && stopped.elapsed() < Duration::from_secs(5)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(physical_workers.load(Ordering::Acquire), 0);
+            assert!(permits.iter().all(|permit| lock_mutex(permit).is_none()));
+            assert!(lock_mutex(&reused_permit).is_none());
+        });
+    }
+
+    #[test]
+    fn dispatch_physical_slot_survives_thread_local_destructors() {
+        struct BlockingTlsDrop {
+            entered: std::sync::mpsc::Sender<()>,
+            release: std::sync::mpsc::Receiver<()>,
+        }
+        impl Drop for BlockingTlsDrop {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                let _ = self.release.recv_timeout(Duration::from_secs(15));
+            }
+        }
+        thread_local! {
+            static TLS_DROP_BARRIER: std::cell::RefCell<Option<BlockingTlsDrop>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        let mut pool = DispatchWorkerPool::new(0, Duration::from_millis(10));
+        Arc::get_mut(&mut pool)
+            .expect("unique pool")
+            .max_physical_workers = 1;
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        pool.spawn(Box::new(move || {
+            // Exercise the real TLS bridge as well as a deliberately stalled
+            // destructor. Neither may release the native slot prematurely.
+            block_on(async {});
+            TLS_DROP_BARRIER.with(|slot| {
+                *slot.borrow_mut() = Some(BlockingTlsDrop {
+                    entered: entered_tx,
+                    release: release_rx,
+                });
+            });
+        }))
+        .expect("worker starts");
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("worker closure returned and TLS destruction started");
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::clone(&entered);
+        let held_during_tls = pool.physical_workers.load(Ordering::Acquire);
+        let started = Instant::now();
+        let refusal = pool.spawn(Box::new(move || {
+            worker_entered.store(true, Ordering::Release);
+        }));
+        let elapsed = started.elapsed();
+        // Always unblock teardown before assertions, including regressions.
+        let _ = release_tx.send(());
+        let released = Instant::now();
+        while pool.physical_workers.load(Ordering::Acquire) != 0
+            && released.elapsed() < Duration::from_secs(5)
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert_eq!(
+            held_during_tls, 1,
+            "TLS teardown still owns physical capacity"
+        );
+        assert_eq!(
+            refusal
+                .expect_err("TLS teardown must prevent replacement")
+                .kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "request path must not join"
+        );
+        assert!(!entered.load(Ordering::Acquire));
+        assert_eq!(pool.physical_workers.load(Ordering::Acquire), 0);
+
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        pool.spawn(Box::new(move || {
+            let _ = finished_tx.send(());
+        }))
+        .expect("joined worker releases capacity for a later request");
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("later work executes");
+    }
+
+    #[test]
+    fn dispatch_worker_spawn_failure_releases_physical_reservation() {
+        let mut pool = DispatchWorkerPool::new(0, Duration::from_millis(10));
+        Arc::get_mut(&mut pool)
+            .expect("unique pool")
+            .max_physical_workers = 1;
+        let payload = Arc::new(());
+        let payload_weak = Arc::downgrade(&payload);
+        let entered = Arc::new(AtomicBool::new(false));
+        let worker_entered = Arc::clone(&entered);
+        let error = pool
+            .spawn_with(
+                Box::new(move || {
+                    let _payload = payload;
+                    worker_entered.store(true, Ordering::Release);
+                }),
+                |_worker| Err(std::io::Error::other("injected native spawn refusal")),
+            )
+            .expect_err("injected spawn refusal");
+        assert!(error.to_string().contains("injected native spawn refusal"));
+        assert_eq!(pool.physical_workers.load(Ordering::Acquire), 0);
+        assert!(
+            payload_weak.upgrade().is_none(),
+            "unexecuted work must be dropped"
+        );
+        assert!(!entered.load(Ordering::Acquire));
+
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        pool.spawn(Box::new(move || {
+            let _ = finished_tx.send(());
+        }))
+        .expect("spawn failure must not consume the only physical slot");
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("later work executes");
     }
 
     #[test]

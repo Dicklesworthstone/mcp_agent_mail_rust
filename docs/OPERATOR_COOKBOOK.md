@@ -876,6 +876,32 @@ projection, not proof of a leak or a guaranteed deadline; a workload change
 can change it. Unknown or unlimited headroom produces no estimate. The
 existing pressure thresholds remain yellow at 70% and red at 90% utilization.
 
+### Inspect parked archive commits
+
+When `health_check` reports a nonzero `queues.commit_coalescer.retired_requests_total`,
+that many requests exhausted their retry budget and reached the repair journal
+during this server process. The counter restarts at zero with the daemon. Repair
+records remain in the affected repository's Git directory across restarts.
+
+Run these read-only commands from the affected archive, including a linked worktree.
+
+```bash
+repair_dir=$(git rev-parse --git-path agent-mail-commit-repair)
+find "$repair_dir" -maxdepth 1 -type f -name '*.json' -print
+```
+
+Each JSON record identifies the enqueue time, requested paths, and failure counts.
+A private staging file ending in `.pending` marks an interrupted handoff. The worker
+can resume writing it while the request remains active. Only a completed record
+allows the worker to remove the request from its pending count. The queue can
+therefore reach zero with publications still requiring repair.
+
+Use the listed paths as diagnostic input. Validate them against the archive root
+before opening any artifact. Compare the authoritative database and working-tree
+state with the current Git tree, correct the cause, and reconcile the affected
+artifacts. A record preserves the references needed for repair. Reconstructing
+the exact historical commit or message requires other evidence.
+
 ### Controlling background archive repair
 
 The daemon has three independent repair lanes for file-backed mailboxes. Each

@@ -2145,6 +2145,243 @@ fn set_contact_policy_contacts_only() {
     );
 }
 
+/// GH#417: one-use live read scopes must not fill any process-global row index.
+/// Run this measurement in its own process so unrelated tests cannot change
+/// the global entry counts or clear entries and hide an admission regression.
+#[test]
+fn live_read_lane_does_not_retain_request_scopes() {
+    const CHILD: &str = "MCP_AGENT_MAIL_READ_CACHE_RETENTION_CHILD";
+    const CHILD_OK: &str = "GH417_READ_CACHE_RETENTION_CHILD_OK";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "query_integration::live_read_lane_does_not_retain_request_scopes",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run isolated cache retention regression");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "child failed:\n{stdout}\n{stderr}");
+        assert!(
+            stdout.contains(CHILD_OK),
+            "child test did not execute:\n{stdout}"
+        );
+        return;
+    }
+
+    let (pool, dir) = make_pool();
+    let project_id = setup_project(&pool);
+    let agent_id = setup_agent(&pool, project_id, "GoldFox");
+    send_msg(
+        &pool,
+        project_id,
+        agent_id,
+        agent_id,
+        "cache witness",
+        "body",
+        None,
+    );
+    let live_config = live_read_lane_config(&pool, &dir);
+
+    block_on(|cx| async move {
+        let project = queries::get_project_by_id(&cx, &pool, project_id)
+            .await
+            .into_result()
+            .expect("fixture project");
+        let cache = mcp_agent_mail_db::read_cache();
+        let before = serde_json::to_value(cache.entry_counts()).unwrap();
+        let engine_identity = mcp_agent_mail_db::get_or_create_live_query_only_pool(&live_config)
+            .expect("initial live wrapper")
+            .engine_identity_key();
+        let mut previous_scope = None;
+
+        for _ in 0..32 {
+            let live = mcp_agent_mail_db::get_or_create_live_query_only_pool(&live_config)
+                .expect("fresh live wrapper");
+            assert_eq!(live.engine_identity_key(), engine_identity);
+            let scope = live.sqlite_identity_key();
+            assert_ne!(previous_scope.as_ref(), Some(&scope));
+            previous_scope = Some(scope.clone());
+
+            let by_slug = queries::get_project_by_slug(&cx, &live, &project.slug)
+                .await
+                .into_result()
+                .expect("live project by slug");
+            let by_path = queries::get_project_by_human_key(&cx, &live, &project.human_key)
+                .await
+                .into_result()
+                .expect("live project by path");
+            let by_name = queries::get_agent(&cx, &live, project_id, "GoldFox")
+                .await
+                .into_result()
+                .expect("live agent by name");
+            let by_id = queries::get_agent_by_id(&cx, &live, agent_id)
+                .await
+                .into_result()
+                .expect("live agent by id");
+            let batch = queries::get_agents_by_ids(&cx, &live, &[agent_id])
+                .await
+                .into_result()
+                .expect("live agents by ids");
+            let stats = queries::get_inbox_stats(&cx, &live, agent_id)
+                .await
+                .into_result()
+                .expect("live inbox stats")
+                .expect("fixture has received mail");
+            assert_eq!(by_slug.id, Some(project_id));
+            assert_eq!(by_path.id, Some(project_id));
+            assert_eq!(by_name.id, Some(agent_id));
+            assert_eq!(by_id.id, Some(agent_id));
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch[0].id, Some(agent_id));
+            assert_eq!(stats.total_count, 1);
+
+            // Inspect the raw identity namespace as well: bypassed getters
+            // alone would not reveal an accidental cache insertion.
+            assert!(cache.get_project_scoped(&scope, &project.slug).is_none());
+            assert!(
+                cache
+                    .get_project_by_human_key_scoped(&scope, &project.human_key)
+                    .is_none()
+            );
+            assert!(
+                cache
+                    .get_agent_scoped(&scope, project_id, "GoldFox")
+                    .is_none()
+            );
+            assert!(cache.get_agent_by_id_scoped(&scope, agent_id).is_none());
+            assert!(cache.get_inbox_stats_scoped(&scope, agent_id).is_none());
+            assert_eq!(serde_json::to_value(cache.entry_counts()).unwrap(), before);
+        }
+    });
+    println!("{CHILD_OK}");
+}
+
+/// A retained live wrapper and its clones must also see later writes. Fresh
+/// wrapper identities alone avoid cross-request hits but cannot prevent a
+/// single wrapper from retaining an earlier profile, policy or inbox count.
+#[test]
+fn live_read_lane_observes_profile_policy_inbox_and_retirement_writes() {
+    let (pool, dir) = make_pool();
+    let project_id = setup_project(&pool);
+    let agent_id = setup_agent(&pool, project_id, "GoldFox");
+    let message_id = send_msg(
+        &pool,
+        project_id,
+        agent_id,
+        agent_id,
+        "freshness witness",
+        "body",
+        None,
+    );
+    let live_config = live_read_lane_config(&pool, &dir);
+
+    block_on(|cx| async move {
+        let live = mcp_agent_mail_db::get_or_create_live_query_only_pool(&live_config)
+            .expect("live read wrapper");
+        let clone = live.clone();
+        let before = queries::get_agent(&cx, &live, project_id, "GoldFox")
+            .await
+            .into_result()
+            .expect("read original profile");
+        assert_eq!(before.program, "test");
+        let before_stats = queries::get_inbox_stats(&cx, &live, agent_id)
+            .await
+            .into_result()
+            .expect("initial inbox stats")
+            .expect("fixture inbox stats");
+        assert_eq!(before_stats.unread_count, 1);
+
+        let updated = queries::register_agent(
+            &cx,
+            &pool,
+            project_id,
+            "GoldFox",
+            "updated-program",
+            "updated-model",
+            Some("updated task"),
+            None,
+            None,
+        )
+        .await
+        .into_result()
+        .expect("update agent profile");
+        assert_eq!(updated.id, Some(agent_id));
+        queries::set_agent_contact_policy(&cx, &pool, agent_id, "block_all")
+            .await
+            .into_result()
+            .expect("update contact policy");
+        queries::mark_message_read(&cx, &pool, agent_id, message_id)
+            .await
+            .into_result()
+            .expect("mark fixture message read");
+
+        for reader in [&live, &clone] {
+            let fresh = queries::get_agent(&cx, reader, project_id, "GoldFox")
+                .await
+                .into_result()
+                .expect("read changed profile through retained wrapper");
+            assert_eq!(fresh.program, "updated-program");
+            assert_eq!(fresh.model, "updated-model");
+            assert_eq!(fresh.task_description, "updated task");
+            assert_eq!(fresh.contact_policy, "block_all");
+            let stats = queries::get_inbox_stats(&cx, reader, agent_id)
+                .await
+                .into_result()
+                .expect("read changed inbox count")
+                .expect("fixture inbox stats");
+            assert_eq!(stats.total_count, 1);
+            assert_eq!(stats.unread_count, 0);
+        }
+
+        let retired_at = mcp_agent_mail_db::now_micros();
+        queries::set_agent_retired_at(&cx, &pool, agent_id, Some(retired_at))
+            .await
+            .into_result()
+            .expect("retire agent");
+        let fresh_wrapper = mcp_agent_mail_db::get_or_create_live_query_only_pool(&live_config)
+            .expect("fresh wrapper after retirement");
+        assert_eq!(
+            fresh_wrapper.engine_identity_key(),
+            live.engine_identity_key()
+        );
+        for reader in [&live, &clone, &fresh_wrapper] {
+            let by_name = queries::get_agent(&cx, reader, project_id, "GoldFox")
+                .await
+                .into_result()
+                .expect("read retirement by name");
+            let by_id = queries::get_agent_by_id(&cx, reader, agent_id)
+                .await
+                .into_result()
+                .expect("read retirement by id");
+            let batch = queries::get_agents_by_ids(&cx, reader, &[agent_id])
+                .await
+                .into_result()
+                .expect("read retirement in batch");
+            assert_eq!(by_name.retired_at, Some(retired_at));
+            assert_eq!(by_id.retired_at, Some(retired_at));
+            assert_eq!(batch[0].retired_at, Some(retired_at));
+            assert_eq!(by_id.contact_policy, "block_all");
+        }
+
+        // Strict query-only pools used for stable snapshots still cache.
+        let stable = mcp_agent_mail_db::create_query_only_pool(&live_config)
+            .expect("stable query-only pool");
+        queries::get_agent(&cx, &stable, project_id, "GoldFox")
+            .await
+            .into_result()
+            .expect("read through stable query-only pool");
+        let cached = mcp_agent_mail_db::read_cache()
+            .get_agent_by_id_scoped(&stable.sqlite_identity_key(), agent_id)
+            .expect("stable query-only scope retains its row");
+        assert_eq!(cached.retired_at, Some(retired_at));
+    });
+}
+
 /// GH#333 follow-up: request-path reads share one live query-only pool, but a
 /// write refreshes cached agent rows only in the writing pool's cache scope.
 /// An agent read through the live lane, then updated, must read back updated
@@ -2219,6 +2456,18 @@ fn live_read_lane_wrappers_share_engine_identity_not_cache_scope() {
         "live read-lane wrappers share one engine pool identity"
     );
     assert_eq!(pool.engine_identity_key(), pool.sqlite_identity_key());
+    assert_eq!(
+        first.read_cache_scope(),
+        mcp_agent_mail_db::cache::ReadCacheScope::BYPASS
+    );
+    assert_eq!(
+        second.read_cache_scope(),
+        mcp_agent_mail_db::cache::ReadCacheScope::BYPASS
+    );
+    assert_ne!(
+        pool.read_cache_scope(),
+        mcp_agent_mail_db::cache::ReadCacheScope::BYPASS
+    );
 }
 
 /// Live read-lane configuration for the mailbox behind a `make_pool` pool.

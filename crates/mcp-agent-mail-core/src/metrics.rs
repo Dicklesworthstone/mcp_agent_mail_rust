@@ -1307,9 +1307,8 @@ pub struct StorageMetrics {
     pub commit_enqueued_total: Counter,
     pub commit_drained_total: Counter,
     pub commit_errors_total: Counter,
-    /// Requests retired after repeated request-specific commit failures while
-    /// their repository made progress. Files remain on disk, but retirement
-    /// does not confirm a Git commit and must not count as a successful drain.
+    /// Requests this process parked after durably recording their unresolved
+    /// Git publication. Each contributes once, separately from successful drains.
     pub commit_retired_requests_total: Counter,
     pub commit_sync_fallbacks_total: Counter,
     pub commit_pending_requests: GaugeU64,

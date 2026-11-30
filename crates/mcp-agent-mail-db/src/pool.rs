@@ -4106,6 +4106,23 @@ impl DbPool {
             .await
     }
 
+    /// Row-cache policy for this wrapper.
+    ///
+    /// A live read wrapper has a one-use generation distinct from its shared
+    /// engine generation. Retaining rows for that scope would fill the global
+    /// cache with entries no later request can reuse (GH#417). Bypass both
+    /// lookup and admission while preserving the unique identity used by other
+    /// consumers. Stable pools, including immutable snapshot readers, retain
+    /// their normal cache namespace.
+    #[must_use]
+    pub fn read_cache_scope(&self) -> crate::cache::ReadCacheScope {
+        if self.cache_generation == self.engine_generation {
+            crate::cache::ReadCacheScope::from(&self.sqlite_identity_key())
+        } else {
+            crate::cache::ReadCacheScope::BYPASS
+        }
+    }
+
     #[must_use]
     pub fn sqlite_identity_key(&self) -> String {
         // A recovery may replace the database file at this same path while
@@ -14041,11 +14058,7 @@ fn sweep_stale_health_probe_dirs_once() {
     SWEPT.get_or_init(|| {
         let root = snapshot_temp_root();
         sweep_abandoned_ephemeral_snapshots_in(&root);
-        sweep_stale_health_probe_dirs_in(
-            &root,
-            STALE_HEALTH_PROBE_MAX_AGE,
-            SystemTime::now(),
-        );
+        sweep_stale_health_probe_dirs_in(&root, STALE_HEALTH_PROBE_MAX_AGE, SystemTime::now());
     });
 }
 
@@ -22511,11 +22524,13 @@ pub fn create_query_only_pool(config: &DbPoolConfig) -> DbResult<DbPool> {
 /// file, or none, is rebuilt the way a per-call pool would have reopened it.
 ///
 /// Only the engine connections are shared: every call returns a wrapper with
-/// its own read-cache generation (see [`with_fresh_cache_generation`]).
+/// its own identity generation and bypasses the process-wide row cache (see
+/// [`with_fresh_cache_generation`] and [`DbPool::read_cache_scope`]).
 pub fn get_or_create_live_query_only_pool(config: &DbPoolConfig) -> DbResult<DbPool> {
     let authority = DbPoolAuthority::resolve(config)?;
     if authority.sqlite_identity.is_none() {
-        return DbPool::new_with_authority(config, true, true, authority);
+        return DbPool::new_with_authority(config, true, true, authority)
+            .map(with_fresh_cache_generation);
     }
     let cache_key = pool_cache_key_from_authority(
         &authority,
@@ -22597,7 +22612,9 @@ pub fn get_or_create_live_query_only_pool(config: &DbPoolConfig) -> DbResult<DbP
 /// agent's profile, contact policy or retirement would read stale for as long
 /// as the entry stayed hot. A fresh generation per call keeps the live lane
 /// cache-cold, as the per-call pool it replaced was, while the engine
-/// connections themselves stay shared (GH#333).
+/// connections themselves stay shared (GH#333). These wrappers also bypass
+/// global row-cache admission: their one-use scopes cannot benefit another
+/// request and otherwise retain request-allocated rows until eviction (GH#417).
 fn with_fresh_cache_generation(mut pool: DbPool) -> DbPool {
     pool.cache_generation = NEXT_POOL_CACHE_GENERATION.fetch_add(1, Ordering::Relaxed);
     pool
@@ -23696,10 +23713,9 @@ mod tests {
         );
         // A mixed-version installation may still have a long-running probe
         // owned by an older process. Age alone cannot reclaim its database.
-        let legacy = root.path().join(format!(
-            "{HEALTH_PROBE_DIR_PREFIX}{}-legacy",
-            child.0.id()
-        ));
+        let legacy = root
+            .path()
+            .join(format!("{HEALTH_PROBE_DIR_PREFIX}{}-legacy", child.0.id()));
         std::fs::create_dir(&legacy).unwrap();
         std::fs::write(legacy.join(HEALTH_PROBE_STAGED_STEM), b"active").unwrap();
         assert_eq!(

@@ -222,8 +222,16 @@ pub(super) fn apply(conn: &Conn, excluded: &[i64]) -> Result<(), ShareError> {
     // idempotency claim can cache an entire result delivered into an excluded
     // project; filtering by claim.project_id alone would leak that result.
     // Global proof nonces cannot be attributed to a selected project either.
-    // No-scope exports never enter this function and preserve both tables.
-    for table in ["idempotency_keys", "proof_gate_consumed_nonces"] {
+    // Recovery outboxes retain complete identities and pre-pruning state after
+    // their source rows disappear. Clear them after all source mutations so
+    // a capture trigger cannot repopulate private data in the scoped export.
+    // No-scope exports never enter this function and preserve these tables.
+    for table in [
+        "idempotency_keys",
+        "proof_gate_consumed_nonces",
+        "recovery_receipt_outbox",
+        "recovery_contact_outbox",
+    ] {
         if table_exists(conn, table)? {
             clear_matching(conn, table, "1 = 1")?;
         }
@@ -811,6 +819,23 @@ mod tests {
                 "INSERT INTO proof_gate_consumed_nonces VALUES('issuer', 'private nonce')",
             )
             .unwrap();
+            for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+                conn.execute_raw(&format!("CREATE TABLE {table}(record_json TEXT)"))
+                    .unwrap();
+                conn.execute_raw(&format!(
+                    "INSERT INTO {table} VALUES('private state retained after source deletion')"
+                ))
+                .unwrap();
+            }
+            // Source pruning must happen before clearing its durable retry
+            // payloads. These triggers make an early cleanup visibly leak.
+            conn.execute_raw(
+                "CREATE TRIGGER retain_deleted_receipt AFTER DELETE ON message_recipients
+                 BEGIN INSERT INTO recovery_receipt_outbox VALUES('excluded recipient'); END;
+                 CREATE TRIGGER retain_deleted_contact AFTER DELETE ON agent_links
+                 BEGIN INSERT INTO recovery_contact_outbox VALUES('excluded contact'); END",
+            )
+            .unwrap();
             drop(conn);
             let ids = if scoped {
                 vec!["keep".to_string()]
@@ -820,14 +845,55 @@ mod tests {
             apply_project_scope(&path, &ids).unwrap();
             let conn = Conn::open_file(path.display().to_string()).unwrap();
             let expected = i64::from(!scoped);
-            assert_eq!(
-                scalar(&conn, "SELECT COUNT(*) FROM idempotency_keys"),
-                expected
-            );
-            assert_eq!(
-                scalar(&conn, "SELECT COUNT(*) FROM proof_gate_consumed_nonces"),
-                expected
-            );
+            for table in [
+                "idempotency_keys",
+                "proof_gate_consumed_nonces",
+                "recovery_receipt_outbox",
+                "recovery_contact_outbox",
+            ] {
+                assert_eq!(
+                    scalar(&conn, &format!("SELECT COUNT(*) FROM {table}")),
+                    expected,
+                    "scoped={scoped}, table={table}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_outbox_refusal_rolls_back_project_pruning() {
+        for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+            for ignored_delete in [false, true] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = fixture(dir.path());
+                let conn = Conn::open_file(path.display().to_string()).unwrap();
+                conn.execute_raw(&format!("CREATE TABLE {table}(record_json TEXT)"))
+                    .unwrap();
+                conn.execute_raw(&format!("INSERT INTO {table} VALUES('private original')"))
+                    .unwrap();
+                if ignored_delete {
+                    conn.execute_raw(&format!(
+                        "CREATE TRIGGER preserve_recovery_debt BEFORE DELETE ON {table}
+                         BEGIN SELECT RAISE(IGNORE); END"
+                    ))
+                    .unwrap();
+                } else {
+                    conn.execute_raw(&format!(
+                        "ALTER TABLE {table} RENAME TO retained_recovery_debt;
+                         CREATE VIEW {table} AS SELECT * FROM retained_recovery_debt"
+                    ))
+                    .unwrap();
+                }
+                drop(conn);
+                let error = apply_project_scope(&path, &["keep".to_string()]).unwrap_err();
+                assert!(matches!(error, ShareError::Validation { .. }));
+                let conn = Conn::open_file(path.display().to_string()).unwrap();
+                assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM projects"), 3);
+                assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM messages"), 3);
+                assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM message_recipients"), 4);
+                assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM agent_links"), 2);
+                assert_eq!(scalar(&conn, &format!("SELECT COUNT(*) FROM {table}")), 1);
+            }
         }
     }
 

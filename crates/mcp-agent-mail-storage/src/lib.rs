@@ -6608,8 +6608,8 @@ pub struct CommitQueueStats {
     pub batch_size_histogram: BTreeMap<usize, u64>,
     pub queue_size: usize,
     pub errors: usize,
-    /// Requests retired after repeated failure while this repository made
-    /// commit progress. Their files remain on disk; these are not commits.
+    /// Requests transferred to the durable commit repair journal by this
+    /// process. Their working-tree files remain available for reconciliation.
     #[serde(default)]
     pub retired_requests: usize,
 }
@@ -6936,10 +6936,86 @@ struct CoalescerCommitFields {
 
 #[derive(Clone, Copy, Default)]
 struct CoalescerRequestRetry {
+    /// Failures attributed to this request's artifacts or captured author.
     failures: u32,
-    /// Repository-local progress before this request first failed. Activity
-    /// in another repository must never exhaust an outage's retained work.
+    /// Isolated inconclusive failures corroborated by forward Git history.
+    ambiguous_failures: u32,
+    /// Furthest observed tip since the last repository outage. A rewind or
+    /// failed lookup cannot replace it with an earlier observation.
+    last_inconclusive_head: Option<CoalescerRetryHead>,
+    /// Published history already charged to the ambiguous failure budget.
+    /// Survives outage resets so restoring an old tip cannot charge it again.
+    charged_inconclusive_head: Option<CoalescerRetryHead>,
+    /// Repository progress before the first proven request/author failure.
     first_failure_commits: Option<u64>,
+    /// Allocated on the first chargeable failure, before any repair handoff.
+    /// Distinguishes independently admitted requests with identical metadata.
+    repair_sequence: u64,
+    /// Frozen when the budget is exhausted; journal retries must be idempotent.
+    successful_peer_at_limit: Option<bool>,
+    /// Deferred work yields to overflow even when its failure was not proven
+    /// request-specific and therefore did not consume the retirement budget.
+    yielded: bool,
+    /// A failed individual stays a singleton on later turns so it cannot
+    /// repeatedly force healthy neighbors through batch isolation. Unattempted
+    /// outage suffixes and same-author failures retain their normal batching.
+    isolate: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoalescerRetryHead {
+    Unborn,
+    Published(git2::Oid),
+}
+
+impl CoalescerRetryHead {
+    /// A failed lookup supplies no evidence. Only an explicitly unborn branch
+    /// can establish the baseline before the first successful publication.
+    fn sample(repo: &Repository) -> Option<Self> {
+        match repo.head() {
+            Ok(head) => head.target().map(Self::Published),
+            Err(error) if error.code() == ErrorCode::UnbornBranch => Some(Self::Unborn),
+            Err(_) => None,
+        }
+    }
+
+    fn advances(self, previous: Self, repo: &Repository) -> bool {
+        let Self::Published(tip) = self else {
+            return false;
+        };
+        match previous {
+            Self::Unborn => repo.find_commit(tip).is_ok(),
+            Self::Published(old) if old != tip => {
+                repo.graph_descendant_of(tip, old).unwrap_or(false)
+            }
+            Self::Published(_) => false,
+        }
+    }
+}
+
+impl CoalescerRequestRetry {
+    fn exhausted(self) -> bool {
+        self.failures.saturating_add(self.ambiguous_failures) >= COALESCER_REQUEST_FAILURE_LIMIT
+    }
+}
+
+impl CoalescerCommitFields {
+    fn after_failure(&self, scope: CoalescerFailureScope) -> Self {
+        static NEXT_REPAIR_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+        let mut request = self.clone();
+        if request.retry.repair_sequence == 0 {
+            request.retry.repair_sequence = NEXT_REPAIR_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        }
+        match scope {
+            CoalescerFailureScope::Unclassified => request.retry.ambiguous_failures += 1,
+            CoalescerFailureScope::Author | CoalescerFailureScope::Request => {
+                request.retry.failures += 1;
+            }
+            CoalescerFailureScope::Repository => unreachable!("outages are deferred as a group"),
+        }
+        request.retry.isolate |= scope != CoalescerFailureScope::Author || request.retry.exhausted();
+        request
+    }
 }
 
 struct CoalescerSpillRepo {
@@ -6977,7 +7053,11 @@ struct CoalescerSpilledWork {
 struct CoalescerCommitOutcome {
     committed_requests: u64,
     committed_commits: u64,
+    failed_attempts: u64,
     failed_requests: Vec<CoalescerCommitFields>,
+    /// Repository outages retain the unresolved suffix without charging it.
+    deferred_requests: Vec<CoalescerCommitFields>,
+    repository_failure: bool,
 }
 
 struct CoalescerSpillOutcome {
@@ -7144,8 +7224,9 @@ pub struct CommitCoalescer {
     work_cv: Arc<(Mutex<u64>, std::sync::Condvar)>,
     /// Signal workers to shut down.
     shutdown: Arc<AtomicBool>,
-    /// Force workers to drain immediately, bypassing the time-based batch window.
-    force_flush: Arc<AtomicBool>,
+    /// Concurrent flush callers bypass the time-based batch window until the
+    /// last caller exits, including on timeout or unwind.
+    active_flushes: Arc<AtomicUsize>,
     /// Global stats (backward-compatible aggregate view).
     stats: Arc<Mutex<CommitQueueStats>>,
     pending_requests: Arc<AtomicU64>,
@@ -7153,6 +7234,44 @@ pub struct CommitCoalescer {
     _batch_sizes: Arc<Mutex<VecDeque<usize>>>,
     /// Number of worker threads spawned.
     worker_count: usize,
+}
+
+/// Result of observing both ordinary commits and recovery publication debt.
+/// Only `Drained` confirms no active work or recorded retired failures remain.
+/// Stop producers first when a final persistence boundary is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsyncCommitFlushStatus {
+    Drained,
+    Failed {
+        retired_requests: usize,
+    },
+    /// Every remaining recovery root was observed without a Git repository.
+    /// The observations can race repository creation; all debt is retained.
+    Deferred {
+        recovery_roots: usize,
+        retired_requests: usize,
+    },
+    /// Unknown control snapshots remain `None`, never successful completion.
+    TimedOut {
+        pending_requests: u64,
+        recovery_roots: Option<usize>,
+        retired_requests: Option<usize>,
+    },
+}
+
+struct CoalescerFlushGuard<'a>(&'a AtomicUsize);
+
+impl<'a> CoalescerFlushGuard<'a> {
+    fn new(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(active)
+    }
+}
+
+impl Drop for CoalescerFlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // Coalescer defaults. Queue and worker limits still come from `Config`.
@@ -7183,9 +7302,8 @@ const COALESCER_SPILL_ATTEMPTS_PER_TURN: usize = 8;
 const COALESCER_RETRY_BACKOFF_BASE_MS: u64 = 250;
 const COALESCER_RETRY_BACKOFF_MAX_MS: u64 = 30_000;
 const COALESCER_RETRY_BACKOFF_EXP_CAP: u64 = 7;
-/// A request may exhaust this budget only after its own repository has
-/// committed other work since its first failure. Without that progress it
-/// remains retained, regardless of how many backoff cycles it takes to recover.
+/// Maximum chargeable failures before handing a request to the repair journal.
+/// Outages and inconclusive passes with no peer progress spend no attempts.
 const COALESCER_REQUEST_FAILURE_LIMIT: u32 = 8;
 
 #[inline]
@@ -7468,7 +7586,7 @@ impl CommitCoalescer {
         let work_cv = Arc::new((Mutex::new(0_u64), std::sync::Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let startup_ready = Arc::new(AtomicBool::new(false));
-        let force_flush = Arc::new(AtomicBool::new(false));
+        let active_flushes = Arc::new(AtomicUsize::new(0));
 
         let worker_count = coalescer_worker_count();
         let mut startup = CoalescerStartup {
@@ -7483,7 +7601,7 @@ impl CommitCoalescer {
             let w_cv = Arc::clone(&work_cv);
             let w_shutdown = Arc::clone(&shutdown);
             let w_ready = Arc::clone(&startup_ready);
-            let w_force_flush = Arc::clone(&force_flush);
+            let w_active_flushes = Arc::clone(&active_flushes);
             let w_stats = Arc::clone(&stats);
             let w_sizes = Arc::clone(&batch_sizes);
             let w_pending = Arc::clone(&pending_requests);
@@ -7503,7 +7621,7 @@ impl CommitCoalescer {
                         w_repos,
                         w_cv,
                         w_shutdown,
-                        w_force_flush,
+                        w_active_flushes,
                         w_stats,
                         w_sizes,
                         w_pending,
@@ -7536,7 +7654,7 @@ impl CommitCoalescer {
             repos,
             work_cv,
             shutdown,
-            force_flush,
+            active_flushes,
             stats,
             pending_requests,
             _batch_sizes: batch_sizes,
@@ -7755,60 +7873,57 @@ impl CommitCoalescer {
         cvar.notify_one();
     }
 
-    /// Block until active commit attempts are drained or the deadline expires.
+    /// Block until this coalescer's active commit attempts drain or 30 seconds
+    /// elapse. Global recovery publication belongs to `flush_async_commits`.
     ///
-    /// Retired request-specific failures are reported by `stats().retired_requests`
-    /// and are not counted as successful commits. Their working-tree files
-    /// remain available for repair.
+    /// Parked requests are reported separately. Their repair records survive
+    /// restart in the repository's Git directory.
     pub fn flush_sync(&self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        self.force_flush.store(true, Ordering::Release);
-
-        loop {
-            // Wake all workers
-            {
-                let (lock, cvar) = &*self.work_cv;
-                let mut wake_tokens = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *wake_tokens = wake_tokens
-                    .saturating_add(self.worker_count as u64)
-                    .min(self.worker_count as u64);
-                cvar.notify_all();
-            }
-
-            // Check if all repos are empty and not being processed
-            let all_empty = {
-                if self.pending_requests.load(Ordering::Relaxed) > 0 {
-                    false
-                } else {
-                    let repos = self
-                        .repos
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    repos.values().all(|rq| {
-                        rq.depth.load(Ordering::Relaxed) == 0
-                            && !rq.processing.load(Ordering::Relaxed)
-                    })
-                }
-            };
-
-            if all_empty {
-                break;
-            }
-            if Instant::now() >= deadline {
-                tracing::warn!("flush_sync timed out after 30s; some commits may still be pending");
-                break;
-            }
-
-            std::thread::sleep(Duration::from_millis(5));
+        let status = wait_for_commit_flush(
+            Some(self),
+            Instant::now(),
+            Duration::from_secs(30),
+            false,
+        );
+        if status != AsyncCommitFlushStatus::Drained {
+            tracing::warn!(?status, "commit coalescer flush incomplete");
         }
+    }
 
-        self.force_flush.store(false, Ordering::Release);
+    fn wake_for_flush(&self) {
+        let (lock, wake) = &*self.work_cv;
+        match lock.try_lock() {
+            Ok(mut tokens) => *tokens = self.worker_count as u64,
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                *error.into_inner() = self.worker_count as u64;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        wake.notify_all();
+    }
+
+    fn try_flush_state(&self) -> Option<(bool, usize)> {
+        let repos = match self.repos.try_lock() {
+            Ok(repos) => repos,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let drained = self.pending_requests.load(Ordering::Acquire) == 0
+            && repos.values().all(|queue| {
+                queue.depth.load(Ordering::Acquire) == 0
+                    && !queue.processing.load(Ordering::Acquire)
+            });
+        drop(repos);
+        let stats = match self.stats.try_lock() {
+            Ok(stats) => stats,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some((drained, stats.retired_requests))
     }
 
     /// Current number of archive requests awaiting an active commit attempt.
-    /// Exhausted request-specific failures are counted separately in
+    /// Requests parked for operator reconciliation are counted separately in
     /// `stats().retired_requests`; draining this counter alone does not prove
     /// that every accepted request reached Git.
     #[must_use]
@@ -8115,7 +8230,7 @@ fn coalescer_pool_worker(
     repos: Arc<Mutex<HashMap<PathBuf, Arc<RepoQueue>>>>,
     work_cv: Arc<(Mutex<u64>, std::sync::Condvar)>,
     shutdown: Arc<AtomicBool>,
-    force_flush: Arc<AtomicBool>,
+    active_flushes: Arc<AtomicUsize>,
     stats: Arc<Mutex<CommitQueueStats>>,
     batch_sizes: Arc<Mutex<VecDeque<usize>>>,
     pending_requests: Arc<AtomicU64>,
@@ -8166,7 +8281,7 @@ fn coalescer_pool_worker(
         // turn an ordinary commit backlog into a tight recovery retry loop.
         // An idle worker also revisits retained debt on its timed wake above.
         if next_recovery_attempt.is_none_or(|due| Instant::now() >= due) {
-            let busy = publish_pending_recovery_state(RecoveryPublication::Background);
+            let busy = publish_pending_recovery_state();
             next_recovery_attempt = busy.then(|| Instant::now() + Duration::from_millis(100));
         }
 
@@ -8181,7 +8296,7 @@ fn coalescer_pool_worker(
                 .system
                 .disk_pressure_level
                 .load();
-            let force_now = force_flush.load(Ordering::Acquire);
+            let force_now = active_flushes.load(Ordering::Acquire) > 0;
             let mut next_due: Option<Duration> = None;
             let chosen: Option<(PathBuf, Arc<RepoQueue>)> = {
                 let repos_guard = repos
@@ -8306,6 +8421,7 @@ fn self_process_repo(
 ) -> bool {
     let mut had_failure = false;
     let mut retained_failure = false;
+    let mut repository_failure = false;
 
     // RAII guard to ensure processing flag is cleared even on panic
     struct ProcessingGuard<'a> {
@@ -8385,7 +8501,8 @@ fn self_process_repo(
         // Failed requests yield to fresh work, including overflow. Otherwise
         // a queue full of retries can keep the spill waiting forever without
         // giving this repository a chance to demonstrate commit progress.
-        q.iter().all(|request| request.retry.failures > 0)
+        q.iter()
+            .all(|request| request.retry.failures > 0 || request.retry.yielded)
     };
 
     // Fresh queue entries retain FIFO priority. Previously failed entries may
@@ -8444,10 +8561,12 @@ fn self_process_repo(
             .drain(..chunk_size)
             .collect::<Vec<_>>();
         panic_guard.inflight_batch = Some(chunk);
-        if let Some(chunk) = panic_guard.inflight_batch.as_ref() {
+        if let Some(chunk) = panic_guard.inflight_batch.as_mut() {
             let commits_before = rq.metrics.commits_total.load(Ordering::Relaxed);
             let outcome = coalescer_commit_batch(repo_root, chunk, stats, batch_sizes);
             let failed_requests = outcome.failed_requests;
+            let deferred_requests = outcome.deferred_requests;
+            repository_failure |= outcome.repository_failure;
 
             let chunk_len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             let metrics = mcp_agent_mail_core::global_metrics();
@@ -8465,15 +8584,16 @@ fn self_process_repo(
                     .commits_total
                     .fetch_add(outcome.committed_commits, Ordering::Relaxed);
             }
-            if !failed_requests.is_empty() {
-                rq.metrics.errors_total.fetch_add(
-                    u64::try_from(failed_requests.len()).unwrap_or(u64::MAX),
-                    Ordering::Relaxed,
-                );
+            if outcome.failed_attempts > 0 {
+                // Count attempted failures, not the unattempted suffix of a
+                // batch deferred because its repository became unavailable.
+                rq.metrics
+                    .errors_total
+                    .fetch_add(outcome.failed_attempts, Ordering::Relaxed);
             }
 
             if outcome.committed_requests == chunk_len {
-                for req in chunk {
+                for req in chunk.iter() {
                     let latency_us = u64::try_from(
                         req.enqueued_at
                             .elapsed()
@@ -8498,24 +8618,24 @@ fn self_process_repo(
                 rq.note_commit_progress();
                 coalescer_update_pending(pending_requests, outcome.committed_requests);
             }
-            if !failed_requests.is_empty() {
+            // Git outcomes now own the unresolved requests. Before doing any
+            // journal I/O, remove successful members from panic restoration
+            // and retain the updated attempt counts in the guard itself.
+            *chunk = failed_requests;
+            let mut needs_backoff = !deferred_requests.is_empty();
+            if needs_backoff {
                 had_failure = true;
-                let failed_count = u64::try_from(failed_requests.len()).unwrap_or(u64::MAX);
-                let retired =
-                    coalescer_retry_failed_requests(repo_root, rq, failed_requests, commits_before);
-                if retired > 0 {
-                    coalescer_update_pending(pending_requests, retired);
-                    let mut stats = stats
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    stats.retired_requests = stats
-                        .retired_requests
-                        .saturating_add(usize::try_from(retired).unwrap_or(usize::MAX));
-                }
-                if retired < failed_count {
-                    retained_failure = true;
-                    coalescer_note_commit_failure(rq);
-                }
+                coalescer_defer_requests(rq, deferred_requests);
+            }
+            if !chunk.is_empty() {
+                had_failure = true;
+                needs_backoff |= coalescer_retry_failed_requests(
+                    repo_root, rq, chunk, commits_before, pending_requests, stats,
+                );
+            }
+            if needs_backoff {
+                retained_failure = true;
+                coalescer_note_commit_failure(rq);
             }
         }
         panic_guard.inflight_batch = None;
@@ -8534,6 +8654,15 @@ fn self_process_repo(
         );
     }
 
+    if repository_failure {
+        if let Some(work) = panic_guard.pending_spilled.as_ref() {
+            // The spill was claimed before the queue discovered the outage.
+            // Restore it without another doomed Git attempt or backoff, and
+            // keep panic ownership until that transfer has completed.
+            coalescer_restore_spilled_work(rq, work.clone());
+        }
+        panic_guard.pending_spilled = None;
+    }
     if let Some(work) = panic_guard.pending_spilled.take() {
         panic_guard.inflight_spilled = Some(work);
     }
@@ -8726,55 +8855,112 @@ fn coalescer_requeue_requests(rq: &RepoQueue, failed_requests: Vec<CoalescerComm
     rq.depth.fetch_add(requeued, Ordering::Relaxed);
 }
 
-/// Retry only the failed requests, behind work that has not had its turn.
-/// Panic restoration uses `coalescer_requeue_requests` instead: an interrupted
-/// attempt is not evidence that a request is bad and must retain its order.
-fn coalescer_retry_failed_requests(
-    repo_root: &Path,
-    rq: &RepoQueue,
-    failed_requests: Vec<CoalescerCommitFields>,
-    commits_before: u64,
-) -> u64 {
-    let commits_now = rq.metrics.commits_total.load(Ordering::Relaxed);
-    let mut retired = 0_u64;
+/// Restore unresolved work with its original age and current retry state.
+/// Yield to waiting requests and overflow on the next worker turn.
+fn coalescer_defer_requests(rq: &RepoQueue, deferred_requests: Vec<CoalescerCommitFields>) {
+    if deferred_requests.is_empty() {
+        return;
+    }
+    let requeued = u64::try_from(deferred_requests.len()).unwrap_or(u64::MAX);
     let mut queue = rq
         .queue
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    for mut request in failed_requests {
-        request.retry.failures = request.retry.failures.saturating_add(1);
-        let first_failure_commits = *request
-            .retry
-            .first_failure_commits
-            .get_or_insert(commits_before);
-        if request.retry.failures >= COALESCER_REQUEST_FAILURE_LIMIT
-            && commits_now > first_failure_commits
-        {
-            // The files were materialized before admission and are left
-            // untouched. Retiring only this commit request lets healthy work
-            // continue; it must not be reported as successful durability.
-            tracing::error!(
-                repo = %repo_root.display(),
-                failures = request.retry.failures,
-                path_count = request.rel_paths.len(),
-                "[commit-coalescer] retiring repeatedly failing request after repository progress; working-tree files preserved for repair"
-            );
-            retired += 1;
-        } else {
-            queue.push_back(request);
-            rq.depth.fetch_add(1, Ordering::Relaxed);
-        }
+    for mut request in deferred_requests {
+        request.retry.yielded = true;
+        queue.push_back(request);
     }
-    if retired > 0 {
-        rq.metrics
-            .retired_requests_total
-            .fetch_add(retired, Ordering::Relaxed);
+    rq.depth.fetch_add(requeued, Ordering::Relaxed);
+}
+
+const COMMIT_REPAIR_DIR: &str = "agent-mail-commit-repair";
+
+/// Publish repair evidence under the actual Git directory, outside the working
+/// tree. Paths are data for reconciliation; this writer never follows them.
+fn record_coalescer_repair(repo_root: &Path, request: &CoalescerCommitFields) -> Result<()> {
+    use mcp_agent_mail_core::journal_io::JournalDirectory;
+
+    let repo = Repository::open(repo_root)?;
+    let directory = JournalDirectory::open(repo.path(), COMMIT_REPAIR_DIR, true)?;
+    let identity = serde_json::to_vec(&(
+        "agent-mail/commit-repair/v1",
+        std::process::id(),
+        request.retry.repair_sequence,
+        request.enqueued_wall,
+        &request.git_author_name,
+        &request.git_author_email,
+        &request.message,
+        &request.rel_paths,
+    ))?;
+    let id = hex::encode(Sha256::digest(identity));
+    let name = format!("{id}.json");
+    let mut bytes = serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "request_id": id,
+        "enqueued_at": request.enqueued_wall,
+        "rel_paths": &request.rel_paths,
+        "request_or_author_failures": request.retry.failures,
+        "unclassified_failures": request.retry.ambiguous_failures,
+        "repo_commits_before_first_proven_failure": request.retry.first_failure_commits,
+        "successful_peer_group_in_final_batch": request.retry.successful_peer_at_limit,
+    }))?;
+    bytes.push(b'\n');
+    directory.publish_immutable(&name, &bytes)?;
+    Ok(())
+}
+
+/// Release active debt only after the repair record is durable. Disk I/O runs
+/// outside the admission mutex. Failed handoffs yield and retry on repo backoff.
+fn coalescer_retry_failed_requests(
+    repo_root: &Path,
+    rq: &RepoQueue,
+    failed_requests: &mut Vec<CoalescerCommitFields>,
+    commits_before: u64,
+    pending: &Arc<AtomicU64>,
+    stats: &Mutex<CommitQueueStats>,
+) -> bool {
+    failed_requests.retain_mut(|request| {
+        if request.retry.failures > 0 {
+            request
+                .retry
+                .first_failure_commits
+                .get_or_insert(commits_before);
+        }
+        if !request.retry.exhausted() {
+            return true;
+        }
+        request.retry.successful_peer_at_limit.get_or_insert_with(|| {
+            rq.metrics.commits_total.load(Ordering::Relaxed) > commits_before
+        });
+        if let Err(error) = record_coalescer_repair(repo_root, request) {
+            tracing::warn!(
+                repo = %repo_root.display(),
+                %error,
+                "[commit-coalescer] repair record unavailable; retaining exhausted request"
+            );
+            return true;
+        }
+
+        tracing::error!(
+            repo = %repo_root.display(),
+            paths = request.rel_paths.len(),
+            "[commit-coalescer] parked exhausted commit request for archive repair"
+        );
+        rq.metrics.retired_requests_total.fetch_add(1, Ordering::Relaxed);
         mcp_agent_mail_core::global_metrics()
             .storage
             .commit_retired_requests_total
-            .add(retired);
-    }
-    retired
+            .inc();
+        coalescer_update_pending(pending, 1);
+        let mut stats = stats
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        stats.retired_requests = stats.retired_requests.saturating_add(1);
+        false
+    });
+    let retained = !failed_requests.is_empty();
+    coalescer_defer_requests(rq, std::mem::take(failed_requests));
+    retained
 }
 
 fn coalescer_restore_spilled_work(rq: &RepoQueue, work: CoalescerSpilledWork) {
@@ -8936,16 +9122,30 @@ fn coalescer_batch_commit_message(requests: &[CoalescerCommitFields]) -> String 
     )
 }
 
-/// Known repository-wide failures must not fan out into identical retries.
-/// Unclassified errors may still be path-specific; isolate them with the same
-/// per-turn attempt bound and retain every path that did not actually commit.
-fn coalescer_spill_can_isolate(repo_root: &Path, config: &Config, error: &StorageError) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CoalescerFailureScope {
+    Repository,
+    Author,
+    Request,
+    Unclassified,
+}
+
+/// Unclassified errors need individual isolation: libgit2 reports both an
+/// unreadable source artifact and a failed repository write as an OS error.
+/// An exhausted inconclusive request remains identifiable as such in repair.
+fn coalescer_commit_failure_scope(
+    repo_root: &Path,
+    config: &Config,
+    error: &StorageError,
+) -> CoalescerFailureScope {
     match error {
         StorageError::NotInitialized
         | StorageError::LockContention { .. }
         | StorageError::LockTimeout(_)
-        | StorageError::GitIndexLock { .. } => return false,
-        StorageError::Git(error) if error.code() == ErrorCode::Locked => return false,
+        | StorageError::GitIndexLock { .. } => return CoalescerFailureScope::Repository,
+        StorageError::Git(error) if error.class() == git2::ErrorClass::NoMemory => {
+            return CoalescerFailureScope::Repository;
+        }
         StorageError::Io(error)
             if matches!(
                 error.kind(),
@@ -8954,15 +9154,44 @@ fn coalescer_spill_can_isolate(repo_root: &Path, config: &Config, error: &Storag
                     | std::io::ErrorKind::OutOfMemory
             ) =>
         {
-            return false;
+            return CoalescerFailureScope::Repository;
         }
-        StorageError::InvalidPath(_) => return true,
+        StorageError::InvalidPath(_) => return CoalescerFailureScope::Request,
         _ => {}
     }
     // These checks run only after a failed attempt. A missing repository or
     // invalid author cannot be repaired by partitioning its requested paths.
-    Repository::open(repo_root).is_ok()
-        && Signature::now(&config.git_author_name, &config.git_author_email).is_ok()
+    if Repository::open(repo_root).is_err() {
+        return CoalescerFailureScope::Repository;
+    }
+    if Signature::now(&config.git_author_name, &config.git_author_email).is_err() {
+        return CoalescerFailureScope::Author;
+    }
+    if let StorageError::Git(error) = error {
+        // blob_path and index.add_path use this exact pair for a directory
+        // where a requested file should be. A directory obstructing a ref or
+        // Git output instead has Reference/Filesystem provenance.
+        if error.code() == ErrorCode::Directory && error.class() == git2::ErrorClass::Odb {
+            return CoalescerFailureScope::Request;
+        }
+        if matches!(
+            error.class(),
+            git2::ErrorClass::NoMemory
+                | git2::ErrorClass::Odb
+                | git2::ErrorClass::Reference
+                | git2::ErrorClass::Repository
+                | git2::ErrorClass::Config
+                | git2::ErrorClass::Object
+                | git2::ErrorClass::Indexer
+                | git2::ErrorClass::Zlib
+                | git2::ErrorClass::Thread
+                | git2::ErrorClass::Filesystem
+                | git2::ErrorClass::Sha1
+        ) {
+            return CoalescerFailureScope::Repository;
+        }
+    }
+    CoalescerFailureScope::Unclassified
 }
 
 /// Retry a bounded FIFO of path partitions. Failed groups split at the tail;
@@ -8993,7 +9222,10 @@ fn coalescer_commit_spill_partitions(
                     error = %error,
                     "[commit-coalescer] spill partition failed; preserving pending paths"
                 );
-                if !coalescer_spill_can_isolate(repo_root, config, &error) {
+                if matches!(
+                    coalescer_commit_failure_scope(repo_root, config, &error),
+                    CoalescerFailureScope::Repository | CoalescerFailureScope::Author
+                ) {
                     groups.push_front(group);
                     break;
                 }
@@ -9066,7 +9298,12 @@ fn coalescer_execute_spill(
                 error = %error,
                 "[commit-coalescer] spill commit failed; retaining aggregate request debt"
             );
-            if work.dirty_all || !coalescer_spill_can_isolate(&work.repo_root, config, &error) {
+            if work.dirty_all
+                || matches!(
+                    coalescer_commit_failure_scope(&work.repo_root, config, &error),
+                    CoalescerFailureScope::Repository | CoalescerFailureScope::Author
+                )
+            {
                 return (0, 1, Some(work.clone()), false);
             }
             let mut left = work.paths.clone();
@@ -9189,20 +9426,25 @@ mod coalescer_batch_groups {
 
     /// Keep request order while merging only disjoint paths from one author.
     /// A conflict ends the current group, not batching for the entire drain.
+    /// Previously isolated failures keep their own group so they cannot force
+    /// healthy neighbors through individual commits on every retry.
     /// Paths are borrowed; grouping never clones or rewrites queued requests.
     pub(super) fn contiguous_ranges<'a>(
-        requests: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>,
+        requests: impl IntoIterator<Item = (&'a str, &'a str, &'a [String], bool)>,
         max_batch_size: usize,
     ) -> Vec<Range<usize>> {
         let max_batch_size = max_batch_size.max(1);
         let mut ranges = Vec::new();
         let mut paths = HashSet::new();
         let mut author = None;
+        let mut previous_isolated = false;
         let mut start = 0;
         let mut end = 0;
-        for (index, (name, email, request_paths)) in requests.into_iter().enumerate() {
+        for (index, (name, email, request_paths, isolate)) in requests.into_iter().enumerate() {
             if index > start
-                && (index - start >= max_batch_size
+                && (isolate
+                    || previous_isolated
+                    || index - start >= max_batch_size
                     || author != Some((name, email))
                     || request_paths
                         .iter()
@@ -9213,6 +9455,7 @@ mod coalescer_batch_groups {
                 start = index;
             }
             author = Some((name, email));
+            previous_isolated = isolate;
             paths.extend(request_paths.iter().map(String::as_str));
             end = index + 1;
         }
@@ -9240,9 +9483,12 @@ mod coalescer_batch_groups {
 
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     32,
                 ),
                 vec![0..16, 16..32],
@@ -9254,7 +9500,7 @@ mod coalescer_batch_groups {
             let shared = paths(&["threads/shared.md"]);
             assert_eq!(
                 contiguous_ranges(
-                    (0..32).map(|_| ("Test", "test@example.com", shared.as_slice())),
+                    (0..32).map(|_| ("Test", "test@example.com", shared.as_slice(), false)),
                     32
                 ),
                 (0..32).map(|index| index..index + 1).collect::<Vec<_>>(),
@@ -9268,18 +9514,24 @@ mod coalescer_batch_groups {
                 .collect::<Vec<_>>();
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     3,
                 ),
                 vec![0..3, 3..6, 6..7],
             );
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     0,
                 ),
                 (0..7).map(|index| index..index + 1).collect::<Vec<_>>(),
@@ -9295,10 +9547,10 @@ mod coalescer_batch_groups {
             assert_eq!(
                 contiguous_ranges(
                     [
-                        ("First", "same@example.com", a.as_slice()),
-                        ("Second", "same@example.com", b.as_slice()),
-                        ("Second", "other@example.com", c.as_slice()),
-                        ("Second", "other@example.com", d.as_slice()),
+                        ("First", "same@example.com", a.as_slice(), false),
+                        ("Second", "same@example.com", b.as_slice(), false),
+                        ("Second", "other@example.com", c.as_slice(), false),
+                        ("Second", "other@example.com", d.as_slice(), false),
                     ],
                     32,
                 ),
@@ -9313,10 +9565,87 @@ mod coalescer_batch_groups {
             let c = paths(&["a.md"]);
             assert_eq!(
                 contiguous_ranges(
-                    [&a, &b, &c].map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    [&a, &b, &c].map(|paths| ("Test", "test@example.com", paths.as_slice(), false)),
                     32,
                 ),
                 vec![0..2, 2..3],
+            );
+        }
+
+        #[test]
+        fn isolated_retry_keeps_healthy_prefix_and_suffix_batched() {
+            let requests = (0..7)
+                .map(|index| vec![format!("{index}.md")])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                contiguous_ranges(
+                    requests.iter().enumerate().map(|(index, paths)| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        index == 3,
+                    )),
+                    32,
+                ),
+                vec![0..3, 3..4, 4..7],
+            );
+        }
+
+        #[test]
+        fn isolated_edges_and_consecutive_retries_keep_exact_order() {
+            let requests = (0..6)
+                .map(|index| vec![format!("{index}.md")])
+                .collect::<Vec<_>>();
+            for (isolated, expected) in [
+                (vec![0], vec![0..1, 1..6]),
+                (vec![5], vec![0..5, 5..6]),
+                (vec![2, 3], vec![0..2, 2..3, 3..4, 4..6]),
+                (
+                    (0..6).collect::<Vec<_>>(),
+                    (0..6).map(|index| index..index + 1).collect::<Vec<_>>(),
+                ),
+            ] {
+                assert_eq!(
+                    contiguous_ranges(
+                        requests.iter().enumerate().map(|(index, paths)| (
+                            "Test",
+                            "test@example.com",
+                            paths.as_slice(),
+                            isolated.contains(&index),
+                        )),
+                        32,
+                    ),
+                    expected,
+                    "isolated request positions: {isolated:?}",
+                );
+            }
+        }
+
+        #[test]
+        fn isolation_preserves_author_path_and_size_boundaries() {
+            let requests = [
+                paths(&["shared.md"]),
+                paths(&["before.md"]),
+                paths(&["retry.md"]),
+                paths(&["shared.md"]),
+                paths(&["after.md"]),
+                paths(&["shared.md"]),
+                paths(&["fresh-6.md"]),
+                paths(&["fresh-7.md"]),
+                paths(&["fresh-8.md"]),
+                paths(&["fresh-9.md"]),
+            ];
+            assert_eq!(
+                contiguous_ranges(
+                    requests.iter().enumerate().map(|(index, paths)| (
+                        if index < 6 { "First" } else { "Second" },
+                        "same@example.com",
+                        paths.as_slice(),
+                        index == 2,
+                    )),
+                    3,
+                ),
+                vec![0..2, 2..3, 3..5, 5..6, 6..9, 9..10],
             );
         }
 
@@ -9372,6 +9701,7 @@ fn coalescer_commit_batch(
                 request.git_author_name.as_str(),
                 request.git_author_email.as_str(),
                 request.rel_paths.as_slice(),
+                request.retry.isolate,
             )
         }),
         configured_coalescer_batch_size(),
@@ -9380,43 +9710,159 @@ fn coalescer_commit_batch(
     let mut successful_sizes = Vec::with_capacity(groups.len());
     let mut failed_commits = 0;
     let mut failed_requests = Vec::new();
-    for range in groups {
-        let group = &requests[range];
+    let mut deferred_requests = Vec::new();
+    let mut inconclusive = Vec::new();
+    let observation_repo = std::cell::LazyCell::new(|| Repository::open(repo_root).ok());
+    let sample_head = || {
+        observation_repo
+            .as_ref()
+            .and_then(CoalescerRetryHead::sample)
+    };
+    let first_inconclusive_head = std::cell::OnceCell::new();
+    let mut repository_failure = false;
+    'groups: for range in groups {
+        let group = &requests[range.clone()];
+        if group[0].retry.exhausted() {
+            // Exhausted requests have a singleton boundary. Only their repair
+            // record is outstanding; the original Git operation must not run.
+            debug_assert_eq!(group.len(), 1);
+            failed_requests.push(group[0].clone());
+            continue;
+        }
         match coalescer_commit_group(repo_root, group) {
             Ok(()) => {
                 committed_requests += group.len();
                 successful_sizes.push(group.len());
             }
             Err(error) => {
+                let config = Config {
+                    git_author_name: group[0].git_author_name.clone(),
+                    git_author_email: group[0].git_author_email.clone(),
+                    ..Config::default()
+                };
+                let scope = coalescer_commit_failure_scope(repo_root, &config, &error);
+                if scope == CoalescerFailureScope::Unclassified {
+                    first_inconclusive_head.get_or_init(&sample_head);
+                }
                 tracing::warn!(
                     requests = group.len(),
                     error = %error,
-                    "[commit-coalescer] commit group failed; isolating failed requests"
+                    ?scope,
+                    "[commit-coalescer] commit group failed; retaining unresolved requests"
                 );
                 failed_commits += 1;
+                if scope == CoalescerFailureScope::Repository {
+                    // The same unavailable repository would fail every later
+                    // group. Unattempted work has spent no request budget.
+                    deferred_requests.extend_from_slice(&requests[range.start..]);
+                    repository_failure = true;
+                    break;
+                }
+                if scope == CoalescerFailureScope::Author {
+                    // Every member shares this author, but a later group may
+                    // have a valid author and must still get its turn.
+                    failed_requests.extend(
+                        group.iter().map(|request| request.after_failure(scope)),
+                    );
+                    continue;
+                }
                 if group.len() == 1 {
-                    failed_requests.push(group[0].clone());
+                    if scope == CoalescerFailureScope::Unclassified {
+                        let mut request = group[0].clone();
+                        request.retry.isolate = true;
+                        inconclusive.push(request);
+                    } else {
+                        failed_requests.push(group[0].after_failure(scope));
+                    }
                     continue;
                 }
                 // A bad member must not drag healthy disjoint requests into
                 // every subsequent retry. Preserve the original request's
                 // age, author and retry budget when isolating failures.
-                for request in group {
+                for (offset, request) in group.iter().enumerate() {
                     match coalescer_commit_group(repo_root, std::slice::from_ref(request)) {
                         Ok(()) => {
                             committed_requests += 1;
                             successful_sizes.push(1);
                         }
                         Err(error) => {
+                            let scope = coalescer_commit_failure_scope(repo_root, &config, &error);
                             tracing::warn!(
                                 error = %error,
+                                ?scope,
                                 "[commit-coalescer] isolated request failed; retaining for retry"
                             );
                             failed_commits += 1;
-                            failed_requests.push(request.clone());
+                            match scope {
+                                CoalescerFailureScope::Repository => {
+                                    // Earlier isolated members may already be
+                                    // committed or retained. Transfer only the
+                                    // unresolved suffix, including later groups.
+                                    deferred_requests
+                                        .extend_from_slice(&requests[range.start + offset..]);
+                                    repository_failure = true;
+                                    break 'groups;
+                                }
+                                CoalescerFailureScope::Author => {
+                                    failed_requests.extend(
+                                        group[offset..].iter().map(|item| item.after_failure(scope)),
+                                    );
+                                    continue 'groups;
+                                }
+                                CoalescerFailureScope::Request => {
+                                    failed_requests.push(request.after_failure(scope));
+                                }
+                                CoalescerFailureScope::Unclassified => {
+                                    first_inconclusive_head.get_or_init(&sample_head);
+                                    let mut request = request.clone();
+                                    request.retry.isolate = true;
+                                    inconclusive.push(request);
+                                }
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+    if repository_failure {
+        deferred_requests.extend(inconclusive);
+        for request in &mut deferred_requests {
+            // Reset sampling after recovery, but preserve consumed history.
+            request.retry.last_inconclusive_head = None;
+        }
+    } else if !inconclusive.is_empty() {
+        // A successful no-op cannot prove that Git published anything.
+        // Sample HEAD only on this slow path. One intervening publication is
+        // evidence for one failed turn, even if no more traffic ever arrives.
+        let now = sample_head();
+        let baseline = first_inconclusive_head.into_inner().flatten();
+        for mut request in inconclusive {
+            let previous = request.retry.last_inconclusive_head.or(baseline);
+            let advanced = now.zip(previous).is_some_and(|(tip, old)| {
+                observation_repo
+                    .as_ref()
+                    .is_some_and(|repo| tip.advances(old, repo))
+            });
+            // Do not let a rewind, unrelated history, or failed lookup turn
+            // already observed history into fresh progress on a later pass.
+            request.retry.last_inconclusive_head = if advanced { now } else { previous.or(now) };
+            let fresh_progress = advanced
+                && request.retry.charged_inconclusive_head.is_none_or(|charged| {
+                    // The normal path has one ancestry query. After an outage
+                    // the observation baseline may be older than charged work.
+                    Some(charged) == previous
+                        || now.is_some_and(|tip| {
+                            observation_repo
+                                .as_ref()
+                                .is_some_and(|repo| tip.advances(charged, repo))
+                        })
+                });
+            if fresh_progress {
+                request.retry.charged_inconclusive_head = now;
+                failed_requests.push(request.after_failure(CoalescerFailureScope::Unclassified));
+            } else {
+                deferred_requests.push(request);
             }
         }
     }
@@ -9443,7 +9889,10 @@ fn coalescer_commit_batch(
     CoalescerCommitOutcome {
         committed_requests: u64::try_from(committed_requests).unwrap_or(u64::MAX),
         committed_commits: u64::try_from(successful_sizes.len()).unwrap_or(u64::MAX),
+        failed_attempts: u64::try_from(failed_commits).unwrap_or(u64::MAX),
         failed_requests,
+        deferred_requests,
+        repository_failure,
     }
 }
 
@@ -9684,94 +10133,181 @@ pub fn enqueue_async_commit(
     );
 }
 
-/// Attempt to drain pending async commits within the coalescer's deadline.
+/// Attempt to drain ordinary commits and recovery publication within 30 seconds.
 ///
-/// Call this in tests, during graceful shutdown, or before reading git history
-/// that depends on recent writes. Check pending requests and retired-failure
-/// statistics before treating a drain as proof that every write reached Git.
+/// Incomplete results are logged. Use `flush_async_commits_with_timeout` when
+/// the caller needs to distinguish retained debt, failures, and timeout.
 pub fn flush_async_commits() {
-    publish_pending_recovery_state(RecoveryPublication::Flush);
-    if let Some(coalescer) = COMMIT_COALESCER.get() {
-        coalescer.flush_sync();
+    let status = flush_async_commits_with_timeout(Duration::from_secs(30));
+    if status != AsyncCommitFlushStatus::Drained {
+        tracing::warn!(?status, "async archive commit flush incomplete");
     }
 }
 
-#[derive(Clone, Copy)]
-enum RecoveryPublication {
-    Background,
-    Flush,
+/// Wait for ordinary commits and all pending or claimed recovery publication.
+///
+/// Filesystem inspection, archive admission, and Git I/O run only on coalescer
+/// workers. One budget covers control-lock contention and drain waiting; it
+/// starts before lazy worker initialization, but cannot bound OS thread
+/// creation or a concurrent initialization of the global coalescer. An idle
+/// flush starts no workers. Existing roots without a repository return
+/// `Deferred` after a fresh worker observation, preserving their recovery debt.
+///
+/// This does not stop producers or join workers. A timeout leaves every
+/// pending request and recovery claim available for continued publication.
+#[must_use]
+pub fn flush_async_commits_with_timeout(timeout: Duration) -> AsyncCommitFlushStatus {
+    let started = Instant::now();
+    let initial = loop {
+        if let Some(state) = mcp_agent_mail_db::recovery_state::try_begin_archive_flush() {
+            break state;
+        }
+        if started.elapsed() >= timeout {
+            return AsyncCommitFlushStatus::TimedOut {
+                pending_requests: COMMIT_COALESCER
+                    .get()
+                    .map_or(0, CommitCoalescer::pending_requests),
+                recovery_roots: None,
+                retired_requests: None,
+            };
+        }
+        flush_wait_tick(started, timeout);
+    };
+    let coalescer = if let Some(coalescer) = COMMIT_COALESCER.get() {
+        Some(coalescer)
+    } else if initial.pending_roots > 0 && started.elapsed() < timeout {
+        // Recovery-only mutations do not enqueue an ordinary commit, but they
+        // still need an owner to perform filesystem and Git work off this caller.
+        Some(get_commit_coalescer())
+    } else {
+        None
+    };
+    wait_for_commit_flush(coalescer, started, timeout, true)
+}
+
+fn flush_wait_tick(started: Instant, timeout: Duration) {
+    std::thread::sleep(Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed())));
+}
+
+fn wait_for_commit_flush(
+    coalescer: Option<&CommitCoalescer>,
+    started: Instant,
+    timeout: Duration,
+    include_recovery: bool,
+) -> AsyncCommitFlushStatus {
+    let _active = coalescer.map(|coalescer| CoalescerFlushGuard::new(&coalescer.active_flushes));
+    loop {
+        if let Some(coalescer) = coalescer {
+            coalescer.wake_for_flush();
+        }
+        let ordinary = coalescer.map_or(Some((true, 0)), CommitCoalescer::try_flush_state);
+        let recovery = if include_recovery {
+            mcp_agent_mail_db::recovery_state::try_archive_flush_state()
+        } else {
+            Some(mcp_agent_mail_db::recovery_state::ArchiveFlushState::default())
+        };
+        if let (Some((true, retired_requests)), Some(recovery)) = (ordinary, recovery) {
+            if recovery.pending_roots == 0 {
+                return if retired_requests == 0 {
+                    AsyncCommitFlushStatus::Drained
+                } else {
+                    AsyncCommitFlushStatus::Failed { retired_requests }
+                };
+            }
+            if recovery.pending_roots == recovery.deferred_roots {
+                return AsyncCommitFlushStatus::Deferred {
+                    recovery_roots: recovery.pending_roots,
+                    retired_requests,
+                };
+            }
+        }
+        if started.elapsed() >= timeout {
+            return AsyncCommitFlushStatus::TimedOut {
+                pending_requests: coalescer.map_or(0, CommitCoalescer::pending_requests),
+                recovery_roots: recovery.map(|state| state.pending_roots),
+                retired_requests: ordinary.map(|(_, retired)| retired),
+            };
+        }
+        flush_wait_tick(started, timeout);
+    }
 }
 
 /// Commit each recovery publication as one consistent generation. Holding the
 /// DB-owned publication lock binds the current witness to durable per-key debt
 /// from every producer; temporary files, the outbox and locks stay out of Git.
 /// Returns true if background publication should back off before retrying.
-fn publish_pending_recovery_state(mode: RecoveryPublication) -> bool {
+fn publish_pending_recovery_state() -> bool {
     use mcp_agent_mail_db::recovery_state;
 
     let mut busy = false;
-    for root in recovery_state::pending_archive_roots(matches!(mode, RecoveryPublication::Flush)) {
+    for root in recovery_state::pending_archive_roots(false) {
         // A healthy database may be checkpointed before the first archive is
         // initialized. Retain that work; never manufacture a Git repository
         // merely because a database read opened its recovery state.
-        if !root.join(".git").exists() {
-            if root.try_exists().is_ok_and(|exists| !exists)
-                && let Some(claim) = recovery_state::claim_archive_paths(&root)
-                && root.try_exists().is_ok_and(|exists| !exists)
-            {
-                // Recheck after claiming: a producer may have recreated the
-                // directory and queued fresh hints after our first stat.
-                claim.complete();
+        let has_repository = match root.join(".git").try_exists() {
+            Ok(exists) => exists,
+            Err(error) => {
+                busy = true;
+                tracing::warn!(root = %root.display(), %error, "recovery archive inspection deferred");
+                continue;
+            }
+        };
+        if !has_repository {
+            match root.try_exists() {
+                Ok(true) => recovery_state::defer_archive_until_repository(&root),
+                Ok(false) => {
+                    if let Some(claim) = recovery_state::claim_archive_paths(&root) {
+                        // A producer may have recreated the directory and
+                        // queued fresh hints after our first stat.
+                        if root.try_exists().is_ok_and(|exists| !exists) {
+                            claim.complete();
+                        } else {
+                            busy = true;
+                        }
+                    }
+                }
+                Err(error) => {
+                    busy = true;
+                    tracing::warn!(root = %root.display(), %error, "recovery archive inspection deferred");
+                }
             }
             continue;
         }
-        // Match ordinary archive writers: enter the global publication fence
-        // before retaining recovery's state lock. A busy archive must not
-        // consume the receipt/contact writers' bounded lock budget. Nested
-        // commit guards on this thread reuse the outer mutation lease.
-        let _mutation = match mode {
-            RecoveryPublication::Flush => ArchiveMutationGuard::begin_at(&root),
-            RecoveryPublication::Background => {
-                // All coalescer workers visit this path before selecting
-                // ordinary commits. Share the bounded, fair admission used
-                // for message repair so a busy publisher cannot park the
-                // entire pool behind a checkpoint attempt. No paths have
-                // been claimed yet. Since the fence is process-wide, a
-                // timeout also ends this pass over the other pending roots.
-                match ArchiveMutationGuard::begin_message_repair(&root, || false) {
-                    Ok(guard) => guard,
-                    Err(StorageError::LockContention { .. }) => return true,
-                    Err(error) => {
-                        tracing::warn!(root = %root.display(), %error, "recovery state archive admission deferred");
-                        busy = true;
-                        continue;
-                    }
-                }
+        // All coalescer workers visit this path before ordinary commits.
+        // Bounded, fair admission must not park the pool behind a checkpoint.
+        // No paths have been claimed yet; a busy process-wide fence ends this
+        // pass without consuming receipt/contact writers' lock budget.
+        let mutation = match ArchiveMutationGuard::begin_message_repair(&root, || false) {
+            Ok(guard) => guard,
+            Err(StorageError::LockContention { .. }) => return true,
+            Err(error) => {
+                tracing::warn!(root = %root.display(), %error, "recovery state archive admission deferred");
+                busy = true;
+                continue;
             }
         };
-        // A simultaneous flush sees an in-flight root, takes this same fence,
-        // and observes either completed publication or the restored claim.
+        // The root stays visible to flush snapshots throughout the claim,
+        // including failed attempts that restore their paths on drop.
         let Some(claim) = recovery_state::claim_archive_paths(&root) else {
             continue;
         };
-        let publish = |publication: &[String]| {
-            let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
-            commit_paths_with_retry(
-                &root,
-                &Config::get(),
-                "Preserve mailbox recovery state",
-                &references,
-            )
-            .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
-        };
-        let result = match mode {
-            RecoveryPublication::Background => {
-                recovery_state::try_with_archive_publication(&root, claim.paths(), publish)
-            }
-            RecoveryPublication::Flush => {
-                recovery_state::with_archive_publication(&root, claim.paths(), publish).map(Some)
-            }
-        };
+        let result = recovery_state::try_with_archive_publication(
+            &root,
+            claim.paths(),
+            |publication| {
+                let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
+                commit_paths_with_retry(
+                    &root,
+                    &Config::get(),
+                    "Preserve mailbox recovery state",
+                    &references,
+                )
+                .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
+            },
+        );
+        // Keep the claim visible until the fence's final persisted epoch
+        // rewrite is complete, so a flush cannot outrun publication teardown.
+        drop(mutation);
         match result {
             Ok(Some(())) => claim.complete(),
             Ok(None) => busy = true,
@@ -19743,6 +20279,163 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_failure_scope_separates_source_and_repository_directories() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let config = Config {
+            git_author_name: "Failure Scope".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        let blocked = tmp.path().join("blocked.md");
+        fs::create_dir(&blocked).unwrap();
+        let source_error = repo.blob_path(&blocked).unwrap_err();
+        assert_eq!(source_error.code(), ErrorCode::Directory);
+        assert_eq!(source_error.class(), git2::ErrorClass::Odb);
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &source_error.into()),
+            CoalescerFailureScope::Request
+        ));
+
+        // The same libgit2 code also describes a directory obstructing an
+        // internal Git write target. Its class must keep that outage distinct
+        // from the requested source directory exercised above.
+        for class in [git2::ErrorClass::Filesystem, git2::ErrorClass::Reference] {
+            let error = StorageError::Git(git2::Error::new(
+                ErrorCode::Directory,
+                class,
+                "Git publication target is a directory",
+            ));
+            assert!(
+                matches!(
+                    coalescer_commit_failure_scope(tmp.path(), &config, &error),
+                    CoalescerFailureScope::Repository
+                ),
+                "directory failure class {class:?} must retain all repository work"
+            );
+        }
+        let invalid = StorageError::InvalidPath("request path escapes the archive".to_string());
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &invalid),
+            CoalescerFailureScope::Request
+        ));
+    }
+
+    #[test]
+    fn coalescer_failure_scope_keeps_real_filter_refusal_unclassified() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        {
+            let mut git_config = repo.config().unwrap();
+            git_config.set_str("core.autocrlf", "input").unwrap();
+            git_config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let config = Config {
+            git_author_name: "Failure Scope".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        let blocked = tmp.path().join("blocked.md");
+        let healthy = tmp.path().join("healthy.md");
+        fs::write(&blocked, b"refused conversion\r\n").unwrap();
+        fs::write(&healthy, b"safe line endings\n").unwrap();
+
+        // The same real content-filter refusal reaches both publication
+        // paths. It proves one artifact failed, without proving a permanent
+        // request fault or a repository-wide outage.
+        let source_error = repo.blob_path(&blocked).unwrap_err();
+        assert_eq!(source_error.class(), git2::ErrorClass::Filter);
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &source_error.into()),
+            CoalescerFailureScope::Unclassified
+        ));
+        assert!(repo.blob_path(&healthy).is_ok());
+        let mut index = repo.index().unwrap();
+        let index_error = index.add_path(Path::new("blocked.md")).unwrap_err();
+        assert_eq!(index_error.class(), git2::ErrorClass::Filter);
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &index_error.into()),
+            CoalescerFailureScope::Unclassified
+        ));
+        assert!(index.add_path(Path::new("healthy.md")).is_ok());
+        assert_eq!(fs::read(&blocked).unwrap(), b"refused conversion\r\n");
+    }
+
+    #[test]
+    fn coalescer_failure_scope_retains_ambiguous_git_errors() {
+        let tmp = TempDir::new().unwrap();
+        let _repo = Repository::init(tmp.path()).unwrap();
+        let config = Config {
+            git_author_name: "Failure Scope".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        // libgit2 reports both source-file reads and object/ref writes as OS
+        // failures. EACCES while opening a source also uses the Locked code.
+        // None of these can consume a request's retirement budget by itself.
+        for code in [
+            ErrorCode::GenericError,
+            ErrorCode::Locked,
+            ErrorCode::NotFound,
+            ErrorCode::InvalidSpec,
+        ] {
+            let error = StorageError::Git(git2::Error::new(
+                code,
+                git2::ErrorClass::Os,
+                "filesystem operation failed",
+            ));
+            assert!(
+                matches!(
+                    coalescer_commit_failure_scope(tmp.path(), &config, &error),
+                    CoalescerFailureScope::Unclassified
+                ),
+                "OS failure code {code:?} cannot establish which resource failed"
+            );
+        }
+        for class in [git2::ErrorClass::Index, git2::ErrorClass::Tree] {
+            let error = StorageError::Git(git2::Error::new(
+                ErrorCode::GenericError,
+                class,
+                "invalid path or repository state",
+            ));
+            assert!(
+                matches!(
+                    coalescer_commit_failure_scope(tmp.path(), &config, &error),
+                    CoalescerFailureScope::Unclassified
+                ),
+                "{class:?} errors can describe a single requested path"
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_failure_scope_distinguishes_repository_outage_and_invalid_author() {
+        let tmp = TempDir::new().unwrap();
+        drop(Repository::init(tmp.path()).unwrap());
+        let config = Config {
+            git_author_name: "invalid\0author".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        assert!(Signature::now(&config.git_author_name, &config.git_author_email).is_err());
+        let error = StorageError::Git(git2::Error::new(
+            ErrorCode::GenericError,
+            git2::ErrorClass::Os,
+            "filesystem operation failed",
+        ));
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &error),
+            CoalescerFailureScope::Author
+        ));
+
+        fs::rename(tmp.path().join(".git"), tmp.path().join("preserved-git")).unwrap();
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &error),
+            CoalescerFailureScope::Repository
+        ));
+    }
+
+    #[test]
     fn commit_coalescer_heartbeat_tracks_success_failure_and_recovery() {
         let heartbeat = CommitCoalescerHeartbeat::new();
 
@@ -19836,6 +20529,10 @@ mod tests {
         const CHILD: &str = "AM_TEST_IDLE_COALESCER_FLUSH_CHILD";
         if std::env::var_os(CHILD).is_some() {
             assert!(COMMIT_COALESCER.get().is_none());
+            assert_eq!(
+                flush_async_commits_with_timeout(Duration::ZERO),
+                AsyncCommitFlushStatus::Drained
+            );
             flush_async_commits();
             assert!(COMMIT_COALESCER.get().is_none());
             assert_eq!(COMMIT_COALESCER_WORKERS_EXPECTED.load(Ordering::Relaxed), 0);
@@ -21231,10 +21928,13 @@ mod tests {
         }
         assert_eq!(repo.head().unwrap().target().unwrap(), before);
 
-        // A one-shot CLI flush must publish even without starting workers or
-        // receiving a later message that could wake the ordinary queue.
-        flush_async_commits();
-        assert!(COMMIT_COALESCER.get().is_none());
+        // Recovery-only CLI flush starts an owner even without a later
+        // message that could wake the ordinary queue.
+        assert_eq!(
+            flush_async_commits_with_timeout(Duration::from_secs(10)),
+            AsyncCommitFlushStatus::Drained
+        );
+        assert!(COMMIT_COALESCER.get().is_some());
         let commit = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(commit.parent_id(0).unwrap(), before);
         let tree = commit.tree().unwrap();
@@ -21386,14 +22086,18 @@ mod tests {
 
         // The publisher has already drained an older wakeup hint when a
         // different process publishes three mutable records and a new witness.
-        recovery_state::note_pending_archive_paths(
-            &config.storage_root,
-            ["recovery-state/active.json".to_string()],
-        );
-        let (_, stale_paths) = recovery_state::take_pending_archive_paths()
-            .into_iter()
-            .find(|(root, _)| root == &config.storage_root)
-            .unwrap();
+        let stale_paths = {
+            let _mutation = ArchiveMutationGuard::begin_at(&config.storage_root);
+            recovery_state::note_pending_archive_paths(
+                &config.storage_root,
+                ["recovery-state/active.json".to_string()],
+            );
+            let (_, paths) = recovery_state::take_pending_archive_paths()
+                .into_iter()
+                .find(|(root, _)| root == &config.storage_root)
+                .unwrap();
+            paths
+        };
         assert_eq!(stale_paths, ["recovery-state/active.json"]);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture"])
@@ -34685,7 +35389,7 @@ mod tests {
                     repos,
                     worker_cv,
                     worker_shutdown,
-                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicUsize::new(0)),
                     Arc::new(Mutex::new(CommitQueueStats::default())),
                     Arc::new(Mutex::new(VecDeque::new())),
                     worker_pending,
@@ -34798,7 +35502,7 @@ mod tests {
                     repos,
                     worker_cv,
                     worker_shutdown,
-                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicUsize::new(1)),
                     worker_stats,
                     Arc::new(Mutex::new(VecDeque::new())),
                     worker_pending,
@@ -38353,7 +39057,7 @@ mod tests {
     }
 
     #[test]
-    fn coalescer_commit_batch_returns_failed_requests_on_commit_error() {
+    fn coalescer_commit_batch_defers_requests_on_repository_error() {
         let tmp = TempDir::new().unwrap();
         let stats = std::sync::Arc::new(std::sync::Mutex::new(CommitQueueStats::default()));
         let batch_sizes =
@@ -38377,8 +39081,14 @@ mod tests {
 
         assert_eq!(outcome.committed_requests, 0);
         assert_eq!(outcome.committed_commits, 0);
-        assert_eq!(outcome.failed_requests.len(), 1);
-        assert_eq!(outcome.failed_requests[0].message, request.message);
+        assert!(outcome.failed_requests.is_empty());
+        assert_eq!(outcome.deferred_requests.len(), 1);
+        assert_eq!(outcome.deferred_requests[0].message, request.message);
+        assert_eq!(outcome.deferred_requests[0].retry.failures, 0);
+        assert_eq!(
+            outcome.deferred_requests[0].retry.first_failure_commits,
+            None
+        );
         assert_eq!(stats.lock().unwrap_or_else(|e| e.into_inner()).errors, 1);
     }
 
@@ -38461,6 +39171,1048 @@ mod tests {
         let failed = self_process_repo(root, rq, stats, sizes, pending, 1, &repos, &work_cv);
         assert!(!rq.processing.load(Ordering::Acquire));
         failed
+    }
+
+    #[test]
+    fn coalescer_exhausted_request_retries_only_repair_publication() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_exhausted_request_retries_only_repair_publication",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path();
+            let repo = Repository::init(root).unwrap();
+            let journal = repo.path().join(COMMIT_REPAIR_DIR);
+            fs::write(&journal, b"operator-owned obstruction").unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(1));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let before = metrics.commit_attempts_total.load();
+            let secret = "private subject for repair regression";
+            let paths = vec!["retained.md".to_string(), "../invalid".to_string()];
+            fs::write(root.join("retained.md"), b"preserved bytes").unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(secret.into(), paths.clone()),
+                8,
+            );
+            let pass = || coalescer_test_process_pass(root, &rq, &stats, &sizes, &pending);
+            let limit = u64::from(COALESCER_REQUEST_FAILURE_LIMIT);
+            for count in 1..=limit {
+                assert!(pass());
+                assert_eq!(metrics.commit_attempts_total.load() - before, count);
+            }
+            for _ in 0..3 {
+                assert!(pass());
+            }
+            assert_eq!(metrics.commit_attempts_total.load() - before, limit);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(fs::read(&journal).unwrap(), b"operator-owned obstruction");
+
+            fs::write(root.join("healthy.md"), b"published").unwrap();
+            pending.fetch_add(1, Ordering::Relaxed);
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("healthy".into(), vec!["healthy.md".into()]),
+                8,
+            );
+            assert!(pass());
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(metrics.commit_attempts_total.load() - before, limit + 1);
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let healthy = tree.get_path(Path::new("healthy.md")).unwrap();
+            assert_eq!(repo.find_blob(healthy.id()).unwrap().content(), b"published");
+            assert!(tree.get_path(Path::new("retained.md")).is_err());
+
+            fs::rename(&journal, root.join("preserved-obstruction")).unwrap();
+            pass();
+            pass();
+            assert_eq!(metrics.commit_attempts_total.load() - before, limit + 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 1);
+            assert_eq!(fs::read(root.join("retained.md")).unwrap(), b"preserved bytes");
+            let entries = fs::read_dir(&journal)
+                .unwrap()
+                .collect::<std::io::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            let bytes = fs::read_to_string(entries[0].path()).unwrap();
+            assert!(!bytes.contains(secret));
+            assert!(!bytes.contains("test@example.com"));
+            let record: serde_json::Value = serde_json::from_str(&bytes).unwrap();
+            assert_eq!(record["rel_paths"], serde_json::json!(paths));
+            assert_eq!(record["request_or_author_failures"], limit);
+            assert_eq!(record["unclassified_failures"], 0);
+            assert_eq!(record["successful_peer_group_in_final_batch"], false);
+        });
+    }
+
+    #[test]
+    fn coalescer_repair_publication_verifies_existing_record() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let original = coalescer_group_test_request("private".into(), vec!["a.md".into()]);
+        let mut first = original.after_failure(CoalescerFailureScope::Request);
+        first.retry.failures = COALESCER_REQUEST_FAILURE_LIMIT;
+        let mut second = original.after_failure(CoalescerFailureScope::Request);
+        second.retry.failures = COALESCER_REQUEST_FAILURE_LIMIT;
+        record_coalescer_repair(tmp.path(), &first).unwrap();
+        let directory = repo.path().join(COMMIT_REPAIR_DIR);
+        let entry = fs::read_dir(&directory)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let original_bytes = fs::read(&entry).unwrap();
+        record_coalescer_repair(tmp.path(), &first).unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        assert_eq!(fs::read(&entry).unwrap(), original_bytes);
+        record_coalescer_repair(tmp.path(), &second).unwrap();
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        fs::write(&entry, b"conflicting repair evidence").unwrap();
+        assert!(record_coalescer_repair(tmp.path(), &first).is_err());
+        assert_eq!(fs::read(&entry).unwrap(), b"conflicting repair evidence");
+        assert!(!tmp.path().join(COMMIT_REPAIR_DIR).exists());
+    }
+
+    #[test]
+    fn coalescer_exhausted_filter_refusal_preserves_repair_evidence() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_exhausted_filter_refusal_preserves_repair_evidence",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            {
+                let mut config = repo.config().unwrap();
+                config.set_str("core.autocrlf", "input").unwrap();
+                config.set_bool("core.safecrlf", true).unwrap();
+            }
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(1));
+            let paths = vec!["blocked.md".to_string()];
+            let source = b"filter refusal\r\n";
+            fs::write(tmp.path().join("blocked.md"), source).unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("refused".into(), paths),
+                8,
+            );
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let before = metrics.commit_attempts_total.load();
+            // A quiet repository with only ambiguous I/O must recover on its own.
+            for _ in 0..COALESCER_REQUEST_FAILURE_LIMIT + 2 {
+                coalescer_test_process_pass(tmp.path(), &rq, &stats, &sizes, &pending);
+            }
+            assert_eq!(rq.queue.lock().unwrap()[0].retry.ambiguous_failures, 0);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            let isolated_attempts = metrics.commit_attempts_total.load() - before;
+            assert_eq!(isolated_attempts, u64::from(COALESCER_REQUEST_FAILURE_LIMIT) + 2);
+            for turn in 0..COALESCER_REQUEST_FAILURE_LIMIT {
+                let path = format!("peer-{turn}.md");
+                fs::write(tmp.path().join(&path), format!("peer {turn}\n")).unwrap();
+                CommitCoalescer::enqueue_to_repo(
+                    &rq,
+                    coalescer_group_test_request(path.clone(), vec![path]),
+                    8,
+                );
+                pending.fetch_add(1, Ordering::Relaxed);
+                coalescer_test_process_pass(tmp.path(), &rq, &stats, &sizes, &pending);
+            }
+            assert_eq!(
+                metrics.commit_attempts_total.load() - before,
+                isolated_attempts + 2 * u64::from(COALESCER_REQUEST_FAILURE_LIMIT)
+            );
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                rq.metrics.drained_total.load(Ordering::Relaxed),
+                u64::from(COALESCER_REQUEST_FAILURE_LIMIT)
+            );
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 1);
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            assert!(tree.get_path(Path::new("blocked.md")).is_err());
+            assert_eq!(fs::read(tmp.path().join("blocked.md")).unwrap(), source);
+            let entries = fs::read_dir(repo.path().join(COMMIT_REPAIR_DIR))
+                .unwrap()
+                .collect::<std::io::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(entries.len(), 1);
+            let record: serde_json::Value =
+                serde_json::from_slice(&fs::read(entries[0].path()).unwrap()).unwrap();
+            assert_eq!(record["unclassified_failures"], COALESCER_REQUEST_FAILURE_LIMIT);
+            assert_eq!(record["request_or_author_failures"], 0);
+            assert_eq!(record["successful_peer_group_in_final_batch"], true);
+        });
+    }
+
+    #[test]
+    fn coalescer_retry_witness_requires_forward_git_history() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let author = Signature::now("Witness", "test@example.com").unwrap();
+        let commit = |name: &str, parents: &[&git2::Commit<'_>]| {
+            repo.commit(None, &author, &author, name, &tree, parents).unwrap()
+        };
+        let first = repo.find_commit(commit("first", &[])).unwrap();
+        let next = CoalescerRetryHead::Published(commit("next", &[&first]));
+        let fork = CoalescerRetryHead::Published(commit("fork", &[&first]));
+        let unrelated = CoalescerRetryHead::Published(commit("unrelated", &[]));
+        let start = CoalescerRetryHead::Published(first.id());
+        assert!(start.advances(CoalescerRetryHead::Unborn, &repo));
+        assert!(next.advances(start, &repo));
+        assert!(!start.advances(start, &repo));
+        assert!(!start.advances(next, &repo));
+        assert!(!fork.advances(next, &repo));
+        assert!(!unrelated.advances(start, &repo));
+        assert!(!CoalescerRetryHead::Unborn.advances(start, &repo));
+    }
+
+    #[test]
+    fn coalescer_singleton_batch_consumes_each_peer_publication_once() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_singleton_batch_consumes_each_peer_publication_once",
+        ) {
+            return;
+        }
+        assert_eq!(configured_coalescer_batch_size(), 1);
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = Repository::init(root).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("core.autocrlf", "input").unwrap();
+            config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        let pass = || coalescer_test_process_pass(root, &rq, &stats, &sizes, &pending);
+        let submit = |path: &str| {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.into(), vec![path.into()]),
+                8,
+            );
+        };
+        fs::write(root.join("blocked.md"), b"rejected\r\n").unwrap();
+        submit("blocked.md");
+        assert!(pass());
+        for expected in 1..=COALESCER_REQUEST_FAILURE_LIMIT {
+            let peer = format!("peer-{expected}.md");
+            fs::write(root.join(&peer), b"published\n").unwrap();
+            pending.fetch_add(1, Ordering::Relaxed);
+            submit(&peer);
+            assert!(pass()); // Retained head yields behind the new peer.
+            assert!(!pass()); // The peer advances Git in its own batch.
+            assert!(pass());
+            if expected < COALESCER_REQUEST_FAILURE_LIMIT {
+                for _ in 0..3 {
+                    assert!(pass());
+                }
+                assert_eq!(rq.queue.lock().unwrap()[0].retry.ambiguous_failures, expected);
+                assert_eq!(pending.load(Ordering::Relaxed), 1);
+            }
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rq.metrics.drained_total.load(Ordering::Relaxed),
+            u64::from(COALESCER_REQUEST_FAILURE_LIMIT)
+        );
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        assert!(tree.get_path(Path::new("blocked.md")).is_err());
+        assert_eq!(tree.len(), usize::try_from(COALESCER_REQUEST_FAILURE_LIMIT).unwrap());
+    }
+
+    #[test]
+    fn coalescer_rewinds_do_not_reuse_retry_progress() {
+        if !isolated_coalescer_regression("tests::coalescer_rewinds_do_not_reuse_retry_progress") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("archive");
+        let repo = Repository::init(&root).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("core.autocrlf", "input").unwrap();
+            config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let (first, next, fork, later) = {
+            let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let author = Signature::now("Witness", "test@example.com").unwrap();
+            let commit = |message: &str, parents: &[&git2::Commit<'_>]| {
+                repo.commit(None, &author, &author, message, &tree, parents)
+                    .unwrap()
+            };
+            let first = repo.find_commit(commit("first", &[])).unwrap();
+            let next = repo.find_commit(commit("next", &[&first])).unwrap();
+            let fork = commit("fork", &[&first]);
+            let later = commit("later", &[&next]);
+            (first.id(), next.id(), fork, later)
+        };
+        let branch = "refs/heads/retry-witness";
+        let publish = |repo: &Repository, tip| {
+            repo.reference(branch, tip, true, "retry progress regression")
+                .unwrap();
+            repo.set_head(branch).unwrap();
+        };
+        publish(&repo, first);
+
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        let source = b"retained filter refusal\r\n";
+        fs::write(root.join("blocked.md"), source).unwrap();
+        let request = coalescer_group_test_request("blocked".into(), vec!["blocked.md".into()]);
+        let oldest = request.enqueued_at;
+        CommitCoalescer::enqueue_to_repo(&rq, request, 8);
+        let pass = || coalescer_test_process_pass(&root, &rq, &stats, &sizes, &pending);
+        let assert_retained = |expected| {
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+            let queue = rq.queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].retry.ambiguous_failures, expected);
+            assert_eq!(queue[0].retry.failures, 0);
+            assert_eq!(queue[0].enqueued_at, oldest);
+            assert_eq!(fs::read(root.join("blocked.md")).unwrap(), source);
+            assert!(!root.join(".git").join(COMMIT_REPAIR_DIR).exists());
+        };
+
+        assert!(pass());
+        assert_retained(0);
+        // The initial observation is not new progress when it reappears.
+        repo.set_head("refs/heads/unborn-retry-witness").unwrap();
+        assert!(pass());
+        assert_retained(0);
+        publish(&repo, first);
+        assert!(pass());
+        assert_retained(0);
+        publish(&repo, next);
+        assert!(pass());
+        assert_retained(1);
+        // These are the same two commits on every turn, not fresh peer work.
+        for _ in 0..COALESCER_REQUEST_FAILURE_LIMIT + 2 {
+            for tip in [first, next] {
+                publish(&repo, tip);
+                assert!(pass());
+                assert_retained(1);
+            }
+        }
+        for tip in [fork, next] {
+            publish(&repo, tip);
+            assert!(pass());
+            assert_retained(1);
+        }
+        repo.set_head("refs/heads/unborn-retry-witness").unwrap();
+        assert!(pass());
+        assert_retained(1);
+        publish(&repo, next);
+        assert!(pass());
+        assert_retained(1);
+        drop(repo);
+
+        // An outage resets the observation baseline, but must not forget
+        // which published history has already consumed the retry budget.
+        let preserved_git = tmp.path().join("preserved-git");
+        fs::rename(root.join(".git"), &preserved_git).unwrap();
+        assert!(pass());
+        assert_retained(1);
+        fs::rename(&preserved_git, root.join(".git")).unwrap();
+        let repo = Repository::open(&root).unwrap();
+        for tip in [first, next] {
+            publish(&repo, tip);
+            assert!(pass());
+            assert_retained(1);
+        }
+
+        publish(&repo, later);
+        assert!(pass());
+        assert_retained(2);
+        assert!(pass());
+        assert_retained(2);
+        fs::write(root.join("blocked.md"), b"repaired request\n").unwrap();
+        assert!(!pass());
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 1);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert!(repo.graph_descendant_of(head.id(), later).unwrap());
+        let entry = head
+            .tree()
+            .unwrap()
+            .get_path(Path::new("blocked.md"))
+            .unwrap();
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"repaired request\n"
+        );
+    }
+
+    #[test]
+    fn coalescer_repository_outage_preserves_existing_request_retry_budget() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repository_outage_preserves_existing_request_retry_budget",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            let repo = Repository::init(&root).unwrap();
+            fs::create_dir(root.join("blocked.md")).unwrap();
+            fs::write(root.join("seed.md"), b"progress after the first failure\n").unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(2));
+            let oldest = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            let mut blocked =
+                coalescer_group_test_request("blocked".to_string(), vec!["blocked.md".to_string()]);
+            blocked.enqueued_at = oldest;
+            CommitCoalescer::enqueue_to_repo(&rq, blocked, 4);
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("seed".to_string(), vec!["seed.md".to_string()]),
+                4,
+            );
+            assert!(coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            let seed = repo.head().unwrap().peel_to_commit().unwrap().id();
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            for _ in 1..(COALESCER_REQUEST_FAILURE_LIMIT - 1) {
+                assert!(coalescer_test_process_pass(
+                    &root, &rq, &stats, &sizes, &pending
+                ));
+            }
+            {
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 1);
+                assert_eq!(queue[0].retry.failures, COALESCER_REQUEST_FAILURE_LIMIT - 1);
+                assert_eq!(queue[0].retry.first_failure_commits, Some(0));
+            }
+            drop(repo);
+
+            // Earlier progress must not turn a later repository outage into
+            // another request-specific failure or permission to retire it.
+            let preserved_git = tmp.path().join("preserved-git");
+            fs::rename(root.join(".git"), &preserved_git).unwrap();
+            fs::write(root.join("fresh.md"), b"accepted during the outage\n").unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("fresh".to_string(), vec!["fresh.md".to_string()]),
+                4,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let attempts_before = metrics.commit_attempts_total.load();
+            let retired_before = metrics.commit_retired_requests_total.load();
+            let turns = COALESCER_REQUEST_FAILURE_LIMIT + 3;
+            for _ in 0..turns {
+                assert!(coalescer_test_process_pass(
+                    &root, &rq, &stats, &sizes, &pending
+                ));
+                assert_eq!(pending.load(Ordering::Relaxed), 2);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), 2);
+                assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 2);
+                let blocked = queue
+                    .iter()
+                    .find(|request| request.message == "blocked")
+                    .unwrap();
+                assert_eq!(blocked.enqueued_at, oldest);
+                assert_eq!(blocked.retry.failures, COALESCER_REQUEST_FAILURE_LIMIT - 1);
+                assert_eq!(blocked.retry.first_failure_commits, Some(0));
+                let fresh = queue
+                    .iter()
+                    .find(|request| request.message == "fresh")
+                    .unwrap();
+                assert_eq!(fresh.retry.failures, 0);
+                assert_eq!(fresh.retry.first_failure_commits, None);
+            }
+            assert_eq!(
+                metrics.commit_attempts_total.load() - attempts_before,
+                u64::from(turns)
+            );
+            assert_eq!(metrics.commit_retired_requests_total.load(), retired_before);
+            assert_eq!(stats.lock().unwrap().retired_requests, 0);
+
+            fs::rename(&preserved_git, root.join(".git")).unwrap();
+            fs::rename(
+                root.join("blocked.md"),
+                tmp.path().join("preserved-obstruction"),
+            )
+            .unwrap();
+            fs::write(root.join("blocked.md"), b"repaired original request\n").unwrap();
+            assert!(!coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.queue.lock().unwrap().is_empty());
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 3);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            let repo = Repository::open(&root).unwrap();
+            let latest = repo.head().unwrap().peel_to_commit().unwrap();
+            assert!(repo.graph_descendant_of(latest.id(), seed).unwrap());
+            let tree = latest.tree().unwrap();
+            for (path, expected) in [
+                ("seed.md", "progress after the first failure\n"),
+                ("blocked.md", "repaired original request\n"),
+                ("fresh.md", "accepted during the outage\n"),
+            ] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    expected.as_bytes()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn coalescer_repository_outage_stops_later_groups_and_recovers_all_requests() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repository_outage_stops_later_groups_and_recovers_all_requests",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            Repository::init(&root).unwrap();
+            for path in ["a.md", "b.md", "c.md"] {
+                fs::write(root.join(path), format!("retained {path}\n")).unwrap();
+            }
+            let requests = ["a.md", "b.md", "a.md", "c.md"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    coalescer_group_test_request(format!("request {index}"), vec![path.to_string()])
+                })
+                .collect::<Vec<_>>();
+            let preserved_git = tmp.path().join("preserved-git");
+            fs::rename(root.join(".git"), &preserved_git).unwrap();
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let attempts_before = metrics.commit_attempts_total.load();
+            let outcome = coalescer_commit_batch(&root, &requests, &stats, &sizes);
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 1);
+            assert_eq!(outcome.committed_requests, 0);
+            assert_eq!(outcome.committed_commits, 0);
+            assert!(outcome.failed_requests.is_empty());
+            assert_eq!(outcome.deferred_requests.len(), requests.len());
+            for (deferred, original) in outcome.deferred_requests.iter().zip(&requests) {
+                assert_eq!(deferred.message, original.message);
+                assert_eq!(deferred.rel_paths, original.rel_paths);
+                assert_eq!(deferred.enqueued_at, original.enqueued_at);
+                assert_eq!(deferred.retry.failures, 0);
+                assert_eq!(deferred.retry.first_failure_commits, None);
+            }
+            assert_eq!(stats.lock().unwrap().errors, 1);
+
+            fs::rename(&preserved_git, root.join(".git")).unwrap();
+            let recovered =
+                coalescer_commit_batch(&root, &outcome.deferred_requests, &stats, &sizes);
+            assert_eq!(recovered.committed_requests, 4);
+            assert_eq!(recovered.committed_commits, 2);
+            assert!(recovered.failed_requests.is_empty());
+            assert!(recovered.deferred_requests.is_empty());
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.commits, 2);
+            assert_eq!(snapshot.batched, 4);
+            assert_eq!(snapshot.errors, 1);
+            drop(snapshot);
+            let repo = Repository::open(&root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for path in ["a.md", "b.md", "c.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn coalescer_invalid_author_retains_its_group_and_allows_healthy_author() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_invalid_author_retains_its_group_and_allows_healthy_author",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            let requests = ["bad-a.md", "bad-b.md", "good-a.md", "good-b.md"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    fs::write(tmp.path().join(path), format!("retained {path}\n")).unwrap();
+                    let mut request =
+                        coalescer_group_test_request(path.to_string(), vec![path.to_string()]);
+                    if index < 2 {
+                        request.git_author_name = "Invalid\0Author".to_string();
+                    }
+                    request
+                })
+                .collect::<Vec<_>>();
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let attempts_before = metrics.commit_attempts_total.load();
+            let outcome = coalescer_commit_batch(tmp.path(), &requests, &stats, &sizes);
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 2);
+            assert_eq!(outcome.committed_requests, 2);
+            assert_eq!(outcome.committed_commits, 1);
+            assert!(outcome.deferred_requests.is_empty());
+            assert_eq!(outcome.failed_requests.len(), 2);
+            for (failed, original) in outcome.failed_requests.iter().zip(&requests[..2]) {
+                assert_eq!(failed.message, original.message);
+                assert_eq!(failed.git_author_name, original.git_author_name);
+                assert_eq!(failed.enqueued_at, original.enqueued_at);
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.errors, 1);
+            assert_eq!(snapshot.commits, 1);
+            assert_eq!(snapshot.batched, 2);
+            drop(snapshot);
+            let commit = repo.head().unwrap().peel_to_commit().unwrap();
+            assert_eq!(commit.author().name(), Ok("Test"));
+            let tree = commit.tree().unwrap();
+            for path in ["bad-a.md", "bad-b.md"] {
+                assert!(tree.get_path(Path::new(path)).is_err());
+                assert_eq!(
+                    fs::read(tmp.path().join(path)).unwrap(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+            for path in ["good-a.md", "good-b.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn coalescer_repository_outage_during_isolation_preserves_unattempted_work() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repository_outage_during_isolation_preserves_unattempted_work",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            Repository::init(&root).unwrap();
+            fs::write(root.join("first.md"), b"first committed member\n").unwrap();
+            fs::create_dir(root.join("blocked.md")).unwrap();
+            fs::write(root.join("later.md"), b"retained later member\n").unwrap();
+            let requests = ["first.md", "blocked.md", "later.md", "first.md"]
+                .into_iter()
+                .enumerate()
+                .map(|(index, path)| {
+                    coalescer_group_test_request(format!("request {index}"), vec![path.to_string()])
+                })
+                .collect::<Vec<_>>();
+            let preserved_git = tmp.path().join("preserved-git");
+            let attempts = Arc::new(AtomicU64::new(0));
+            let hook_attempts = Arc::clone(&attempts);
+            let hook_root = root.clone();
+            let hook_preserved_git = preserved_git.clone();
+            struct HookReset;
+            impl Drop for HookReset {
+                fn drop(&mut self) {
+                    COALESCER_BEFORE_COMMIT_TEST_HOOK.with(|slot| {
+                        slot.borrow_mut().take();
+                    });
+                }
+            }
+            let hook_reset = HookReset;
+            COALESCER_BEFORE_COMMIT_TEST_HOOK.with(|slot| {
+                assert!(slot.borrow().is_none());
+                *slot.borrow_mut() = Some(Box::new(move |repo_root| {
+                    assert_eq!(repo_root, hook_root.as_path());
+                    if hook_attempts.fetch_add(1, Ordering::Relaxed) == 2 {
+                        fs::rename(hook_root.join(".git"), &hook_preserved_git).unwrap();
+                    }
+                }));
+            });
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let outcome = coalescer_commit_batch(&root, &requests, &stats, &sizes);
+            drop(hook_reset);
+            // Aggregate path failure, first member success, then repository
+            // outage: neither later members nor later groups are attempted.
+            assert_eq!(attempts.load(Ordering::Relaxed), 3);
+            assert_eq!(outcome.committed_requests, 1);
+            assert_eq!(outcome.committed_commits, 1);
+            assert!(outcome.failed_requests.is_empty());
+            assert_eq!(outcome.deferred_requests.len(), 3);
+            for (deferred, original) in outcome.deferred_requests.iter().zip(&requests[1..]) {
+                assert_eq!(deferred.message, original.message);
+                assert_eq!(deferred.rel_paths, original.rel_paths);
+                assert_eq!(deferred.enqueued_at, original.enqueued_at);
+                assert_eq!(deferred.retry.failures, 0);
+                assert_eq!(deferred.retry.first_failure_commits, None);
+            }
+            assert_eq!(stats.lock().unwrap().errors, 2);
+
+            fs::rename(&preserved_git, root.join(".git")).unwrap();
+            let repo = Repository::open(&root).unwrap();
+            let first_commit = repo.head().unwrap().peel_to_commit().unwrap();
+            let first_tree = first_commit.tree().unwrap();
+            assert!(first_tree.get_path(Path::new("first.md")).is_ok());
+            assert!(first_tree.get_path(Path::new("blocked.md")).is_err());
+            assert!(first_tree.get_path(Path::new("later.md")).is_err());
+            fs::rename(
+                root.join("blocked.md"),
+                tmp.path().join("preserved-obstruction"),
+            )
+            .unwrap();
+            fs::write(root.join("blocked.md"), b"repaired original member\n").unwrap();
+            let recovered =
+                coalescer_commit_batch(&root, &outcome.deferred_requests, &stats, &sizes);
+            assert_eq!(recovered.committed_requests, 3);
+            assert_eq!(recovered.committed_commits, 1);
+            assert!(recovered.failed_requests.is_empty());
+            assert!(recovered.deferred_requests.is_empty());
+            let latest = repo.head().unwrap().peel_to_commit().unwrap();
+            assert!(
+                repo.graph_descendant_of(latest.id(), first_commit.id())
+                    .unwrap()
+            );
+            let tree = latest.tree().unwrap();
+            for (path, expected) in [
+                ("first.md", "first committed member\n"),
+                ("blocked.md", "repaired original member\n"),
+                ("later.md", "retained later member\n"),
+            ] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    expected.as_bytes()
+                );
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.errors, 2);
+            assert_eq!(snapshot.commits, 2);
+            assert_eq!(snapshot.batched, 4);
+        });
+    }
+
+    #[test]
+    fn coalescer_repository_outage_restores_already_drained_spill_without_retrying_it() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_repository_outage_restores_already_drained_spill_without_retrying_it",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            Repository::init(&root).unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(3));
+            let oldest = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            let spill_oldest = oldest + Duration::from_secs(1);
+            let enqueued_wall = Utc::now();
+            for (index, path) in ["queued.md", "spill-a.md", "spill-b.md"]
+                .into_iter()
+                .enumerate()
+            {
+                fs::write(root.join(path), format!("retained {path}\n")).unwrap();
+                let mut request =
+                    coalescer_group_test_request(path.to_string(), vec![path.to_string()]);
+                request.enqueued_at = oldest + Duration::from_secs(u64::try_from(index).unwrap());
+                request.enqueued_wall = enqueued_wall;
+                CommitCoalescer::enqueue_to_repo(&rq, request, 1);
+            }
+            let preserved_git = tmp.path().join("preserved-git");
+            fs::rename(root.join(".git"), &preserved_git).unwrap();
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let attempts_before = metrics.commit_attempts_total.load();
+            let pass_started = Instant::now();
+            assert!(coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 3);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 3);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.errors_total.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retries_total.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 1);
+            let retry_at = rq.retry_after.lock().unwrap().expect("outage backoff");
+            assert!(retry_at >= pass_started + coalescer_failure_backoff(1));
+            {
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 1);
+                assert_eq!(queue[0].message, "queued.md");
+                assert_eq!(queue[0].enqueued_at, oldest);
+                assert_eq!(queue[0].retry.failures, 0);
+                assert_eq!(queue[0].retry.first_failure_commits, None);
+                assert!(queue[0].retry.yielded);
+            }
+            {
+                let spill = rq.spill.lock().unwrap();
+                let retained = spill.inner.as_ref().unwrap();
+                assert_eq!(retained.pending_requests, 2);
+                assert_eq!(retained.earliest_enqueued_at, spill_oldest);
+                assert_eq!(retained.earliest_enqueued_wall, enqueued_wall);
+                assert_eq!(retained.latest_enqueued_wall, enqueued_wall);
+                assert!(!retained.dirty_all);
+                assert!(retained.retry_groups.is_none());
+                assert_eq!(
+                    retained.paths,
+                    BTreeSet::from(["spill-a.md".to_string(), "spill-b.md".to_string()])
+                );
+                assert_eq!(retained.message_total, 2);
+                assert_eq!(
+                    retained.message_first_lines,
+                    VecDeque::from(["spill-a.md".to_string(), "spill-b.md".to_string()])
+                );
+            }
+            assert_eq!(stats.lock().unwrap().errors, 1);
+            assert_eq!(stats.lock().unwrap().retired_requests, 0);
+
+            fs::rename(&preserved_git, root.join(".git")).unwrap();
+            assert!(!coalescer_test_process_pass(
+                &root, &rq, &stats, &sizes, &pending
+            ));
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.queue.lock().unwrap().is_empty());
+            assert!(rq.spill.lock().unwrap().inner.is_none());
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 3);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 2);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 0);
+            assert!(rq.retry_after.lock().unwrap().is_none());
+            let repo = Repository::open(&root).unwrap();
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for path in ["queued.md", "spill-a.md", "spill-b.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.commits, 2);
+            assert_eq!(snapshot.batched, 3);
+            assert_eq!(snapshot.errors, 1);
+        });
+    }
+
+    #[test]
+    fn coalescer_isolated_filter_failure_preserves_healthy_batching() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_isolated_filter_failure_preserves_healthy_batching",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            {
+                let mut git_config = repo.config().unwrap();
+                git_config.set_str("core.autocrlf", "input").unwrap();
+                git_config.set_bool("core.safecrlf", true).unwrap();
+            }
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(3));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let retired_before = metrics.commit_retired_requests_total.load();
+            let attempts_before = metrics.commit_attempts_total.load();
+            let blocked_bytes = b"retained filter refusal\r\n";
+            fs::write(tmp.path().join("blocked.md"), blocked_bytes).unwrap();
+            let mut blocked = coalescer_group_test_request(
+                "filter-refused request".to_string(),
+                vec!["blocked.md".to_string()],
+            );
+            blocked.enqueued_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            let original = blocked.clone();
+            CommitCoalescer::enqueue_to_repo(&rq, blocked, 8);
+            for path in ["initial-a.md", "initial-b.md"] {
+                fs::write(tmp.path().join(path), format!("initial {path}\n")).unwrap();
+                CommitCoalescer::enqueue_to_repo(
+                    &rq,
+                    coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                    8,
+                );
+            }
+
+            // The first merged attempt discovers the refused artifact by
+            // attempting each member. Later turns must retain that knowledge.
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 4);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 2);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.lock().unwrap().errors, 2);
+            {
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 1);
+                assert!(queue[0].retry.isolate);
+                assert_eq!(queue[0].retry.failures, 0);
+                assert_eq!(queue[0].retry.first_failure_commits, None);
+            }
+
+            for turn in 0..3 {
+                for index in 0..3 {
+                    let path = format!("healthy-{turn}-{index}.md");
+                    fs::write(
+                        tmp.path().join(&path),
+                        format!("healthy turn {turn} file {index}\n"),
+                    )
+                    .unwrap();
+                    CommitCoalescer::enqueue_to_repo(
+                        &rq,
+                        coalescer_group_test_request(path.clone(), vec![path]),
+                        8,
+                    );
+                    pending.fetch_add(1, Ordering::Relaxed);
+                }
+                let attempts_before = metrics.commit_attempts_total.load();
+                let (commits_before, batched_before, errors_before) = {
+                    let snapshot = stats.lock().unwrap();
+                    (snapshot.commits, snapshot.batched, snapshot.errors)
+                };
+                assert!(coalescer_test_process_pass(
+                    tmp.path(),
+                    &rq,
+                    &stats,
+                    &sizes,
+                    &pending
+                ));
+                assert_eq!(
+                    metrics.commit_attempts_total.load() - attempts_before,
+                    2,
+                    "retry the refused member once and commit the healthy run together"
+                );
+                {
+                    let snapshot = stats.lock().unwrap();
+                    assert_eq!(snapshot.commits - commits_before, 1);
+                    assert_eq!(snapshot.batched - batched_before, 3);
+                    assert_eq!(snapshot.errors - errors_before, 1);
+                    assert_eq!(snapshot.retired_requests, 0);
+                }
+                assert_eq!(pending.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                {
+                    let queue = rq.queue.lock().unwrap();
+                    assert_eq!(queue.len(), 1);
+                    let retained = &queue[0];
+                    assert_eq!(retained.message, original.message);
+                    assert_eq!(retained.enqueued_at, original.enqueued_at);
+                    assert_eq!(retained.enqueued_wall, original.enqueued_wall);
+                    assert_eq!(retained.git_author_name, original.git_author_name);
+                    assert_eq!(retained.git_author_email, original.git_author_email);
+                    assert_eq!(retained.rel_paths, original.rel_paths);
+                    assert_eq!(retained.retry.failures, 0);
+                    assert_eq!(retained.retry.first_failure_commits, None);
+                    assert!(retained.retry.yielded);
+                    assert!(retained.retry.isolate);
+                }
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                assert!(tree.get_path(Path::new("blocked.md")).is_err());
+                for index in 0..3 {
+                    let path = format!("healthy-{turn}-{index}.md");
+                    let entry = tree.get_path(Path::new(&path)).unwrap();
+                    assert_eq!(
+                        repo.find_blob(entry.id()).unwrap().content(),
+                        format!("healthy turn {turn} file {index}\n").as_bytes()
+                    );
+                }
+            }
+            assert_eq!(
+                fs::read(tmp.path().join("blocked.md")).unwrap(),
+                blocked_bytes
+            );
+            assert_eq!(metrics.commit_retired_requests_total.load(), retired_before);
+
+            // Repair the artifact itself without replacing its retained
+            // request or relaxing the repository's content-filter policy.
+            fs::write(tmp.path().join("blocked.md"), b"retained filter refusal\n").unwrap();
+            let attempts_before = metrics.commit_attempts_total.load();
+            assert!(!coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.queue.lock().unwrap().is_empty());
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 12);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 6);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 0);
+            assert!(rq.retry_after.lock().unwrap().is_none());
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = tree.get_path(Path::new("blocked.md")).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                b"retained filter refusal\n"
+            );
+            for path in ["initial-a.md", "initial-b.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("initial {path}\n").as_bytes()
+                );
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.commits, 6);
+            assert_eq!(snapshot.batched, 12);
+            assert_eq!(snapshot.errors, 5);
+            assert_eq!(snapshot.retired_requests, 0);
+        });
     }
 
     #[test]
@@ -38904,8 +40656,8 @@ mod tests {
             let queue = unavailable.queue.lock().unwrap();
             assert_eq!(queue.len(), 1);
             assert_eq!(queue[0].enqueued_at, oldest);
-            assert_eq!(queue[0].retry.failures, attempt);
-            assert_eq!(queue[0].retry.first_failure_commits, Some(1));
+            assert_eq!(queue[0].retry.failures, 0);
+            assert_eq!(queue[0].retry.first_failure_commits, None);
         }
         assert_eq!(
             healthy.metrics.commits_total.load(Ordering::Relaxed),
@@ -38921,7 +40673,7 @@ mod tests {
         );
 
         // Restore the same repository in place. Both original requests must
-        // publish, even though their failure count is above the retry budget.
+        // publish after an outage lasting longer than the request retry budget.
         fs::rename(&preserved_git, unavailable_root.join(".git")).unwrap();
         let recovered_repo = Repository::open(&unavailable_root).unwrap();
         assert!(!coalescer_test_process_pass(
@@ -39170,7 +40922,11 @@ mod tests {
         );
         assert_eq!(stats.lock().unwrap().commits, 0);
 
-        fs::write(tmp.path().join("zz-healthy.md"), b"healthy after the poison prefix\n").unwrap();
+        fs::write(
+            tmp.path().join("zz-healthy.md"),
+            b"healthy after the poison prefix\n",
+        )
+        .unwrap();
         CommitCoalescer::enqueue_to_repo(
             &rq,
             coalescer_group_test_request("healthy".to_string(), vec!["zz-healthy.md".to_string()]),
@@ -39239,7 +40995,10 @@ mod tests {
             rq.metrics.errors_total.load(Ordering::Relaxed),
             repo_errors_before
         );
-        assert_eq!(rq.metrics.retries_total.load(Ordering::Relaxed), retries_before);
+        assert_eq!(
+            rq.metrics.retries_total.load(Ordering::Relaxed),
+            retries_before
+        );
         assert!(!coalescer_test_process_pass(
             tmp.path(),
             &rq,
@@ -39287,7 +41046,11 @@ mod tests {
                 let retained = spill.inner.as_mut().unwrap();
                 if mode == "partitioned" {
                     retained.retry_groups = Some(
-                        retained.paths.iter().map(|path| vec![path.clone()]).collect(),
+                        retained
+                            .paths
+                            .iter()
+                            .map(|path| vec![path.clone()])
+                            .collect(),
                     );
                 } else if mode == "dirty-all" {
                     retained.dirty_all = true;
@@ -39299,11 +41062,7 @@ mod tests {
             fs::rename(root.join(".git"), &preserved).unwrap();
             let before = metrics.commit_attempts_total.load();
             assert!(coalescer_test_process_pass(
-                &root,
-                &rq,
-                &stats,
-                &sizes,
-                &pending
+                &root, &rq, &stats, &sizes, &pending
             ));
             assert_eq!(
                 metrics.commit_attempts_total.load() - before,
@@ -39328,11 +41087,7 @@ mod tests {
 
             fs::rename(&preserved, root.join(".git")).unwrap();
             assert!(!coalescer_test_process_pass(
-                &root,
-                &rq,
-                &stats,
-                &sizes,
-                &pending
+                &root, &rq, &stats, &sizes, &pending
             ));
             assert_eq!(pending.load(Ordering::Relaxed), 0);
             assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
@@ -42324,49 +44079,183 @@ mod tests {
         }
 
         use mcp_agent_mail_db::recovery_state;
+        for claim_inflight in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "overlap").unwrap();
+            let ordinary = "projects/overlap/ordinary.txt";
+            let fence = ArchiveMutationGuard::begin_at(&config.storage_root);
+            fs::write(archive.repo_root.join(ordinary), b"ordinary commit").unwrap();
+            let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+            conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .unwrap();
+            recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+            drop(conn);
+            let pending = config
+                .storage_root
+                .join("recovery-state/.git-pending.jsonl");
+            let debt = fs::read(&pending).unwrap();
+            assert!(!debt.is_empty());
+            let claim = claim_inflight.then(|| {
+                recovery_state::claim_archive_paths(&config.storage_root).unwrap()
+            });
+            let coalescer = get_commit_coalescer();
+            coalescer.enqueue(
+                archive.repo_root.clone(),
+                &config,
+                "ordinary commit shares the recovery flush budget".into(),
+                vec![ordinary.to_owned()],
+            );
+
+            let (sent, received) = std::sync::mpsc::channel();
+            let flush = std::thread::Builder::new()
+                .name("bounded-recovery-flush".to_string())
+                .stack_size(mcp_agent_mail_core::worker_stack_size())
+                .spawn(move || {
+                    sent.send(flush_async_commits_with_timeout(Duration::from_millis(50)))
+                        .unwrap();
+                })
+                .unwrap();
+            // The owner remains held throughout this observation. A regression
+            // that performs foreground publication cannot report its timeout.
+            let bounded = received.recv_timeout(Duration::from_secs(2));
+            let retained = fs::read(&pending).unwrap();
+            drop(claim); // An interrupted publisher must restore its own debt.
+            drop(fence);
+            flush.join().unwrap();
+            assert!(
+                matches!(
+                    &bounded,
+                    Ok(AsyncCommitFlushStatus::TimedOut {
+                        pending_requests: 1..,
+                        recovery_roots: Some(1),
+                        ..
+                    })
+                ),
+                "claim_inflight={claim_inflight}: {bounded:?}"
+            );
+            assert_eq!(retained, debt);
+            assert_eq!(
+                flush_async_commits_with_timeout(Duration::from_secs(10)),
+                AsyncCommitFlushStatus::Drained
+            );
+            assert!(fs::read(&pending).unwrap().is_empty());
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            assert!(head_tree_contains(
+                &repo,
+                Path::new("recovery-state/active.json")
+            ));
+            assert!(head_tree_contains(&repo, Path::new(ordinary)));
+            assert!(
+                !recovery_state::pending_archive_roots(true).contains(&config.storage_root)
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_only_flush_defers_uninitialized_archive_and_retries_after_creation() {
+        if !isolated_coalescer_regression(
+            "tests::recovery_only_flush_defers_uninitialized_archive_and_retries_after_creation",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
-        let archive = ensure_archive(&config, "overlap").unwrap();
         let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
         conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
             .unwrap();
         recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
         drop(conn);
+        let pending = config
+            .storage_root
+            .join("recovery-state/.git-pending.jsonl");
+        let debt = fs::read(&pending).unwrap();
+        assert!(!debt.is_empty());
+        assert!(COMMIT_COALESCER.get().is_none());
+        assert_eq!(
+            flush_async_commits_with_timeout(Duration::from_secs(5)),
+            AsyncCommitFlushStatus::Deferred {
+                recovery_roots: 1,
+                retired_requests: 0,
+            }
+        );
+        assert!(COMMIT_COALESCER.get().is_some());
+        assert!(!config.storage_root.join(".git").exists());
+        assert_eq!(fs::read(&pending).unwrap(), debt);
+        assert!(
+            recovery_state::pending_archive_roots(true).contains(&config.storage_root)
+        );
 
-        // Pause at the background worker's actual ownership boundary.
-        let fence = ArchiveMutationGuard::begin_at(&config.storage_root);
-        let claim = recovery_state::claim_archive_paths(&config.storage_root).unwrap();
-        assert!(!claim.paths().is_empty());
-        let flush = std::thread::spawn(flush_async_commits);
-        let waits = &mcp_agent_mail_core::global_metrics()
-            .storage
-            .archive_fence_wait_since_us;
+        let archive = ensure_archive(&config, "created-after-flush").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while waits.load() == 0 && !flush.is_finished() && Instant::now() < deadline {
+        loop {
+            let status = flush_async_commits_with_timeout(Duration::from_secs(2));
+            if status == AsyncCommitFlushStatus::Drained {
+                break;
+            }
+            assert!(
+                matches!(status, AsyncCommitFlushStatus::Deferred { .. })
+                    && Instant::now() < deadline,
+                "publication must resume after archive creation: {status:?}"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
-        let flush_joined_fence = waits.load() != 0;
-        drop(claim); // Refusal restores these paths before releasing the fence.
-        drop(fence);
-        flush.join().unwrap();
+        assert!(fs::read(&pending).unwrap().is_empty());
         assert!(
-            flush_joined_fence,
-            "flush returned before the in-flight outcome"
+            !recovery_state::pending_archive_roots(true).contains(&config.storage_root)
         );
-        let repo = Repository::open(&archive.repo_root).unwrap();
         assert!(head_tree_contains(
-            &repo,
+            &Repository::open(&archive.repo_root).unwrap(),
             Path::new("recovery-state/active.json")
         ));
-        assert!(
-            fs::read(
-                config
-                    .storage_root
-                    .join("recovery-state/.git-pending.jsonl")
-            )
-            .unwrap()
-            .is_empty()
-        );
+    }
+
+    #[test]
+    fn concurrent_flush_timeout_keeps_other_callers_urgent_and_bounds_control_waits() {
+        if !isolated_coalescer_regression(
+            "tests::concurrent_flush_timeout_keeps_other_callers_urgent_and_bounds_control_waits",
+        ) {
+            return;
+        }
+
+        let coalescer = get_commit_coalescer();
+        let repos = coalescer.repos.lock().unwrap();
+        let long = std::thread::Builder::new()
+            .name("long-archive-flush".to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(|| flush_async_commits_with_timeout(Duration::from_secs(10)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while coalescer.active_flushes.load(Ordering::Acquire) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let long_started = coalescer.active_flushes.load(Ordering::Acquire) == 1;
+        let (sent, received) = std::sync::mpsc::channel();
+        let short = std::thread::Builder::new()
+            .name("short-archive-flush".to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(move || {
+                sent.send(flush_async_commits_with_timeout(Duration::from_millis(50)))
+                    .unwrap();
+            })
+            .unwrap();
+        let short_status = received.recv_timeout(Duration::from_secs(2));
+        let long_still_urgent = coalescer.active_flushes.load(Ordering::Acquire) == 1;
+        drop(repos);
+        short.join().unwrap();
+        let long_status = long.join().unwrap();
+        assert!(long_started);
+        assert!(matches!(
+            short_status,
+            Ok(AsyncCommitFlushStatus::TimedOut { .. })
+        ));
+        assert!(long_still_urgent, "one timeout cleared another flush's urgency");
+        assert_eq!(long_status, AsyncCommitFlushStatus::Drained);
+        assert_eq!(coalescer.active_flushes.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -42395,7 +44284,7 @@ mod tests {
         let epoch = archive_mutation_epoch();
         let (sent, received) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let busy = publish_pending_recovery_state(RecoveryPublication::Background);
+            let busy = publish_pending_recovery_state();
             sent.send(busy)
         });
         let yielded = received.recv_timeout(Duration::from_secs(3));
@@ -42411,9 +44300,7 @@ mod tests {
         assert_eq!(retained, initial);
         assert_eq!(epoch_after, epoch, "deferral opened a mutation window");
 
-        assert!(!publish_pending_recovery_state(
-            RecoveryPublication::Background
-        ));
+        assert!(!publish_pending_recovery_state());
         assert!(fs::read(&pending).unwrap().is_empty());
         let repo = Repository::open(&archive.repo_root).unwrap();
         assert!(head_tree_contains(
@@ -42451,9 +44338,7 @@ mod tests {
             .open(state.join(".state.lock"))
             .unwrap();
         fs2::FileExt::try_lock_exclusive(&writer).unwrap();
-        assert!(publish_pending_recovery_state(
-            RecoveryPublication::Background
-        ));
+        assert!(publish_pending_recovery_state());
         assert_eq!(fs::read(&pending).unwrap(), debt);
         assert!(archive_publication_fence_holder().is_none());
 
@@ -42545,7 +44430,7 @@ mod tests {
                         panic!("a nested publication must defer instead of backoff");
                     }));
                 });
-                publish_pending_recovery_state(RecoveryPublication::Flush);
+                publish_pending_recovery_state();
                 done_tx.send(()).unwrap();
             });
             let completed_while_owned = done_rx.recv_timeout(Duration::from_secs(10));
@@ -42566,7 +44451,7 @@ mod tests {
             assert!(archive_publication_fence_holder().is_none());
             // Retry the actual outer publisher, not its inner commit helper:
             // the retained hint rebuilds one current, locked recovery snapshot.
-            publish_pending_recovery_state(RecoveryPublication::Flush);
+            publish_pending_recovery_state();
             let tree = repo.head().unwrap().peel_to_tree().unwrap();
             for path in [
                 "recovery-state/active.json".to_string(),

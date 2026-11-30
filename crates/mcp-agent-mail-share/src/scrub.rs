@@ -730,9 +730,13 @@ fn clear_private_runtime_state(
         "message_delivery_signal_receipts",
         "project_mailbox_receipts",
         "project_mailbox_deliveries",
-        // Deleting delivery events can create loss markers. Clear these last:
-        // they expose recipient activity even after the events are gone.
+        // Deleting delivery events can create loss markers. Clear these after
+        // the events: they retain recipient activity even without event rows.
         "inbox_delivery_cursor_state",
+        // Receipt/contact mutations can enqueue complete pre-scrub snapshots.
+        // Clear their durable retry payloads after all source state is scrubbed.
+        "recovery_receipt_outbox",
+        "recovery_contact_outbox",
     ] {
         if table == "project_mailbox_deliveries" && !drop_recipient_metadata {
             continue;
@@ -1650,6 +1654,14 @@ mod tests {
         let conn = Conn::open_file(db.display().to_string()).unwrap();
         conn.execute_raw("CREATE TABLE idempotency_keys (project_id INTEGER NOT NULL, tool TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_fingerprint TEXT NOT NULL, result_json TEXT NOT NULL, created_ts INTEGER NOT NULL, expires_ts INTEGER NOT NULL, PRIMARY KEY (project_id, tool, idempotency_key))").unwrap();
         conn.execute_raw("CREATE TABLE proof_gate_consumed_nonces (issuer_key TEXT NOT NULL, nonce TEXT NOT NULL, retain_until INTEGER NOT NULL, consumed_at INTEGER NOT NULL, PRIMARY KEY (issuer_key, nonce))").unwrap();
+        for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+            conn.execute_raw(&format!("CREATE TABLE {table}(record_json TEXT)"))
+                .unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO {table} VALUES('private state retained after source deletion')"
+            ))
+            .unwrap();
+        }
         conn.execute_raw("CREATE TABLE inbox_delivery_events (seq INTEGER PRIMARY KEY, project_id INTEGER, agent_id INTEGER, message_id INTEGER, kind TEXT, delivered_ts INTEGER)").unwrap();
         conn.execute_raw(
             "CREATE TABLE inbox_delivery_cursor_state (
@@ -2158,6 +2170,8 @@ mod tests {
                 ("proof_gate_consumed_nonces", 1),
                 ("inbox_delivery_events", 1),
                 ("inbox_delivery_cursor_state", 2),
+                ("recovery_receipt_outbox", 1),
+                ("recovery_contact_outbox", 1),
             ] {
                 assert_eq!(
                     count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}")).unwrap(),
@@ -2191,6 +2205,104 @@ mod tests {
                 assert!(rows.iter().all(
                     |row| row.get_named::<String>("result_json").unwrap() == PRIVATE_ATTACHMENT
                 ));
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_outbox_cleanup_follows_receipt_and_contact_mutations() {
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            seed_shared_mailbox_scrub_state(&db);
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw(
+                "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id)
+                 VALUES(1,1,1,1,2);
+                 CREATE TRIGGER retain_changed_receipt AFTER UPDATE OF read_ts,ack_ts ON message_recipients
+                 BEGIN INSERT INTO recovery_receipt_outbox VALUES('read and ack before scrub'); END;
+                 CREATE TRIGGER retain_deleted_receipt AFTER DELETE ON message_recipients
+                 BEGIN INSERT INTO recovery_receipt_outbox VALUES('direct recipient before scrub'); END;
+                 CREATE TRIGGER retain_deleted_shared_receipt AFTER DELETE ON project_mailbox_receipts
+                 BEGIN INSERT INTO recovery_receipt_outbox VALUES('shared reader before scrub'); END;
+                 CREATE TRIGGER retain_deleted_contact AFTER DELETE ON agent_links
+                 BEGIN INSERT INTO recovery_contact_outbox VALUES('contact before scrub'); END",
+            )
+            .unwrap();
+            drop(conn);
+            scrub_snapshot(&db, preset).unwrap();
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+                assert_eq!(
+                    count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}")).unwrap(),
+                    i64::from(preset == ScrubPreset::Archive),
+                    "preset={preset:?}, table={table}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_outbox_cleanup_refusal_rolls_back_the_entire_scrub() {
+        for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
+            for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+                for ignored_delete in [false, true] {
+                    let dir = tempfile::tempdir().unwrap();
+                    let db = create_fixture_db(dir.path());
+                    seed_shared_mailbox_scrub_state(&db);
+                    let conn = Conn::open_file(db.display().to_string()).unwrap();
+                    if ignored_delete {
+                        conn.execute_raw(&format!(
+                            "CREATE TRIGGER preserve_recovery_debt BEFORE DELETE ON {table}
+                             BEGIN SELECT RAISE(IGNORE); END"
+                        ))
+                        .unwrap();
+                    } else {
+                        conn.execute_raw(&format!(
+                            "ALTER TABLE {table} RENAME TO retained_recovery_debt;
+                             CREATE VIEW {table} AS SELECT * FROM retained_recovery_debt"
+                        ))
+                        .unwrap();
+                    }
+                    drop(conn);
+                    let error = scrub_snapshot(&db, preset).unwrap_err();
+                    assert!(matches!(error, ShareError::Validation { .. }));
+                    let conn = Conn::open_file(db.display().to_string()).unwrap();
+                    for (name, expected) in [
+                        ("message_recipients", 1),
+                        ("project_mailbox_receipts", 2),
+                        ("recovery_receipt_outbox", 1),
+                        ("recovery_contact_outbox", 1),
+                        ("idempotency_keys", 2),
+                    ] {
+                        assert_eq!(
+                            count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {name}"))
+                                .unwrap(),
+                            expected,
+                            "rollback preset={preset:?}, table={table}, observed={name}"
+                        );
+                    }
+                    assert_eq!(message_text(&conn, "body_md"), "Hello world");
+                    assert_eq!(
+                        message_text(&conn, "archive_metadata_json"),
+                        PRIVATE_ATTACHMENT
+                    );
+                    let receipts = conn
+                        .query_sync("SELECT read_ts, ack_ts FROM message_recipients", &[])
+                        .unwrap();
+                    assert_eq!(
+                        receipts[0].get_named::<String>("read_ts").unwrap(),
+                        "read-before"
+                    );
+                    assert_eq!(
+                        receipts[0].get_named::<String>("ack_ts").unwrap(),
+                        "ack-before"
+                    );
+                }
             }
         }
     }

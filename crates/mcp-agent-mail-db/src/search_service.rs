@@ -258,12 +258,17 @@ fn resolve_search_engine(options: &SearchOptions) -> SearchEngine {
 }
 
 /// Apply query and compiled-tier capabilities after rollout policy. Semantic
-/// retrieval embeds whole messages, so subject/body queries run on the lexical
-/// tier, whose parser and SQL plan scope every term. Portable hybrid and auto
-/// queries also run lexical directly: wrapping the only available source in
-/// hybrid fusion would truncate cursor pagination to a fixed candidate prefix.
+/// retrieval embeds whole messages and cannot enforce lexical operators, so
+/// explicit text-field scopes and structured semantic queries use the lexical
+/// parser. Portable hybrid and auto queries also run lexical directly:
+/// wrapping the only available source in hybrid fusion would truncate cursor
+/// pagination to a fixed candidate prefix.
 fn engine_for_query(engine: SearchEngine, query: &SearchQuery) -> SearchEngine {
     if query.text_fields != TextFieldScope::SubjectAndBody
+        || (matches!(
+            engine,
+            SearchEngine::Semantic | SearchEngine::Hybrid | SearchEngine::Auto
+        ) && crate::query_assistance::requires_lexical_semantics(&query.text))
         || (!SEMANTIC_TIER_COMPILED && matches!(engine, SearchEngine::Hybrid | SearchEngine::Auto))
     {
         SearchEngine::Lexical
@@ -6877,6 +6882,44 @@ mod tests {
     /// `AM_SEARCH_ENGINE_FOR_<TOOL>` and `AM_SEARCH_SEMANTIC_ENABLED` were
     /// parsed but never consulted: every query ran the global engine.
     #[test]
+    #[allow(deprecated)]
+    fn query_semantics_preserve_plain_search_and_historical_engine_policy() {
+        let structured = SearchQuery::messages("auth NOT timeout", 1);
+        for engine in [
+            SearchEngine::Semantic,
+            SearchEngine::Hybrid,
+            SearchEngine::Auto,
+        ] {
+            assert_eq!(engine_for_query(engine, &structured), SearchEngine::Lexical);
+        }
+        for engine in [SearchEngine::Legacy, SearchEngine::Shadow] {
+            assert_eq!(
+                engine_for_query(engine, &structured),
+                engine,
+                "historical engine semantics must remain opt-in"
+            );
+        }
+        for text in ["POL-358 rollout", "do not retry or restart", "'twasn't ready"] {
+            let query = SearchQuery::messages(text, 1);
+            assert_eq!(
+                engine_for_query(SearchEngine::Semantic, &query),
+                SearchEngine::Semantic,
+                "plain explicit semantic queries retain their availability contract"
+            );
+            for engine in [SearchEngine::Hybrid, SearchEngine::Auto] {
+                assert_eq!(
+                    engine_for_query(engine, &query),
+                    if SEMANTIC_TIER_COMPILED {
+                        engine
+                    } else {
+                        SearchEngine::Lexical
+                    }
+                );
+            }
+        }
+    }
+
+    #[test]
     fn engine_routing_honors_surface_overrides_and_the_semantic_kill_switch() {
         use mcp_agent_mail_core::config::SearchRolloutConfig;
         let opts = |search_engine, surface| SearchOptions {
@@ -12768,6 +12811,168 @@ mod tests {
             ))
             .into_result()
             .unwrap()
+    }
+
+    #[cfg(all(feature = "hybrid", feature = "tantivy-engine"))]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn structured_queries_keep_lexical_constraints_with_semantic_engines() {
+        if !run_semantic_enabled_search_test_in_child(
+            "search_service::tests::structured_queries_keep_lexical_constraints_with_semantic_engines",
+        ) {
+            return;
+        }
+        let _guard = SEARCH_BOOTSTRAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_lexical_bootstrap_tracking();
+        crate::search_v3::reset_bridge_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let pool = semantic_history_pool(root.path(), "structured-semantics.sqlite3", 0);
+        let bridge = Arc::new(manual_semantic_history_bridge(Arc::new(
+            FixedSemanticTestEmbedder::new(4),
+        )));
+        assert!(SEMANTIC_BRIDGE.set(Some(bridge.clone())).is_ok());
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            let conn = crate::guard_db_conn(
+                crate::DbConn::open_file(pool.sqlite_path()).unwrap(),
+                "structured semantic query fixture",
+            );
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at) \
+                 VALUES (2, 'foreign', '/structured-foreign', 1)",
+            )
+            .unwrap();
+            conn.execute_raw(
+                "INSERT INTO agents \
+                 (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (2, 2, 'RedPeak', 'test', 'test', 1, 1)",
+            )
+            .unwrap();
+            for (id, project_id, subject, body) in [
+                (1, 1, "auth migration plan", "healthy worker flow"),
+                (2, 1, "auth timeout", "migration plan failed"),
+                (3, 1, "other", "auth migration delayed plan"),
+                (4, 1, "migration plan", "healthy worker flow"),
+                (5, 2, "auth migration plan", "foreign body must stay private"),
+            ] {
+                conn.execute_sync(
+                    "INSERT INTO messages \
+                     (id, project_id, sender_id, subject, body_md, created_ts) \
+                     VALUES (?, ?, ?, ?, ?, 1000000)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(project_id),
+                        Value::BigInt(project_id),
+                        Value::Text(subject.to_string()),
+                        Value::Text(body.to_string()),
+                    ],
+                )
+                .unwrap();
+            }
+            drop(conn);
+            assert!(bridge.source.bind_pool(&pool));
+            assert_eq!(bridge.refresh_worker.run_cycle(), 5);
+            assert_eq!(bridge.index().len(), 5);
+
+            let semantic_options = SearchOptions {
+                search_engine: Some(SearchEngine::Semantic),
+                ..Default::default()
+            };
+            let lexical_options = SearchOptions {
+                search_engine: Some(SearchEngine::Lexical),
+                ..Default::default()
+            };
+            let kill_switch_hits = global_metrics().snapshot().search.semantic_killswitch_hits;
+            // Every fixture has the same controlled vector. Real semantic
+            // searches must retrieve even the rows that lexical syntax excludes.
+            for text in [
+                "explain how authentication and recovery work",
+                "POL-358 rollout",
+                "don't retry when workers' leases expire",
+                "'tis the driver's task",
+            ] {
+                let query = SearchQuery {
+                    explain: true,
+                    ..SearchQuery::messages(text, 1)
+                };
+                let response = execute_search(&cx, &pool, &query, &semantic_options)
+                    .await
+                    .into_result()
+                    .unwrap();
+                let mut ids = response
+                    .results
+                    .iter()
+                    .map(|hit| hit.result.id)
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(ids, [1, 2, 3, 4], "plain semantic query {text:?}");
+                assert_eq!(response.explain.unwrap().method, "semantic_v3");
+            }
+            let cases: &[(&str, &[i64])] = &[
+                ("auth NOT timeout", &[1, 3]),
+                ("auth -timeout", &[1, 3]),
+                ("auth AND timeout", &[2]),
+                ("auth OR timeout", &[1, 2, 3]),
+                ("+auth +timeout", &[2]),
+                ("(auth OR missing) AND timeout", &[2]),
+                ("(auth migration)", &[1, 2, 3]),
+                ("NOT timeout", &[1, 3, 4]),
+                ("auth AND NOT timeout", &[1, 3]),
+                ("NOT timeout AND auth", &[1, 3]),
+                ("-timeout -healthy", &[3]),
+                ("\"migration plan\"", &[1, 2, 4]),
+                ("'migration plan'", &[1, 2, 4]),
+                ("subject:auth", &[1, 2]),
+                ("body:auth", &[3]),
+                ("subject:auth*", &[1, 2]),
+                ("body:auth*", &[3]),
+            ];
+            for engine in [
+                SearchEngine::Semantic,
+                SearchEngine::Hybrid,
+                SearchEngine::Auto,
+            ] {
+                let options = SearchOptions {
+                    search_engine: Some(engine),
+                    ..Default::default()
+                };
+                for &(text, expected) in cases {
+                    let query = SearchQuery {
+                        explain: true,
+                        ..SearchQuery::messages(text, 1)
+                    };
+                    let response = execute_search(&cx, &pool, &query, &options)
+                        .await
+                        .into_result()
+                        .unwrap();
+                    let mut ids = response
+                        .results
+                        .iter()
+                        .map(|hit| hit.result.id)
+                        .collect::<Vec<_>>();
+                    ids.sort_unstable();
+                    assert_eq!(ids, expected, "{engine:?}: {text:?}");
+                    assert_eq!(response.explain.unwrap().method, "lexical_v3");
+                    assert_eq!(
+                        build_search_cache_key(&pool, &query, &options, 9),
+                        build_search_cache_key(&pool, &query, &lexical_options, 9),
+                        "structured execution and cache modes must agree"
+                    );
+                }
+            }
+            assert_eq!(
+                global_metrics().snapshot().search.semantic_killswitch_hits,
+                kill_switch_hits,
+                "lexical syntax routing is not a rollout kill-switch hit"
+            );
+        });
+        crate::search_v3::reset_bridge_for_tests();
+        reset_lexical_bootstrap_tracking();
     }
 
     #[cfg(feature = "hybrid")]

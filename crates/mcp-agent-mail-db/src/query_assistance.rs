@@ -5,7 +5,7 @@
 //! - Phrase queries ("exact match") with position-aware matching
 //! - Prefix/wildcard queries (migrat*)
 //! - Hyphenated token quoting (POL-358 → "POL-358")
-//! - Robust fallback: malformed queries degrade to term-by-term OR search
+//! - Plain malformed text can recover through term-by-term OR search
 //! - Subject boost (2x) applied via `BoostQuery` at query time
 
 #[cfg(feature = "tantivy-engine")]
@@ -364,9 +364,6 @@ pub fn sanitize_query(query: &str) -> SanitizedQuery {
     // Escape special Tantivy characters: [ ] { } ^ ~ \.
     let mut result = SPECIAL_CHARS.replace_all(trimmed, " ").to_string();
 
-    // Collapse parentheses to spaces (Tantivy handles its own grouping)
-    result = result.replace(['(', ')'], " ");
-
     // Collapse multiple spaces
     result = MULTI_SPACE.replace_all(&result, " ").trim().to_string();
 
@@ -402,13 +399,17 @@ pub fn sanitize_query(query: &str) -> SanitizedQuery {
     }
 }
 
-/// Check whether a string contains only boolean operators and whitespace
+/// Check whether a string contains only Boolean operators, bare wildcards
+/// and grouping separators. A wildcard attached to a term remains searchable.
 fn is_operators_only(s: &str) -> bool {
-    s.split_whitespace().all(|word| {
-        BOOLEAN_OPERATORS
-            .iter()
-            .any(|op| word.eq_ignore_ascii_case(op))
-    })
+    s.split(|ch: char| ch.is_whitespace() || matches!(ch, '(' | ')'))
+        .filter(|word| !word.is_empty())
+        .all(|word| {
+            word.chars().all(|ch| ch == '*')
+                || BOOLEAN_OPERATORS
+                    .iter()
+                    .any(|op| word.eq_ignore_ascii_case(op))
+        })
 }
 
 /// Quote hyphenated tokens to prevent them from being split.
@@ -449,6 +450,65 @@ fn quote_hyphenated_tokens(query: &str) -> String {
     }
     result.push_str(&query[last_end..]);
     result
+}
+
+/// Whether raw query text asks for lexical constraints that embeddings cannot
+/// enforce. Inspect it before sanitization quotes ordinary hyphenated IDs.
+/// Explicit grouping and quotes keep their lexical meaning; lowercase prose,
+/// contractions and internal identifier hyphens stay plain.
+#[must_use]
+pub(crate) fn requires_lexical_semantics(query: &str) -> bool {
+    const LEXICAL_FIELDS: &[&str] = &[
+        "id",
+        "doc_kind",
+        "project_id",
+        "project_slug",
+        "created_ts",
+        "subject",
+        "body",
+        "body_md",
+        "sender",
+        "thread_id",
+        "importance",
+    ];
+    if query.contains(['"', '(', ')']) {
+        return true;
+    }
+    let mut tokens = query
+        .split(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | '^' | '~' | '\\')
+        })
+        .filter(|token| !token.is_empty())
+        .peekable();
+    let mut single_quote_open = false;
+    while let Some(token) = tokens.next() {
+        if single_quote_open && token.ends_with('\'') {
+            return true;
+        }
+        if let Some(tail) = token.strip_prefix('\'') {
+            if tail.ends_with('\'') {
+                return true;
+            }
+            single_quote_open = true;
+        }
+        if matches!(token, "AND" | "OR" | "NOT")
+            || (token.len() > 1
+                && (token.starts_with('+') || token.starts_with('-') || token.ends_with('*')))
+        {
+            return true;
+        }
+        let (field, has_colon) = token
+            .split_once(':')
+            .map_or((token, false), |(field, _)| (field, true));
+        if LEXICAL_FIELDS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(field))
+            && (has_colon || tokens.peek().is_some_and(|next| next.starts_with(':')))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Extract plain terms from a query string (for fallback matching).
@@ -621,36 +681,135 @@ impl LexicalParser {
             parser.set_conjunction_by_default();
         }
 
+        if (query_str.contains('-') || query_str.contains("NOT"))
+            && let Some(outcome) = self.build_conjunction_query(&parser, query_str)
+        {
+            return outcome;
+        }
         match parser.parse_query(query_str) {
             Ok(query) => ParseOutcome::Parsed(self.apply_boost(query)),
+            Err(QueryParserError::AllButQueryForbidden) => ParseOutcome::Empty,
             Err(ref e) => self.build_fallback(index, raw_query, e),
         }
     }
 
+    /// Normalize only conjunctions of required and excluded leaves.
+    /// Optional clauses, boosts and negated groups keep the regular parser path.
+    fn build_conjunction_query(
+        &self,
+        parser: &QueryParser,
+        query_str: &str,
+    ) -> Option<ParseOutcome> {
+        use tantivy::query_grammar::{UserInputAst, UserInputLeaf};
+
+        let ast = tantivy::query_grammar::parse_query(query_str).ok()?;
+        let mut pending = vec![(Some(Occur::Must), ast)];
+        let mut clauses = Vec::new();
+        let mut has_positive = false;
+        let mut has_negative = false;
+        while let Some((occur, ast)) = pending.pop() {
+            let required = occur == Some(Occur::Must)
+                || (occur.is_none() && self.config.conjunction_by_default);
+            match ast {
+                UserInputAst::Clause(children) if required => {
+                    if children.is_empty() {
+                        return None;
+                    }
+                    pending.extend(children.into_iter().rev());
+                }
+                UserInputAst::Leaf(value) if required || occur == Some(Occur::MustNot) => {
+                    let normalized = if required {
+                        has_positive = true;
+                        Occur::Must
+                    } else {
+                        has_negative = true;
+                        Occur::MustNot
+                    };
+                    clauses.push((Some(normalized), UserInputAst::Leaf(value)));
+                }
+                _ => return None,
+            }
+        }
+        if !has_negative {
+            return None;
+        }
+        for (_, leaf) in &clauses {
+            // Bare word* is not a prefix in the general parser. Its Regex
+            // shortcut is only valid for a sole prefix term.
+            if matches!(leaf, UserInputAst::Leaf(value)
+                if matches!(value.as_ref(), UserInputLeaf::Literal(literal)
+                    if literal.phrase.contains('*')))
+            {
+                return Some(ParseOutcome::Empty);
+            }
+            let Ok(query) = parser.build_query_from_user_input_ast(leaf.clone()) else {
+                return Some(ParseOutcome::Empty);
+            };
+            // Dropping an empty required or excluded leaf would broaden the
+            // request; a term absent from this index still compiles normally.
+            if query.as_ref().is::<EmptyQuery>() {
+                return Some(ParseOutcome::Empty);
+            }
+        }
+        if !has_positive {
+            clauses.push((Some(Occur::Must), UserInputLeaf::All.into()));
+        }
+        Some(
+            match parser.build_query_from_user_input_ast(UserInputAst::Clause(clauses)) {
+                Ok(query) => ParseOutcome::Parsed(self.apply_boost(query)),
+                Err(_) => ParseOutcome::Empty,
+            },
+        )
+    }
+
     /// Try to build a prefix query from a simple `term*` pattern.
     ///
-    /// Returns `Some(query)` if the input is a single prefix pattern (e.g., `migrat*`).
-    /// Returns `None` if the input is not a simple prefix pattern.
+    /// Returns `Some(query)` for one prefix term, optionally qualified by
+    /// `subject:` or `body:` (for example, `subject:migrat*`).
+    /// Returns `None` for expressions that require the regular query parser.
     fn try_prefix_query(&self, query_str: &str) -> Option<Box<dyn Query>> {
-        let trimmed = query_str.trim();
+        fn ungroup(mut text: &str) -> &str {
+            while let Some(inner) = text
+                .strip_prefix('(')
+                .and_then(|inner| inner.strip_suffix(')'))
+            {
+                text = inner.trim();
+            }
+            text
+        }
 
-        // Must be a single word ending with *
-        if !trimmed.ends_with('*') || trimmed.contains(' ') {
+        let trimmed = ungroup(query_str.trim());
+        let (fields, term) = match trimmed.split_once(':') {
+            Some((field, term)) if field.eq_ignore_ascii_case("subject") => {
+                (vec![self.subject_field], term)
+            }
+            Some((field, term)) if field.eq_ignore_ascii_case("body") => {
+                (vec![self.body_field], term)
+            }
+            Some(_) => return None,
+            None => (self.default_fields(), trimmed),
+        };
+        // Only redundant groups around a sole term can reach this shortcut.
+        // Remaining parentheses or operators must keep their grammar meaning.
+        let term = ungroup(term.trim());
+        if !term.ends_with('*') || term.chars().any(char::is_whitespace) {
+            return None;
+        }
+        let prefix = term.trim_end_matches('*').to_lowercase();
+        if prefix.is_empty()
+            || prefix.starts_with(['+', '-'])
+            || prefix.contains(['"', '\'', ':', '*', '(', ')'])
+        {
             return None;
         }
 
-        let prefix = trimmed.trim_end_matches('*').to_lowercase();
-        if prefix.is_empty() {
-            return None;
-        }
-
-        // Escape regex special chars and build pattern
+        // Field qualifiers select a field; they are not part of its token.
         let escaped = regex_escape_prefix(&prefix);
         let pattern = format!("{escaped}.*");
 
         let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
 
-        for field in self.default_fields() {
+        for field in fields {
             if let Ok(rq) = RegexQuery::from_pattern(&pattern, field) {
                 clauses.push((Occur::Should, Box::new(rq) as Box<dyn Query>));
             }
@@ -687,6 +846,25 @@ impl LexicalParser {
         raw_query: &str,
         error: &QueryParserError,
     ) -> ParseOutcome {
+        // A fallback may recover plain malformed text, but it must never
+        // erase an exclusion, field constraint, phrase or Boolean grouping.
+        if !matches!(error, QueryParserError::SyntaxError(_))
+            || raw_query.contains(':')
+            || raw_query
+                .split_whitespace()
+                .any(|token| matches!(token, "+" | "-"))
+        {
+            return ParseOutcome::Empty;
+        }
+        // Preserve the documented recovery for one unclosed quote only
+        // when the remaining text contains no lexical constraints.
+        if requires_lexical_semantics(raw_query)
+            && (raw_query.matches('"').count() != 1
+                || requires_lexical_semantics(&raw_query.replace('"', "")))
+        {
+            return ParseOutcome::Empty;
+        }
+
         let terms = extract_terms(raw_query);
         if terms.is_empty() {
             return ParseOutcome::Empty;
@@ -853,12 +1031,82 @@ mod tests {
     }
 
     #[test]
-    fn parentheses_stripped() {
+    fn parentheses_preserve_grouping() {
         assert_eq!(
             sanitize_query("(hello)"),
-            SanitizedQuery::Valid("hello".to_string())
+            SanitizedQuery::Valid("(hello)".to_string())
         );
         assert!(sanitize_query("((()))").is_empty());
+    }
+
+    #[test]
+    fn grouped_operators_and_bare_wildcards_are_unsearchable() {
+        for query in ["( )", "( * )", "(* OR *)", "(( * ))", "(AND OR)", "(NOT *)"] {
+            assert!(sanitize_query(query).is_empty(), "{query:?}");
+        }
+        for query in ["and*", "or*", "not*", "near*", "(or*)", "(migration OR *)"] {
+            assert_eq!(
+                sanitize_query(query),
+                SanitizedQuery::Valid(query.to_string()),
+                "{query:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn lexical_constraints_are_distinct_from_prose_and_hyphenated_identifiers() {
+        for query in [
+            "auth NOT timeout",
+            "auth AND timeout",
+            "auth OR timeout",
+            "(auth OR retry) NOT timeout",
+            "(migration plan)",
+            "auth(NOT timeout)",
+            "\"migration plan\"",
+            "'migration plan'",
+            "subject:authentication",
+            "body:\"API key\"",
+            "subject : authentication",
+            "body_md:timeout",
+            "auth -timeout",
+            "auth +timeout",
+            "migrat*",
+            "subject:auth*",
+            "body:auth*",
+            "created_ts:123",
+            "project_id:7",
+            "doc_kind:message",
+        ] {
+            assert!(requires_lexical_semantics(query), "{query:?}");
+        }
+        for query in [
+            "",
+            "natural language about retries",
+            "why auth and timeouts are related",
+            "do not retry or restart",
+            "CANDOR NOTICE ANDROID",
+            "br-123",
+            "POL-358 rollout",
+            "thread-safe state-machine design",
+            "don't retry when workers' leases expire",
+            "'tis a retry problem",
+            "'tis the driver's task",
+            "'twas a long deployment",
+            "'twasn't ready",
+            "workers' O'Reilly 'tis",
+            "C++ lifetime problems",
+            "retry - then restart",
+            "what does - mean",
+            "https://example.com/path",
+            "http://subject:80/path",
+            "src/a-b.rs",
+            "reference subject in the proposal",
+            "plain*text",
+            "from:BlueLake thread:br-123 rollback",
+            "before:2026-01-01 deployment",
+        ] {
+            assert!(!requires_lexical_semantics(query), "{query:?}");
+        }
     }
 
     // ── extract_terms tests ──
@@ -1506,6 +1754,196 @@ mod tests {
             (index, handles)
         }
 
+        fn parsed_matching_ids(
+            index: &Index,
+            handles: &FieldHandles,
+            outcome: ParseOutcome,
+        ) -> Vec<u64> {
+            assert!(
+                !outcome.used_fallback(),
+                "constraints must not use term-OR recovery"
+            );
+            let query = outcome.into_query().expect("query should be supported");
+            let reader = index.reader().unwrap();
+            let searcher = reader.searcher();
+            let mut ids = searcher
+                .search(&query, &TopDocs::with_limit(10).order_by_score())
+                .unwrap()
+                .into_iter()
+                .map(|(_, address)| {
+                    let doc: TantivyDocument = searcher.doc(address).unwrap();
+                    doc.get_first(handles.id).unwrap().as_u64().unwrap()
+                })
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            ids
+        }
+
+        #[test]
+        fn negative_only_queries_preserve_exclusions_and_field_scope() {
+            let (index, handles) = setup_index();
+            let parser = LexicalParser::with_defaults(handles.subject, handles.body);
+            let cases: &[(&str, &[u64])] = &[
+                ("NOT migration", &[2, 3]),
+                ("-migration", &[2, 3]),
+                ("-POL-358", &[1, 2]),
+                ("-migration -deployment", &[3]),
+                ("NOT migration AND NOT deployment", &[3]),
+                ("NOT migration NOT deployment", &[3]),
+                ("NOT subject:migration", &[2, 3]),
+                ("NOT body:migration", &[2, 3]),
+                ("NOT \"migration plan\"", &[2, 3]),
+                ("NOT 'migration plan'", &[2, 3]),
+                ("NOT id:1", &[2, 3]),
+                ("NOT nonexistent", &[1, 2, 3]),
+                ("review NOT migration", &[3]),
+                ("review AND NOT migration", &[3]),
+                ("NOT migration AND review", &[3]),
+            ];
+            for &(text, expected) in cases {
+                assert_eq!(
+                    parsed_matching_ids(&index, &handles, parser.parse(&index, text)),
+                    expected,
+                    "{text:?}"
+                );
+            }
+
+            for (scope, expected) in [
+                (TextFieldScope::Subject, vec![2, 3]),
+                (TextFieldScope::Body, vec![1, 2]),
+                (TextFieldScope::SubjectAndBody, vec![2]),
+            ] {
+                let parser = LexicalParser::with_defaults(handles.subject, handles.body)
+                    .with_text_fields(scope);
+                assert_eq!(
+                    parsed_matching_ids(&index, &handles, parser.parse(&index, "NOT review")),
+                    expected,
+                    "{scope:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn boolean_grouping_preserves_precedence() {
+            let (index, handles) = setup_index();
+            let parser = LexicalParser::with_defaults(handles.subject, handles.body);
+            let cases: &[(&str, &[u64])] = &[
+                ("migration AND (review OR deployment)", &[1]),
+                ("(migration OR deployment) AND checklist", &[2]),
+                ("(migration plan)", &[1]),
+                ("(migrat*)", &[1]),
+                ("((subject:deploy*))", &[2]),
+                ("subject:(deploy*)", &[2]),
+                ("(body:engin*)", &[2]),
+                ("body:((engin*))", &[2]),
+                ("( migrat* )", &[1]),
+                ("( (subject:deploy*) )", &[2]),
+            ];
+            for &(text, expected) in cases {
+                assert_eq!(
+                    parsed_matching_ids(&index, &handles, parser.parse(&index, text)),
+                    expected,
+                    "{text:?}"
+                );
+            }
+            for text in ["(migrat)*", "subject:(migrat)*", "'migrat'*"] {
+                assert!(
+                    parser.try_prefix_query(text).is_none(),
+                    "non-plain prefix {text:?} belongs to the grammar parser"
+                );
+            }
+        }
+
+        #[test]
+        fn negative_groups_require_a_conjunction_and_reject_disjunctions() {
+            let (index, handles) = setup_index();
+            // Each default wrapper contains two excluded leaves, so it remains
+            // a real default operator after the grammar simplifies unary nodes.
+            let text = "(NOT migration NOT nonexistent) (NOT deployment NOT absent)";
+            let and_parser = LexicalParser::with_defaults(handles.subject, handles.body);
+            assert_eq!(
+                parsed_matching_ids(&index, &handles, and_parser.parse(&index, text)),
+                [3]
+            );
+            let or_parser = LexicalParser::new(
+                handles.subject,
+                handles.body,
+                LexicalParserConfig {
+                    conjunction_by_default: false,
+                    ..LexicalParserConfig::default()
+                },
+            );
+            assert!(matches!(or_parser.parse(&index, text), ParseOutcome::Empty));
+            for parser in [&and_parser, &or_parser] {
+                assert_eq!(
+                    parsed_matching_ids(
+                        &index,
+                        &handles,
+                        parser.parse(&index, "review AND NOT migration"),
+                    ),
+                    [3]
+                );
+                for text in [
+                    "NOT migration OR NOT deployment",
+                    "-migration OR -deployment",
+                    "NOT (migration OR deployment)",
+                    "NOT NOT migration",
+                ] {
+                    assert!(
+                        matches!(parser.parse(&index, text), ParseOutcome::Empty),
+                        "unsupported negative shape {text:?} must fail closed"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn constrained_parse_errors_never_become_positive_term_queries() {
+            let (index, handles) = setup_index();
+            let parser = LexicalParser::with_defaults(handles.subject, handles.body);
+            for text in [
+                "NOT subject:\"\"",
+                "NOT body:\"!!!\"",
+                "NOT id:notanumber",
+                "subject:\"\" AND NOT migration",
+                "body:\"!!!\" AND NOT migration",
+                "migrat* AND NOT deployment",
+                "migration unknown:field",
+                "migration NOT unknown:field",
+                "unknown:\"migration review",
+                "migration NOT \"unterminated",
+                "migration -\"unterminated",
+                "migration AND \"unterminated",
+                "\"migration plan\" unknown:",
+                "migration (review",
+                "migration OR",
+                "- \"migration",
+                "-migrat*",
+                "NOT subject:migrat*",
+            ] {
+                assert!(
+                    matches!(parser.parse(&index, text), ParseOutcome::Empty),
+                    "invalid constrained query {text:?} must not broaden"
+                );
+            }
+            // The existing malformed-quote recovery contract remains useful
+            // for plain text without operators, fields or complete phrases.
+            for text in ["\"unclosed quote migration", "migration \"unclosed"] {
+                let outcome = parser.parse(&index, text);
+                assert!(outcome.used_fallback(), "{text:?}");
+                let query = outcome.into_query().unwrap();
+                let reader = index.reader().unwrap();
+                assert_eq!(
+                    reader
+                        .searcher()
+                        .search(&query, &TopDocs::with_limit(10).order_by_score())
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+        }
+
         #[test]
         fn parse_simple_term() {
             let (index, handles) = setup_index();
@@ -1559,6 +1997,61 @@ mod tests {
                 .search(&query, &TopDocs::with_limit(10).order_by_score())
                 .unwrap();
             assert_eq!(hits.len(), 1);
+        }
+
+        #[test]
+        fn fielded_prefixes_search_only_the_named_text_field() {
+            let (index, handles) = setup_index();
+            let parser = LexicalParser::with_defaults(handles.subject, handles.body);
+            let reader = index.reader().unwrap();
+            let searcher = reader.searcher();
+
+            for (text, expected) in [
+                ("subject:deploy*", vec![2]),
+                ("body:engin*", vec![2]),
+                ("subject:engin*", vec![]),
+                ("body:check*", vec![]),
+                ("subject:check*", vec![2]),
+                ("SUBJECT:deploy*", vec![2]),
+                ("BODY:engin*", vec![2]),
+                ("migrat*", vec![1]),
+            ] {
+                let query = parser
+                    .parse(&index, text)
+                    .into_query()
+                    .expect("a fielded prefix must compile");
+                let mut ids = searcher
+                    .search(&query, &TopDocs::with_limit(10).order_by_score())
+                    .unwrap()
+                    .into_iter()
+                    .map(|(_, address)| {
+                        let doc: TantivyDocument = searcher.doc(address).unwrap();
+                        doc.get_first(handles.id).unwrap().as_u64().unwrap()
+                    })
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(ids, expected, "query {text:?}");
+            }
+        }
+
+        #[test]
+        fn prefix_fast_path_leaves_complex_expressions_to_the_parser() {
+            let (_, handles) = setup_index();
+            let parser = LexicalParser::with_defaults(handles.subject, handles.body);
+            for text in [
+                "subject:-migrat*",
+                "body:+engin*",
+                "\"migrat\"*",
+                "subject:body:engin*",
+                "unknown:engin*",
+                "migration\tengin*",
+                "migration\nengin*",
+            ] {
+                assert!(
+                    parser.try_prefix_query(text).is_none(),
+                    "complex expression {text:?} must reach the regular parser"
+                );
+            }
         }
 
         #[test]

@@ -192,6 +192,50 @@ CREATE INDEX IF NOT EXISTS idx_al_a_agent_status ON agent_links(a_project_id, a_
 CREATE INDEX IF NOT EXISTS idx_al_b_agent_status ON agent_links(b_project_id, b_agent_id, status);
 CREATE INDEX IF NOT EXISTS idx_agent_links_updated_id_desc ON agent_links(updated_ts DESC, id DESC);
 
+-- Transaction-coupled recovery snapshots. No live-row foreign keys: retention
+-- and metadata repair must not erase a committed receipt or contact decision.
+CREATE TABLE IF NOT EXISTS recovery_receipt_outbox (
+    version INTEGER PRIMARY KEY AUTOINCREMENT,
+    message_id INTEGER NOT NULL,
+    agent_id INTEGER NOT NULL,
+    shared INTEGER NOT NULL CHECK (shared IN (0, 1)),
+    read_ts INTEGER,
+    ack_ts INTEGER,
+    message_created_ts INTEGER NOT NULL,
+    message_subject TEXT NOT NULL,
+    message_project_id INTEGER NOT NULL,
+    message_project_slug TEXT NOT NULL,
+    message_project_human_key TEXT NOT NULL,
+    agent_name TEXT NOT NULL,
+    project_id INTEGER NOT NULL,
+    project_slug TEXT NOT NULL,
+    project_human_key TEXT NOT NULL,
+    UNIQUE(message_id, agent_id, shared),
+    CHECK (read_ts IS NOT NULL OR ack_ts IS NOT NULL),
+    CHECK (shared = 0 OR project_id = message_project_id)
+);
+
+CREATE TABLE IF NOT EXISTS recovery_contact_outbox (
+    version INTEGER PRIMARY KEY AUTOINCREMENT,
+    contact_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    created_ts INTEGER NOT NULL,
+    updated_ts INTEGER NOT NULL,
+    expires_ts INTEGER,
+    from_agent_id INTEGER NOT NULL,
+    from_agent_name TEXT NOT NULL,
+    from_project_id INTEGER NOT NULL,
+    from_project_slug TEXT NOT NULL,
+    from_project_human_key TEXT NOT NULL,
+    to_agent_id INTEGER NOT NULL,
+    to_agent_name TEXT NOT NULL,
+    to_project_id INTEGER NOT NULL,
+    to_project_slug TEXT NOT NULL,
+    to_project_human_key TEXT NOT NULL,
+    UNIQUE(from_agent_id, to_agent_id)
+);
+
 -- Project sibling suggestions
 CREATE TABLE IF NOT EXISTS project_sibling_suggestions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1154,6 +1198,93 @@ CREATE TABLE IF NOT EXISTS file_reservations (
     expires_ts INTEGER NOT NULL,
     released_ts INTEGER
 )";
+
+fn recovery_receipt_outbox_trigger(shared: bool, update: bool) -> String {
+    let (table, lane, shared_value) = if shared {
+        ("project_mailbox_receipts", "shared", 1)
+    } else {
+        ("message_recipients", "direct", 0)
+    };
+    let (event, suffix, changed) = if update {
+        (
+            "UPDATE OF read_ts, ack_ts, message_id, agent_id",
+            "update",
+            " AND (OLD.read_ts IS NOT NEW.read_ts OR OLD.ack_ts IS NOT NEW.ack_ts \
+             OR OLD.message_id IS NOT NEW.message_id OR OLD.agent_id IS NOT NEW.agent_id)",
+        )
+    } else {
+        ("INSERT", "insert", "")
+    };
+    let shared_delivery = if shared {
+        " AND a.project_id = m.project_id AND EXISTS (\
+         SELECT 1 FROM project_mailbox_deliveries d \
+         WHERE d.message_id = m.id AND d.project_id = m.project_id)"
+    } else {
+        ""
+    };
+    let source = format!(
+        "FROM messages m JOIN projects p ON p.id = m.project_id \
+         JOIN agents a ON a.id = NEW.agent_id \
+         JOIN projects ap ON ap.id = a.project_id \
+         WHERE m.id = NEW.message_id{shared_delivery}"
+    );
+    // Delete then insert also works when the outer statement uses OR IGNORE:
+    // its conflict policy must not turn an inner replacement into stale debt.
+    // RAISE is explicit so a missing identity cannot silently capture zero rows.
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS trg_recovery_{lane}_receipt_{suffix} \
+         AFTER {event} ON {table} \
+         WHEN (NEW.read_ts IS NOT NULL OR NEW.ack_ts IS NOT NULL){changed} BEGIN \
+             SELECT RAISE(ABORT, 'recovery receipt source identity is missing') \
+             WHERE NOT EXISTS (SELECT 1 {source}); \
+             DELETE FROM recovery_receipt_outbox \
+             WHERE message_id = NEW.message_id AND agent_id = NEW.agent_id AND shared = {shared_value}; \
+             INSERT INTO recovery_receipt_outbox \
+                 (message_id, agent_id, shared, read_ts, ack_ts, message_created_ts, message_subject, \
+                  message_project_id, message_project_slug, message_project_human_key, \
+                  agent_name, project_id, project_slug, project_human_key) \
+             SELECT NEW.message_id, NEW.agent_id, {shared_value}, NEW.read_ts, NEW.ack_ts, \
+                    m.created_ts, m.subject, p.id, p.slug, p.human_key, \
+                    a.name, ap.id, ap.slug, ap.human_key {source}; \
+         END"
+    )
+}
+
+fn recovery_contact_outbox_trigger(update: bool) -> String {
+    let (event, suffix, changed) = if update {
+        (
+            "UPDATE",
+            "update",
+            " WHEN OLD.id IS NOT NEW.id OR OLD.a_project_id IS NOT NEW.a_project_id \
+             OR OLD.a_agent_id IS NOT NEW.a_agent_id OR OLD.b_project_id IS NOT NEW.b_project_id \
+             OR OLD.b_agent_id IS NOT NEW.b_agent_id OR OLD.status IS NOT NEW.status \
+             OR OLD.reason IS NOT NEW.reason OR OLD.created_ts IS NOT NEW.created_ts \
+             OR OLD.updated_ts IS NOT NEW.updated_ts OR OLD.expires_ts IS NOT NEW.expires_ts",
+        )
+    } else {
+        ("INSERT", "insert", "")
+    };
+    let source = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
+                  JOIN agents b ON b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id \
+                  JOIN projects bp ON bp.id = b.project_id \
+                  WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id";
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS trg_recovery_contact_{suffix} \
+         AFTER {event} ON agent_links{changed} BEGIN \
+             SELECT RAISE(ABORT, 'recovery contact source identity is missing') \
+             WHERE NOT EXISTS (SELECT 1 {source}); \
+             DELETE FROM recovery_contact_outbox \
+             WHERE from_agent_id = NEW.a_agent_id AND to_agent_id = NEW.b_agent_id; \
+             INSERT INTO recovery_contact_outbox \
+                 (contact_id, status, reason, created_ts, updated_ts, expires_ts, \
+                  from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
+                  to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key) \
+             SELECT NEW.id, NEW.status, NEW.reason, NEW.created_ts, NEW.updated_ts, NEW.expires_ts, \
+                    a.id, a.name, ap.id, ap.slug, ap.human_key, \
+                    b.id, b.name, bp.id, bp.slug, bp.human_key {source}; \
+         END"
+    )
+}
 
 /// Return the complete list of schema migrations.
 ///
@@ -3160,6 +3291,28 @@ pub fn schema_migrations() -> Vec<Migration> {
             .to_string(),
         String::new(),
     ));
+
+    // Record publication debt in the same transaction as its source mutation.
+    // Snapshots survive retention and deleted identity metadata, while a fresh
+    // AUTOINCREMENT version protects concurrent updates from delayed clearing.
+    for update in [false, true] {
+        let suffix = if update { "update" } else { "insert" };
+        for shared in [false, true] {
+            let lane = if shared { "shared" } else { "direct" };
+            migrations.push(Migration::new(
+                format!("v38_trg_recovery_{lane}_receipt_{suffix}"),
+                format!("retain committed {lane} receipt snapshots until archive publication"),
+                recovery_receipt_outbox_trigger(shared, update),
+                String::new(),
+            ));
+        }
+        migrations.push(Migration::new(
+            format!("v38_trg_recovery_contact_{suffix}"),
+            "retain committed contact snapshots until archive publication".to_string(),
+            recovery_contact_outbox_trigger(update),
+            String::new(),
+        ));
+    }
 
     // These indexes are also present in the latest static DDL, which gives
     // them generated v1 migration IDs. On an existing pre-v27/v28 database,
