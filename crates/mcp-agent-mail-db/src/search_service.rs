@@ -257,14 +257,19 @@ fn resolve_search_engine(options: &SearchOptions) -> SearchEngine {
     engine_for(options, &mcp_agent_mail_core::Config::get().search_rollout)
 }
 
-/// Semantic retrieval embeds whole messages, so it cannot keep a query to
-/// the subject or the body; such a query runs on the lexical tier, whose
-/// parser and SQL plan both scope every term.
-fn engine_for_text_fields(engine: SearchEngine, query: &SearchQuery) -> SearchEngine {
-    if query.text_fields == TextFieldScope::SubjectAndBody {
-        engine
-    } else {
+/// Apply query and compiled-tier capabilities after rollout policy. Semantic
+/// retrieval embeds whole messages, so subject/body queries run on the lexical
+/// tier, whose parser and SQL plan scope every term. Portable hybrid and auto
+/// queries also run lexical directly: wrapping the only available source in
+/// hybrid fusion would truncate cursor pagination to a fixed candidate prefix.
+fn engine_for_query(engine: SearchEngine, query: &SearchQuery) -> SearchEngine {
+    if query.text_fields != TextFieldScope::SubjectAndBody
+        || (!SEMANTIC_TIER_COMPILED
+            && matches!(engine, SearchEngine::Hybrid | SearchEngine::Auto))
+    {
         SearchEngine::Lexical
+    } else {
+        engine
     }
 }
 
@@ -5649,7 +5654,7 @@ fn build_search_cache_key(
     use std::hash::{Hash, Hasher};
 
     let filter = query.to_search_filter();
-    let engine_mode = engine_for_text_fields(resolve_search_engine(options), query);
+    let engine_mode = engine_for_query(resolve_search_engine(options), query);
     let mode = engine_to_search_mode(engine_mode);
     let mut discriminator_hasher = DefaultHasher::new();
     cache_scope_discriminator(query).hash(&mut discriminator_hasher);
@@ -5742,7 +5747,7 @@ pub async fn execute_search(
         // Counted once per executed query (the cache key resolves it again).
         global_metrics().search.record_semantic_killswitch();
     }
-    let engine = engine_for_text_fields(resolved_engine, query);
+    let engine = engine_for_query(resolved_engine, query);
     let needs_lexical_freshness = matches!(
         engine,
         SearchEngine::Lexical | SearchEngine::Hybrid | SearchEngine::Auto
@@ -7462,6 +7467,179 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         false
+    }
+
+    #[cfg(all(feature = "tantivy-engine", not(feature = "hybrid")))]
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn portable_hybrid_and_auto_search_page_the_complete_lexical_corpus() {
+        if !run_semantic_enabled_search_test_in_child(
+            "search_service::tests::portable_hybrid_and_auto_search_page_the_complete_lexical_corpus",
+        ) {
+            return;
+        }
+        let _guard = SEARCH_BOOTSTRAP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reset_lexical_bootstrap_tracking();
+        crate::search_v3::reset_bridge_for_tests();
+        let root = tempfile::tempdir().unwrap();
+        let pool = temp_file_pool(root.path(), "portable-pagination.sqlite3");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            let mut projects = Vec::new();
+            for project_root in ["/portable-pagination", "/portable-pagination-foreign"] {
+                let project = crate::queries::ensure_project(&cx, &pool, project_root)
+                    .await
+                    .into_result()
+                    .unwrap();
+                let project_id = project.id.unwrap();
+                let sender = crate::queries::register_agent(
+                    &cx, &pool, project_id, "BlueLake", "codex", "test", None, None, None,
+                )
+                .await
+                .into_result()
+                .unwrap();
+                projects.push((project_id, sender.id.unwrap()));
+            }
+            let project_id = projects[0].0;
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            for id in 1_i64..=121 {
+                // The foreign match is inside the date window and must never
+                // enter a page or displace a scoped cursor boundary.
+                let (row_project, row_sender) = projects[usize::from(id == 121)];
+                let created_ts = if id == 121 { 50 } else { id };
+                conn.execute_sync(
+                    "INSERT INTO messages \
+                     (id, project_id, sender_id, subject, body_md, created_ts) \
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(row_project),
+                        Value::BigInt(row_sender),
+                        Value::Text("portablepagination".to_string()),
+                        Value::Text("portablepagination canonical body".to_string()),
+                        Value::BigInt(created_ts),
+                    ],
+                )
+                .unwrap();
+            }
+            conn.execute_raw("COMMIT").unwrap();
+            drop(conn);
+
+            let base_query = SearchQuery {
+                explain: true,
+                time_range: crate::search_planner::TimeRange {
+                    min_ts: Some(5),
+                    max_ts: Some(110),
+                },
+                ..SearchQuery::messages("portablepagination", project_id)
+            };
+            assert!(!message_query_requires_sql_plan(&base_query));
+            let lexical_options = SearchOptions {
+                search_engine: Some(SearchEngine::Lexical),
+                ..Default::default()
+            };
+            let kill_switch_hits = global_metrics().snapshot().search.semantic_killswitch_hits;
+            for engine in [SearchEngine::Hybrid, SearchEngine::Auto] {
+                let options = SearchOptions {
+                    search_engine: Some(engine),
+                    ..Default::default()
+                };
+                // Both sizes hit the old 64-candidate ceiling well before the
+                // end of the 106 matching, scoped rows.
+                for page_size in [1, 3] {
+                    let mut query = SearchQuery {
+                        limit: Some(page_size),
+                        ..base_query.clone()
+                    };
+                    let mut ids = Vec::new();
+                    let mut cursors = HashSet::new();
+                    let mut methods = HashSet::new();
+                    let mut exhausted = false;
+                    for _ in 0..=120 {
+                        let page = execute_search(&cx, &pool, &query, &options)
+                            .await
+                            .into_result()
+                            .unwrap();
+                        assert!(page.results.len() <= page_size);
+                        methods.insert(page.explain.as_ref().unwrap().method.clone());
+                        for hit in page.results {
+                            assert_eq!(hit.result.project_id, Some(project_id));
+                            assert_eq!(hit.result.body, "portablepagination canonical body");
+                            ids.push(hit.result.id);
+                        }
+                        let Some(cursor) = page.next_cursor else {
+                            exhausted = true;
+                            break;
+                        };
+                        assert!(cursors.insert(cursor.clone()), "continuation must advance");
+                        query.cursor = Some(cursor);
+                    }
+                    assert!(exhausted, "{engine:?}/{page_size}: pagination must terminate");
+                    assert_eq!(
+                        ids,
+                        (5..=110).collect::<Vec<_>>(),
+                        "{engine:?}/{page_size}: every matching row must remain reachable"
+                    );
+                    assert_eq!(methods, HashSet::from(["lexical_v3".to_string()]));
+                    assert_eq!(
+                        build_search_cache_key(&pool, &query, &options, 9),
+                        build_search_cache_key(&pool, &query, &lexical_options, 9),
+                        "portable fallback and lexical execution must share a cache mode"
+                    );
+                }
+
+                // A surviving boundary from the former lexical-only RRF path
+                // is refreshed against its current lexical score by identity.
+                let legacy_query = SearchQuery {
+                    limit: Some(3),
+                    cursor: Some(
+                        SearchCursor {
+                            score: 1.0 / (crate::search_fusion::DEFAULT_RRF_K + 65.0),
+                            id: 69,
+                        }
+                        .encode(),
+                    ),
+                    ..base_query.clone()
+                };
+                let resumed = execute_search(&cx, &pool, &legacy_query, &options)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(
+                    resumed
+                        .results
+                        .iter()
+                        .map(|hit| hit.result.id)
+                        .collect::<Vec<_>>(),
+                    vec![70, 71, 72],
+                    "{engine:?}: a surviving pre-fallback cursor must continue"
+                );
+            }
+
+            // Explicit semantic requests still report unavailable capability.
+            let semantic_options = SearchOptions {
+                search_engine: Some(SearchEngine::Semantic),
+                ..Default::default()
+            };
+            assert!(matches!(
+                execute_search(&cx, &pool, &base_query, &semantic_options).await,
+                Outcome::Err(DbError::Sqlite(ref error))
+                    if error.contains("build without hybrid feature")
+            ));
+            assert_eq!(
+                global_metrics().snapshot().search.semantic_killswitch_hits,
+                kill_switch_hits,
+                "compiled capability fallback is not a rollout kill-switch hit"
+            );
+        });
+        crate::search_v3::reset_bridge_for_tests();
+        reset_lexical_bootstrap_tracking();
     }
 
     #[cfg(feature = "tantivy-engine")]
