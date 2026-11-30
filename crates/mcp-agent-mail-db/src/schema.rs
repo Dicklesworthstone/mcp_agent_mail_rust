@@ -928,6 +928,13 @@ pub(crate) fn migration_sql_statements(migration: &Migration) -> Vec<&str> {
         SHARED_CURSOR_LIFECYCLE_STATEMENTS.to_vec()
     } else if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
         RELEVANT_LEXICAL_IDENTITY_STATEMENTS.to_vec()
+    } else if migration.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+        && migration.up == RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n")
+    {
+        RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS
+            .iter()
+            .map(String::as_str)
+            .collect()
     } else {
         vec![migration_execution_sql(migration)]
     }
@@ -1082,6 +1089,14 @@ pub(crate) fn validate_multi_statement_migration_schema(
         Ok(())
     } else if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
         validate_relevant_lexical_identity_schema(migration, rows)
+    } else if migration.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION {
+        if migration.up != RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n") {
+            return Err(SqlError::Custom(
+                "contact recovery source migration definition differs from its checked statements"
+                    .to_string(),
+            ));
+        }
+        Ok(())
     } else {
         validate_project_event_rebuild_schema(migration, rows)
     }
@@ -1250,7 +1265,29 @@ fn recovery_receipt_outbox_trigger(shared: bool, update: bool) -> String {
     )
 }
 
-fn recovery_contact_outbox_trigger(update: bool) -> String {
+const RECOVERY_CONTACT_SOURCE_V38_SQL: &str = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
+     JOIN agents b ON b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id \
+     JOIN projects bp ON bp.id = b.project_id \
+     WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id";
+
+const RECOVERY_CONTACT_SOURCE_V39_SQL: &str = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
+     CROSS JOIN agents b JOIN projects bp ON bp.id = b.project_id \
+     WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id \
+     AND b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id";
+
+pub(crate) const RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION: &str = "v39_recovery_contact_source_join";
+
+static RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS: std::sync::LazyLock<[String; 4]> =
+    std::sync::LazyLock::new(|| {
+        [
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_insert".to_string(),
+            recovery_contact_outbox_trigger(false, RECOVERY_CONTACT_SOURCE_V39_SQL),
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_update".to_string(),
+            recovery_contact_outbox_trigger(true, RECOVERY_CONTACT_SOURCE_V39_SQL),
+        ]
+    });
+
+fn recovery_contact_outbox_trigger(update: bool, source: &str) -> String {
     let (event, suffix, changed) = if update {
         (
             "UPDATE",
@@ -1264,10 +1301,6 @@ fn recovery_contact_outbox_trigger(update: bool) -> String {
     } else {
         ("INSERT", "insert", "")
     };
-    let source = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
-                  JOIN agents b ON b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id \
-                  JOIN projects bp ON bp.id = b.project_id \
-                  WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id";
     format!(
         "CREATE TRIGGER IF NOT EXISTS trg_recovery_contact_{suffix} \
          AFTER {event} ON agent_links{changed} BEGIN \
@@ -3309,10 +3342,20 @@ pub fn schema_migrations() -> Vec<Migration> {
         migrations.push(Migration::new(
             format!("v38_trg_recovery_contact_{suffix}"),
             "retain committed contact snapshots until archive publication".to_string(),
-            recovery_contact_outbox_trigger(update),
+            recovery_contact_outbox_trigger(update, RECOVERY_CONTACT_SOURCE_V38_SQL),
             String::new(),
         ));
     }
+
+    // Keep v38 bytes immutable for installed ledgers. Replace both triggers
+    // atomically; the independently rooted endpoint predicates belong in the
+    // shared WHERE clause for native and canonical execution alike.
+    migrations.push(Migration::new(
+        RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION.to_string(),
+        "preserve valid contact snapshots across both endpoint joins".to_string(),
+        RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
 
     // These indexes are also present in the latest static DDL, which gives
     // them generated v1 migration IDs. On an existing pre-v27/v28 database,
@@ -5213,6 +5256,7 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
             PROJECT_EVENT_SCOPE_MIGRATION
                 | SHARED_CURSOR_LIFECYCLE_MIGRATION
                 | RELEVANT_LEXICAL_IDENTITY_MIGRATION
+                | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
         ) {
             match migration_set_is_complete(cx, conn, std::slice::from_ref(migration)).await {
                 Outcome::Ok(false) => {}
@@ -5279,6 +5323,7 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
                     PROJECT_EVENT_SCOPE_MIGRATION
                         | SHARED_CURSOR_LIFECYCLE_MIGRATION
                         | RELEVANT_LEXICAL_IDENTITY_MIGRATION
+                        | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
                 ) {
                     execute_checked_multi_statement_migration(cx, conn, migration).await
                 } else {
@@ -5744,6 +5789,255 @@ mod tests {
     use crate::DbConn;
     use asupersync::runtime::RuntimeBuilder;
     use sqlmodel_core::Value;
+
+    #[test]
+    fn recovery_contact_source_join_preserves_v38_checksums() {
+        let migrations = schema_migrations_base();
+        // Recorded by the v38 binary before the contact-source correction.
+        for (id, checksum) in [
+            ("v38_trg_recovery_contact_insert", "086d42fcaba0c21e"),
+            ("v38_trg_recovery_contact_update", "91193e94dbd1c543"),
+        ] {
+            let migration = migrations.iter().find(|item| item.id == id).unwrap();
+            assert_eq!(migration.checksum(), checksum, "{id}");
+        }
+        let replacement = migrations
+            .iter()
+            .find(|item| item.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION)
+            .unwrap();
+        let statements = migration_sql_statements(replacement);
+        assert_eq!(statements.len(), 4);
+        assert_eq!(statements.join(";\n"), replacement.up);
+    }
+
+    fn recovery_contact_source_join_snapshot(
+        conn: &impl crate::pool::SyncQuery,
+    ) -> (i64, Vec<Value>) {
+        let rows = conn
+            .query_sync(
+                "SELECT version, contact_id, status, reason, created_ts, updated_ts, expires_ts, \
+                 from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
+                 to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key \
+                 FROM recovery_contact_outbox ORDER BY version",
+                &[],
+            )
+            .expect("inspect the complete committed contact outbox");
+        assert_eq!(rows.len(), 1);
+        (
+            rows[0].get_named::<i64>("version").unwrap(),
+            rows[0]
+                .values()
+                .skip(1)
+                .map(|value| match value {
+                    Value::Int(value) => Value::BigInt(i64::from(*value)),
+                    value => value.clone(),
+                })
+                .collect(),
+        )
+    }
+
+    async fn assert_recovery_contact_source_join_upgrade<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+    ) -> (i64, Vec<Value>) {
+        init_migrations_table(cx, conn).await.into_result().unwrap();
+        let migrations = schema_migrations_base()
+            .into_iter()
+            .filter(|migration| {
+                matches!(
+                    migration.id.as_str(),
+                    "v1_create_table_projects"
+                        | "v1_create_table_agents"
+                        | "v1_create_table_agent_links"
+                        | "v1_create_table_recovery_contact_outbox"
+                        | "v38_trg_recovery_contact_insert"
+                        | "v38_trg_recovery_contact_update"
+                        | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(migrations.len(), 7);
+        let historical = migrations
+            .iter()
+            .filter(|migration| migration.id != RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION)
+            .cloned()
+            .collect();
+        run_specific_migrations(cx, conn, historical)
+            .await
+            .into_result()
+            .expect("install and record the historical v38 contact triggers");
+        let legacy_ledger_sql = format!(
+            "SELECT id, description, applied_at, checksum FROM {MIGRATIONS_TABLE_NAME} \
+             WHERE id LIKE 'v38_trg_recovery_contact_%' ORDER BY id"
+        );
+        let legacy_before = conn
+            .query_sync(&legacy_ledger_sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(legacy_before.len(), 2);
+        for (row, (id, checksum)) in legacy_before.iter().zip([
+            ("v38_trg_recovery_contact_insert", "086d42fcaba0c21e"),
+            ("v38_trg_recovery_contact_update", "91193e94dbd1c543"),
+        ]) {
+            assert_eq!(row[0], Value::Text(id.into()));
+            assert_eq!(row[3], Value::Text(checksum.into()));
+        }
+        for sql in [
+            "INSERT INTO projects(id,slug,human_key,created_at) \
+             VALUES(7,'sender-project','/work/sender',1),(19,'recipient-project','/work/recipient',1)",
+            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+             VALUES(17,7,'BlueLake','test','test',1,1),(29,19,'RedFox','test','test',1,1)",
+        ] {
+            conn.execute(cx, sql, &[]).await.into_result().unwrap();
+        }
+
+        assert_eq!(
+            run_specific_migrations(cx, conn, migrations.clone())
+                .await
+                .into_result()
+                .expect("upgrade through the production migration dispatcher"),
+            vec![RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION.to_string()]
+        );
+        let triggers = conn
+            .query_sync(
+                "SELECT name, sql FROM sqlite_master WHERE type='trigger' \
+                 AND name IN ('trg_recovery_contact_insert','trg_recovery_contact_update') ORDER BY name",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            triggers.len(),
+            2,
+            "both replacement triggers must be installed"
+        );
+        for (row, update) in triggers.iter().zip([false, true]) {
+            let suffix = if update { "update" } else { "insert" };
+            assert_eq!(
+                row.get_named::<String>("name").unwrap(),
+                format!("trg_recovery_contact_{suffix}")
+            );
+            assert!(same_owned_creation_sql(
+                &row.get_named::<String>("sql").unwrap(),
+                &recovery_contact_outbox_trigger(update, RECOVERY_CONTACT_SOURCE_V39_SQL),
+                "TRIGGER",
+            ));
+        }
+        let legacy_after = conn
+            .query_sync(&legacy_ledger_sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            legacy_after, legacy_before,
+            "v38 ledger bytes must survive upgrade"
+        );
+        let ledger_sql = format!(
+            "SELECT id, description, applied_at, checksum FROM {MIGRATIONS_TABLE_NAME} ORDER BY id"
+        );
+        let ledger_before = conn
+            .query_sync(&ledger_sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(ledger_before.len(), migrations.len());
+        let replacement = migrations
+            .iter()
+            .find(|migration| migration.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION)
+            .unwrap();
+        let recorded = ledger_before.last().unwrap();
+        assert_eq!(recorded[0], Value::Text(replacement.id.clone()));
+        assert_eq!(recorded[1], Value::Text(replacement.description.clone()));
+        assert_eq!(recorded[3], Value::Text(replacement.checksum()));
+
+        conn.execute(
+            cx,
+            "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
+             status,reason,created_ts,updated_ts,expires_ts) \
+             VALUES(93,7,17,19,29,'pending','upgrade request',30,40,900)",
+            &[],
+        )
+        .await
+        .into_result()
+        .expect("the upgraded insert trigger must retain a valid cross-project contact");
+        let inserted = recovery_contact_source_join_snapshot(conn);
+        assert!(inserted.0 > 0);
+        let mut expected = vec![
+            Value::BigInt(93),
+            Value::Text("pending".into()),
+            Value::Text("upgrade request".into()),
+            Value::BigInt(30),
+            Value::BigInt(40),
+            Value::BigInt(900),
+            Value::BigInt(17),
+            Value::Text("BlueLake".into()),
+            Value::BigInt(7),
+            Value::Text("sender-project".into()),
+            Value::Text("/work/sender".into()),
+            Value::BigInt(29),
+            Value::Text("RedFox".into()),
+            Value::BigInt(19),
+            Value::Text("recipient-project".into()),
+            Value::Text("/work/recipient".into()),
+        ];
+        assert_eq!(inserted.1, expected);
+        conn.execute(
+            cx,
+            "UPDATE agent_links SET status='blocked',reason='upgrade decision',updated_ts=7,expires_ts=NULL WHERE id=93",
+            &[],
+        ).await.into_result().expect("the upgraded update trigger must replace the complete snapshot");
+        let updated = recovery_contact_source_join_snapshot(conn);
+        assert!(updated.0 > inserted.0);
+        expected[1] = Value::Text("blocked".into());
+        expected[2] = Value::Text("upgrade decision".into());
+        expected[4] = Value::BigInt(7);
+        expected[5] = Value::Null;
+        assert_eq!(updated.1, expected);
+
+        assert!(
+            run_specific_migrations(cx, conn, migrations)
+                .await
+                .into_result()
+                .expect("repeated production migration must be idempotent")
+                .is_empty()
+        );
+        assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
+        let ledger_after = conn
+            .query_sync(&ledger_sql, &[])
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values().cloned().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        assert_eq!(ledger_after, ledger_before);
+        updated
+    }
+
+    #[test]
+    fn recovery_contact_source_join_upgrades_recorded_v38_on_both_engines() {
+        let directory = tempfile::tempdir().unwrap();
+        block_on(|cx| async move {
+            let canonical_path = directory.path().join("canonical.sqlite3");
+            let canonical =
+                crate::CanonicalDbConn::open_file(canonical_path.to_str().unwrap()).unwrap();
+            let expected = assert_recovery_contact_source_join_upgrade(&cx, &canonical).await;
+            drop(canonical);
+            let reopened =
+                crate::CanonicalDbConn::open_file(canonical_path.to_str().unwrap()).unwrap();
+            assert_eq!(recovery_contact_source_join_snapshot(&reopened), expected);
+            drop(reopened);
+
+            let native_path = directory.path().join("native.sqlite3");
+            let native = DbConn::open_file(native_path.to_str().unwrap()).unwrap();
+            let expected = assert_recovery_contact_source_join_upgrade(&cx, &native).await;
+            crate::close_db_conn(native, "contact source upgrade regression");
+            let reopened = DbConn::open_file(native_path.to_str().unwrap()).unwrap();
+            assert_eq!(recovery_contact_source_join_snapshot(&reopened), expected);
+            crate::close_db_conn(reopened, "contact source upgrade regression reopened");
+        });
+    }
 
     #[test]
     fn owned_creation_sql_only_normalizes_the_authored_creation_prefix() {

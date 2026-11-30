@@ -3395,8 +3395,11 @@ mod tests {
                 "v1_create_table_recovery_receipt_outbox"
                     | "v1_create_table_recovery_contact_outbox"
             ) || migration.id.starts_with("v38_trg_recovery_")
+                || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
             {
-                conn.execute_raw(&migration.up).unwrap();
+                for sql in crate::schema::migration_sql_statements(&migration) {
+                    conn.execute_raw(sql).unwrap();
+                }
             }
         }
     }
@@ -3663,6 +3666,132 @@ mod tests {
             &crate::DbConn::open_memory().unwrap(),
             runtime_root.path(),
         );
+    }
+
+    fn assert_single_contact_source_row(conn: &impl SyncQuery) {
+        let links = query(conn, "SELECT * FROM agent_links ORDER BY id", &[]).unwrap();
+        assert_eq!(links.len(), 1, "rejected mutation left another contact");
+        let row = &links[0];
+        assert_eq!(
+            [
+                "id",
+                "a_project_id",
+                "a_agent_id",
+                "b_project_id",
+                "b_agent_id"
+            ]
+            .map(|name| row.get_named::<i64>(name).unwrap()),
+            [93, 7, 17, 19, 29]
+        );
+        assert_eq!(row.get_named::<String>("status").unwrap(), "blocked");
+        assert_eq!(
+            row.get_named::<String>("reason").unwrap(),
+            "guarded snapshot"
+        );
+        assert_eq!(row.get_named::<i64>("created_ts").unwrap(), 10);
+        assert_eq!(row.get_named::<i64>("updated_ts").unwrap(), 7);
+        assert_eq!(row.get_named::<Option<i64>>("expires_ts").unwrap(), None);
+        let queued = query(
+            conn,
+            "SELECT COUNT(*) AS n FROM recovery_contact_outbox",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(queued[0].get_named::<i64>("n").unwrap(), 1);
+    }
+
+    fn assert_contact_source_guards(conn: &impl SyncQuery) {
+        populate_database(conn);
+        install_pending_state_schema(conn);
+        conn.execute_raw(
+            "UPDATE agent_links SET status='blocked', reason='guarded snapshot', \
+             created_ts=10, updated_ts=7, expires_ts=NULL WHERE id=93",
+        )
+        .expect("valid contact must publish its complete snapshot");
+        let observe = || {
+            let pending = next_pending_state(conn, PendingStateKind::Contact, 0)
+                .unwrap()
+                .expect("contact snapshot must remain queued");
+            let RecoveryRecord::Contact(contact) = pending.record.unwrap() else {
+                panic!("wrong pending record kind");
+            };
+            (pending.version, contact)
+        };
+        let before = observe();
+        assert_eq!(
+            before.1,
+            ContactRecord {
+                id: 93,
+                from: AgentIdentity {
+                    id: 17,
+                    name: "BlueLake".into(),
+                    project: ProjectIdentity {
+                        id: 7,
+                        slug: "sender-project".into(),
+                        human_key: "/work/sender".into(),
+                    },
+                },
+                to: AgentIdentity {
+                    id: 29,
+                    name: "RedFox".into(),
+                    project: ProjectIdentity {
+                        id: 19,
+                        slug: "recipient-project".into(),
+                        human_key: "/work/recipient".into(),
+                    },
+                },
+                status: "blocked".into(),
+                reason: "guarded snapshot".into(),
+                created_ts: 10,
+                updated_ts: 7,
+                expires_ts: None,
+            }
+        );
+        assert_single_contact_source_row(conn);
+        for invalid in [
+            "INSERT INTO agent_links VALUES(94,7,999,19,29,'pending','missing sender',30,40,NULL)",
+            "INSERT INTO agent_links VALUES(94,7,17,19,999,'pending','missing recipient',30,40,NULL)",
+            "UPDATE agent_links SET a_project_id=19 WHERE id=93",
+            "UPDATE agent_links SET b_project_id=7 WHERE id=93",
+        ] {
+            let error = conn
+                .execute_raw(invalid)
+                .expect_err("invalid contact source");
+            assert!(
+                error
+                    .to_string()
+                    .contains("recovery contact source identity is missing")
+            );
+            assert_eq!(observe(), before, "rejected mutation changed queued truth");
+            assert_single_contact_source_row(conn);
+        }
+        for (id, slug, key) in [
+            (7, "sender-project", "/work/sender"),
+            (19, "recipient-project", "/work/recipient"),
+        ] {
+            conn.execute_raw(&format!("DELETE FROM projects WHERE id={id}"))
+                .unwrap();
+            let error = conn
+                .execute_raw("UPDATE agent_links SET status='approved' WHERE id=93")
+                .expect_err("missing project must not publish a partial identity");
+            assert!(
+                error
+                    .to_string()
+                    .contains("recovery contact source identity is missing")
+            );
+            assert_eq!(observe(), before);
+            assert_single_contact_source_row(conn);
+            conn.execute_raw(&format!(
+                "INSERT INTO projects VALUES({id},'{slug}','{key}')"
+            ))
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn pending_state_contact_source_guards_match_both_engines() {
+        assert_contact_source_guards(&crate::CanonicalDbConn::open_memory().unwrap());
+        assert_contact_source_guards(&crate::DbConn::open_memory().unwrap());
     }
 
     #[test]
