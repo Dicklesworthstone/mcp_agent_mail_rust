@@ -2195,6 +2195,16 @@ fn reconcile_incomplete_publication(
     checkpoint_locked(state, conn, root, generation)?;
     let directory = state.generation(generation, false)?;
     crate::sync::with_read_snapshot(conn, || {
+        // A failed publication can outlive the live rows that supplied it.
+        // Retention must not let an unrelated writer seal an older receipt or
+        // contact decision while its committed replacement remains in the
+        // outbox. Publish retained snapshots first, then let current live
+        // state win within this same source snapshot. Only the bounded outbox
+        // worker acknowledges versions; repairing a seal does not retire debt.
+        let pending = inspect_pending_state_source(conn)?;
+        visit_pending_state(conn, &pending, |record| {
+            write_record(state, root, &directory, generation, revision, record)
+        })?;
         let mut receipts = 0u64;
         visit_current_receipts(conn, &mut |record| {
             write_record(state, root, &directory, generation, revision, record)?;
@@ -4079,6 +4089,214 @@ mod tests {
         assert_eq!(retried.published, 2);
         assert!(!retried.more);
         assert_sealed_inventory(root.path());
+    }
+
+    #[test]
+    fn foreground_reconciliation_preserves_source_deleted_pending_state() {
+        for shared in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let conn = database();
+            let (table, message_id, unrelated_message_id) = if shared {
+                ("project_mailbox_receipts", 52, 41)
+            } else {
+                ("message_recipients", 41, 52)
+            };
+            conn.execute_raw(&format!("UPDATE {table} SET read_ts=NULL, ack_ts=NULL"))
+                .unwrap();
+            install_pending_state_schema(&conn);
+            let manifest = ensure_checkpoint(&conn, root.path()).unwrap();
+            conn.execute_raw(&format!(
+                "UPDATE {table} SET read_ts=777, ack_ts=888; \
+                 UPDATE agent_links SET status='blocked', updated_ts=7 WHERE id=93"
+            ))
+            .unwrap();
+            AFTER_RECORD_INTENT_TEST_HOOK.with(|hook| {
+                *hook.borrow_mut() = Some(Box::new(|| panic!("exit before receipt replacement")));
+            });
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    try_reconcile_pending_state(
+                        &conn,
+                        root.path(),
+                        &mut PendingStateCursor::default(),
+                        32,
+                        &|| true,
+                    )
+                }))
+                .is_err()
+            );
+            assert!(read_revision_witness(root.path()).unwrap().is_none());
+
+            // Retention/cleanup removes the live state after its SQL commit.
+            // An unrelated foreground receipt must not seal the old unread
+            // receipt and approved contact merely because the raw tables now
+            // have fewer rows. The durable outbox remains source authority.
+            conn.execute_raw(&format!("DELETE FROM {table}; DELETE FROM agent_links"))
+                .unwrap();
+            persist_receipts(&conn, root.path(), 29, &[unrelated_message_id]).unwrap();
+            assert_sealed_inventory(root.path());
+            assert!(pending_state_exists(&conn).unwrap());
+
+            let recovered = database();
+            recovered
+                .execute_raw(&format!(
+                    "CREATE UNIQUE INDEX recovery_contact_pair \
+                     ON agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id); \
+                     UPDATE {table} SET read_ts=NULL, ack_ts=NULL; DELETE FROM agent_links"
+                ))
+                .unwrap();
+            crate::reconstruct_state::restore(&recovered, root.path(), true, Some(&manifest))
+                .unwrap();
+            let receipt = query(
+                &recovered,
+                &format!("SELECT read_ts, ack_ts FROM {table} WHERE message_id=?"),
+                &[Value::BigInt(message_id)],
+            )
+            .unwrap();
+            assert_eq!(receipt[0].get_named::<i64>("read_ts").unwrap(), 777);
+            assert_eq!(receipt[0].get_named::<i64>("ack_ts").unwrap(), 888);
+            let contacts = query(
+                &recovered,
+                "SELECT status, updated_ts FROM agent_links",
+                &[],
+            )
+            .unwrap();
+            assert_eq!(
+                contacts[0].get_named::<String>("status").unwrap(),
+                "blocked"
+            );
+            assert_eq!(contacts[0].get_named::<i64>("updated_ts").unwrap(), 7);
+        }
+    }
+
+    #[test]
+    fn foreground_reconciliation_cannot_hide_invalid_retained_contact_debt() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        conn.execute_raw("UPDATE agent_links SET status='invalid' WHERE id=93")
+            .unwrap();
+        assert!(
+            try_reconcile_pending_state(
+                &conn,
+                root.path(),
+                &mut PendingStateCursor::default(),
+                32,
+                &|| true,
+            )
+            .is_err()
+        );
+        conn.execute_raw("DELETE FROM agent_links").unwrap();
+        assert!(
+            persist_receipts(&conn, root.path(), 29, &[41]).is_err(),
+            "an unrelated receipt cannot make the older approval authoritative"
+        );
+        assert!(read_revision_witness(root.path()).unwrap().is_none());
+        assert!(pending_state_exists(&conn).unwrap());
+
+        // Correcting the retained payload is sufficient; the deleted live
+        // contact need not be fabricated to recover its final decision.
+        conn.execute_raw("UPDATE recovery_contact_outbox SET status='blocked', updated_ts=7")
+            .unwrap();
+        persist_receipts(&conn, root.path(), 29, &[41]).unwrap();
+        assert_sealed_inventory(root.path());
+        assert!(records(root.path()).1.iter().any(|record| matches!(record,
+            RecoveryRecord::Contact(contact) if contact.status == "blocked" && contact.updated_ts == 7
+        )));
+    }
+
+    #[test]
+    fn foreground_reconciliation_cannot_hide_invalid_retained_receipt_debt() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        conn.execute_raw("UPDATE message_recipients SET ack_ts=444 WHERE message_id=41")
+            .unwrap();
+        conn.execute_sync(
+            "UPDATE recovery_receipt_outbox SET message_subject=? WHERE message_id=41",
+            &[Value::Text(
+                "x".repeat(usize::try_from(MAX_RECORD_BYTES).unwrap() + 1),
+            )],
+        )
+        .unwrap();
+        assert!(
+            try_reconcile_pending_state(
+                &conn,
+                root.path(),
+                &mut PendingStateCursor::default(),
+                32,
+                &|| true,
+            )
+            .is_err()
+        );
+        conn.execute_raw("DELETE FROM message_recipients").unwrap();
+        assert!(
+            persist_contact(&conn, root.path(), 17, 29).is_err(),
+            "a contact publication cannot seal an unpublishable retained receipt"
+        );
+        assert!(read_revision_witness(root.path()).unwrap().is_none());
+        assert!(pending_state_exists(&conn).unwrap());
+        conn.execute_raw(
+            "UPDATE recovery_receipt_outbox SET message_subject='Cross-project message' \
+             WHERE message_id=41",
+        )
+        .unwrap();
+        persist_contact(&conn, root.path(), 17, 29).unwrap();
+        assert_sealed_inventory(root.path());
+        assert!(records(root.path()).1.iter().any(|record| matches!(record,
+            RecoveryRecord::Receipt(receipt) if receipt.message_id == 41 && receipt.ack_ts == Some(444)
+        )));
+    }
+
+    #[test]
+    fn foreground_reconciliation_keeps_live_state_over_older_pending_snapshots() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        conn.execute_raw(
+            "UPDATE message_recipients SET ack_ts=444 WHERE message_id=41; \
+             UPDATE agent_links SET status='blocked', updated_ts=7 WHERE id=93; \
+             UPDATE recovery_receipt_outbox SET ack_ts=NULL; \
+             UPDATE recovery_contact_outbox SET status='approved', updated_ts=999",
+        )
+        .unwrap();
+        // Deliberately retain older payloads to test foreground merge
+        // precedence. Normal mutation triggers replace each key atomically;
+        // this control does not assert that the background worker accepts
+        // arbitrary stale/corrupted outbox contents as the current live state.
+        AFTER_RECORD_INTENT_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| panic!("exit before receipt replacement")));
+        });
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                try_reconcile_pending_state(
+                    &conn,
+                    root.path(),
+                    &mut PendingStateCursor::default(),
+                    32,
+                    &|| true,
+                )
+            }))
+            .is_err()
+        );
+        persist_receipts(&conn, root.path(), 29, &[52]).unwrap();
+        assert_sealed_inventory(root.path());
+        let recovered = records(root.path()).1;
+        let contact = recovered.iter().rev().find_map(|record| match record {
+            RecoveryRecord::Contact(contact) => Some(contact),
+            _ => None,
+        });
+        assert_eq!(contact.unwrap().status, "blocked");
+        assert_eq!(contact.unwrap().updated_ts, 7);
+        let receipt = recovered.iter().rev().find_map(|record| match record {
+            RecoveryRecord::Receipt(receipt) if receipt.message_id == 41 => Some(receipt),
+            _ => None,
+        });
+        assert_eq!(receipt.unwrap().ack_ts, Some(444));
+        assert!(pending_state_exists(&conn).unwrap());
     }
 
     #[test]
