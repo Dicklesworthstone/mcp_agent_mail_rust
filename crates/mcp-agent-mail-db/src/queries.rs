@@ -35388,7 +35388,7 @@ mod tests {
                 for row in preview.items {
                     let sender = if row.id >= 101 { "RedStone" } else { "BlueLake" };
                     assert_eq!(row.from, sender);
-                    assert!(!row.subject.is_empty());
+                    assert_ne!(row.subject, "");
                 }
             }
         });

@@ -5892,6 +5892,7 @@ mod tests {
             let entry = pending.get(root.path()).unwrap();
             assert!(entry.claimed);
             assert!(!entry.waiting_for_repository);
+            drop(pending);
         }
         assert!(observe(try_archive_flush_state).pending_roots >= 1);
         drop(claim);
@@ -5901,6 +5902,7 @@ mod tests {
             assert!(!entry.claimed);
             assert!(!entry.waiting_for_repository);
             assert!(entry.paths.contains("first"));
+            drop(pending);
         }
 
         defer_archive_until_repository(root.path());
@@ -5937,10 +5939,10 @@ mod tests {
                 .unwrap();
             })
             .unwrap();
-        let observed = received.recv_timeout(Duration::from_secs(2));
+        let sample = received.recv_timeout(Duration::from_secs(2));
         drop(pending);
         observer.join().unwrap();
-        assert_eq!(observed.unwrap(), (true, true));
+        assert_eq!(sample.unwrap(), (true, true));
 
         let retry = claim_archive_paths(root.path()).unwrap();
         assert_eq!(retry.paths(), ["first", "second"]);
@@ -5989,7 +5991,7 @@ mod tests {
         let state = LockedState::open(root.path(), false).unwrap();
         let journal = root.path().join(DIRECTORY).join(GIT_PENDING_FILE);
         let before = std::fs::read(&journal).unwrap();
-        assert!(!before.is_empty());
+        assert_ne!(before, [] as [u8; 0]);
 
         let blocked = try_with_archive_publication(root.path(), &[], |_| -> DbResult<()> {
             panic!("contended state cannot authorize a Git publication");
@@ -6005,7 +6007,7 @@ mod tests {
         })
         .unwrap();
         assert!(published.is_some_and(|count| count > 0));
-        assert!(std::fs::read(journal).unwrap().is_empty());
+        assert_eq!(std::fs::read(journal).unwrap(), [] as [u8; 0]);
     }
 
     #[test]

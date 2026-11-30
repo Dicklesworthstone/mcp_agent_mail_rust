@@ -6046,12 +6046,12 @@ mod tests {
         expected[5] = Value::Null;
         assert_eq!(updated.1, expected);
 
-        assert!(
+        assert_eq!(
             run_specific_migrations(cx, conn, migrations)
                 .await
                 .into_result()
-                .expect("repeated production migration must be idempotent")
-                .is_empty()
+                .expect("repeated production migration must be idempotent"),
+            [] as [String; 0]
         );
         assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
         let ledger_after = conn
