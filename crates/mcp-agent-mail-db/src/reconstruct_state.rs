@@ -794,16 +794,18 @@ mod tests {
                 source.execute_raw(&migration.up).unwrap();
             }
         }
-        source.execute_raw(
-            "UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=4000; \
+        source
+            .execute_raw(
+                "UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=4000; \
              INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
              VALUES(4001,41,'to',11); \
              INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
              VALUES(4001,121,333,444); \
              INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
              status,reason,created_ts,updated_ts) \
-             VALUES(93,41,120,41,121,'blocked','queued decision',10,7)"
-        ).unwrap();
+             VALUES(93,41,120,41,121,'blocked','queued decision',10,7)",
+            )
+            .unwrap();
         let recovery = crate::recovery_state::inspect_pending_state_source(&source).unwrap();
         let candidate = empty_mailbox();
         candidate.execute_raw(
@@ -842,26 +844,37 @@ mod tests {
             ("message_recipients", 6000, 111, 222),
             ("project_mailbox_receipts", 6001, 333, 444),
         ] {
-            let rows = candidate.query_sync(
-                &format!("SELECT agent_id,read_ts,ack_ts FROM {table} WHERE message_id={message}"),
-                &[],
-            ).unwrap();
+            let rows = candidate
+                .query_sync(
+                    &format!(
+                        "SELECT agent_id,read_ts,ack_ts FROM {table} WHERE message_id={message}"
+                    ),
+                    &[],
+                )
+                .unwrap();
             assert_eq!(rows.len(), 1);
             assert_eq!(rows[0].get_named::<i64>("agent_id").unwrap(), 1121);
             assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), read);
             assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), ack);
         }
-        let rows = candidate.query_sync(
-            "SELECT a_project_id,a_agent_id,b_project_id,b_agent_id,status FROM agent_links",
-            &[],
-        ).unwrap();
+        let rows = candidate
+            .query_sync(
+                "SELECT a_project_id,a_agent_id,b_project_id,b_agent_id,status FROM agent_links",
+                &[],
+            )
+            .unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].get_named::<i64>("a_project_id").unwrap(), 7);
         assert_eq!(rows[0].get_named::<i64>("a_agent_id").unwrap(), 1120);
         assert_eq!(rows[0].get_named::<i64>("b_project_id").unwrap(), 7);
         assert_eq!(rows[0].get_named::<i64>("b_agent_id").unwrap(), 1121);
         assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
-        assert!(candidate.query_sync("PRAGMA foreign_key_check", &[]).unwrap().is_empty());
+        assert!(
+            candidate
+                .query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

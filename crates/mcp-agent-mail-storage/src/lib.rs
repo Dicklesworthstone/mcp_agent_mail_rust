@@ -11041,10 +11041,7 @@ where
 /// Reject sources whose content read can block indefinitely (FIFO/device) or
 /// cannot be represented in Git (socket). Missing children below a replacement
 /// file or symlink are deletions; never follow that ancestor outside the archive.
-fn archive_commit_source_metadata(
-    workdir: &Path,
-    path: &Path,
-) -> Result<Option<fs::Metadata>> {
+fn archive_commit_source_metadata(workdir: &Path, path: &Path) -> Result<Option<fs::Metadata>> {
     let metadata = coalescer_full_tree_metadata(workdir, path)?;
     if metadata.as_ref().is_some_and(|metadata| {
         !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
@@ -11087,10 +11084,9 @@ fn commit_paths_lockfree(
         // The fast tree builder writes 100644. Let the private index preserve
         // executable files, symlinks and directory-backed Git links instead.
         if !coalescer_full_tree_plain_file(&metadata) {
-            return Err(git2::Error::from_str(
-                "archive path requires index-based publication",
-            )
-            .into());
+            return Err(
+                git2::Error::from_str("archive path requires index-based publication").into(),
+            );
         }
         let full = workdir.join(path);
         match repo.blob_path(&full) {
@@ -19413,9 +19409,7 @@ fn commit_all_isolating(
                 continue;
             }
             if metadata.as_ref().is_some_and(|metadata| {
-                !metadata.is_file()
-                    && !metadata.is_dir()
-                    && !metadata.file_type().is_symlink()
+                !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
             }) {
                 // libgit2's blob writer may block while opening a FIFO or
                 // device. Preserve the old entry and keep full-tree repair.
@@ -41526,9 +41520,17 @@ mod tests {
                 let retained = if queue_cap == 0 { 2 } else { 1 };
                 assert_eq!(pending.load(Ordering::Relaxed), retained);
                 assert_eq!(rq.depth.load(Ordering::Relaxed), retained);
-                assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 2 - retained);
+                assert_eq!(
+                    rq.metrics.drained_total.load(Ordering::Relaxed),
+                    2 - retained
+                );
                 assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
-                assert!(fs::symlink_metadata(&blocked).unwrap().file_type().is_fifo());
+                assert!(
+                    fs::symlink_metadata(&blocked)
+                        .unwrap()
+                        .file_type()
+                        .is_fifo()
+                );
                 {
                     let tree = repo.head().unwrap().peel_to_tree().unwrap();
                     for (path, expected) in [
@@ -41546,7 +41548,10 @@ mod tests {
                 let retained = if queue_cap == 0 { 3 } else { 1 };
                 assert_eq!(pending.load(Ordering::Relaxed), retained);
                 assert_eq!(rq.depth.load(Ordering::Relaxed), retained);
-                assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 3 - retained);
+                assert_eq!(
+                    rq.metrics.drained_total.load(Ordering::Relaxed),
+                    3 - retained
+                );
                 assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
                 let tree = repo.head().unwrap().peel_to_tree().unwrap();
                 let later = tree.get_path(Path::new("later.md")).unwrap();
@@ -41737,15 +41742,25 @@ mod tests {
 
         drop(listeners);
         for &(path, _, _) in &sources {
-            fs::rename(root.join(path), tmp.path().join(format!("preserved-{path}"))).unwrap();
+            fs::rename(
+                root.join(path),
+                tmp.path().join(format!("preserved-{path}")),
+            )
+            .unwrap();
             fs::write(root.join(path), format!("repaired {path}\n")).unwrap();
         }
         assert!(!pass());
         assert_eq!(pending.load(Ordering::Relaxed), 0);
         assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
-        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(
+            rq.metrics.drained_total.load(Ordering::Relaxed),
+            admitted + 1
+        );
         assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
-        assert_eq!(stats.lock().unwrap().batched, healthy_count + sources.len() + 1);
+        assert_eq!(
+            stats.lock().unwrap().batched,
+            healthy_count + sources.len() + 1
+        );
         assert_eq!(stats.lock().unwrap().retired_requests, 0);
         assert!(rq.spill.lock().unwrap().inner.is_none());
         let tree = repo.head().unwrap().peel_to_tree().unwrap();
@@ -41775,7 +41790,10 @@ mod tests {
         let repo = Repository::init(&root).unwrap();
         repo.set_head("refs/heads/main").unwrap();
         let config = test_config(&root);
-        repo.config().unwrap().set_bool("core.filemode", true).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", true)
+            .unwrap();
         let executable = root.join("tool.sh");
         fs::write(&executable, b"#!/bin/sh\necho original\n").unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
@@ -41789,7 +41807,10 @@ mod tests {
             b"#!/bin/sh\necho original\n"
         );
 
-        repo.config().unwrap().set_bool("core.filemode", false).unwrap();
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", false)
+            .unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
         fs::write(&executable, b"#!/bin/sh\necho changed\n").unwrap();
         coalescer_commit_with_retry(
@@ -42300,7 +42321,11 @@ mod tests {
                 let entry = tree.get_path(Path::new("mode.sh")).unwrap();
                 assert_eq!(
                     entry.filemode(),
-                    if originally_executable { 0o100755 } else { 0o100644 },
+                    if originally_executable {
+                        0o100755
+                    } else {
+                        0o100644
+                    },
                     "{case}"
                 );
                 assert_eq!(
@@ -42885,10 +42910,8 @@ mod tests {
         let sizes = Arc::new(Mutex::new(VecDeque::new()));
         let pending = Arc::new(AtomicU64::new(1));
         fs::write(root.join("older.md"), b"older accepted bytes\n").unwrap();
-        let mut older = coalescer_group_test_request(
-            "older author".to_string(),
-            vec!["older.md".to_string()],
-        );
+        let mut older =
+            coalescer_group_test_request("older author".to_string(), vec!["older.md".to_string()]);
         older.git_author_name = "Invalid\0Author".to_string();
         older.git_author_email = "old@example.com".to_string();
         let oldest = older.enqueued_at;
@@ -42901,9 +42924,7 @@ mod tests {
             let owned = coalescer_drain_repo_spill(&rq, root).unwrap();
             assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
             assert!(rq.spill.lock().unwrap().inner.is_none());
-            assert!(
-                Signature::now(&owned.git_author_name, &owned.git_author_email).is_err()
-            );
+            assert!(Signature::now(&owned.git_author_name, &owned.git_author_email).is_err());
             if admit_correction {
                 fs::write(root.join("newer.md"), b"newer accepted bytes\n").unwrap();
                 let mut newer = coalescer_group_test_request(

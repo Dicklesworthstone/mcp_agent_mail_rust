@@ -16769,8 +16769,7 @@ archive body
                 witness_before,
                 "salvage must not publish or acknowledge through the source archive"
             );
-            let candidate =
-                SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+            let candidate = SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
             for (table, message, read, ack) in [
                 ("message_recipients", 41, 111, 222),
                 ("project_mailbox_receipts", 52, 333, 444),
@@ -16782,17 +16781,28 @@ archive body
                     )
                     .unwrap();
                 assert_eq!(rows.len(), 1, "{table}");
-                assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), read, "{table}");
+                assert_eq!(
+                    rows[0].get_named::<i64>("read_ts").unwrap(),
+                    read,
+                    "{table}"
+                );
                 assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), ack, "{table}");
             }
             let contacts = candidate
                 .query_sync("SELECT status,reason,updated_ts FROM agent_links", &[])
                 .unwrap();
             assert_eq!(contacts.len(), 1);
-            assert_eq!(contacts[0].get_named::<String>("status").unwrap(), "blocked");
+            assert_eq!(
+                contacts[0].get_named::<String>("status").unwrap(),
+                "blocked"
+            );
             assert_eq!(
                 contacts[0].get_named::<String>("reason").unwrap(),
-                if preserve_live_contact { "live block" } else { "queued block" }
+                if preserve_live_contact {
+                    "live block"
+                } else {
+                    "queued block"
+                }
             );
             assert_eq!(
                 contacts[0].get_named::<i64>("updated_ts").unwrap(),
@@ -16833,18 +16843,28 @@ archive body
             )
             .unwrap_err();
             assert!(
-                error.to_string().contains("pending coordination recovery refused"),
+                error
+                    .to_string()
+                    .contains("pending coordination recovery refused"),
                 "{error}"
             );
             assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
-            let candidate =
-                SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+            let candidate = SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
             let receipts = candidate
-                .query_sync("SELECT read_ts,ack_ts FROM message_recipients WHERE message_id=41", &[])
+                .query_sync(
+                    "SELECT read_ts,ack_ts FROM message_recipients WHERE message_id=41",
+                    &[],
+                )
                 .unwrap();
             assert_eq!(receipts.len(), 1);
-            assert_eq!(receipts[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
-            assert_eq!(receipts[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+            assert_eq!(
+                receipts[0].get_named::<Option<i64>>("read_ts").unwrap(),
+                None
+            );
+            assert_eq!(
+                receipts[0].get_named::<Option<i64>>("ack_ts").unwrap(),
+                None
+            );
             for table in ["agent_links", "project_mailbox_receipts"] {
                 assert_eq!(
                     candidate

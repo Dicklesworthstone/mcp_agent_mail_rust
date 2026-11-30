@@ -34827,7 +34827,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", dir.path().join("census.db").display()),
-            storage_root: dir.path().join("archive"),
+            storage_root: Some(dir.path().join("archive")),
             min_connections: 0,
             max_connections: 32,
             ..Default::default()

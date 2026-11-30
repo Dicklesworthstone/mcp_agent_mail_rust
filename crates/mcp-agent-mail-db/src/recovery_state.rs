@@ -2584,7 +2584,10 @@ pub(crate) fn inspect_pending_state_source(
                 )?
                 .is_empty()
                 {
-                    return Err(state_error("outbox schema", "duplicate version or snapshot key"));
+                    return Err(state_error(
+                        "outbox schema",
+                        "duplicate version or snapshot key",
+                    ));
                 }
             }
             recovery.has_pending |=
