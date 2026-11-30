@@ -3794,6 +3794,107 @@ mod tests {
         assert_contact_source_guards(&crate::DbConn::open_memory().unwrap());
     }
 
+    struct ReceiptDuringRetirement<'a, C> {
+        source: &'a C,
+        peer: &'a C,
+        root: &'a Path,
+        interleaved: std::cell::Cell<bool>,
+    }
+
+    impl<C: SyncQuery> SyncQuery for ReceiptDuringRetirement<'_, C> {
+        fn query_sync(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Row>, sqlmodel_core::Error> {
+            self.source.query_sync(sql, params)
+        }
+
+        fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+            if sql.starts_with("DELETE FROM recovery_receipt_outbox ")
+                && !self.interleaved.replace(true)
+            {
+                // Pause the actual SQL acknowledgement after publication has
+                // sealed. Another connection must be able to commit and
+                // publish its newer receipt before this DELETE is allowed.
+                assert_sealed_inventory(self.root);
+                self.peer
+                    .execute_raw("UPDATE message_recipients SET ack_ts=999 WHERE message_id=41")?;
+                persist_receipts(self.peer, self.root, 29, &[41])
+                    .expect("sealed outbox cleanup must not hold the archive state lock");
+                assert_sealed_inventory(self.root);
+            }
+            self.source.execute_raw(sql)
+        }
+    }
+
+    fn assert_retirement_allows_receipt_publication<C: SyncQuery>(conn: &C, peer: &C, root: &Path) {
+        conn.execute_raw("UPDATE message_recipients SET read_ts=444 WHERE message_id=41")
+            .unwrap();
+        let original = next_pending_state(conn, PendingStateKind::Receipt, 0)
+            .unwrap()
+            .unwrap();
+        let source = ReceiptDuringRetirement {
+            source: conn,
+            peer,
+            root,
+            interleaved: std::cell::Cell::new(false),
+        };
+        let mut cursor = PendingStateCursor::default();
+        let first = try_reconcile_pending_state(&source, root, &mut cursor, 1, &|| true).unwrap();
+        assert!(source.interleaved.get(), "real acknowledgement was paused");
+        assert_eq!((first.attempted, first.published, first.more), (1, 1, true));
+        let newer = next_pending_state(conn, PendingStateKind::Receipt, 0)
+            .unwrap()
+            .expect("retiring an old version must retain its concurrent replacement");
+        assert!(newer.version > original.version);
+        assert!(
+            matches!(newer.record.unwrap(), RecoveryRecord::Receipt(receipt)
+            if receipt.read_ts == Some(444) && receipt.ack_ts == Some(999))
+        );
+        let second = try_reconcile_pending_state(conn, root, &mut cursor, 1, &|| true).unwrap();
+        assert_eq!(
+            (second.attempted, second.published, second.more),
+            (1, 1, false)
+        );
+        assert_sealed_inventory(root);
+
+        let (manifest, _) = records(root);
+        let recovered = database();
+        crate::reconstruct_state::restore(&recovered, root, true, Some(&manifest)).unwrap();
+        let rows = query(
+            &recovered,
+            "SELECT read_ts, ack_ts FROM message_recipients WHERE message_id=41 AND agent_id=29",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), 444);
+        assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), 999);
+    }
+
+    #[test]
+    fn pending_state_retirement_releases_archive_lock_before_sql_acknowledgement() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("canonical.sqlite3");
+        let root = temporary.path().join("canonical-archive");
+        let conn = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+        populate_database(&conn);
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, &root).unwrap();
+        let peer = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+        assert_retirement_allows_receipt_publication(&conn, &peer, &root);
+
+        let path = temporary.path().join("native.sqlite3");
+        let root = temporary.path().join("native-archive");
+        let conn = crate::DbConn::open_file(path.to_str().unwrap()).unwrap();
+        populate_database(&conn);
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, &root).unwrap();
+        let peer = crate::DbConn::open_file(path.to_str().unwrap()).unwrap();
+        assert_retirement_allows_receipt_publication(&conn, &peer, &root);
+    }
+
     #[test]
     fn pending_state_survives_reopen_without_a_publication_intent() {
         let temporary = tempfile::tempdir().unwrap();
