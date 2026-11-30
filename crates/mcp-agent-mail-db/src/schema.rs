@@ -928,6 +928,13 @@ pub(crate) fn migration_sql_statements(migration: &Migration) -> Vec<&str> {
         SHARED_CURSOR_LIFECYCLE_STATEMENTS.to_vec()
     } else if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
         RELEVANT_LEXICAL_IDENTITY_STATEMENTS.to_vec()
+    } else if migration.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+        && migration.up == RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n")
+    {
+        RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS
+            .iter()
+            .map(String::as_str)
+            .collect()
     } else {
         vec![migration_execution_sql(migration)]
     }
@@ -1250,7 +1257,29 @@ fn recovery_receipt_outbox_trigger(shared: bool, update: bool) -> String {
     )
 }
 
-fn recovery_contact_outbox_trigger(update: bool) -> String {
+const RECOVERY_CONTACT_SOURCE_V38_SQL: &str = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
+     JOIN agents b ON b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id \
+     JOIN projects bp ON bp.id = b.project_id \
+     WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id";
+
+const RECOVERY_CONTACT_SOURCE_V39_SQL: &str = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
+     CROSS JOIN agents b JOIN projects bp ON bp.id = b.project_id \
+     WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id \
+     AND b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id";
+
+pub(crate) const RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION: &str = "v39_recovery_contact_source_join";
+
+static RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS: std::sync::LazyLock<[String; 4]> =
+    std::sync::LazyLock::new(|| {
+        [
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_insert".to_string(),
+            recovery_contact_outbox_trigger(false, RECOVERY_CONTACT_SOURCE_V39_SQL),
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_update".to_string(),
+            recovery_contact_outbox_trigger(true, RECOVERY_CONTACT_SOURCE_V39_SQL),
+        ]
+    });
+
+fn recovery_contact_outbox_trigger(update: bool, source: &str) -> String {
     let (event, suffix, changed) = if update {
         (
             "UPDATE",
@@ -1264,10 +1293,6 @@ fn recovery_contact_outbox_trigger(update: bool) -> String {
     } else {
         ("INSERT", "insert", "")
     };
-    let source = "FROM agents a JOIN projects ap ON ap.id = a.project_id \
-                  JOIN agents b ON b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id \
-                  JOIN projects bp ON bp.id = b.project_id \
-                  WHERE a.id = NEW.a_agent_id AND a.project_id = NEW.a_project_id";
     format!(
         "CREATE TRIGGER IF NOT EXISTS trg_recovery_contact_{suffix} \
          AFTER {event} ON agent_links{changed} BEGIN \
@@ -3309,10 +3334,20 @@ pub fn schema_migrations() -> Vec<Migration> {
         migrations.push(Migration::new(
             format!("v38_trg_recovery_contact_{suffix}"),
             "retain committed contact snapshots until archive publication".to_string(),
-            recovery_contact_outbox_trigger(update),
+            recovery_contact_outbox_trigger(update, RECOVERY_CONTACT_SOURCE_V38_SQL),
             String::new(),
         ));
     }
+
+    // Keep v38 bytes immutable for installed ledgers. Replace both triggers
+    // atomically; the independently rooted endpoint predicates belong in the
+    // shared WHERE clause for native and canonical execution alike.
+    migrations.push(Migration::new(
+        RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION.to_string(),
+        "preserve valid contact snapshots across both endpoint joins".to_string(),
+        RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
 
     // These indexes are also present in the latest static DDL, which gives
     // them generated v1 migration IDs. On an existing pre-v27/v28 database,
@@ -5744,6 +5779,26 @@ mod tests {
     use crate::DbConn;
     use asupersync::runtime::RuntimeBuilder;
     use sqlmodel_core::Value;
+
+    #[test]
+    fn recovery_contact_source_join_preserves_v38_checksums() {
+        let migrations = schema_migrations_base();
+        // Recorded by the v38 binary before the contact-source correction.
+        for (id, checksum) in [
+            ("v38_trg_recovery_contact_insert", "086d42fcaba0c21e"),
+            ("v38_trg_recovery_contact_update", "91193e94dbd1c543"),
+        ] {
+            let migration = migrations.iter().find(|item| item.id == id).unwrap();
+            assert_eq!(migration.checksum(), checksum, "{id}");
+        }
+        let replacement = migrations
+            .iter()
+            .find(|item| item.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION)
+            .unwrap();
+        let statements = migration_sql_statements(replacement);
+        assert_eq!(statements.len(), 4);
+        assert_eq!(statements.join(";\n"), replacement.up);
+    }
 
     #[test]
     fn owned_creation_sql_only_normalizes_the_authored_creation_prefix() {

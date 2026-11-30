@@ -16692,8 +16692,12 @@ archive body
         reconstruct_from_archive(&source_path, &storage).unwrap();
         let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
         for migration in crate::schema::schema_migrations_base() {
-            if migration.id.starts_with("v38_trg_recovery_") {
-                source.execute_raw(&migration.up).unwrap();
+            if migration.id.starts_with("v38_trg_recovery_")
+                || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+            {
+                for sql in crate::schema::migration_sql_statements(&migration) {
+                    source.execute_raw(sql).unwrap();
+                }
             }
         }
         source
