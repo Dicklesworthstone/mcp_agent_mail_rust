@@ -4352,6 +4352,10 @@ async fn cleanup_committed_message_after_consistency_failure(
     for table in [
         "message_delivery_signal_receipts",
         "inbox_delivery_events",
+        // Failed-send compensation removes the message's archive authority,
+        // unlike ordinary retention. Remove queued receipt retries for this
+        // rejected message along with the source rows they describe.
+        "recovery_receipt_outbox",
         "project_mailbox_receipts",
         "project_mailbox_deliveries",
     ] {
@@ -39567,6 +39571,22 @@ mod tests {
                 )
                 .expect("verify recipient precondition");
             assert_eq!(recipients[0].get_as::<i64>(0).expect("recipient count"), 1);
+            // A monitor can consume the committed row while the sender's
+            // independent visibility probe is still deciding whether to fail.
+            conn.execute_raw(
+                "UPDATE message_recipients SET read_ts = 200 WHERE message_id = 1 AND agent_id = 2",
+            )
+            .expect("capture the concurrent receipt in the durable outbox");
+            assert_eq!(
+                conn.query_sync(
+                    "SELECT COUNT(*) AS count FROM recovery_receipt_outbox WHERE message_id = 1",
+                    &[],
+                )
+                .unwrap()[0]
+                    .get_named::<i64>("count")
+                    .unwrap(),
+                1
+            );
             drop(conn);
             cleanup_committed_message_after_consistency_failure(&cx, &pool, &message, &[2], None)
                 .await
@@ -39601,6 +39621,18 @@ mod tests {
             recipient_rows[0].get_named::<i64>("count").unwrap_or(-1),
             0,
             "cleanup must delete recipient rows for the failed message"
+        );
+        assert_eq!(
+            verify_conn
+                .query_sync(
+                    "SELECT COUNT(*) AS count FROM recovery_receipt_outbox WHERE message_id = 1",
+                    &[],
+                )
+                .unwrap()[0]
+                .get_named::<i64>("count")
+                .unwrap(),
+            0,
+            "compensation must not leave debt for an unarchived rejected message"
         );
         assert_eq!(
             stats_rows[0].get_named::<i64>("count").unwrap_or(-1),

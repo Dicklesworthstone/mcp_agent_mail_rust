@@ -381,7 +381,10 @@ fn restore_contact(
     // and archive directory iteration. Equal IDs still accept later deltas.
     // Validate every identity above even when this older lifetime is skipped.
     let key = (contact.from.id, contact.to.id);
-    if versions.get(&key).is_some_and(|version| *version > contact.id) {
+    if versions
+        .get(&key)
+        .is_some_and(|version| *version > contact.id)
+    {
         return Ok(());
     }
     let preserve_salvage = if preserve_salvage {
@@ -720,8 +723,7 @@ mod tests {
             )).unwrap();
             let manifest =
                 crate::recovery_state::ensure_checkpoint(&source, directory.path()).unwrap();
-            crate::recovery_state::persist_contact(&source, directory.path(), 120, 121)
-                .unwrap();
+            crate::recovery_state::persist_contact(&source, directory.path(), 120, 121).unwrap();
             let (later_id, later_status, later_time) = if newer_baseline {
                 // Model a delayed historical snapshot for the deleted link.
                 // Its old ID must not gain authority from traversal order.
@@ -734,8 +736,7 @@ mod tests {
                  INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
                  VALUES({later_id},41,120,41,121,'{later_status}','incremental',2,{later_time})"
             )).unwrap();
-            crate::recovery_state::persist_contact(&source, directory.path(), 120, 121)
-                .unwrap();
+            crate::recovery_state::persist_contact(&source, directory.path(), 120, 121).unwrap();
             if !newer_baseline {
                 // Updates within the winning lifetime remain ordered by the
                 // baseline/incremental protocol, even when the clock rolls back.
@@ -788,10 +789,7 @@ mod tests {
         older.updated_ts = 100;
         // Force both consumer orders independently of filesystem iteration.
         // The newer lifetime wins even though its timestamp moved backwards.
-        for records in [
-            [older.clone(), blocked.clone()],
-            [blocked.clone(), older],
-        ] {
+        for records in [[older.clone(), blocked.clone()], [blocked.clone(), older]] {
             let candidate = mailbox();
             let mut versions = BTreeMap::new();
             for record in records {

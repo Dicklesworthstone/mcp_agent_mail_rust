@@ -9267,8 +9267,7 @@ mod resource_shape_tests {
                         .expect("approve real cross-project contact");
                     }
                     let sender_state = fastmcp_core::SessionState::new();
-                    let sender_ctx =
-                        McpContext::with_state(cx.clone(), 1, sender_state.clone());
+                    let sender_ctx = McpContext::with_state(cx.clone(), 1, sender_state.clone());
                     crate::session_identity::bind(&sender_ctx, &sender);
                     let recipient_state = fastmcp_core::SessionState::new();
                     let recipient_ctx =
@@ -9368,7 +9367,11 @@ mod resource_shape_tests {
                     }
                     let timestamp = mcp_agent_mail_db::now_micros();
                     {
-                        let conn = pool.acquire(&cx).await.into_result().expect("fixture writer");
+                        let conn = pool
+                            .acquire(&cx)
+                            .await
+                            .into_result()
+                            .expect("fixture writer");
                         for (id, created_ts) in [
                             (sent_id, timestamp),
                             (local_id, timestamp),
@@ -9426,7 +9429,10 @@ mod resource_shape_tests {
                         &router,
                         &sender_ctx,
                         sender_state.clone(),
-                        format!("resource://outbox/{}?project={}&limit=1", sender.name, home.slug),
+                        format!(
+                            "resource://outbox/{}?project={}&limit=1",
+                            sender.name, home.slug
+                        ),
                     )
                     .await;
                     assert_eq!(latest["messages"][0]["id"], local_id);
@@ -9446,20 +9452,29 @@ mod resource_shape_tests {
                         &router,
                         &recipient_ctx,
                         recipient_state,
-                        format!("resource://outbox/{}?project={}", recipient.name, target.slug),
+                        format!(
+                            "resource://outbox/{}?project={}",
+                            recipient.name, target.slug
+                        ),
                     )
                     .await;
                     assert_eq!(reply_outbox["count"], 1);
                     assert_eq!(reply_outbox["messages"][0]["id"], reply_id);
                     assert_eq!(reply_outbox["messages"][0]["project_id"], home_id);
-                    assert_eq!(reply_outbox["messages"][0]["sender_id"], recipient.id.unwrap());
+                    assert_eq!(
+                        reply_outbox["messages"][0]["sender_id"],
+                        recipient.id.unwrap()
+                    );
 
                     for resource in ["mailbox", "mailbox-with-commits"] {
                         let mailbox = read_mailbox_resource(
                             &router,
                             &sender_ctx,
                             sender_state.clone(),
-                            format!("resource://{resource}/{}?project={}", sender.name, home.slug),
+                            format!(
+                                "resource://{resource}/{}?project={}",
+                                sender.name, home.slug
+                            ),
                         )
                         .await;
                         let messages = mailbox["messages"].as_array().unwrap();
@@ -9490,9 +9505,12 @@ mod resource_shape_tests {
                     .expect("mismatched home identity is never a wider outbox");
                     assert!(mismatch.is_empty());
                     assert!(
-                        outbox(&sender_ctx, format!("{}?project={}", colleague.name, home.slug))
-                            .await
-                            .is_err(),
+                        outbox(
+                            &sender_ctx,
+                            format!("{}?project={}", colleague.name, home.slug)
+                        )
+                        .await
+                        .is_err(),
                         "the bound session cannot borrow another local sender's history"
                     );
                     assert_eq!(
@@ -12589,7 +12607,11 @@ mod resource_shape_tests {
                     )
                     .await;
                     {
-                        let conn = pool.acquire(&cx).await.into_result().expect("fixture writer");
+                        let conn = pool
+                            .acquire(&cx)
+                            .await
+                            .into_result()
+                            .expect("fixture writer");
                         for (id, timestamp) in [
                             (ids[0], 1_000_000),
                             (ids[1], 2_000_000),
@@ -12643,10 +12665,8 @@ mod resource_shape_tests {
                                 for message in messages {
                                     assert_eq!(message["project_id"], project_id);
                                     if include_bodies {
-                                        let index = ids
-                                            .iter()
-                                            .position(|id| message["id"] == *id)
-                                            .unwrap();
+                                        let index =
+                                            ids.iter().position(|id| message["id"] == *id).unwrap();
                                         assert_eq!(
                                             message["body_md"],
                                             ["root body", "first reply", "latest reply"][index]

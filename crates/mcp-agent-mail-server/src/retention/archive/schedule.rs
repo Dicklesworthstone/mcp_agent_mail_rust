@@ -81,6 +81,7 @@ pub(super) enum Lane {
     Messages,
     Agents,
     Reservations,
+    RecoveryState,
 }
 
 impl Lane {
@@ -89,6 +90,7 @@ impl Lane {
             Self::Messages => 0,
             Self::Agents => 1,
             Self::Reservations => 2,
+            Self::RecoveryState => 3,
         }
     }
 }
@@ -141,34 +143,30 @@ impl LaneState {
 
 pub(super) struct RepairSchedule {
     idle_interval: Duration,
-    lanes: [LaneState; 3],
+    lanes: [LaneState; 4],
     next_lane: usize,
 }
 
 impl RepairSchedule {
-    pub(super) fn new(
-        idle_interval: Duration,
-        messages_enabled: bool,
-        agents_enabled: bool,
-        reservations_enabled: bool,
-    ) -> Self {
+    pub(super) fn new(idle_interval: Duration, enabled: [bool; 4]) -> Self {
         Self {
             // Production supplies at least sixty seconds. Keep even malformed
             // or test-supplied intervals from making the outer worker spin.
             idle_interval: idle_interval.max(REPAIR_CATCH_UP_POLL_INTERVAL),
-            lanes: [
-                LaneState::new(messages_enabled),
-                LaneState::new(agents_enabled),
-                LaneState::new(reservations_enabled),
-            ],
+            lanes: enabled.map(LaneState::new),
             next_lane: 0,
         }
     }
 
     /// The lane after the last admitted one gets the first opportunity next.
     /// A skipped deadline or spent quantum never consumes its opportunity.
-    pub(super) fn lane_order(&self) -> [Lane; 3] {
-        const LANES: [Lane; 3] = [Lane::Messages, Lane::Agents, Lane::Reservations];
+    pub(super) fn lane_order(&self) -> [Lane; 4] {
+        const LANES: [Lane; 4] = [
+            Lane::Messages,
+            Lane::Agents,
+            Lane::Reservations,
+            Lane::RecoveryState,
+        ];
         std::array::from_fn(|offset| LANES[(self.next_lane + offset) % LANES.len()])
     }
 
@@ -233,15 +231,20 @@ mod tests {
     use super::*;
     use std::cell::Cell;
 
-    const LANES: [Lane; 3] = [Lane::Messages, Lane::Agents, Lane::Reservations];
+    const LANES: [Lane; 4] = [
+        Lane::Messages,
+        Lane::Agents,
+        Lane::Reservations,
+        Lane::RecoveryState,
+    ];
     const IDLE: Duration = Duration::from_mins(1);
 
     #[test]
     fn gh354_one_busy_lane_does_not_accelerate_healthy_peers() {
         for busy in LANES {
-            let mut schedule = RepairSchedule::new(IDLE, true, true, true);
+            let mut schedule = RepairSchedule::new(IDLE, [true; 4]);
             let start = Instant::now();
-            let mut calls = [0; 3];
+            let mut calls = [0; 4];
             for second in 0..60 {
                 let now = start + Duration::from_secs(second);
                 for lane in LANES {
@@ -274,7 +277,7 @@ mod tests {
     #[test]
     fn gh354_short_retry_returns_to_idle_after_backlog_drains() {
         let start = Instant::now();
-        let mut schedule = RepairSchedule::new(IDLE, false, false, true);
+        let mut schedule = RepairSchedule::new(IDLE, [false, false, true, false]);
         assert_eq!(
             schedule.run_if_due(Lane::Reservations, || start, || Some(Ok::<_, ()>(true))),
             Some(Ok(true))
@@ -312,46 +315,38 @@ mod tests {
     #[test]
     fn gh354_disabled_lanes_do_not_run_or_schedule_wakes() {
         let start = Instant::now();
-        for messages in [false, true] {
-            for agents in [false, true] {
-                for reservations in [false, true] {
-                    let enabled = [messages, agents, reservations];
-                    let mut schedule = RepairSchedule::new(IDLE, messages, agents, reservations);
-                    let mut calls = [0; 3];
-                    for second in 0..=60 {
-                        let now = start + Duration::from_secs(second);
-                        for lane in LANES {
-                            let result = schedule.run_if_due(
-                                lane,
-                                || now,
-                                || {
-                                    assert!(
-                                        enabled[lane.index()],
-                                        "disabled lane touched its source"
-                                    );
-                                    calls[lane.index()] += 1;
-                                    Some(Ok::<_, ()>(false))
-                                },
-                            );
-                            let due = enabled[lane.index()] && second % 60 == 0;
-                            assert_eq!(result, due.then_some(Ok(false)), "{enabled:?}: {lane:?}");
-                        }
-                        let remaining = if enabled.contains(&true) {
-                            IDLE.checked_sub(Duration::from_secs(second % 60)).expect(
-                                "the second within a minute is shorter than the idle interval",
-                            )
-                        } else {
-                            IDLE
-                        };
-                        assert_eq!(schedule.next_delay(now), remaining, "{enabled:?}");
-                    }
-                    for lane in LANES {
-                        assert_eq!(
-                            calls[lane.index()],
-                            if enabled[lane.index()] { 2 } else { 0 }
-                        );
-                    }
+        for mask in 0..16 {
+            let enabled = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0, mask & 8 != 0];
+            let mut schedule = RepairSchedule::new(IDLE, enabled);
+            let mut calls = [0; 4];
+            for second in 0..=60 {
+                let now = start + Duration::from_secs(second);
+                for lane in LANES {
+                    let result = schedule.run_if_due(
+                        lane,
+                        || now,
+                        || {
+                            assert!(enabled[lane.index()], "disabled lane touched its source");
+                            calls[lane.index()] += 1;
+                            Some(Ok::<_, ()>(false))
+                        },
+                    );
+                    let due = enabled[lane.index()] && second % 60 == 0;
+                    assert_eq!(result, due.then_some(Ok(false)), "{enabled:?}: {lane:?}");
                 }
+                let remaining = if enabled.contains(&true) {
+                    IDLE.checked_sub(Duration::from_secs(second % 60))
+                        .expect("the second within a minute is shorter than the idle interval")
+                } else {
+                    IDLE
+                };
+                assert_eq!(schedule.next_delay(now), remaining, "{enabled:?}");
+            }
+            for lane in LANES {
+                assert_eq!(
+                    calls[lane.index()],
+                    if enabled[lane.index()] { 2 } else { 0 }
+                );
             }
         }
     }
@@ -359,7 +354,7 @@ mod tests {
     #[test]
     fn gh354_errors_and_unavailable_sources_keep_real_backoff() {
         let start = Instant::now();
-        let mut schedule = RepairSchedule::new(IDLE, true, true, true);
+        let mut schedule = RepairSchedule::new(IDLE, [true; 4]);
         assert_eq!(
             schedule.run_if_due(
                 Lane::Messages,
@@ -374,6 +369,10 @@ mod tests {
         );
         assert_eq!(
             schedule.run_if_due::<(), bool>(Lane::Reservations, || start, || None),
+            None
+        );
+        assert_eq!(
+            schedule.run_if_due::<(), bool>(Lane::RecoveryState, || start, || None),
             None
         );
         assert_eq!(schedule.next_delay(start), IDLE);
@@ -402,7 +401,7 @@ mod tests {
         for backlog in [false, true] {
             let start = Instant::now();
             let clock = Cell::new(start);
-            let mut schedule = RepairSchedule::new(IDLE, false, false, true);
+            let mut schedule = RepairSchedule::new(IDLE, [false, false, true, false]);
             assert_eq!(
                 schedule.run_if_due(
                     Lane::Reservations,
@@ -430,7 +429,7 @@ mod tests {
     #[test]
     fn gh354_slow_peer_does_not_postpone_an_already_due_lane() {
         let start = Instant::now();
-        let mut schedule = RepairSchedule::new(IDLE, true, true, true);
+        let mut schedule = RepairSchedule::new(IDLE, [true; 4]);
         for lane in LANES {
             assert_eq!(
                 schedule.run_if_due(
@@ -455,7 +454,7 @@ mod tests {
         );
         assert_eq!(schedule.next_delay(clock.get()), Duration::from_secs(1));
         let now = clock.get() + Duration::from_secs(1);
-        for lane in [Lane::Messages, Lane::Agents] {
+        for lane in [Lane::Messages, Lane::Agents, Lane::RecoveryState] {
             assert_eq!(
                 schedule.run_if_due(lane, || now, || Some(Ok::<_, ()>(false))),
                 Some(Ok(false))
@@ -468,7 +467,7 @@ mod tests {
     fn gh354_zero_and_extreme_intervals_never_spin_or_overflow() {
         let start = Instant::now();
         for interval in [Duration::ZERO, Duration::MAX] {
-            let mut schedule = RepairSchedule::new(interval, false, false, true);
+            let mut schedule = RepairSchedule::new(interval, [false, false, true, false]);
             assert_eq!(schedule.next_delay(start), Duration::from_secs(1));
             assert_eq!(
                 schedule.run_if_due(Lane::Reservations, || start, || Some(Ok::<_, ()>(false))),
@@ -484,7 +483,7 @@ mod tests {
     #[test]
     fn gh354_clock_regression_cannot_force_an_early_scan() {
         let start = Instant::now();
-        let mut schedule = RepairSchedule::new(IDLE, false, false, true);
+        let mut schedule = RepairSchedule::new(IDLE, [false, false, true, false]);
         let completed = start + Duration::from_secs(10);
         assert_eq!(
             schedule.run_if_due(
@@ -508,20 +507,21 @@ mod tests {
     #[test]
     fn gh383_busy_lanes_share_one_quantum_and_twenty_percent_duty() {
         for costs in [
-            [Duration::from_millis(80); 3],
-            [Duration::from_millis(300); 3],
+            [Duration::from_millis(80); 4],
+            [Duration::from_millis(300); 4],
             [
                 Duration::from_millis(1_800),
                 Duration::from_millis(70),
                 Duration::from_millis(40),
+                Duration::from_millis(20),
             ],
         ] {
             let started = Instant::now();
             let clock = Cell::new(started);
-            let mut schedule = RepairSchedule::new(IDLE, true, true, true);
-            let mut calls = [0_usize; 3];
+            let mut schedule = RepairSchedule::new(IDLE, [true; 4]);
+            let mut calls = [0_usize; 4];
             let mut total_active = Duration::ZERO;
-            for _ in 0..60 {
+            for _ in 0..80 {
                 let turn = MaintenanceTurn::new(clock.get());
                 let mut admitted = 0;
                 for lane in schedule.lane_order() {
@@ -538,7 +538,10 @@ mod tests {
                         },
                     );
                     if result.is_some() && turn.exhausted(clock.get()) {
-                        assert_eq!(schedule.lane_order()[0].index(), (lane.index() + 1) % 3);
+                        assert_eq!(
+                            schedule.lane_order()[0].index(),
+                            (lane.index() + 1) % LANES.len()
+                        );
                     }
                 }
                 assert!(admitted > 0, "a runnable lane was starved");
@@ -558,7 +561,7 @@ mod tests {
         let started = Instant::now();
         let turn = MaintenanceTurn::new(started);
         let clock = Cell::new(started + Duration::from_millis(180));
-        let mut schedule = RepairSchedule::new(IDLE, true, true, true);
+        let mut schedule = RepairSchedule::new(IDLE, [true; 4]);
         assert_eq!(
             schedule.run_in_turn_if_due(
                 &turn,
@@ -572,7 +575,7 @@ mod tests {
             ),
             Some(Ok(WorkHint::Runnable))
         );
-        for lane in [Lane::Agents, Lane::Reservations] {
+        for lane in [Lane::Agents, Lane::Reservations, Lane::RecoveryState] {
             assert_eq!(
                 schedule.run_in_turn_if_due::<(), WorkHint>(
                     &turn,
@@ -590,7 +593,7 @@ mod tests {
     #[test]
     fn gh383_cooling_debt_uses_its_deadline_and_keeps_discovery_bounded() {
         let start = Instant::now();
-        let mut schedule = RepairSchedule::new(IDLE, true, false, false);
+        let mut schedule = RepairSchedule::new(IDLE, [true, false, false, false]);
         let ready = start + Duration::from_secs(37);
         schedule.run_if_due(
             Lane::Messages,
@@ -641,8 +644,8 @@ mod tests {
     #[test]
     fn gh383_contention_backs_off_without_delaying_other_lanes() {
         let start = Instant::now();
-        let mut schedule = RepairSchedule::new(IDLE, true, true, true);
-        let mut calls = [0; 3];
+        let mut schedule = RepairSchedule::new(IDLE, [true; 4]);
+        let mut calls = [0; 4];
         for second in 0..120 {
             let now = start + Duration::from_secs(second);
             for lane in LANES {
@@ -654,13 +657,13 @@ mod tests {
                         Some(Ok::<_, ()>(match lane {
                             Lane::Messages => WorkHint::Contended { progressed: false },
                             Lane::Agents => WorkHint::Runnable,
-                            Lane::Reservations => WorkHint::Idle,
+                            Lane::Reservations | Lane::RecoveryState => WorkHint::Idle,
                         }))
                     },
                 );
             }
         }
-        assert_eq!(calls, [7, 120, 2]);
+        assert_eq!(calls, [7, 120, 2, 2]);
         let now = start + Duration::from_secs(123);
         assert_eq!(
             schedule.run_if_due(

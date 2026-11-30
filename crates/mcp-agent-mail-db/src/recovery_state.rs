@@ -37,6 +37,66 @@ const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_READ_REVISION_BYTES: u64 = 4096;
 const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ERROR_PREFIX: &str = "archive recovery state ";
+const MAX_PENDING_STATE_RECORDS: usize = 32;
+
+/// Per-worker scan positions. The two lanes alternate within each bounded
+/// batch. Positions advance only after publication and acknowledgement succeed.
+#[derive(Debug, Default, Clone)]
+pub struct PendingStateCursor {
+    receipt_after: i64,
+    contact_after: i64,
+    contact_first: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct PendingStateReport {
+    pub attempted: usize,
+    pub published: usize,
+    pub more: bool,
+    pub contended: bool,
+    pub interrupted: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingStateKind {
+    Receipt,
+    Contact,
+}
+
+impl PendingStateKind {
+    const fn table(self) -> &'static str {
+        match self {
+            Self::Receipt => "recovery_receipt_outbox",
+            Self::Contact => "recovery_contact_outbox",
+        }
+    }
+
+    const fn index(self) -> usize {
+        match self {
+            Self::Receipt => 0,
+            Self::Contact => 1,
+        }
+    }
+}
+
+impl PendingStateCursor {
+    const fn next_kind(&mut self) -> PendingStateKind {
+        let kind = if self.contact_first {
+            PendingStateKind::Contact
+        } else {
+            PendingStateKind::Receipt
+        };
+        self.contact_first = !self.contact_first;
+        kind
+    }
+
+    const fn after_mut(&mut self, kind: PendingStateKind) -> &mut i64 {
+        match kind {
+            PendingStateKind::Receipt => &mut self.receipt_after,
+            PendingStateKind::Contact => &mut self.contact_after,
+        }
+    }
+}
 
 #[derive(Default)]
 struct PendingPaths {
@@ -2364,6 +2424,268 @@ fn publish_locked<T>(
     Ok(result)
 }
 
+fn pending_state_exists(conn: &impl SyncQuery) -> DbResult<bool> {
+    let rows = query(
+        conn,
+        "SELECT EXISTS(SELECT 1 FROM recovery_receipt_outbox) \
+                OR EXISTS(SELECT 1 FROM recovery_contact_outbox) AS pending",
+        &[],
+    )?;
+    let pending: i64 = rows
+        .first()
+        .ok_or_else(|| state_error("outbox", "missing pending-state observation"))?
+        .get_named("pending")
+        .map_err(|error| state_error("outbox", error))?;
+    Ok(pending != 0)
+}
+
+struct PendingStateRow {
+    version: i64,
+    record: DbResult<RecoveryRecord>,
+}
+
+fn next_pending_state(
+    conn: &impl SyncQuery,
+    kind: PendingStateKind,
+    after: i64,
+) -> DbResult<Option<PendingStateRow>> {
+    let text_size = match kind {
+        PendingStateKind::Receipt => {
+            "length(CAST(message_subject AS BLOB)) + length(CAST(message_project_slug AS BLOB)) \
+             + length(CAST(message_project_human_key AS BLOB)) + length(CAST(agent_name AS BLOB)) \
+             + length(CAST(project_slug AS BLOB)) + length(CAST(project_human_key AS BLOB))"
+        }
+        PendingStateKind::Contact => {
+            "length(CAST(status AS BLOB)) + length(CAST(reason AS BLOB)) \
+             + length(CAST(from_agent_name AS BLOB)) + length(CAST(from_project_slug AS BLOB)) \
+             + length(CAST(from_project_human_key AS BLOB)) + length(CAST(to_agent_name AS BLOB)) \
+             + length(CAST(to_project_slug AS BLOB)) + length(CAST(to_project_human_key AS BLOB))"
+        }
+    };
+    // Inspect the size before materializing user-controlled text. Both reads
+    // belong to the caller's snapshot, so replacement cannot mix versions.
+    let rows = query(
+        conn,
+        &format!(
+            "SELECT version, {text_size} AS payload_bytes FROM {} \
+             WHERE version > ? ORDER BY version LIMIT 1",
+            kind.table(),
+        ),
+        &[Value::BigInt(after)],
+    )?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let version = row
+        .get_named("version")
+        .map_err(|error| state_error("outbox version", error))?;
+    let payload_bytes = row
+        .get_named::<i64>("payload_bytes")
+        .map_err(|error| state_error("outbox size", error));
+    if !payload_bytes
+        .as_ref()
+        .is_ok_and(|bytes| u64::try_from(*bytes).is_ok_and(|bytes| bytes <= MAX_RECORD_BYTES))
+    {
+        return Ok(Some(PendingStateRow {
+            version,
+            record: Err(state_error("outbox", "record exceeds bounded size limit")),
+        }));
+    }
+    let columns = match kind {
+        PendingStateKind::Receipt => {
+            "message_id, agent_id, shared, read_ts, ack_ts, message_created_ts, message_subject, \
+             message_project_id, message_project_slug, message_project_human_key, \
+             agent_name, project_id, project_slug, project_human_key"
+        }
+        PendingStateKind::Contact => {
+            "contact_id AS id, status, reason, created_ts, updated_ts, expires_ts, \
+             from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
+             to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key"
+        }
+    };
+    let rows = query(
+        conn,
+        &format!("SELECT {columns} FROM {} WHERE version = ?", kind.table()),
+        &[Value::BigInt(version)],
+    )?;
+    let row = rows
+        .first()
+        .ok_or_else(|| state_error("outbox snapshot", "selected version disappeared"))?;
+    let record = match kind {
+        PendingStateKind::Receipt => row
+            .get_named::<i64>("shared")
+            .map_err(|error| state_error("outbox receipt", error))
+            .and_then(|shared| {
+                if !matches!(shared, 0 | 1) {
+                    return Err(state_error("outbox receipt", "invalid shared flag"));
+                }
+                receipt(row, shared == 1).map(RecoveryRecord::Receipt)
+            }),
+        PendingStateKind::Contact => contact(row).map(RecoveryRecord::Contact),
+    };
+    Ok(Some(PendingStateRow { version, record }))
+}
+
+fn retire_pending_state(
+    conn: &impl SyncQuery,
+    completed: &[(PendingStateKind, i64)],
+) -> DbResult<()> {
+    for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+        let versions = completed
+            .iter()
+            .filter(|(completed_kind, _)| *completed_kind == kind)
+            .map(|(_, version)| version.to_string())
+            .collect::<Vec<_>>();
+        if versions.is_empty() {
+            continue;
+        }
+        // Only typed, database-issued integers are interpolated here. Clearing
+        // an old version cannot retire a concurrent replacement of its key.
+        conn.execute_raw(&format!(
+            "DELETE FROM {} WHERE version IN ({})",
+            kind.table(),
+            versions.join(","),
+        ))
+        .map_err(|error| state_error("outbox completion", error))?;
+    }
+    Ok(())
+}
+
+/// Reconcile an already-checked-out live connection under recovery admission.
+/// Checkout must precede this call: initializing a cold pool can itself need
+/// exclusive recovery admission. The lease spans publication and retirement.
+pub fn try_reconcile_pending_state_for_pool(
+    pool: &crate::DbPool,
+    conn: &crate::DbConn,
+    cursor: &mut PendingStateCursor,
+    max_records: usize,
+    should_continue: &dyn Fn() -> bool,
+) -> DbResult<PendingStateReport> {
+    if !should_continue() {
+        return Ok(PendingStateReport {
+            interrupted: true,
+            more: true,
+            ..PendingStateReport::default()
+        });
+    }
+    if pool.sqlite_path() == ":memory:" {
+        return Ok(PendingStateReport::default());
+    }
+    let Some(_write) = crate::write_barrier::try_begin_write_activity() else {
+        return Ok(PendingStateReport {
+            contended: true,
+            more: true,
+            ..PendingStateReport::default()
+        });
+    };
+    if pool.is_closed() {
+        return Err(DbError::ResourceBusy(
+            "recovery state outbox pool was retired by recovery; retry".to_string(),
+        ));
+    }
+    pool.verify_sqlite_authority("recovery state outbox")?;
+    let root = pool.validated_storage_root("recovery state outbox")?;
+    try_reconcile_pending_state(conn, root, cursor, max_records, should_continue)
+}
+
+/// Publish a bounded page of transaction-coupled receipt/contact snapshots.
+///
+/// The caller owns live-database write admission and authority for `conn` and
+/// `root`. Publication never waits for the state lock. The checkpoint callback
+/// is tested between records; once files have changed, their revision seal and
+/// exact-version acknowledgement finish even if the turn subsequently expires.
+/// At most 32 records are examined, with one payload resident at a time.
+///
+/// Invalid records abort without sealing: an older approval or stale receipt
+/// must never regain authority after its latest state failed publication.
+/// Source SQL or archive I/O failures remain errors. No live source row is
+/// needed: retention may have removed it after its snapshot was committed.
+#[allow(clippy::too_many_lines)]
+pub fn try_reconcile_pending_state(
+    conn: &impl SyncQuery,
+    root: &Path,
+    cursor: &mut PendingStateCursor,
+    max_records: usize,
+    should_continue: &dyn Fn() -> bool,
+) -> DbResult<PendingStateReport> {
+    if max_records == 0 {
+        return Err(state_error(
+            "outbox limit",
+            "at least one record is required",
+        ));
+    }
+    let mut report = PendingStateReport::default();
+    if !should_continue() {
+        report.interrupted = true;
+        report.more = true;
+        return Ok(report);
+    }
+    let Some(state) = LockedState::acquire(root, true, Duration::ZERO)? else {
+        report.contended = true;
+        report.more = true;
+        return Ok(report);
+    };
+    if !pending_state_exists(conn)? {
+        return Ok(report);
+    }
+    let generation = ensure_generation(conn)?;
+    let limit = max_records.min(MAX_PENDING_STATE_RECORDS);
+    let mut completed = Vec::with_capacity(limit);
+    let mut next_cursor = cursor.clone();
+    with_read_revision(&state, conn, root, &generation, |revision| {
+        let directory = state.generation(&generation, false)?;
+        // Select payloads AFTER checkpoint/reconciliation, under the state
+        // lock. Loading an old approval before a newer baseline could otherwise
+        // overwrite the latest blocked decision when the old debt is drained.
+        crate::sync::with_read_snapshot(conn, || {
+            let mut finished = [false; 2];
+            while report.attempted < limit && !finished.iter().all(|done| *done) {
+                if !should_continue() {
+                    report.interrupted = true;
+                    break;
+                }
+                let kind = next_cursor.next_kind();
+                if finished[kind.index()] {
+                    continue;
+                }
+                let Some(pending) = next_pending_state(conn, kind, *next_cursor.after_mut(kind))?
+                else {
+                    *next_cursor.after_mut(kind) = 0;
+                    finished[kind.index()] = true;
+                    continue;
+                };
+                report.attempted += 1;
+                let record = pending.record?;
+                // Validate before touching this record's inventory entry.
+                // Any refusal leaves the publication incomplete and every
+                // version owed, including already-written records in this batch.
+                encode_record(&generation, record.clone())?;
+                if !should_continue() {
+                    report.interrupted = true;
+                    break;
+                }
+                write_record(&state, root, &directory, &generation, revision, record)?;
+                *next_cursor.after_mut(kind) = pending.version;
+                completed.push((kind, pending.version));
+            }
+            Ok(())
+        })
+    })?;
+    // The read snapshot has ended and the completed revision is durably sealed.
+    // A crash before this acknowledgement only causes idempotent publication.
+    if ensure_generation(conn)? != generation {
+        return Err(state_error(
+            "outbox completion",
+            "database generation changed",
+        ));
+    }
+    retire_pending_state(conn, &completed)?;
+    *cursor = next_cursor;
+    report.published = completed.len();
+    report.more = pending_state_exists(conn)?;
+    Ok(report)
+}
+
 /// Persist actual committed direct and shared receipts for the selected agent.
 /// Missing/non-recipient message IDs never fabricate a recovery receipt.
 pub fn persist_receipts(
@@ -2748,12 +3070,14 @@ mod tests {
              CREATE TABLE message_thread_assignments (message_id INTEGER PRIMARY KEY, assignment_json TEXT NOT NULL);
              CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id));
              CREATE TABLE project_mailbox_receipts (message_id INTEGER, agent_id INTEGER, read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id));
+             CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY, project_id INTEGER, kind TEXT, delivered_ts INTEGER);
              CREATE TABLE agent_links (id INTEGER PRIMARY KEY, a_project_id INTEGER, a_agent_id INTEGER, b_project_id INTEGER, b_agent_id INTEGER, status TEXT, reason TEXT, created_ts INTEGER, updated_ts INTEGER, expires_ts INTEGER);
              INSERT INTO projects VALUES (7, 'sender-project', '/work/sender'), (19, 'recipient-project', '/work/recipient');
              INSERT INTO agents VALUES (17, 7, 'BlueLake'), (29, 19, 'RedFox');
              INSERT INTO messages(id, project_id, created_ts, subject) VALUES (41, 19, 100, 'Cross-project message'), (52, 19, 200, 'Shared project message');
              INSERT INTO message_recipients VALUES (41, 29, 111, NULL);
              INSERT INTO project_mailbox_receipts VALUES (52, 29, 222, 333);
+             INSERT INTO project_mailbox_deliveries VALUES (52, 19, 'to', 200);
              INSERT INTO agent_links VALUES (93, 7, 17, 19, 29, 'ApPrOvEd', 'review', 10, 20, 999999);",
         ).unwrap();
     }
@@ -2767,6 +3091,429 @@ mod tests {
         .unwrap()
         .unwrap();
         (manifest, records)
+    }
+
+    fn install_pending_state_schema(conn: &impl SyncQuery) {
+        for migration in crate::schema::schema_migrations_base() {
+            if matches!(
+                migration.id.as_str(),
+                "v1_create_table_recovery_receipt_outbox"
+                    | "v1_create_table_recovery_contact_outbox"
+            ) || migration.id.starts_with("v38_trg_recovery_")
+            {
+                conn.execute_raw(&migration.up).unwrap();
+            }
+        }
+    }
+
+    fn assert_pending_state_replays_retained_snapshots(conn: &impl SyncQuery, root: &Path) {
+        populate_database(conn);
+        conn.execute_raw(
+            "UPDATE message_recipients SET read_ts = NULL, ack_ts = NULL; \
+             UPDATE project_mailbox_receipts SET read_ts = NULL, ack_ts = NULL; \
+             UPDATE agent_links SET status = 'pending'",
+        )
+        .unwrap();
+        install_pending_state_schema(conn);
+        let manifest = ensure_checkpoint(conn, root).unwrap();
+        conn.execute_raw(
+            "BEGIN IMMEDIATE; \
+             DELETE FROM message_recipients WHERE message_id = 41; \
+             INSERT INTO message_recipients VALUES (41,29,111,NULL); \
+             UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41; \
+             DELETE FROM project_mailbox_receipts WHERE message_id = 52; \
+             INSERT INTO project_mailbox_receipts VALUES (52,29,222,NULL); \
+             UPDATE project_mailbox_receipts SET ack_ts = 555 WHERE message_id = 52; \
+             DELETE FROM agent_links WHERE id = 93; \
+             INSERT INTO agent_links VALUES (94,7,17,19,29,'pending','new lifetime',30,40,NULL); \
+             UPDATE agent_links SET status = 'blocked', updated_ts = 7 WHERE id = 94; \
+             COMMIT",
+        )
+        .unwrap();
+        // Model a process exit before any filesystem publication, followed by
+        // retention or metadata cleanup. Only the committed outbox survives.
+        conn.execute_raw(
+            "DELETE FROM message_recipients; DELETE FROM project_mailbox_receipts; \
+             DELETE FROM project_mailbox_deliveries; DELETE FROM messages; DELETE FROM agent_links",
+        )
+        .unwrap();
+        let report = try_reconcile_pending_state(
+            conn,
+            root,
+            &mut PendingStateCursor::default(),
+            32,
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!((report.attempted, report.published), (3, 3));
+        assert!(!report.more);
+        assert_sealed_inventory(root);
+
+        // A real reconstruction consumer restores the source-deleted snapshots
+        // onto the matching canonical message/identity rows.
+        let recovered = database();
+        recovered
+            .execute_raw(
+                "CREATE UNIQUE INDEX recovery_contact_pair ON agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id); \
+                 UPDATE message_recipients SET read_ts = NULL, ack_ts = NULL; \
+                 UPDATE project_mailbox_receipts SET read_ts = NULL, ack_ts = NULL; \
+                 DELETE FROM agent_links",
+            )
+            .unwrap();
+        crate::reconstruct_state::restore(&recovered, root, true, Some(&manifest)).unwrap();
+        for (table, read, ack) in [
+            ("message_recipients", 111, 444),
+            ("project_mailbox_receipts", 222, 555),
+        ] {
+            let rows = query(
+                &recovered,
+                &format!("SELECT read_ts, ack_ts FROM {table}"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), read);
+            assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), ack);
+        }
+        let rows = query(
+            &recovered,
+            "SELECT status, updated_ts FROM agent_links",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
+        assert_eq!(rows[0].get_named::<i64>("updated_ts").unwrap(), 7);
+    }
+
+    #[test]
+    fn pending_state_replays_retained_snapshots_on_both_database_engines() {
+        let canonical_root = tempfile::tempdir().unwrap();
+        assert_pending_state_replays_retained_snapshots(
+            &crate::CanonicalDbConn::open_memory().unwrap(),
+            canonical_root.path(),
+        );
+        let runtime_root = tempfile::tempdir().unwrap();
+        assert_pending_state_replays_retained_snapshots(
+            &crate::DbConn::open_memory().unwrap(),
+            runtime_root.path(),
+        );
+    }
+
+    #[test]
+    fn pending_state_survives_reopen_without_a_publication_intent() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("outbox.sqlite3");
+        let root = temporary.path().join("archive");
+        let conn = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+        populate_database(&conn);
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, &root).unwrap();
+        conn.execute_raw("UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41")
+            .unwrap();
+        let previous = read_revision_witness(&root).unwrap().unwrap();
+        drop(conn);
+
+        let reopened = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+        assert_eq!(read_revision_witness(&root).unwrap().unwrap(), previous);
+        let report = try_reconcile_pending_state(
+            &reopened,
+            &root,
+            &mut PendingStateCursor::default(),
+            1,
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(report.published, 1);
+        assert!(!report.more);
+        assert!(records(&root).1.iter().any(|record| matches!(record,
+            RecoveryRecord::Receipt(receipt) if receipt.message_id == 41 && receipt.ack_ts == Some(444))));
+        assert_sealed_inventory(&root);
+    }
+
+    #[test]
+    fn pending_state_cancellation_does_not_skip_the_selected_version() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        conn.execute_raw("UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41")
+            .unwrap();
+        let mut cursor = PendingStateCursor::default();
+        let checkpoints = std::cell::Cell::new(0);
+        let report = try_reconcile_pending_state(&conn, root.path(), &mut cursor, 1, &|| {
+            checkpoints.set(checkpoints.get() + 1);
+            checkpoints.get() < 3
+        })
+        .unwrap();
+        assert!(report.interrupted && report.more);
+        assert_eq!((report.attempted, report.published), (1, 0));
+        assert_eq!(cursor.receipt_after, 0);
+
+        conn.execute_raw("UPDATE project_mailbox_receipts SET ack_ts = 555 WHERE message_id = 52")
+            .unwrap();
+        let report =
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 1, &|| true).unwrap();
+        assert_eq!(report.published, 1);
+        assert!(report.more);
+        let remaining =
+            query(&conn, "SELECT message_id FROM recovery_receipt_outbox", &[]).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].get_named::<i64>("message_id").unwrap(), 52);
+    }
+
+    #[test]
+    fn pending_state_replacement_survives_acknowledging_an_older_snapshot() {
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("racing-outbox.sqlite3");
+        let root = temporary.path().join("archive");
+        let conn = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+        conn.execute_raw("PRAGMA journal_mode=WAL").unwrap();
+        populate_database(&conn);
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, &root).unwrap();
+        conn.execute_raw("UPDATE agent_links SET reason = 'first publication' WHERE id = 93")
+            .unwrap();
+        let first_version: i64 = query(&conn, "SELECT version FROM recovery_contact_outbox", &[])
+            .unwrap()[0]
+            .get_named("version")
+            .unwrap();
+        let peer = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+        AFTER_RECORD_REPLACE_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                // A later committed block replaces this exact key while the
+                // publisher still reads its earlier WAL snapshot.
+                peer.execute_raw(
+                    "UPDATE agent_links SET status = 'blocked', updated_ts = 7 WHERE id = 93",
+                )
+                .unwrap();
+            }));
+        });
+        let mut cursor = PendingStateCursor::default();
+        let first = try_reconcile_pending_state(&conn, &root, &mut cursor, 1, &|| true).unwrap();
+        assert_eq!(first.published, 1);
+        assert!(first.more);
+        let pending = query(
+            &conn,
+            "SELECT version, status FROM recovery_contact_outbox",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].get_named::<i64>("version").unwrap() > first_version);
+        assert_eq!(pending[0].get_named::<String>("status").unwrap(), "blocked");
+        assert_sealed_inventory(&root);
+
+        // A newer foreground publication may win before the next background
+        // turn. Draining its retained version must not restore the old approval.
+        persist_contact(&conn, &root, 17, 29).unwrap();
+        let second = try_reconcile_pending_state(&conn, &root, &mut cursor, 1, &|| true).unwrap();
+        assert_eq!(second.published, 1);
+        assert!(!second.more);
+        let latest = records(&root)
+            .1
+            .into_iter()
+            .rev()
+            .find_map(|record| match record {
+                RecoveryRecord::Contact(contact) => Some(contact),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(latest.status, "blocked");
+        assert_eq!(latest.updated_ts, 7);
+        assert_sealed_inventory(&root);
+    }
+
+    #[test]
+    fn pending_state_interrupted_publication_keeps_all_versions_and_cursor() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        conn.execute_raw(
+            "UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41; \
+             UPDATE agent_links SET status = 'blocked', updated_ts = 7 WHERE id = 93",
+        )
+        .unwrap();
+        let mut cursor = PendingStateCursor::default();
+        AFTER_RECORD_REPLACE_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| panic!("exit before final publication seal")));
+        });
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true)
+        }));
+        assert!(interrupted.is_err());
+        assert!(read_revision_witness(root.path()).unwrap().is_none());
+        assert!(pending_state_exists(&conn).unwrap());
+        assert_eq!((cursor.receipt_after, cursor.contact_after), (0, 0));
+        let pending = query(
+            &conn,
+            "SELECT (SELECT COUNT(*) FROM recovery_receipt_outbox) \
+                    + (SELECT COUNT(*) FROM recovery_contact_outbox) AS count",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(pending[0].get_named::<i64>("count").unwrap(), 2);
+        let retried =
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).unwrap();
+        assert_eq!(retried.published, 2);
+        assert!(!retried.more);
+        assert_sealed_inventory(root.path());
+    }
+
+    #[test]
+    fn pending_state_invalid_contacts_never_reseal_an_older_approval() {
+        for oversized in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let conn = database();
+            install_pending_state_schema(&conn);
+            ensure_checkpoint(&conn, root.path()).unwrap();
+            persist_contact(&conn, root.path(), 17, 29).unwrap();
+            if oversized {
+                conn.execute_sync(
+                    "UPDATE agent_links SET status = 'blocked', reason = ? WHERE id = 93",
+                    &[Value::Text(
+                        "x".repeat(usize::try_from(MAX_RECORD_BYTES).unwrap() + 1),
+                    )],
+                )
+                .unwrap();
+            } else {
+                conn.execute_raw("UPDATE agent_links SET status = 'unknown' WHERE id = 93")
+                    .unwrap();
+            }
+            let mut cursor = PendingStateCursor::default();
+            assert!(
+                try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).is_err()
+            );
+            assert!(read_revision_witness(root.path()).unwrap().is_none());
+            assert!(pending_state_exists(&conn).unwrap());
+            assert_eq!((cursor.receipt_after, cursor.contact_after), (0, 0));
+
+            conn.execute_raw(
+                "UPDATE agent_links SET status = 'blocked', reason = 'valid block', updated_ts = 7 WHERE id = 93",
+            )
+            .unwrap();
+            let repaired =
+                try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).unwrap();
+            assert_eq!(repaired.published, 1);
+            assert!(!repaired.more);
+            assert_sealed_inventory(root.path());
+        }
+    }
+
+    #[test]
+    fn pending_state_invalid_receipt_keeps_the_revision_unsealed() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        conn.execute_raw("UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41")
+            .unwrap();
+        conn.execute_sync(
+            "UPDATE recovery_receipt_outbox SET message_subject = ? WHERE message_id = 41",
+            &[Value::Text(
+                "x".repeat(usize::try_from(MAX_RECORD_BYTES).unwrap() + 1),
+            )],
+        )
+        .unwrap();
+        let mut cursor = PendingStateCursor::default();
+        assert!(
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).is_err()
+        );
+        assert!(read_revision_witness(root.path()).unwrap().is_none());
+        assert!(pending_state_exists(&conn).unwrap());
+        assert_eq!(cursor.receipt_after, 0);
+        conn.execute_raw(
+            "UPDATE recovery_receipt_outbox SET message_subject = 'Cross-project message' WHERE message_id = 41",
+        )
+        .unwrap();
+        let repaired =
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).unwrap();
+        assert_eq!(repaired.published, 1);
+        assert!(!repaired.more);
+        assert_sealed_inventory(root.path());
+    }
+
+    #[test]
+    fn pending_state_batches_bound_work_without_scanning_receipt_history() {
+        struct BoundedSource<'a> {
+            conn: &'a crate::CanonicalDbConn,
+            maximum_rows: std::cell::Cell<usize>,
+        }
+        impl SyncQuery for BoundedSource<'_> {
+            fn query_sync(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Row>, sqlmodel_core::Error> {
+                assert!(!sql.contains("ORDER BY r.agent_id, r.message_id"));
+                assert!(!sql.contains("WHERE l.id > ?"));
+                let rows = self.conn.query_sync(sql, params)?;
+                self.maximum_rows
+                    .set(self.maximum_rows.get().max(rows.len()));
+                Ok(rows)
+            }
+
+            fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+                self.conn.execute_raw(sql)
+            }
+        }
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        for id in 1000..1080 {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages(id,project_id,created_ts,subject) VALUES({id},19,{id},'queued'); \
+                 INSERT INTO message_recipients VALUES({id},29,111,444)"
+            )).unwrap();
+        }
+        let bounded = BoundedSource {
+            conn: &conn,
+            maximum_rows: std::cell::Cell::new(0),
+        };
+        let mut cursor = PendingStateCursor::default();
+        let mut published = 0;
+        for expected in [32, 32, 16] {
+            let report =
+                try_reconcile_pending_state(&bounded, root.path(), &mut cursor, 1000, &|| true)
+                    .unwrap();
+            assert_eq!(report.attempted, expected);
+            assert_eq!(report.published, expected);
+            published += report.published;
+            assert_eq!(report.more, published < 80);
+        }
+        assert_eq!(published, 80);
+        assert_eq!(bounded.maximum_rows.get(), 1);
+        assert_sealed_inventory(root.path());
+    }
+
+    #[test]
+    fn pending_state_respects_cancellation_and_never_waits_for_the_state_lock() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        let absent = root.path().join("not-created");
+        let mut cursor = PendingStateCursor::default();
+        let cancelled =
+            try_reconcile_pending_state(&conn, &absent, &mut cursor, 32, &|| false).unwrap();
+        assert!(cancelled.interrupted && cancelled.more);
+        assert_eq!(cancelled.attempted, 0);
+        assert!(!absent.exists());
+
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        conn.execute_raw("UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41")
+            .unwrap();
+        let state = LockedState::open(root.path(), false).unwrap();
+        let started = Instant::now();
+        let contended =
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).unwrap();
+        assert!(contended.contended && contended.more);
+        assert_eq!(contended.attempted, 0);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        drop(state);
+        let resumed =
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).unwrap();
+        assert_eq!(resumed.published, 1);
+        assert!(!resumed.more);
     }
 
     fn assert_sealed_inventory(root: &Path) -> IncrementalInventory {
@@ -4397,7 +5144,10 @@ mod tests {
                 if let Some(state) = sample() {
                     return state;
                 }
-                assert!(Instant::now() < deadline, "recovery snapshot mutex stayed busy");
+                assert!(
+                    Instant::now() < deadline,
+                    "recovery snapshot mutex stayed busy"
+                );
                 std::thread::sleep(Duration::from_millis(1));
             }
         }
@@ -4479,8 +5229,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         note_pending_archive_paths(root.path(), ["first".into()]);
         let first = claim_archive_paths(root.path()).unwrap();
-        assert!(pending_archive_roots(true).iter().any(|path| path == root.path()));
-        assert!(!pending_archive_roots(false).iter().any(|path| path == root.path()));
+        assert!(
+            pending_archive_roots(true)
+                .iter()
+                .any(|path| path == root.path())
+        );
+        assert!(
+            !pending_archive_roots(false)
+                .iter()
+                .any(|path| path == root.path())
+        );
         // A newer write to the very same path still needs publication.
         note_pending_archive_paths(root.path(), ["first".into(), "second".into()]);
         first.complete();

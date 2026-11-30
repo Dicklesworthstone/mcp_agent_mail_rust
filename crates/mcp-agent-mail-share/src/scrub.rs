@@ -2238,8 +2238,7 @@ mod tests {
             let conn = Conn::open_file(db.display().to_string()).unwrap();
             for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
                 assert_eq!(
-                    count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}"))
-                        .unwrap(),
+                    count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}")).unwrap(),
                     i64::from(preset == ScrubPreset::Archive),
                     "preset={preset:?}, table={table}"
                 );
