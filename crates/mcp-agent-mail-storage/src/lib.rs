@@ -6945,6 +6945,10 @@ struct CoalescerRequestRetry {
     /// Deferred work yields to overflow even when its failure was not proven
     /// request-specific and therefore did not consume the retirement budget.
     yielded: bool,
+    /// A failed individual stays a singleton on later turns so it cannot
+    /// repeatedly force healthy neighbors through batch isolation. Unattempted
+    /// outage suffixes and same-author failures retain their normal batching.
+    isolate: bool,
 }
 
 struct CoalescerSpillRepo {
@@ -9293,20 +9297,25 @@ mod coalescer_batch_groups {
 
     /// Keep request order while merging only disjoint paths from one author.
     /// A conflict ends the current group, not batching for the entire drain.
+    /// Previously isolated failures keep their own group so they cannot force
+    /// healthy neighbors through individual commits on every retry.
     /// Paths are borrowed; grouping never clones or rewrites queued requests.
     pub(super) fn contiguous_ranges<'a>(
-        requests: impl IntoIterator<Item = (&'a str, &'a str, &'a [String])>,
+        requests: impl IntoIterator<Item = (&'a str, &'a str, &'a [String], bool)>,
         max_batch_size: usize,
     ) -> Vec<Range<usize>> {
         let max_batch_size = max_batch_size.max(1);
         let mut ranges = Vec::new();
         let mut paths = HashSet::new();
         let mut author = None;
+        let mut previous_isolated = false;
         let mut start = 0;
         let mut end = 0;
-        for (index, (name, email, request_paths)) in requests.into_iter().enumerate() {
+        for (index, (name, email, request_paths, isolate)) in requests.into_iter().enumerate() {
             if index > start
-                && (index - start >= max_batch_size
+                && (isolate
+                    || previous_isolated
+                    || index - start >= max_batch_size
                     || author != Some((name, email))
                     || request_paths
                         .iter()
@@ -9317,6 +9326,7 @@ mod coalescer_batch_groups {
                 start = index;
             }
             author = Some((name, email));
+            previous_isolated = isolate;
             paths.extend(request_paths.iter().map(String::as_str));
             end = index + 1;
         }
@@ -9344,9 +9354,12 @@ mod coalescer_batch_groups {
 
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     32,
                 ),
                 vec![0..16, 16..32],
@@ -9358,7 +9371,7 @@ mod coalescer_batch_groups {
             let shared = paths(&["threads/shared.md"]);
             assert_eq!(
                 contiguous_ranges(
-                    (0..32).map(|_| ("Test", "test@example.com", shared.as_slice())),
+                    (0..32).map(|_| ("Test", "test@example.com", shared.as_slice(), false)),
                     32
                 ),
                 (0..32).map(|index| index..index + 1).collect::<Vec<_>>(),
@@ -9372,18 +9385,24 @@ mod coalescer_batch_groups {
                 .collect::<Vec<_>>();
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     3,
                 ),
                 vec![0..3, 3..6, 6..7],
             );
             assert_eq!(
                 contiguous_ranges(
-                    requests
-                        .iter()
-                        .map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    requests.iter().map(|paths| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        false
+                    )),
                     0,
                 ),
                 (0..7).map(|index| index..index + 1).collect::<Vec<_>>(),
@@ -9399,10 +9418,10 @@ mod coalescer_batch_groups {
             assert_eq!(
                 contiguous_ranges(
                     [
-                        ("First", "same@example.com", a.as_slice()),
-                        ("Second", "same@example.com", b.as_slice()),
-                        ("Second", "other@example.com", c.as_slice()),
-                        ("Second", "other@example.com", d.as_slice()),
+                        ("First", "same@example.com", a.as_slice(), false),
+                        ("Second", "same@example.com", b.as_slice(), false),
+                        ("Second", "other@example.com", c.as_slice(), false),
+                        ("Second", "other@example.com", d.as_slice(), false),
                     ],
                     32,
                 ),
@@ -9417,10 +9436,87 @@ mod coalescer_batch_groups {
             let c = paths(&["a.md"]);
             assert_eq!(
                 contiguous_ranges(
-                    [&a, &b, &c].map(|paths| ("Test", "test@example.com", paths.as_slice())),
+                    [&a, &b, &c].map(|paths| ("Test", "test@example.com", paths.as_slice(), false)),
                     32,
                 ),
                 vec![0..2, 2..3],
+            );
+        }
+
+        #[test]
+        fn isolated_retry_keeps_healthy_prefix_and_suffix_batched() {
+            let requests = (0..7)
+                .map(|index| vec![format!("{index}.md")])
+                .collect::<Vec<_>>();
+            assert_eq!(
+                contiguous_ranges(
+                    requests.iter().enumerate().map(|(index, paths)| (
+                        "Test",
+                        "test@example.com",
+                        paths.as_slice(),
+                        index == 3,
+                    )),
+                    32,
+                ),
+                vec![0..3, 3..4, 4..7],
+            );
+        }
+
+        #[test]
+        fn isolated_edges_and_consecutive_retries_keep_exact_order() {
+            let requests = (0..6)
+                .map(|index| vec![format!("{index}.md")])
+                .collect::<Vec<_>>();
+            for (isolated, expected) in [
+                (vec![0], vec![0..1, 1..6]),
+                (vec![5], vec![0..5, 5..6]),
+                (vec![2, 3], vec![0..2, 2..3, 3..4, 4..6]),
+                (
+                    (0..6).collect::<Vec<_>>(),
+                    (0..6).map(|index| index..index + 1).collect::<Vec<_>>(),
+                ),
+            ] {
+                assert_eq!(
+                    contiguous_ranges(
+                        requests.iter().enumerate().map(|(index, paths)| (
+                            "Test",
+                            "test@example.com",
+                            paths.as_slice(),
+                            isolated.contains(&index),
+                        )),
+                        32,
+                    ),
+                    expected,
+                    "isolated request positions: {isolated:?}",
+                );
+            }
+        }
+
+        #[test]
+        fn isolation_preserves_author_path_and_size_boundaries() {
+            let requests = [
+                paths(&["shared.md"]),
+                paths(&["before.md"]),
+                paths(&["retry.md"]),
+                paths(&["shared.md"]),
+                paths(&["after.md"]),
+                paths(&["shared.md"]),
+                paths(&["fresh-6.md"]),
+                paths(&["fresh-7.md"]),
+                paths(&["fresh-8.md"]),
+                paths(&["fresh-9.md"]),
+            ];
+            assert_eq!(
+                contiguous_ranges(
+                    requests.iter().enumerate().map(|(index, paths)| (
+                        if index < 6 { "First" } else { "Second" },
+                        "same@example.com",
+                        paths.as_slice(),
+                        index == 2,
+                    )),
+                    3,
+                ),
+                vec![0..2, 2..3, 3..5, 5..6, 6..9, 9..10],
             );
         }
 
@@ -9476,6 +9572,7 @@ fn coalescer_commit_batch(
                 request.git_author_name.as_str(),
                 request.git_author_email.as_str(),
                 request.rel_paths.as_slice(),
+                request.retry.isolate,
             )
         }),
         configured_coalescer_batch_size(),
@@ -9521,10 +9618,12 @@ fn coalescer_commit_batch(
                     continue;
                 }
                 if group.len() == 1 {
+                    let mut request = group[0].clone();
+                    request.retry.isolate = true;
                     if scope == CoalescerFailureScope::Request {
-                        failed_requests.push(group[0].clone());
+                        failed_requests.push(request);
                     } else {
-                        deferred_requests.push(group[0].clone());
+                        deferred_requests.push(request);
                     }
                     continue;
                 }
@@ -9559,11 +9658,15 @@ fn coalescer_commit_batch(
                                     failed_requests.extend_from_slice(&group[offset..]);
                                     continue 'groups;
                                 }
-                                CoalescerFailureScope::Request => {
-                                    failed_requests.push(request.clone());
-                                }
-                                CoalescerFailureScope::Unclassified => {
-                                    deferred_requests.push(request.clone());
+                                CoalescerFailureScope::Request
+                                | CoalescerFailureScope::Unclassified => {
+                                    let mut request = request.clone();
+                                    request.retry.isolate = true;
+                                    if scope == CoalescerFailureScope::Request {
+                                        failed_requests.push(request);
+                                    } else {
+                                        deferred_requests.push(request);
+                                    }
                                 }
                             }
                         }
@@ -19938,6 +20041,46 @@ mod tests {
             coalescer_commit_failure_scope(tmp.path(), &config, &invalid),
             CoalescerFailureScope::Request
         ));
+    }
+
+    #[test]
+    fn coalescer_failure_scope_keeps_real_filter_refusal_unclassified() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        {
+            let mut git_config = repo.config().unwrap();
+            git_config.set_str("core.autocrlf", "input").unwrap();
+            git_config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let config = Config {
+            git_author_name: "Failure Scope".to_string(),
+            git_author_email: "scope@example.com".to_string(),
+            ..Config::default()
+        };
+        let blocked = tmp.path().join("blocked.md");
+        let healthy = tmp.path().join("healthy.md");
+        fs::write(&blocked, b"refused conversion\r\n").unwrap();
+        fs::write(&healthy, b"safe line endings\n").unwrap();
+
+        // The same real content-filter refusal reaches both publication
+        // paths. It proves one artifact failed, without proving a permanent
+        // request fault or a repository-wide outage.
+        let source_error = repo.blob_path(&blocked).unwrap_err();
+        assert_eq!(source_error.class(), git2::ErrorClass::Filter);
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &source_error.into()),
+            CoalescerFailureScope::Unclassified
+        ));
+        assert!(repo.blob_path(&healthy).is_ok());
+        let mut index = repo.index().unwrap();
+        let index_error = index.add_path(Path::new("blocked.md")).unwrap_err();
+        assert_eq!(index_error.class(), git2::ErrorClass::Filter);
+        assert!(matches!(
+            coalescer_commit_failure_scope(tmp.path(), &config, &index_error.into()),
+            CoalescerFailureScope::Unclassified
+        ));
+        assert!(index.add_path(Path::new("healthy.md")).is_ok());
+        assert_eq!(fs::read(&blocked).unwrap(), b"refused conversion\r\n");
     }
 
     #[test]
@@ -39207,6 +39350,182 @@ mod tests {
             assert_eq!(snapshot.commits, 2);
             assert_eq!(snapshot.batched, 3);
             assert_eq!(snapshot.errors, 1);
+        });
+    }
+
+    #[test]
+    fn coalescer_isolated_filter_failure_preserves_healthy_batching() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_isolated_filter_failure_preserves_healthy_batching",
+        ) {
+            return;
+        }
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            let tmp = TempDir::new().unwrap();
+            let repo = Repository::init(tmp.path()).unwrap();
+            {
+                let mut git_config = repo.config().unwrap();
+                git_config.set_str("core.autocrlf", "input").unwrap();
+                git_config.set_bool("core.safecrlf", true).unwrap();
+            }
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(3));
+            let metrics = &mcp_agent_mail_core::global_metrics().storage;
+            let retired_before = metrics.commit_retired_requests_total.load();
+            let attempts_before = metrics.commit_attempts_total.load();
+            let blocked_bytes = b"retained filter refusal\r\n";
+            fs::write(tmp.path().join("blocked.md"), blocked_bytes).unwrap();
+            let mut blocked = coalescer_group_test_request(
+                "filter-refused request".to_string(),
+                vec!["blocked.md".to_string()],
+            );
+            blocked.enqueued_at = Instant::now().checked_sub(Duration::from_secs(60)).unwrap();
+            let original = blocked.clone();
+            CommitCoalescer::enqueue_to_repo(&rq, blocked, 8);
+            for path in ["initial-a.md", "initial-b.md"] {
+                fs::write(tmp.path().join(path), format!("initial {path}\n")).unwrap();
+                CommitCoalescer::enqueue_to_repo(
+                    &rq,
+                    coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                    8,
+                );
+            }
+
+            // The first merged attempt discovers the refused artifact by
+            // attempting each member. Later turns must retain that knowledge.
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 4);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 2);
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.lock().unwrap().errors, 2);
+            {
+                let queue = rq.queue.lock().unwrap();
+                assert_eq!(queue.len(), 1);
+                assert!(queue[0].retry.isolate);
+                assert_eq!(queue[0].retry.failures, 0);
+                assert_eq!(queue[0].retry.first_failure_commits, None);
+            }
+
+            for turn in 0..3 {
+                for index in 0..3 {
+                    let path = format!("healthy-{turn}-{index}.md");
+                    fs::write(
+                        tmp.path().join(&path),
+                        format!("healthy turn {turn} file {index}\n"),
+                    )
+                    .unwrap();
+                    CommitCoalescer::enqueue_to_repo(
+                        &rq,
+                        coalescer_group_test_request(path.clone(), vec![path]),
+                        8,
+                    );
+                    pending.fetch_add(1, Ordering::Relaxed);
+                }
+                let attempts_before = metrics.commit_attempts_total.load();
+                let (commits_before, batched_before, errors_before) = {
+                    let snapshot = stats.lock().unwrap();
+                    (snapshot.commits, snapshot.batched, snapshot.errors)
+                };
+                assert!(coalescer_test_process_pass(
+                    tmp.path(),
+                    &rq,
+                    &stats,
+                    &sizes,
+                    &pending
+                ));
+                assert_eq!(
+                    metrics.commit_attempts_total.load() - attempts_before,
+                    2,
+                    "retry the refused member once and commit the healthy run together"
+                );
+                {
+                    let snapshot = stats.lock().unwrap();
+                    assert_eq!(snapshot.commits - commits_before, 1);
+                    assert_eq!(snapshot.batched - batched_before, 3);
+                    assert_eq!(snapshot.errors - errors_before, 1);
+                    assert_eq!(snapshot.retired_requests, 0);
+                }
+                assert_eq!(pending.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), 1);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                {
+                    let queue = rq.queue.lock().unwrap();
+                    assert_eq!(queue.len(), 1);
+                    let retained = &queue[0];
+                    assert_eq!(retained.message, original.message);
+                    assert_eq!(retained.enqueued_at, original.enqueued_at);
+                    assert_eq!(retained.enqueued_wall, original.enqueued_wall);
+                    assert_eq!(retained.git_author_name, original.git_author_name);
+                    assert_eq!(retained.git_author_email, original.git_author_email);
+                    assert_eq!(retained.rel_paths, original.rel_paths);
+                    assert_eq!(retained.retry.failures, 0);
+                    assert_eq!(retained.retry.first_failure_commits, None);
+                    assert!(retained.retry.yielded);
+                    assert!(retained.retry.isolate);
+                }
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                assert!(tree.get_path(Path::new("blocked.md")).is_err());
+                for index in 0..3 {
+                    let path = format!("healthy-{turn}-{index}.md");
+                    let entry = tree.get_path(Path::new(&path)).unwrap();
+                    assert_eq!(
+                        repo.find_blob(entry.id()).unwrap().content(),
+                        format!("healthy turn {turn} file {index}\n").as_bytes()
+                    );
+                }
+            }
+            assert_eq!(
+                fs::read(tmp.path().join("blocked.md")).unwrap(),
+                blocked_bytes
+            );
+            assert_eq!(metrics.commit_retired_requests_total.load(), retired_before);
+
+            // Repair the artifact itself without replacing its retained
+            // request or relaxing the repository's content-filter policy.
+            fs::write(tmp.path().join("blocked.md"), b"retained filter refusal\n").unwrap();
+            let attempts_before = metrics.commit_attempts_total.load();
+            assert!(!coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(metrics.commit_attempts_total.load() - attempts_before, 1);
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.queue.lock().unwrap().is_empty());
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 12);
+            assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 6);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.failure_streak.load(Ordering::Relaxed), 0);
+            assert!(rq.retry_after.lock().unwrap().is_none());
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = tree.get_path(Path::new("blocked.md")).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                b"retained filter refusal\n"
+            );
+            for path in ["initial-a.md", "initial-b.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("initial {path}\n").as_bytes()
+                );
+            }
+            let snapshot = stats.lock().unwrap();
+            assert_eq!(snapshot.commits, 6);
+            assert_eq!(snapshot.batched, 12);
+            assert_eq!(snapshot.errors, 5);
+            assert_eq!(snapshot.retired_requests, 0);
         });
     }
 
