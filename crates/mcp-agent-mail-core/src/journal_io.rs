@@ -136,6 +136,55 @@ impl JournalDirectory {
         self.validate_binding()
     }
 
+    /// Durably publish immutable bytes for a caller-owned record ID. The caller
+    /// serializes publications for each name and reserves its ".pending" sibling.
+    /// Reuse the verified prefix of an interrupted write so repeated storage
+    /// failures leave at most one staging file for this record. A conflicting
+    /// stage or final record is preserved for inspection.
+    pub fn publish_immutable(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        use std::io::{Read as _, Write as _};
+
+        validate_entry_name(name)?;
+        let verify_final = || -> io::Result<bool> {
+            let file = match self.open_file(name, JournalFileMode::Read) {
+                Ok(file) => file,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+                Err(error) => return Err(error),
+            };
+            let mut prior = Vec::new();
+            (&file).take(bytes.len() as u64 + 1).read_to_end(&mut prior)?;
+            if prior != bytes {
+                return Err(invalid("conflicting immutable journal record"));
+            }
+            self.sync()?;
+            self.validate_file(name, &file)?;
+            Ok(true)
+        };
+        if verify_final()? {
+            return Ok(());
+        }
+
+        let stage = format!(".{name}.pending");
+        let mut file = self.open_file(&stage, JournalFileMode::Lock)?;
+        let mut prefix = Vec::new();
+        (&mut file)
+            .take(bytes.len() as u64 + 1)
+            .read_to_end(&mut prefix)?;
+        if !bytes.starts_with(&prefix) {
+            return Err(invalid("conflicting immutable journal staging file"));
+        }
+        // The read cursor is at EOF. Append only the missing bytes.
+        file.write_all(&bytes[prefix.len()..])?;
+        file.sync_all()?;
+        self.validate_file(&stage, &file)?;
+        if !verify_final()? {
+            rename_file_at(&self.directory, &stage, name)?;
+            self.sync()?;
+            self.validate_file(name, &file)?;
+        }
+        Ok(())
+    }
+
     /// Publish a complete replacement through retained directory handles.
     ///
     /// The writer may stream a large checkpoint into the private temporary
@@ -400,6 +449,30 @@ mod tests {
     use std::io::{Read as _, Write as _};
 
     const DIRECTORY: &str = "degraded_intents";
+
+    #[test]
+    fn immutable_publication_resumes_one_stage_and_preserves_conflicts() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = JournalDirectory::open(root.path(), DIRECTORY, true).unwrap();
+        let dir = journal.directory_path();
+        let stage = dir.join(".record.json.pending");
+        let destination = dir.join("record.json");
+        std::fs::write(&stage, b"partial ").unwrap();
+        for _ in 0..3 {
+            assert!(journal.publish_immutable("record.json", b"other").is_err());
+            assert_eq!(std::fs::read(&stage).unwrap(), b"partial ");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+            assert!(!destination.exists());
+        }
+        let bytes = b"partial record\n";
+        journal.publish_immutable("record.json", bytes).unwrap();
+        journal.publish_immutable("record.json", bytes).unwrap();
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        assert!(journal.publish_immutable("record.json", b"changed").is_err());
+        assert_eq!(std::fs::read(destination).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    }
 
     #[test]
     fn read_only_open_does_not_create_missing_authority() {
