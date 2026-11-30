@@ -3592,6 +3592,70 @@ mod tests {
     }
 
     #[test]
+    fn negative_queries_and_groups_keep_project_facets() {
+        let bridge = setup_bridge_with_docs();
+        let cases: &[(&str, &[i64])] = &[
+            ("NOT migration", &[2]),
+            ("-migration", &[2]),
+            ("NOT migration AND NOT checklist", &[]),
+            ("NOT migration NOT checklist", &[]),
+            ("NOT subject:migration", &[2]),
+            ("NOT body:plan", &[2]),
+            ("NOT \"migration plan\"", &[2]),
+            ("NOT id:1", &[2]),
+            ("NOT nonexistent", &[1, 2]),
+            ("deployment AND NOT migration", &[2]),
+            ("NOT migration AND deployment", &[2]),
+            ("(migrat*)", &[1]),
+            ("subject:(deploy*)", &[2]),
+            ("migration AND (review OR deployment)", &[1]),
+            ("(migration OR deployment) AND checklist", &[2]),
+        ];
+        for canonical_candidates in [false, true] {
+            for &(text, expected) in cases {
+                let query = PlannerQuery::messages(text, 1);
+                let mut ids = bridge
+                    .search_inner(&query, canonical_candidates)
+                    .unwrap()
+                    .into_iter()
+                    .map(|hit| hit.id)
+                    .collect::<Vec<_>>();
+                ids.sort_unstable();
+                assert_eq!(
+                    ids, expected,
+                    "{text:?}, canonical_candidates={canonical_candidates}"
+                );
+            }
+            for text in [
+                "NOT migration OR NOT checklist",
+                "NOT subject:\"\"",
+                "NOT body:\"!!!\"",
+                "NOT id:notanumber",
+                "migration NOT unknown:field",
+                "unknown:\"migration review",
+                "migration NOT \"unterminated",
+                "migration (review",
+                "( )",
+                "( * )",
+                "(* OR *)",
+                "(( * ))",
+                "subject:\"\" AND NOT migration",
+                "( AND OR )",
+                "-migrat*",
+            ] {
+                let query = PlannerQuery::messages(text, 1);
+                assert!(
+                    bridge
+                        .search_inner(&query, canonical_candidates)
+                        .unwrap()
+                        .is_empty(),
+                    "refused query {text:?} must not become project-wide browsing"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn search_project_scoped() {
         let bridge = setup_bridge_with_docs();
         let query = PlannerQuery::messages("plan", 1);
