@@ -6940,9 +6940,12 @@ struct CoalescerRequestRetry {
     failures: u32,
     /// Isolated inconclusive failures corroborated by forward Git history.
     ambiguous_failures: u32,
-    /// Last tip sampled for this request. Consume each change at most once,
-    /// including when a healthy peer ran in a separate size-one batch.
+    /// Furthest observed tip since the last repository outage. A rewind or
+    /// failed lookup cannot replace it with an earlier observation.
     last_inconclusive_head: Option<CoalescerRetryHead>,
+    /// Published history already charged to the ambiguous failure budget.
+    /// Survives outage resets so restoring an old tip cannot charge it again.
+    charged_inconclusive_head: Option<CoalescerRetryHead>,
     /// Repository progress before the first proven request/author failure.
     first_failure_commits: Option<u64>,
     /// Allocated on the first chargeable failure, before any repair handoff.
@@ -9825,6 +9828,7 @@ fn coalescer_commit_batch(
     if repository_failure {
         deferred_requests.extend(inconclusive);
         for request in &mut deferred_requests {
+            // Reset sampling after recovery, but preserve consumed history.
             request.retry.last_inconclusive_head = None;
         }
     } else if !inconclusive.is_empty() {
@@ -9835,13 +9839,27 @@ fn coalescer_commit_batch(
         let baseline = first_inconclusive_head.into_inner().flatten();
         for mut request in inconclusive {
             let previous = request.retry.last_inconclusive_head.or(baseline);
-            request.retry.last_inconclusive_head = now;
             let advanced = now.zip(previous).is_some_and(|(tip, old)| {
                 observation_repo
                     .as_ref()
                     .is_some_and(|repo| tip.advances(old, repo))
             });
-            if advanced {
+            // Do not let a rewind, unrelated history, or failed lookup turn
+            // already observed history into fresh progress on a later pass.
+            request.retry.last_inconclusive_head = if advanced { now } else { previous.or(now) };
+            let fresh_progress = advanced
+                && request.retry.charged_inconclusive_head.is_none_or(|charged| {
+                    // The normal path has one ancestry query. After an outage
+                    // the observation baseline may be older than charged work.
+                    Some(charged) == previous
+                        || now.is_some_and(|tip| {
+                            observation_repo
+                                .as_ref()
+                                .is_some_and(|repo| tip.advances(charged, repo))
+                        })
+                });
+            if fresh_progress {
+                request.retry.charged_inconclusive_head = now;
                 failed_requests.push(request.after_failure(CoalescerFailureScope::Unclassified));
             } else {
                 deferred_requests.push(request);
@@ -39420,6 +39438,136 @@ mod tests {
         let tree = repo.head().unwrap().peel_to_tree().unwrap();
         assert!(tree.get_path(Path::new("blocked.md")).is_err());
         assert_eq!(tree.len(), usize::try_from(COALESCER_REQUEST_FAILURE_LIMIT).unwrap());
+    }
+
+    #[test]
+    fn coalescer_rewinds_do_not_reuse_retry_progress() {
+        if !isolated_coalescer_regression("tests::coalescer_rewinds_do_not_reuse_retry_progress") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("archive");
+        let repo = Repository::init(&root).unwrap();
+        {
+            let mut config = repo.config().unwrap();
+            config.set_str("core.autocrlf", "input").unwrap();
+            config.set_bool("core.safecrlf", true).unwrap();
+        }
+        let (first, next, fork, later) = {
+            let tree_id = repo.treebuilder(None).unwrap().write().unwrap();
+            let tree = repo.find_tree(tree_id).unwrap();
+            let author = Signature::now("Witness", "test@example.com").unwrap();
+            let commit = |message: &str, parents: &[&git2::Commit<'_>]| {
+                repo.commit(None, &author, &author, message, &tree, parents)
+                    .unwrap()
+            };
+            let first = repo.find_commit(commit("first", &[])).unwrap();
+            let next = repo.find_commit(commit("next", &[&first])).unwrap();
+            let fork = commit("fork", &[&first]);
+            let later = commit("later", &[&next]);
+            (first.id(), next.id(), fork, later)
+        };
+        let branch = "refs/heads/retry-witness";
+        let publish = |repo: &Repository, tip| {
+            repo.reference(branch, tip, true, "retry progress regression")
+                .unwrap();
+            repo.set_head(branch).unwrap();
+        };
+        publish(&repo, first);
+
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        let source = b"retained filter refusal\r\n";
+        fs::write(root.join("blocked.md"), source).unwrap();
+        let request = coalescer_group_test_request("blocked".into(), vec!["blocked.md".into()]);
+        let oldest = request.enqueued_at;
+        CommitCoalescer::enqueue_to_repo(&rq, request, 8);
+        let pass = || coalescer_test_process_pass(&root, &rq, &stats, &sizes, &pending);
+        let assert_retained = |expected| {
+            assert_eq!(pending.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 1);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+            let queue = rq.queue.lock().unwrap();
+            assert_eq!(queue.len(), 1);
+            assert_eq!(queue[0].retry.ambiguous_failures, expected);
+            assert_eq!(queue[0].retry.failures, 0);
+            assert_eq!(queue[0].enqueued_at, oldest);
+            assert_eq!(fs::read(root.join("blocked.md")).unwrap(), source);
+            assert!(!root.join(".git").join(COMMIT_REPAIR_DIR).exists());
+        };
+
+        assert!(pass());
+        assert_retained(0);
+        // The initial observation is not new progress when it reappears.
+        repo.set_head("refs/heads/unborn-retry-witness").unwrap();
+        assert!(pass());
+        assert_retained(0);
+        publish(&repo, first);
+        assert!(pass());
+        assert_retained(0);
+        publish(&repo, next);
+        assert!(pass());
+        assert_retained(1);
+        // These are the same two commits on every turn, not fresh peer work.
+        for _ in 0..COALESCER_REQUEST_FAILURE_LIMIT + 2 {
+            for tip in [first, next] {
+                publish(&repo, tip);
+                assert!(pass());
+                assert_retained(1);
+            }
+        }
+        for tip in [fork, next] {
+            publish(&repo, tip);
+            assert!(pass());
+            assert_retained(1);
+        }
+        repo.set_head("refs/heads/unborn-retry-witness").unwrap();
+        assert!(pass());
+        assert_retained(1);
+        publish(&repo, next);
+        assert!(pass());
+        assert_retained(1);
+        drop(repo);
+
+        // An outage resets the observation baseline, but must not forget
+        // which published history has already consumed the retry budget.
+        let preserved_git = tmp.path().join("preserved-git");
+        fs::rename(root.join(".git"), &preserved_git).unwrap();
+        assert!(pass());
+        assert_retained(1);
+        fs::rename(&preserved_git, root.join(".git")).unwrap();
+        let repo = Repository::open(&root).unwrap();
+        for tip in [first, next] {
+            publish(&repo, tip);
+            assert!(pass());
+            assert_retained(1);
+        }
+
+        publish(&repo, later);
+        assert!(pass());
+        assert_retained(2);
+        assert!(pass());
+        assert_retained(2);
+        fs::write(root.join("blocked.md"), b"repaired request\n").unwrap();
+        assert!(!pass());
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 1);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert!(repo.graph_descendant_of(head.id(), later).unwrap());
+        let entry = head
+            .tree()
+            .unwrap()
+            .get_path(Path::new("blocked.md"))
+            .unwrap();
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"repaired request\n"
+        );
     }
 
     #[test]
