@@ -41139,10 +41139,10 @@ mod tests {
                 if replace_incarnation {
                     assert!(matches!(
                         result,
-                        Err(DbError::InvalidArgument {
+                        Err(asupersync::OutcomeError::Err(DbError::InvalidArgument {
                             field: "session_identity_mismatch",
                             ..
-                        })
+                        }))
                     ));
                     assert!(
                         crate::cache::read_cache()

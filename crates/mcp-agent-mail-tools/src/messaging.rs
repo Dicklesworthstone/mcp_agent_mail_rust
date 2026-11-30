@@ -1377,81 +1377,89 @@ async fn resolve_or_register_agent(
     let agent_name_norm = mcp_agent_mail_core::models::normalize_agent_name(agent_name)
         .unwrap_or_else(|| agent_name.to_string());
 
-    let agent = match mcp_agent_mail_db::queries::get_agent(
-        ctx.cx(),
-        pool,
-        project_id,
-        &agent_name_norm,
-    )
-    .await
-    {
-        Outcome::Ok(agent) => Ok(agent),
-        Outcome::Err(DbError::NotFound { .. })
-            if config.messaging_auto_register_recipients
-                && !config.messaging_fail_closed_send_profile =>
+    let agent =
+        match mcp_agent_mail_db::queries::get_agent(ctx.cx(), pool, project_id, &agent_name_norm)
+            .await
         {
-            // br-kp1in.15: never mint a same-name placeholder for a peer the
-            // sender reaches through a cross-project contact link.
-            if let Some(sender_id) = sender.id
-                && let Some((peer_project_id, peer_name)) =
-                    cross_project_contact_named(ctx, pool, project_id, sender_id, &agent_name_norm)
-                        .await?
+            Outcome::Ok(agent) => Ok(agent),
+            Outcome::Err(DbError::NotFound { .. })
+                if config.messaging_auto_register_recipients
+                    && !config.messaging_fail_closed_send_profile =>
             {
-                let peer_project = match mcp_agent_mail_db::queries::get_project_by_id(
-                    ctx.cx(),
-                    pool,
-                    peer_project_id,
-                )
-                .await
+                // br-kp1in.15: never mint a same-name placeholder for a peer the
+                // sender reaches through a cross-project contact link.
+                if let Some(sender_id) = sender.id
+                    && let Some((peer_project_id, peer_name)) = cross_project_contact_named(
+                        ctx,
+                        pool,
+                        project_id,
+                        sender_id,
+                        &agent_name_norm,
+                    )
+                    .await?
                 {
-                    Outcome::Ok(project) => project.human_key,
-                    _ => format!("project #{peer_project_id}"),
-                };
-                return Err(cross_project_recipient_error(
-                    &peer_name,
-                    &peer_project,
-                    "it is your contact in project",
-                ));
-            }
-            // GH#335: likewise for a name registered in another project of the
-            // same product. The product bus aggregates reads across linked
-            // projects but does not route mail, so a local placeholder would
-            // strand the message while the real agent never sees it.
-            if let Some((peer_project, peer_name)) = db_outcome_to_mcp_result(
-                mcp_agent_mail_db::queries::find_agent_in_product_peer_projects(
-                    ctx.cx(),
+                    let peer_project = match mcp_agent_mail_db::queries::get_project_by_id(
+                        ctx.cx(),
+                        pool,
+                        peer_project_id,
+                    )
+                    .await
+                    {
+                        Outcome::Ok(project) => project.human_key,
+                        _ => format!("project #{peer_project_id}"),
+                    };
+                    return Err(cross_project_recipient_error(
+                        &peer_name,
+                        &peer_project,
+                        "it is your contact in project",
+                    ));
+                }
+                // GH#335: likewise for a name registered in another project of the
+                // same product. The product bus aggregates reads across linked
+                // projects but does not route mail, so a local placeholder would
+                // strand the message while the real agent never sees it.
+                if let Some((peer_project, peer_name)) = db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::find_agent_in_product_peer_projects(
+                        ctx.cx(),
+                        pool,
+                        project_id,
+                        &agent_name_norm,
+                    )
+                    .await,
+                )? {
+                    return Err(cross_project_recipient_error(
+                        &peer_name,
+                        &peer_project,
+                        "an agent with that name is registered in the same product's project",
+                    ));
+                }
+                // Proof gate (fail-closed): auto-registering an unknown recipient
+                // here cannot carry a signed `registration_proof` bundle, so when
+                // the gate is enabled we refuse instead of minting an unproven
+                // identity (program/model="unknown"). Without this, `send_message`
+                // to a non-existent recipient was a side door around the gate.
+                // Disabled gate = no-op, so default auto-register behavior is
+                // preserved exactly.
+                crate::proof_gate::reject_auto_registration_if_enabled(
+                    "send_message auto-registration of recipient",
+                )?;
+                create_placeholder_recipient(
+                    ctx,
                     pool,
                     project_id,
+                    project_slug,
                     &agent_name_norm,
+                    config,
                 )
-                .await,
-            )? {
-                return Err(cross_project_recipient_error(
-                    &peer_name,
-                    &peer_project,
-                    "an agent with that name is registered in the same product's project",
-                ));
-            }
-            // Proof gate (fail-closed): auto-registering an unknown recipient
-            // here cannot carry a signed `registration_proof` bundle, so when
-            // the gate is enabled we refuse instead of minting an unproven
-            // identity (program/model="unknown"). Without this, `send_message`
-            // to a non-existent recipient was a side door around the gate.
-            // Disabled gate = no-op, so default auto-register behavior is
-            // preserved exactly.
-            crate::proof_gate::reject_auto_registration_if_enabled(
-                "send_message auto-registration of recipient",
-            )?;
-            create_placeholder_recipient(ctx, pool, project_id, project_slug, &agent_name_norm, config)
                 .await
-        }
-        Outcome::Err(e) => Err(db_error_to_mcp_error(e)),
-        Outcome::Cancelled(_) => Err(McpError::request_cancelled()),
-        Outcome::Panicked(p) => Err(McpError::internal_error(format!(
-            "Internal panic: {}",
-            p.message()
-        ))),
-    }?;
+            }
+            Outcome::Err(e) => Err(db_error_to_mcp_error(e)),
+            Outcome::Cancelled(_) => Err(McpError::request_cancelled()),
+            Outcome::Panicked(p) => Err(McpError::internal_error(format!(
+                "Internal panic: {}",
+                p.message()
+            ))),
+        }?;
     enqueue_agent_semantic_index(&agent);
     Ok(agent)
 }
@@ -1469,7 +1477,14 @@ async fn create_placeholder_recipient(
     use mcp_agent_mail_db::queries;
 
     let outcome = queries::create_agent(
-        ctx.cx(), pool, project_id, name, "unknown", "unknown", None, None,
+        ctx.cx(),
+        pool,
+        project_id,
+        name,
+        "unknown",
+        "unknown",
+        None,
+        None,
     )
     .await;
     match outcome {
@@ -2040,8 +2055,16 @@ async fn push_recipient(
     let agent = if let Some(existing) = recipient_map.get(&name_key) {
         existing.clone()
     } else {
-        let agent = match resolve_or_register_agent(ctx, pool, project_id, project_slug, name, sender, config)
-            .await
+        let agent = match resolve_or_register_agent(
+            ctx,
+            pool,
+            project_id,
+            project_slug,
+            name,
+            sender,
+            config,
+        )
+        .await
         {
             Ok(a) => a,
             Err(e) => {
@@ -5357,17 +5380,20 @@ pub async fn fetch_inbox(
         } else {
             None
         };
-        if let Some(live_sqlite_path) = live_sqlite_path
-            && !shared_ids.is_empty()
-        {
-            match mcp_agent_mail_db::project_mailbox::mark_project_mailbox_read_batch_sync_if_live(
+        if let Some(live_sqlite_path) = live_sqlite_path {
+            let outcome = mcp_agent_mail_db::sync::mark_inbox_read_batch_sync_if_live(
                 ctx.cx(),
                 live_sqlite_path,
                 read_pool.storage_root(),
                 agent_id,
+                &ids,
                 &shared_ids,
                 &|| ctx.ensure_live().is_ok(),
-            ) {
+            );
+            // Publication can fail after COMMIT. Invalidate that state too.
+            mcp_agent_mail_db::read_cache()
+                .invalidate_inbox_stats_scoped(live_sqlite_path, agent_id);
+            match outcome {
                 Outcome::Ok(Some(batch)) => {
                     apply_auto_read_timestamp(&mut messages, &batch.message_ids, batch.read_ts);
                 }
@@ -5375,47 +5401,14 @@ pub async fn fetch_inbox(
                 Outcome::Err(error)
                     if mcp_agent_mail_db::recovery_state::is_publication_error(&error) =>
                 {
-                    return Err(auto_read_recovery_error(error, &shared_ids));
-                }
-                Outcome::Err(e) => tracing::warn!(
-                    agent_id = agent_id,
-                    count = shared_ids.len(),
-                    error = %e,
-                    "project mailbox auto-mark-read on fetch_inbox failed"
-                ),
-                Outcome::Cancelled(_) => return Err(McpError::request_cancelled()),
-                Outcome::Panicked(payload) => {
-                    return db_outcome_to_mcp_result(Outcome::Panicked(payload));
-                }
-            }
-        }
-        if let Some(live_sqlite_path) = live_sqlite_path {
-            match mcp_agent_mail_db::sync::mark_messages_read_batch_sync_if_live(
-                ctx.cx(),
-                live_sqlite_path,
-                read_pool.storage_root(),
-                agent_id,
-                &ids,
-                &|| ctx.ensure_live().is_ok(),
-            ) {
-                Outcome::Ok(Some(batch)) => {
-                    apply_auto_read_timestamp(&mut messages, &batch.message_ids, batch.read_ts);
-                    mcp_agent_mail_db::read_cache()
-                        .invalidate_inbox_stats_scoped(live_sqlite_path, agent_id);
-                }
-                Outcome::Ok(None) => {
-                    mcp_agent_mail_db::read_cache()
-                        .invalidate_inbox_stats_scoped(live_sqlite_path, agent_id);
-                }
-                Outcome::Err(error)
-                    if mcp_agent_mail_db::recovery_state::is_publication_error(&error) =>
-                {
-                    return Err(auto_read_recovery_error(error, &ids));
+                    let mut affected = ids;
+                    affected.extend(shared_ids);
+                    return Err(auto_read_recovery_error(error, &affected));
                 }
                 Outcome::Err(e) => {
                     tracing::warn!(
                         agent_id = agent_id,
-                        count = ids.len(),
+                        count = ids.len() + shared_ids.len(),
                         error = %e,
                         "batch auto-mark-read on fetch_inbox failed"
                     );
@@ -5840,7 +5833,8 @@ fn auto_read_recovery_error(error: DbError, message_ids: &[i64]) -> McpError {
         "RECOVERY_STATE_UNAVAILABLE",
         format!(
             "Inbox read receipts may already have committed, but their recovery state could not be preserved. \
-             After restoring archive access, retry mark_message_read or acknowledge_message for the supplied message IDs. {error}"
+             After restoring archive access, retry the same fetch_inbox request. \
+             Durable recovery intent retains any committed receipts. {error}"
         ),
         true,
         json!({ "message_ids": message_ids, "read_may_have_committed": true }),
@@ -6772,6 +6766,22 @@ mod tests {
         }
     }
 
+    // These receipt tests need an existing mailbox, as the live query-only
+    // fetch lane does. Prepare the full production schema outside the timed
+    // native checkout; keep its default 10-second deadline unchanged. The
+    // original cold-initialization timeout is a separate startup failure.
+    async fn prepare_receipt_schema(cx: &Cx, path: &std::path::Path) {
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(path.to_str().unwrap())
+            .expect("receipt fixture migration connection");
+        conn.execute_raw(mcp_agent_mail_db::schema::PRAGMA_DB_INIT_SQL)
+            .expect("receipt fixture migration pragmas");
+        mcp_agent_mail_db::schema::migrate_to_latest(cx, &conn)
+            .await
+            .into_result()
+            .expect("complete production receipt fixture schema");
+        drop(conn);
+    }
+
     async fn register_agent_row(cx: &Cx, pool: &DbPool, project_id: i64, name: &str) -> AgentRow {
         match queries::register_agent(
             cx,
@@ -7046,14 +7056,8 @@ mod tests {
                     crate::session_identity::bind(&ctx, &before);
                     let response = match action {
                         "bulk" => {
-                            mark_all_read(
-                                &ctx,
-                                project.human_key.clone(),
-                                name.into(),
-                                None,
-                                None,
-                            )
-                            .await
+                            mark_all_read(&ctx, project.human_key.clone(), name.into(), None, None)
+                                .await
                         }
                         "peek" => {
                             fetch_inbox(
@@ -7126,11 +7130,17 @@ mod tests {
                         .expect("durable receipt");
                     assert_eq!(rows.len(), 1);
                     assert_eq!(
-                        rows[0].get_named::<Option<i64>>("read_ts").unwrap().is_some(),
+                        rows[0]
+                            .get_named::<Option<i64>>("read_ts")
+                            .unwrap()
+                            .is_some(),
                         action != "peek"
                     );
                     assert_eq!(
-                        rows[0].get_named::<Option<i64>>("ack_ts").unwrap().is_some(),
+                        rows[0]
+                            .get_named::<Option<i64>>("ack_ts")
+                            .unwrap()
+                            .is_some(),
                         action == "ack"
                     );
                 }
@@ -7156,6 +7166,7 @@ mod tests {
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime installs inbox receipt test context");
                 let ctx = McpContext::new(cx.clone(), 1);
+                prepare_receipt_schema(&cx, database_path).await;
                 let pool = DbPool::new(&DbPoolConfig {
                     database_url: database_url.clone(),
                     ..DbPoolConfig::default()
@@ -7445,6 +7456,7 @@ mod tests {
             rt.block_on(async {
                 let cx = Cx::current().expect("runtime context");
                 let ctx = McpContext::new(cx.clone(), 1);
+                prepare_receipt_schema(&cx, &mailbox.database_path).await;
                 let pool = DbPool::new(&DbPoolConfig {
                     database_url: mailbox.database_url.clone(),
                     storage_root: Some(mailbox.storage_root.clone()),
@@ -7503,7 +7515,7 @@ mod tests {
                         Some("RECOVERY_STATE_UNAVAILABLE")
                     );
                     assert!(failure.message.contains("may already have committed"));
-                    assert!(failure.message.contains("retry mark_message_read"));
+                    assert!(failure.message.contains("retry the same fetch_inbox request"));
                     std::fs::write(&active, &manifest).unwrap();
 
                     let conn = pool.acquire(&cx).await.into_result().unwrap();
@@ -7542,6 +7554,88 @@ mod tests {
                     }).unwrap();
                     assert!(preserved, "the fetch retry must durably preserve the committed receipt");
                 }
+            });
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn fetch_inbox_mixed_receipts_roll_back_together_before_publication() {
+        with_messaging_mailbox(&[], |mailbox| {
+            let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime context");
+                prepare_receipt_schema(&cx, &mailbox.database_path).await;
+                let ctx = McpContext::new(cx.clone(), 1);
+                let pool = DbPool::new(&DbPoolConfig::from_env()).expect("native fixture pool");
+                let project = ensure_project_row(&cx, &pool, "/mixed-receipt-refusal").await;
+                let project_id = project.id.unwrap();
+                let sender = register_agent_row(&cx, &pool, project_id, "RedFox").await;
+                let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                let agent_id = recipient.id.unwrap();
+                let mut ids = Vec::new();
+                for shared in [false, true] {
+                    let recipients = if shared { vec![] } else { vec![(agent_id, "to")] };
+                    ids.push(queries::create_message_with_recipients_topic(
+                        &cx, &pool, project_id, sender.id.unwrap(),
+                        "mixed receipt refusal", "body", None, None, None,
+                        "normal", true, "[]", &recipients, shared.then_some("to"),
+                    ).await.into_result().expect("seed real delivery").id.unwrap());
+                }
+                let fetch = || fetch_inbox(
+                    &ctx, project.human_key.clone(), recipient.name.clone(),
+                    None, None, None, Some(true), Some(true), None, None, Some(true),
+                );
+                fetch_inbox(
+                    &ctx, project.human_key.clone(), recipient.name.clone(),
+                    None, None, None, None, Some(true), None, None, Some(false),
+                ).await.expect("warm read-only inbox");
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                // The second lane changes generation inside its transaction.
+                // Real precommit authority validation must refuse it. The
+                // rollback must also undo the earlier shared-lane receipt.
+                conn.execute_raw(&format!(
+                    "CREATE TABLE receipt_fault_control(enabled INTEGER NOT NULL);
+                     INSERT INTO receipt_fault_control VALUES(1);
+                     CREATE TRIGGER receipt_generation_fault AFTER UPDATE OF read_ts ON message_recipients
+                     WHEN NEW.message_id={} AND (SELECT enabled FROM receipt_fault_control)=1
+                     BEGIN UPDATE db_identity SET generation_id='receipt-generation-fault'; END;",
+                    ids[0],
+                )).unwrap();
+                let generation = conn.query_sync("SELECT generation_id FROM db_identity", &[])
+                    .unwrap()[0].get_named::<String>("generation_id").unwrap();
+                drop(conn);
+                let witness = mailbox.storage_root.join("recovery-state/read-revision.json");
+                let before = std::fs::read(&witness).unwrap();
+                let error = fetch().await.expect_err("mixed publication must refuse the changed generation");
+                assert_eq!(crate::tool_error_code(&error), Some("RECOVERY_STATE_UNAVAILABLE"));
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                assert_eq!(conn.query_sync("SELECT generation_id FROM db_identity", &[])
+                    .unwrap()[0].get_named::<String>("generation_id").unwrap(), generation);
+                let direct = conn.query_sync("SELECT read_ts,ack_ts FROM message_recipients WHERE agent_id=?", &[sqlmodel_core::Value::BigInt(agent_id)]).unwrap();
+                assert_eq!(direct.len(), 1);
+                assert_eq!(direct[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+                assert_eq!(direct[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                assert!(conn.query_sync("SELECT message_id FROM project_mailbox_receipts WHERE agent_id=?", &[sqlmodel_core::Value::BigInt(agent_id)]).unwrap().is_empty(), "failed fetch must leave shared mail unread for the same retry");
+                assert_eq!(std::fs::read(&witness).unwrap(), before);
+                conn.execute_raw("UPDATE receipt_fault_control SET enabled=0").unwrap();
+                drop(conn);
+                let retried: Value = serde_json::from_str(&fetch().await.expect("same unread-only fetch retries both lanes")).unwrap();
+                assert_eq!(retried.as_array().unwrap().len(), 2);
+                assert!(retried.as_array().unwrap().iter().all(|message| !message["read_ts"].is_null() && message["ack_ts"].is_null()));
+                let mut preserved = Vec::new();
+                mcp_agent_mail_db::recovery_state::visit_records(&mailbox.storage_root, |record| {
+                    if let mcp_agent_mail_db::recovery_state::RecoveryRecord::Receipt(receipt) = record
+                        && receipt.agent.id == agent_id && ids.contains(&receipt.message_id)
+                    {
+                        preserved.push((receipt.message_id, receipt.read_ts, receipt.ack_ts));
+                    }
+                    Ok(())
+                }).unwrap();
+                preserved.sort_unstable();
+                assert_eq!(preserved.len(), 2);
+                assert!(preserved.iter().all(|(_, read, ack)| read.is_some() && ack.is_none()));
+                assert_eq!(preserved[0].1, preserved[1].1, "one page commits one receipt timestamp");
             });
         });
     }
@@ -12600,7 +12694,12 @@ mod tests {
                 // placeholder claim. Re-run that exact claim with a case variant.
                 let winner = register_agent_row(&cx, &pool, project_id, "task.Agent").await;
                 let resolved = create_placeholder_recipient(
-                    &ctx, &pool, project_id, &project.slug, "task.agent", &config,
+                    &ctx,
+                    &pool,
+                    project_id,
+                    &project.slug,
+                    "task.agent",
+                    &config,
                 )
                 .await
                 .expect("route to the winning identity");
@@ -12618,7 +12717,12 @@ mod tests {
                 // Delivery wins first: the later explicit registration upgrades
                 // the same row, preserving the identity used for delivery.
                 let placeholder = create_placeholder_recipient(
-                    &ctx, &pool, project_id, &project.slug, "RedPeak", &config,
+                    &ctx,
+                    &pool,
+                    project_id,
+                    &project.slug,
+                    "RedPeak",
+                    &config,
                 )
                 .await
                 .expect("new placeholder");

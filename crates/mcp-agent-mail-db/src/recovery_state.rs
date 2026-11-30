@@ -2847,8 +2847,7 @@ mod tests {
             let root = PathBuf::from(root);
             let archive = root.join("archive");
             let conn =
-                crate::CanonicalDbConn::open_file(root.join("mailbox.sqlite3").to_str().unwrap())
-                    .unwrap();
+                crate::DbConn::open_file(root.join("mailbox.sqlite3").to_str().unwrap()).unwrap();
             let publication = ReceiptPublication::prepare(&conn, &archive, 29, &[41, 52]).unwrap();
             conn.execute_raw(
                 "BEGIN IMMEDIATE;
@@ -2870,7 +2869,9 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let archive = root.path().join("archive");
         let database = root.path().join("mailbox.sqlite3");
-        let conn = crate::CanonicalDbConn::open_file(database.to_str().unwrap()).unwrap();
+        let conn = crate::DbConn::open_file(database.to_str().unwrap()).unwrap();
+        conn.execute_raw("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;")
+            .unwrap();
         populate_database(&conn);
         conn.execute_raw(
             "UPDATE message_recipients SET read_ts = NULL;
@@ -2878,7 +2879,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ensure_checkpoint(&conn, &archive).unwrap().receipts, 0);
-        drop(conn);
+        crate::close_db_conn(conn, "receipt crash fixture before child");
         let thread = std::thread::current();
         let test = thread.name().unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap())
@@ -2909,7 +2910,7 @@ mod tests {
                 .any(|record| matches!(record, RecoveryRecord::Receipt(_)))
         );
 
-        let conn = crate::CanonicalDbConn::open_file(database.to_str().unwrap()).unwrap();
+        let conn = crate::DbConn::open_file(database.to_str().unwrap()).unwrap();
         assert_eq!(ensure_checkpoint(&conn, &archive).unwrap().receipts, 0);
         assert_sealed_inventory(&archive);
         let (_, records) = records(&archive);
@@ -4549,8 +4550,16 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         note_pending_archive_paths(root.path(), ["first".into()]);
         let first = claim_archive_paths(root.path()).unwrap();
-        assert!(pending_archive_roots(true).iter().any(|path| path == root.path()));
-        assert!(!pending_archive_roots(false).iter().any(|path| path == root.path()));
+        assert!(
+            pending_archive_roots(true)
+                .iter()
+                .any(|path| path == root.path())
+        );
+        assert!(
+            !pending_archive_roots(false)
+                .iter()
+                .any(|path| path == root.path())
+        );
         // A newer write to the very same path still needs publication.
         note_pending_archive_paths(root.path(), ["first".into(), "second".into()]);
         first.complete();

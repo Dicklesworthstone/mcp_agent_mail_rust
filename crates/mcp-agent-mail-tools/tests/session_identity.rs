@@ -497,7 +497,10 @@ fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
             let bob = create_identity(&other, &project).await;
             let original = stored_agent(&cx, &project, &alice).await;
             let pool = mcp_agent_mail_tools::tool_util::get_db_pool().expect("pool");
-            let read_pool = mcp_agent_mail_tools::tool_util::get_coalescer_bypass_read_db_pool()
+            let mut read_config = mcp_agent_mail_db::DbPoolConfig::from_env();
+            read_config.run_migrations = false;
+            read_config.warmup_connections = 0;
+            let read_pool = mcp_agent_mail_db::get_or_create_live_query_only_pool(&read_config)
                 .expect("live read pool");
 
             // Model recovery assigning the same numeric id and canonical name
@@ -526,10 +529,10 @@ fn reused_name_and_id_cannot_inherit_session_authority_from_a_stale_cache() {
             .expect_err("a delayed registration token write cannot change the replacement");
             assert!(matches!(
                 token_update,
-                mcp_agent_mail_db::DbError::InvalidArgument {
+                asupersync::OutcomeError::Err(mcp_agent_mail_db::DbError::InvalidArgument {
                     field: "session_identity_mismatch",
                     ..
-                }
+                })
             ));
             send_as(&other, &project, &bob, &alice)
                 .await

@@ -886,7 +886,7 @@ pub fn merge_inbox_rows(
 }
 
 /// A visible project delivery: `(message_id, read_ts, ack_ts)` of the viewer.
-type VisibleReceipt = (i64, Option<i64>, Option<i64>);
+pub(crate) type VisibleReceipt = (i64, Option<i64>, Option<i64>);
 
 /// Receipt state is authority, not best-effort display data. A malformed
 /// timestamp must never become an apparently unread/unacknowledged delivery.
@@ -906,7 +906,7 @@ pub(crate) fn receipt_timestamp(
 
 /// Message ids among `message_ids` that are project deliveries visible to
 /// `agent_id`, together with the agent's stored receipt.
-fn visible_receipts(
+pub(crate) fn visible_receipts(
     conn: &impl crate::pool::SyncQuery,
     agent_id: i64,
     message_ids: &[i64],
@@ -1062,7 +1062,7 @@ pub struct ProjectMailboxReadBatch {
 /// Do not trust affected-row counts: an ignored insert/update is not a receipt.
 /// Checking the complete observation also catches a trigger changing a receipt
 /// that was already read, or changing an ACK while recording another read.
-fn verify_read_receipts(
+pub(crate) fn verify_read_receipts(
     conn: &DbConn,
     agent_id: i64,
     message_ids: &[i64],
@@ -1122,22 +1122,8 @@ fn mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
     let result = (|| -> Result<Vec<i64>, ReceiptWriteError> {
         // Admission may have waited behind a peer after transport cancellation.
         checkpoint()?;
-        let mut updated = Vec::new();
         let mut expected = visible_receipts(conn, agent_id, &unique)?;
-        for (message_id, existing_read, _) in &mut expected {
-            if existing_read.is_some() {
-                continue;
-            }
-            for (sql, params) in
-                receipt_write_statements(ReceiptUpdate::Read, *message_id, agent_id, read_ts)
-            {
-                checkpoint()?;
-                conn.execute_sync(sql, &params)
-                    .map_err(|error| DbError::Sqlite(error.to_string()))?;
-            }
-            *existing_read = Some(read_ts);
-            updated.push(*message_id);
-        }
+        let updated = apply_read_receipts(conn, agent_id, read_ts, &mut expected, checkpoint)?;
         if !updated.is_empty() {
             verify_read_receipts(conn, agent_id, &unique, &mut expected)?;
         }
@@ -1149,6 +1135,33 @@ fn mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
         read_ts,
         message_ids: updated,
     }))
+}
+
+/// Apply an observed shared batch inside the caller's receipt transaction.
+/// The caller must verify it again after all other lanes and stats writes.
+pub(crate) fn apply_read_receipts(
+    conn: &DbConn,
+    agent_id: i64,
+    read_ts: i64,
+    expected: &mut [VisibleReceipt],
+    checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
+) -> Result<Vec<i64>, ReceiptWriteError> {
+    let mut updated = Vec::new();
+    for (message_id, existing_read, _) in expected {
+        if existing_read.is_some() {
+            continue;
+        }
+        for (sql, params) in
+            receipt_write_statements(ReceiptUpdate::Read, *message_id, agent_id, read_ts)
+        {
+            checkpoint()?;
+            conn.execute_sync(sql, &params)
+                .map_err(|error| DbError::Sqlite(error.to_string()))?;
+        }
+        *existing_read = Some(read_ts);
+        updated.push(*message_id);
+    }
+    Ok(updated)
 }
 
 /// Open `sqlite_path` and run [`mark_project_mailbox_read_batch_sync_conn`].

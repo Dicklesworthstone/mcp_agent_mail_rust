@@ -1673,36 +1673,8 @@ fn mark_messages_read_batch_sync_conn_with_checkpoint(
         checkpoint()?;
         // Observe the entire request before any chunk can change receipts.
         let mut expected = direct_read_receipts(conn, agent_id, &unique_message_ids)?;
-        let mut updated_message_ids = Vec::new();
-        for (&id, (existing_read, _)) in &mut expected {
-            if existing_read.is_none() {
-                *existing_read = Some(read_ts);
-                updated_message_ids.push(id);
-            }
-        }
-        for chunk in updated_message_ids.chunks(MAX_SYNC_IN_CLAUSE_ITEMS) {
-            checkpoint()?;
-            let sql = format!(
-                "UPDATE message_recipients \
-                 SET read_ts = ? \
-                 WHERE agent_id = ? AND read_ts IS NULL AND message_id IN ({})",
-                placeholders(chunk.len())
-            );
-            let mut params = Vec::with_capacity(2 + chunk.len());
-            params.push(Value::BigInt(read_ts));
-            params.push(Value::BigInt(agent_id));
-            for &message_id in chunk {
-                params.push(Value::BigInt(message_id));
-            }
-            conn.execute_sync(&sql, &params)
-                .map_err(|e| DbError::Sqlite(e.to_string()))?;
-        }
-
-        // Counts change only when a receipt flipped; a no-op batch must not
-        // pay the recount inside the write transaction.
-        if !updated_message_ids.is_empty() {
-            rebuild_agent_inbox_stats_sync(conn, agent_id)?;
-        }
+        let updated_message_ids =
+            apply_direct_read_receipts(conn, agent_id, read_ts, &mut expected, checkpoint)?;
         // Successful SQL execution is not proof of a receipt. Verify after
         // ALL chunks and stats writes: a late trigger must not undo earlier
         // reads, alter ACK state, or change an already-read requested row.
@@ -1722,6 +1694,148 @@ fn mark_messages_read_batch_sync_conn_with_checkpoint(
             message_ids: updated_message_ids,
         }),
     )
+}
+
+fn apply_direct_read_receipts(
+    conn: &DbConn,
+    agent_id: i64,
+    read_ts: i64,
+    expected: &mut SyncReadReceipts,
+    checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
+) -> Result<Vec<i64>, ReceiptWriteError> {
+    let mut updated = Vec::new();
+    for (&id, (existing_read, _)) in expected {
+        if existing_read.is_none() {
+            *existing_read = Some(read_ts);
+            updated.push(id);
+        }
+    }
+    for chunk in updated.chunks(MAX_SYNC_IN_CLAUSE_ITEMS) {
+        checkpoint()?;
+        let sql = format!(
+            "UPDATE message_recipients SET read_ts = ? \
+             WHERE agent_id = ? AND read_ts IS NULL AND message_id IN ({})",
+            placeholders(chunk.len())
+        );
+        let mut params = vec![Value::BigInt(read_ts), Value::BigInt(agent_id)];
+        params.extend(chunk.iter().copied().map(Value::BigInt));
+        conn.execute_sync(&sql, &params)
+            .map_err(|error| DbError::Sqlite(error.to_string()))?;
+    }
+    if !updated.is_empty() {
+        rebuild_agent_inbox_stats_sync(conn, agent_id)?;
+    }
+    Ok(updated)
+}
+
+/// Consume a materialized inbox page with one transaction and recovery witness.
+/// A shared receipt must not commit if the direct lane subsequently refuses:
+/// unread-only retries need to see the entire failed page again.
+pub fn mark_inbox_read_batch_sync_if_live(
+    cx: &asupersync::Cx,
+    sqlite_path: &str,
+    storage_root: &std::path::Path,
+    agent_id: i64,
+    direct_ids: &[i64],
+    shared_ids: &[i64],
+    request_live: &dyn Fn() -> bool,
+) -> asupersync::Outcome<Option<MarkMessagesReadBatch>, DbError> {
+    let checkpoint = || receipt_write_checkpoint(cx, request_live);
+    receipt_write_outcome((|| {
+        checkpoint()?;
+        if direct_ids.is_empty() && shared_ids.is_empty() {
+            return Ok(None);
+        }
+        let _activity = if sqlite_path == ":memory:" {
+            None
+        } else {
+            Some(
+                crate::write_barrier::try_begin_write_activity().ok_or_else(|| {
+                    DbError::ResourceBusy(
+                        "inbox read receipt is blocked by recovery admission; retry".into(),
+                    )
+                })?,
+            )
+        };
+        let conn = open_sync_conn(sqlite_path)?;
+        let result = (|| {
+            let mut all_ids = direct_ids.to_vec();
+            all_ids.extend_from_slice(shared_ids);
+            all_ids.sort_unstable();
+            all_ids.dedup();
+            let publication = (sqlite_path != ":memory:")
+                .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, &all_ids))
+                .transpose()?;
+            retry_receipt_archive_contention(publication.as_ref(), || {
+                mark_inbox_read_batch_sync_conn(
+                    &conn,
+                    agent_id,
+                    direct_ids,
+                    shared_ids,
+                    publication.as_ref(),
+                    &checkpoint,
+                )
+            })
+        })();
+        crate::close_db_conn(conn, "mark_inbox_read_batch_sync connection");
+        result
+    })())
+}
+
+fn mark_inbox_read_batch_sync_conn(
+    conn: &DbConn,
+    agent_id: i64,
+    direct_ids: &[i64],
+    shared_ids: &[i64],
+    publication: Option<&ReceiptPublication<'_>>,
+    checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
+) -> Result<Option<MarkMessagesReadBatch>, ReceiptWriteError> {
+    checkpoint()?;
+    let mut direct_ids = direct_ids.to_vec();
+    direct_ids.sort_unstable();
+    direct_ids.dedup();
+    let mut shared_ids = shared_ids.to_vec();
+    shared_ids.sort_unstable();
+    shared_ids.dedup();
+    let read_ts = crate::now_micros();
+    let transaction = SyncWriteTransaction::begin(conn)?;
+    let result = (|| {
+        checkpoint()?;
+        // Capture both observations before either lane can invoke triggers.
+        let mut direct = direct_read_receipts(conn, agent_id, &direct_ids)?;
+        let mut shared = crate::project_mailbox::visible_receipts(conn, agent_id, &shared_ids)?;
+        let mut updated = crate::project_mailbox::apply_read_receipts(
+            conn,
+            agent_id,
+            read_ts,
+            &mut shared,
+            checkpoint,
+        )?;
+        updated.extend(apply_direct_read_receipts(
+            conn,
+            agent_id,
+            read_ts,
+            &mut direct,
+            checkpoint,
+        )?);
+        // Verify both after every mutation: a later lane or stats trigger
+        // must not undo an earlier read or change an existing ACK.
+        if direct_read_receipts(conn, agent_id, &direct_ids)? != direct {
+            return Err(ReceiptWriteError::Database(DbError::Sqlite(
+                "direct read receipts did not match the requested state".into(),
+            )));
+        }
+        crate::project_mailbox::verify_read_receipts(conn, agent_id, &shared_ids, &mut shared)?;
+        checkpoint()?;
+        updated.sort_unstable();
+        updated.dedup();
+        Ok(updated)
+    })();
+    let updated = transaction.finish_receipts(result, publication, checkpoint)?;
+    Ok((!updated.is_empty()).then_some(MarkMessagesReadBatch {
+        read_ts,
+        message_ids: updated,
+    }))
 }
 
 /// Synchronously batch-mark multiple messages as read for a single agent.
@@ -5517,6 +5631,118 @@ mod tests {
             .unwrap();
         }
         test(&conn, project, recipient, first, second);
+    }
+
+    #[test]
+    fn mixed_receipts_verify_both_lanes_and_cancel_before_commit() {
+        for cancel_after_shared in [false, true] {
+            write_failure_fixture(|conn, project, recipient, first, second| {
+                let sender = conn
+                    .query_sync(
+                        "SELECT sender_id FROM messages WHERE id=?",
+                        &[Value::BigInt(first)],
+                    )
+                    .unwrap()[0]
+                    .get_named::<i64>("sender_id")
+                    .unwrap();
+                let shared = insert_message(conn, project, sender, "shared");
+                conn.execute_sync(
+                    "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES(?,?,'to',1000000)",
+                    &[Value::BigInt(shared), Value::BigInt(project)],
+                ).unwrap();
+                conn.execute_sync(
+                    "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(?,?,NULL,123)",
+                    &[Value::BigInt(shared), Value::BigInt(recipient)],
+                ).unwrap();
+                conn.execute_raw(&format!(
+                    "CREATE TABLE mixed_receipt_fault(enabled INTEGER NOT NULL);
+                     INSERT INTO mixed_receipt_fault VALUES({});
+                     CREATE TRIGGER corrupt_earlier_shared_ack AFTER UPDATE OF read_ts ON message_recipients
+                     WHEN NEW.message_id={first} AND (SELECT enabled FROM mixed_receipt_fault)=1
+                     BEGIN UPDATE project_mailbox_receipts SET ack_ts=999 WHERE message_id={shared} AND agent_id={recipient}; END;",
+                    i32::from(!cancel_after_shared),
+                )).unwrap();
+                let shared_state = || {
+                    conn.query_sync("SELECT read_ts,ack_ts FROM project_mailbox_receipts WHERE message_id=? AND agent_id=?",
+                        &[Value::BigInt(shared), Value::BigInt(recipient)]).unwrap().into_iter().next().unwrap()
+                };
+                let observed_shared_write = std::cell::Cell::new(false);
+                let failed = mark_inbox_read_batch_sync_conn(
+                    conn,
+                    recipient,
+                    &[first, second],
+                    &[shared],
+                    None,
+                    &|| {
+                        if cancel_after_shared
+                            && shared_state()
+                                .get_named::<Option<i64>>("read_ts")
+                                .unwrap()
+                                .is_some()
+                        {
+                            observed_shared_write.set(true);
+                            return Err(ReceiptWriteError::Cancelled(
+                                asupersync::CancelReason::user("request ended after shared update"),
+                            ));
+                        }
+                        Ok(())
+                    },
+                );
+                assert!(
+                    failed.is_err(),
+                    "a late fault cannot consume an earlier lane"
+                );
+                assert_eq!(observed_shared_write.get(), cancel_after_shared);
+                assert_no_fixture_reads(conn, recipient);
+                assert_eq!(
+                    shared_state().get_named::<Option<i64>>("read_ts").unwrap(),
+                    None
+                );
+                assert_eq!(
+                    shared_state().get_named::<Option<i64>>("ack_ts").unwrap(),
+                    Some(123)
+                );
+                conn.execute_raw("UPDATE mixed_receipt_fault SET enabled=0")
+                    .unwrap();
+                let committed = mark_inbox_read_batch_sync_conn(
+                    conn,
+                    recipient,
+                    &[first, second],
+                    &[shared],
+                    None,
+                    &|| Ok(()),
+                )
+                .unwrap()
+                .unwrap();
+                let mut expected = vec![first, second, shared];
+                expected.sort_unstable();
+                assert_eq!(committed.message_ids, expected);
+                assert_eq!(
+                    shared_state().get_named::<Option<i64>>("read_ts").unwrap(),
+                    Some(committed.read_ts)
+                );
+                assert_eq!(
+                    shared_state().get_named::<Option<i64>>("ack_ts").unwrap(),
+                    Some(123)
+                );
+                assert_eq!(
+                    mark_inbox_read_batch_sync_conn(
+                        conn,
+                        recipient,
+                        &[first, second],
+                        &[shared],
+                        None,
+                        &|| Ok(()),
+                    )
+                    .unwrap(),
+                    None
+                );
+                assert_eq!(
+                    shared_state().get_named::<Option<i64>>("read_ts").unwrap(),
+                    Some(committed.read_ts)
+                );
+            });
+        }
     }
 
     #[test]
