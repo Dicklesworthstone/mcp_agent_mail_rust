@@ -1749,6 +1749,7 @@ mod tests {
             pool_acquire_p95_us: 0,
             pool_utilization_pct: 0,
             pool_over_80_for_s: 0,
+            pool_sample_stale: false,
             wbq_depth_pct: 0,
             wbq_queue_p95_us: 0,
             wbq_over_80_for_s: 0,

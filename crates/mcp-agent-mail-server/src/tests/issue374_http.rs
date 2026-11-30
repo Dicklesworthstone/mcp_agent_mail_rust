@@ -716,12 +716,7 @@ fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
                 let request = scope.spawn(|| read_inbox(server.port, "GreenStone", true));
                 let deadline = Instant::now() + WAIT_BOUND;
                 loop {
-                    read_pool.sample_pool_stats_now();
-                    if mcp_agent_mail_core::global_metrics()
-                        .db
-                        .pool_pending_requests
-                        .load()
-                        > 0
+                    if read_pool.pool_stats().pending_requests > 0
                         && DISPATCH_INFLIGHT.load(Ordering::Acquire) > 0
                     {
                         break;
@@ -780,18 +775,9 @@ fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
             // strict assertions, but the accounting assertion runs after the
             // post-timeout usability evidence has been collected.
             wait_for_dispatch_drain();
-            read_pool.sample_pool_stats_now();
-            let pending_before_release = mcp_agent_mail_core::global_metrics()
-                .db
-                .pool_pending_requests
-                .load();
-            assert_eq!(
-                mcp_agent_mail_core::global_metrics()
-                    .db
-                    .pool_active_connections
-                    .load(),
-                1
-            );
+            let before_release = read_pool.pool_stats();
+            let pending_before_release = before_release.pending_requests;
+            assert_eq!(before_release.active_connections, 1);
             // Dispatch drain was proven while this contended lease was held.
             drop(lease);
             let mut followup_ms = Vec::new();
@@ -806,12 +792,11 @@ fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
                 followup_ms.push((read_end - read_start).as_millis());
             }
             wait_for_dispatch_drain();
-            read_pool.sample_pool_stats_now();
-            let metrics = &mcp_agent_mail_core::global_metrics().db;
-            let pending_after_followup = metrics.pool_pending_requests.load();
-            let total_after_followup = metrics.pool_total_connections.load();
-            let active_after_followup = metrics.pool_active_connections.load();
-            let idle_after_followup = metrics.pool_idle_connections.load();
+            let after_followup = read_pool.pool_stats();
+            let pending_after_followup = after_followup.pending_requests;
+            let total_after_followup = after_followup.total_connections;
+            let active_after_followup = after_followup.active_connections;
+            let idle_after_followup = after_followup.idle_connections;
             assert_receipts_unchanged(&pool, 8);
             server.stop().expect("graceful HTTP shutdown");
             println!(

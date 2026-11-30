@@ -147,6 +147,9 @@ pub struct HealthSignals {
     pub pool_acquire_p95_us: u64,
     pub pool_utilization_pct: u64,
     pub pool_over_80_for_s: u64,
+    /// A scheduled census has not supplied a fresh observation. Its last
+    /// pressure is retained; missing observations cannot certify recovery.
+    pub pool_sample_stale: bool,
     pub wbq_depth_pct: u64,
     pub wbq_queue_p95_us: u64,
     pub wbq_over_80_for_s: u64,
@@ -165,7 +168,26 @@ impl HealthSignals {
     /// `now_us` is the current time in microseconds (Unix epoch).
     #[must_use]
     pub const fn from_snapshot(snap: &GlobalMetricsSnapshot, now_us: u64) -> Self {
-        let pool_over_80_for_s = duration_since_s(snap.db.pool_over_80_since_us, now_us);
+        let pool_observation_us = if snap.db.pool_last_sample_us == 0 {
+            snap.db.pool_sampler_started_us
+        } else {
+            snap.db.pool_last_sample_us
+        };
+        let pool_sample_stale = pool_observation_us != 0
+            && (now_us < pool_observation_us
+                || now_us.saturating_sub(pool_observation_us)
+                    > crate::metrics::POOL_STATS_STALE_AFTER_US);
+        // A stalled sampler cannot prove that utilization stayed high after
+        // its last observation. Retain measured pressure, but do not grow the
+        // sustained-pressure duration using unobserved wall-clock time.
+        let pool_observed_at_us =
+            if snap.db.pool_last_sample_us != 0 && snap.db.pool_last_sample_us < now_us {
+                snap.db.pool_last_sample_us
+            } else {
+                now_us
+            };
+        let pool_over_80_for_s =
+            duration_since_s(snap.db.pool_over_80_since_us, pool_observed_at_us);
         let wbq_over_80_for_s = duration_since_s(snap.storage.wbq_over_80_since_us, now_us);
         let commit_over_80_for_s = duration_since_s(snap.storage.commit_over_80_since_us, now_us);
         // Pool-acquire latency is a cumulative histogram. If the pool is currently
@@ -233,6 +255,7 @@ impl HealthSignals {
             pool_acquire_p95_us,
             pool_utilization_pct: snap.db.pool_utilization_pct,
             pool_over_80_for_s,
+            pool_sample_stale,
             wbq_depth_pct,
             wbq_queue_p95_us,
             wbq_over_80_for_s,
@@ -267,6 +290,7 @@ impl HealthSignals {
 
         // Yellow: any elevated subsystem
         if self.pool_acquire_p95_us >= yellow::POOL_ACQUIRE_P95_US
+            || self.pool_sample_stale
             || self.pool_utilization_pct >= yellow::POOL_UTIL_PCT
             || self.pool_over_80_for_s >= yellow::OVER_80_DURATION_S
             || self.wbq_depth_pct >= yellow::WBQ_DEPTH_PCT
@@ -286,7 +310,8 @@ impl HealthSignals {
 
     /// Explain the observed pressure using the same signals as classification.
     /// Resource values must come from the snapshot used to construct these
-    /// signals. No probes run here, and stale samples are explicitly excluded.
+    /// signals. No probes run here. Stale resource probes are excluded; an
+    /// overdue pool census retains its last observed pressure explicitly.
     #[must_use]
     pub fn pressure_detail(
         &self,
@@ -294,6 +319,12 @@ impl HealthSignals {
         config: &crate::Config,
     ) -> String {
         let mut details = self.queue_pressure_details();
+        if self.pool_sample_stale {
+            details.push(
+                "pool census stale; retaining last observed pressure until sampling resumes"
+                    .to_string(),
+            );
+        }
         for (name, measurement, bytes, level, stale, thresholds) in [
             (
                 "memory",
@@ -791,6 +822,7 @@ mod tests {
             pool_acquire_p95_us: 0,
             pool_utilization_pct: 0,
             pool_over_80_for_s: 0,
+            pool_sample_stale: false,
             wbq_depth_pct: 0,
             wbq_queue_p95_us: 0,
             wbq_over_80_for_s: 0,
@@ -1601,6 +1633,68 @@ mod tests {
     }
 
     #[test]
+    fn stale_pool_census_retains_pressure_without_inventing_sustained_time() {
+        let mut snap = GlobalMetrics::default().snapshot();
+        let sampled_at_us = 1_000_000_000;
+        snap.db.pool_last_sample_us = sampled_at_us;
+        snap.db.pool_utilization_pct = 80;
+        snap.db.pool_over_80_since_us = sampled_at_us - 10_000_000;
+        let stalled_at_us = sampled_at_us + (red::OVER_80_DURATION_S + 10) * 1_000_000;
+        let stale = HealthSignals::from_snapshot(&snap, stalled_at_us);
+        assert!(stale.pool_sample_stale);
+        assert_eq!(stale.pool_over_80_for_s, 10);
+        assert_eq!(stale.classify(), HealthLevel::Yellow);
+
+        // Missing evidence cannot erase the last observed critical pressure.
+        snap.db.pool_utilization_pct = red::POOL_UTIL_PCT;
+        assert_eq!(
+            HealthSignals::from_snapshot(&snap, stalled_at_us).classify(),
+            HealthLevel::Red
+        );
+
+        // Only a new, actually idle census establishes recovery.
+        snap.db.pool_last_sample_us = stalled_at_us;
+        snap.db.pool_utilization_pct = 0;
+        snap.db.pool_over_80_since_us = 0;
+        let recovered = HealthSignals::from_snapshot(&snap, stalled_at_us);
+        assert!(!recovered.pool_sample_stale);
+        assert_eq!(recovered.classify(), HealthLevel::Green);
+    }
+
+    #[test]
+    fn stale_idle_pool_census_reports_degraded_observation() {
+        let mut snap = GlobalMetrics::default().snapshot();
+        snap.db.pool_last_sample_us = 1_000_000_000;
+        let stale_at_us =
+            snap.db.pool_last_sample_us + crate::metrics::POOL_STATS_STALE_AFTER_US + 1;
+        let signals = HealthSignals::from_snapshot(&snap, stale_at_us);
+        assert!(signals.pool_sample_stale);
+        assert_eq!(signals.classify(), HealthLevel::Yellow);
+        assert!(
+            signals
+                .pressure_detail(&snap.system, &crate::Config::default())
+                .contains("pool census stale")
+        );
+    }
+
+    #[test]
+    fn pool_census_startup_failure_and_clock_rollback_are_unknown() {
+        let mut snap = GlobalMetrics::default().snapshot();
+        let start_us = 1_000_000_000;
+        snap.db.pool_sampler_started_us = start_us;
+        for now_us in [start_us - 1, start_us + POOL_STATS_STALE_AFTER_US + 1] {
+            let signals = HealthSignals::from_snapshot(&snap, now_us);
+            assert!(signals.pool_sample_stale);
+            assert_eq!(signals.classify(), HealthLevel::Yellow);
+        }
+        snap.db.pool_last_sample_us = start_us + 10_000_000;
+        assert!(HealthSignals::from_snapshot(&snap, start_us).pool_sample_stale);
+        assert!(
+            !HealthSignals::from_snapshot(&snap, snap.db.pool_last_sample_us).pool_sample_stale
+        );
+    }
+
+    #[test]
     fn health_signals_pct_clamps_to_hundred() {
         let mut snap = GlobalMetrics::default().snapshot();
         let now_us = 1_000_000_000;
@@ -1708,6 +1802,7 @@ mod tests {
             pool_acquire_p95_us: red::POOL_ACQUIRE_P95_US + 1,
             pool_utilization_pct: red::POOL_UTIL_PCT,
             pool_over_80_for_s: red::OVER_80_DURATION_S,
+            pool_sample_stale: false,
             wbq_depth_pct: red::WBQ_DEPTH_PCT,
             wbq_queue_p95_us: red::QUEUE_WAIT_P95_US,
             wbq_over_80_for_s: red::OVER_80_DURATION_S,

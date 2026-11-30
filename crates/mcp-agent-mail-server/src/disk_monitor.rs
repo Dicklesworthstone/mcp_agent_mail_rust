@@ -1,7 +1,8 @@
 //! Background monitoring of resource pressure and unfinished lock waits.
 //!
-//! Memory has its own sampling cadence and remains active when disk probes are
-//! disabled. Both feed `health_check` and `resource://tooling/metrics_core`.
+//! Memory and the database pool census have independent sampling cadences and
+//! remain active when disk probes are disabled. These observations feed
+//! `health_check` and `resource://tooling/metrics_core`.
 //! Long ordered-lock waits also emit bounded holder/waiter evidence without a
 //! client diagnostic request. These observations do not prove a deadlock or
 //! replace the archive queue-progress health verdict.
@@ -29,6 +30,7 @@ static LOCK_WORKER: std::sync::LazyLock<Mutex<Option<LockWatchdogWorker>>> =
     std::sync::LazyLock::new(|| Mutex::new(None));
 const STARTUP_WARN_BYTES: u64 = 1024 * 1024 * 1024; // 1GiB
 const MEMORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+const POOL_SAMPLE_INTERVAL: Duration = Duration::from_millis(250);
 const LOCK_SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 const LOCK_WAIT_REMINDER_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_TRACKED_LOCK_WAITS: usize = 128;
@@ -258,6 +260,7 @@ struct MonitorSchedule {
     disk_interval: Duration,
     last_disk_sample: Duration,
     last_memory_sample: Duration,
+    last_pool_sample: Duration,
 }
 
 impl MonitorSchedule {
@@ -268,7 +271,16 @@ impl MonitorSchedule {
             // start() seeds both enabled probes before spawning the worker.
             last_disk_sample: Duration::ZERO,
             last_memory_sample: Duration::ZERO,
+            last_pool_sample: Duration::ZERO,
         }
+    }
+
+    fn pool_due(&mut self, elapsed: Duration) -> bool {
+        if elapsed.saturating_sub(self.last_pool_sample) < POOL_SAMPLE_INTERVAL {
+            return false;
+        }
+        self.last_pool_sample = elapsed;
+        true
     }
 
     /// Return (disk_due, memory_due), coalescing missed intervals into one probe.
@@ -339,6 +351,9 @@ pub fn start(config: &Config) {
         let _ = stale.join();
     }
     if worker.is_none() {
+        mcp_agent_mail_core::global_metrics()
+            .db
+            .mark_pool_sampler_started();
         // Memory protection is independent of the disk-monitor switch. Seed
         // both enabled probes before returning so admission control can see
         // pressure even before the new thread has been scheduled.
@@ -414,6 +429,9 @@ fn monitor_loop(
     let mut schedule = MonitorSchedule::new(config);
     let started = Instant::now();
     let mut descriptor_growth_reported = false;
+    // Sampling can become an engine pool's final owner. Keep collection and
+    // that possible connection retirement on this owned background worker.
+    mcp_agent_mail_db::pool::sample_registered_pool_stats();
     tracing::info!(
         disk_enabled = schedule.disk_enabled,
         disk_interval_secs = schedule.disk_interval.as_secs(),
@@ -426,15 +444,19 @@ fn monitor_loop(
             tracing::info!("resource monitor worker shutting down");
             return;
         }
-        // One-second wakeups retain prompt shutdown without tying the memory
-        // cadence to a potentially very large configured disk interval.
-        std::thread::sleep(Duration::from_secs(1));
+        // Pool returns need fresh gauges even when no new request arrives.
+        // This cadence does not change the separate RSS or disk schedules.
+        std::thread::sleep(POOL_SAMPLE_INTERVAL);
         if SHUTDOWN.load(Ordering::Acquire) {
             tracing::info!("resource monitor worker shutting down");
             return;
         }
 
-        let (disk_due, memory_due) = schedule.due(started.elapsed());
+        let elapsed = started.elapsed();
+        if schedule.pool_due(elapsed) {
+            mcp_agent_mail_db::pool::sample_registered_pool_stats();
+        }
+        let (disk_due, memory_due) = schedule.due(elapsed);
         // Sample RSS first when both probes are due. The schedules share a
         // worker, so slow filesystem probes can still delay a later sample.
         if memory_due {
@@ -824,6 +846,110 @@ mod tests {
         assert_eq!(schedule.due(Duration::from_secs(5)), (false, true));
         assert_eq!(schedule.due(Duration::from_secs(10)), (false, true));
         assert_eq!(schedule.due(Duration::from_secs(3600)), (false, true));
+    }
+
+    #[test]
+    fn pool_cadence_is_independent_of_disabled_pressure_probes() {
+        for disk_enabled in [false, true] {
+            let config = Config {
+                disk_space_monitor_enabled: disk_enabled,
+                disk_space_check_interval_seconds: 60,
+                memory_warning_mb: 0,
+                memory_critical_mb: 0,
+                memory_fatal_mb: 0,
+                ..Config::default()
+            };
+            let mut schedule = MonitorSchedule::new(&config);
+            assert!(!schedule.pool_due(Duration::ZERO));
+            for tick in 1..=480 {
+                let elapsed = Duration::from_millis(tick * 250);
+                assert!(schedule.pool_due(elapsed));
+                assert!(!schedule.pool_due(elapsed));
+                let (disk_due, memory_due) = schedule.due(elapsed);
+                assert_eq!(disk_due, disk_enabled && tick % 240 == 0);
+                assert_eq!(memory_due, tick % 20 == 0);
+            }
+        }
+    }
+
+    #[test]
+    fn pool_census_refreshes_idle_connections_without_another_acquire() {
+        struct StopMonitor;
+        impl Drop for StopMonitor {
+            fn drop(&mut self) {
+                shutdown();
+            }
+        }
+
+        const CHILD: &str = "MCP_AGENT_MAIL_POOL_CENSUS_MONITOR_CHILD";
+        const TEST: &str =
+            "disk_monitor::tests::pool_census_refreshes_idle_connections_without_another_acquire";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .expect("run isolated real-pool monitor test");
+            assert!(
+                output.status.success(),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            database_url: format!("sqlite:///{}", dir.path().join("monitor.db").display()),
+            storage_root: dir.path().join("archive"),
+            disk_space_monitor_enabled: false,
+            memory_warning_mb: 0,
+            memory_critical_mb: 0,
+            memory_fatal_mb: 0,
+            ..Config::default()
+        };
+        let pool = mcp_agent_mail_db::pool::DbPool::new(&mcp_agent_mail_db::pool::DbPoolConfig {
+            database_url: config.database_url.clone(),
+            storage_root: config.storage_root.clone(),
+            min_connections: 0,
+            max_connections: 32,
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = asupersync::Cx::for_testing();
+        let held = runtime.block_on(pool.acquire(&cx)).into_result().unwrap();
+        start(&config);
+        let _monitor = StopMonitor;
+
+        let wait_for = |active, after_us| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let sample = mcp_agent_mail_core::global_metrics().db.snapshot();
+                if sample.pool_active_connections == active && sample.pool_last_sample_us > after_us
+                {
+                    return sample;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "resource worker did not refresh pool census"
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let busy = wait_for(1, 0);
+        assert_eq!((busy.pool_count, busy.pool_max_connections), (1, 32));
+        assert_eq!(busy.pool_utilization_pct, 3);
+        drop(held);
+        let idle = wait_for(0, busy.pool_last_sample_us);
+        assert_eq!(
+            (idle.pool_total_connections, idle.pool_idle_connections),
+            (1, 1)
+        );
+        assert_eq!(idle.pool_utilization_pct, 0);
     }
 
     #[test]

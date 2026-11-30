@@ -318,12 +318,34 @@ fn resolve_receipt_message(
     messages[0].get_named("id").map_err(error)
 }
 
-fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<()> {
+/// Return whether the receipt supplies a new row or a previously absent field.
+fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<bool> {
     let project = resolve_project(conn, &receipt.message_project)?;
     let agent = resolve_agent(conn, &receipt.agent)?;
     let message_id = resolve_receipt_message(conn, project, receipt)?;
     let read = receipt.read_ts.map_or(Value::Null, Value::BigInt);
     let ack = receipt.ack_ts.map_or(Value::Null, Value::BigInt);
+    let table = if receipt.shared {
+        "project_mailbox_receipts"
+    } else {
+        "message_recipients"
+    };
+    let previous = conn
+        .query_sync(
+            &format!(
+                "SELECT read_ts, ack_ts FROM {table} WHERE message_id = ? AND agent_id = ? LIMIT 1"
+            ),
+            &[Value::BigInt(message_id), Value::BigInt(agent)],
+        )
+        .map_err(error)?;
+    let contributes = if let Some(row) = previous.first() {
+        let current_read = row.get_named::<Option<i64>>("read_ts").map_err(error)?;
+        let current_ack = row.get_named::<Option<i64>>("ack_ts").map_err(error)?;
+        (receipt.read_ts.is_some() && current_read.is_none())
+            || (receipt.ack_ts.is_some() && current_ack.is_none())
+    } else {
+        true
+    };
     if receipt.shared {
         let deliveries = conn
             .query_sync(
@@ -343,13 +365,7 @@ fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<
         )
         .map_err(error)?;
     } else {
-        let recipients = conn
-            .query_sync(
-                "SELECT 1 FROM message_recipients WHERE message_id = ? AND agent_id = ?",
-                &[Value::BigInt(message_id), Value::BigInt(agent)],
-            )
-            .map_err(error)?;
-        if recipients.is_empty() {
+        if previous.is_empty() {
             return Err(error("receipt has no matching archived recipient"));
         }
         conn.execute_sync(
@@ -359,7 +375,7 @@ fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<
         )
         .map_err(error)?;
     }
-    Ok(())
+    Ok(contributes)
 }
 
 fn restore_contact(
@@ -415,6 +431,69 @@ fn restore_contact(
     .map_err(error)?;
     versions.insert(key, contact.id);
     Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct PendingStateRestored {
+    pub direct_receipts: usize,
+    pub shared_receipts: usize,
+}
+
+/// Merge pending coordination snapshots after ordinary readable-source rows.
+/// Existing live contact decisions win; otherwise a queued decision becomes
+/// source authority before the later archive replay. Resolve embedded stable
+/// identities because retention may have removed the source rows and numeric
+/// IDs may have been remapped. All writes belong to the candidate transaction.
+pub(crate) fn restore_pending_state(
+    source: &impl SyncQuery,
+    candidate: &CanonicalDbConn,
+    recovery: &crate::recovery_state::PendingStateRecovery,
+) -> DbResult<PendingStateRestored> {
+    let mut restored = PendingStateRestored::default();
+    let mut contact_versions = BTreeMap::new();
+    crate::recovery_state::visit_pending_state(source, recovery, |record| {
+        match record {
+            RecoveryRecord::Receipt(receipt) => {
+                if restore_receipt(candidate, &receipt)? {
+                    if receipt.shared {
+                        restored.shared_receipts += 1;
+                    } else {
+                        restored.direct_receipts += 1;
+                    }
+                }
+            }
+            RecoveryRecord::Contact(contact) => {
+                let from_project = resolve_project(candidate, &contact.from.project)?;
+                let to_project = resolve_project(candidate, &contact.to.project)?;
+                let from = resolve_agent(candidate, &contact.from)?;
+                let to = resolve_agent(candidate, &contact.to)?;
+                let existing = candidate
+                    .query_sync(
+                        "SELECT 1 FROM agent_links WHERE a_project_id = ? AND a_agent_id = ? \
+                         AND b_project_id = ? AND b_agent_id = ? LIMIT 1",
+                        &[
+                            Value::BigInt(from_project),
+                            Value::BigInt(from),
+                            Value::BigInt(to_project),
+                            Value::BigInt(to),
+                        ],
+                    )
+                    .map_err(error)?;
+                // Source inspection enforces one pending version per pair.
+                // Existing candidate rows therefore came from live salvage.
+                if existing.is_empty() {
+                    restore_contact(candidate, contact, false, &mut contact_versions)?;
+                }
+            }
+            RecoveryRecord::Project(_)
+            | RecoveryRecord::Agent(_)
+            | RecoveryRecord::ThreadAssignment(_) => {
+                return Err(error("unexpected record in receipt/contact outbox"));
+            }
+        }
+        Ok(())
+    })?;
+    Ok(restored)
 }
 
 fn assignment_message_body(record: &ThreadAssignmentRecord, body: String) -> Option<String> {
@@ -705,6 +784,84 @@ mod tests {
              INSERT INTO message_recipients(message_id, agent_id, kind) VALUES (4000, 121, 'to'), (4001, 121, 'to');",
         ).unwrap();
         conn
+    }
+
+    #[test]
+    fn pending_state_salvage_resolves_remapped_receipt_and_contact_identities() {
+        let source = mailbox();
+        for migration in crate::schema::schema_migrations_base() {
+            if migration.id.starts_with("v38_trg_recovery_") {
+                source.execute_raw(&migration.up).unwrap();
+            }
+        }
+        source.execute_raw(
+            "UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=4000; \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(4001,41,'to',11); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             VALUES(4001,121,333,444); \
+             INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
+             status,reason,created_ts,updated_ts) \
+             VALUES(93,41,120,41,121,'blocked','queued decision',10,7)"
+        ).unwrap();
+        let recovery = crate::recovery_state::inspect_pending_state_source(&source).unwrap();
+        let candidate = empty_mailbox();
+        candidate.execute_raw(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(7,'project','/project',1); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+             VALUES(1120,7,'Alice','test','test',1,1),(1121,7,'Bob','test','test',1,1); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+             VALUES(6000,7,1120,'first','body',10),(6001,7,1120,'second','body',11); \
+             INSERT INTO message_recipients(message_id,agent_id,kind) \
+             VALUES(6000,1121,'to'),(6001,1121,'to'); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(6001,7,'to',11); BEGIN IMMEDIATE"
+        ).unwrap();
+        let restored = restore_pending_state(&source, &candidate, &recovery).unwrap();
+        assert_eq!((restored.direct_receipts, restored.shared_receipts), (1, 1));
+        let repeated = restore_pending_state(&source, &candidate, &recovery).unwrap();
+        assert_eq!((repeated.direct_receipts, repeated.shared_receipts), (0, 0));
+        candidate
+            .execute_raw("UPDATE message_recipients SET ack_ts=NULL WHERE message_id=6000")
+            .unwrap();
+        let filled_direct = restore_pending_state(&source, &candidate, &recovery).unwrap();
+        assert_eq!(
+            (filled_direct.direct_receipts, filled_direct.shared_receipts),
+            (1, 0)
+        );
+        candidate
+            .execute_raw("UPDATE project_mailbox_receipts SET read_ts=NULL WHERE message_id=6001")
+            .unwrap();
+        let filled_shared = restore_pending_state(&source, &candidate, &recovery).unwrap();
+        assert_eq!(
+            (filled_shared.direct_receipts, filled_shared.shared_receipts),
+            (0, 1)
+        );
+        candidate.execute_raw("COMMIT").unwrap();
+        for (table, message, read, ack) in [
+            ("message_recipients", 6000, 111, 222),
+            ("project_mailbox_receipts", 6001, 333, 444),
+        ] {
+            let rows = candidate.query_sync(
+                &format!("SELECT agent_id,read_ts,ack_ts FROM {table} WHERE message_id={message}"),
+                &[],
+            ).unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<i64>("agent_id").unwrap(), 1121);
+            assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), read);
+            assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), ack);
+        }
+        let rows = candidate.query_sync(
+            "SELECT a_project_id,a_agent_id,b_project_id,b_agent_id,status FROM agent_links",
+            &[],
+        ).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_named::<i64>("a_project_id").unwrap(), 7);
+        assert_eq!(rows[0].get_named::<i64>("a_agent_id").unwrap(), 1120);
+        assert_eq!(rows[0].get_named::<i64>("b_project_id").unwrap(), 7);
+        assert_eq!(rows[0].get_named::<i64>("b_agent_id").unwrap(), 1121);
+        assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
+        assert!(candidate.query_sync("PRAGMA foreign_key_check", &[]).unwrap().is_empty());
     }
 
     #[test]

@@ -2642,6 +2642,7 @@ fn reconstruct_from_archive_with_salvage(
             Err(error) => {
                 let message = error.to_string();
                 if !crate::reconstruct_idempotency::is_refusal(&error)
+                    && !crate::recovery_state::is_pending_state_recovery_refusal(&error)
                     && crate::pool::is_corruption_error_message(&message)
                 {
                     // Merge rolled back, including the salvage provenance.
@@ -5397,14 +5398,16 @@ fn merge_salvaged_database(
             crate::reconstruct_idempotency::protect_error(DbError::Sqlite(error.to_string()))
         })?;
     let send_recovery = crate::reconstruct_idempotency::inspect_source(&salvage_conn)?;
-    send_recovery.protect_merge(merge_salvaged_database_inner(
+    let pending_recovery = crate::recovery_state::inspect_pending_state_source(&salvage_conn)?;
+    pending_recovery.protect_merge(send_recovery.protect_merge(merge_salvaged_database_inner(
         target_db_path,
         salvage_db_path,
         salvage_conn,
         &send_recovery,
+        &pending_recovery,
         reservation_provenance,
         stats,
-    ))
+    )))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5413,6 +5416,7 @@ fn merge_salvaged_database_inner(
     salvage_db_path: &Path,
     salvage_conn: DbConn,
     send_recovery: &crate::reconstruct_idempotency::SendClaimRecovery,
+    pending_recovery: &crate::recovery_state::PendingStateRecovery,
     reservation_provenance: &ReservationReplayProvenance,
     stats: &mut ReconstructStats,
 ) -> DbResult<DbConn> {
@@ -7609,6 +7613,14 @@ fn merge_salvaged_database_inner(
         for message_id in recipient_json_updates {
             sync_reconstructed_message_recipients_json(&target_conn, message_id)?;
         }
+
+        let pending_state = crate::reconstruct_state::restore_pending_state(
+            &salvage_conn,
+            &target_conn,
+            pending_recovery,
+        )?;
+        stats.salvaged_recipients += pending_state.direct_receipts;
+        stats.salvaged_project_mailbox_receipts += pending_state.shared_receipts;
 
         crate::reconstruct_idempotency::salvage_send_claims(
             &salvage_conn,
@@ -16647,6 +16659,204 @@ archive body
             rows[0].get_named::<i64>("ledger_released_ts").is_err(),
             "conflicting salvage ledger must not overwrite the archive candidate"
         );
+    }
+
+    fn pending_state_salvage_fixture(
+        preserve_live_contact: bool,
+    ) -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(
+            &storage,
+            "pending-state",
+            Some(7),
+            &[("Sender", Some(17)), ("Recipient", Some(29))],
+        );
+        write_recovery_identity_message(
+            &storage,
+            "pending-state",
+            41,
+            "Sender",
+            &["Recipient"],
+            None,
+        );
+        write_recovery_identity_message(
+            &storage,
+            "pending-state",
+            52,
+            "Sender",
+            &["project:pending-state"],
+            None,
+        );
+        let source_path = directory.path().join("source.sqlite3");
+        reconstruct_from_archive(&source_path, &storage).unwrap();
+        let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        for migration in crate::schema::schema_migrations_base() {
+            if migration.id.starts_with("v38_trg_recovery_") {
+                source.execute_raw(&migration.up).unwrap();
+            }
+        }
+        source
+            .execute_raw(
+                "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
+                 status,reason,created_ts,updated_ts) \
+                 VALUES(93,7,17,7,29,'approved','archived approval',10,20)",
+            )
+            .unwrap();
+        crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+        crate::recovery_state::persist_contact(&source, &storage, 17, 29).unwrap();
+        source
+            .execute_raw(
+                "BEGIN IMMEDIATE; \
+                 UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=41; \
+                 INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+                 VALUES(52,29,333,444); \
+                 UPDATE agent_links SET status='blocked',reason='queued block',updated_ts=7 WHERE id=93; \
+                 DELETE FROM message_recipients WHERE message_id=41; \
+                 DELETE FROM project_mailbox_receipts WHERE message_id=52; \
+                 COMMIT",
+            )
+            .unwrap();
+        if preserve_live_contact {
+            // Exercise readable-source precedence independently of the normal
+            // trigger invariant: retained debt describes an older decision.
+            source
+                .execute_raw(
+                    "UPDATE agent_links SET reason='live block',updated_ts=1 WHERE id=93; \
+                     UPDATE recovery_contact_outbox SET status='approved',reason='stale debt'",
+                )
+                .unwrap();
+        } else {
+            source
+                .execute_raw("DELETE FROM agent_links WHERE id=93")
+                .unwrap();
+        }
+        assert_eq!(
+            source
+                .query_sync(
+                    "SELECT (SELECT COUNT(*) FROM recovery_receipt_outbox) \
+                          + (SELECT COUNT(*) FROM recovery_contact_outbox) AS n",
+                    &[],
+                )
+                .unwrap()[0]
+                .get_named::<i64>("n")
+                .unwrap(),
+            3
+        );
+        drop(source);
+        (directory, storage, source_path)
+    }
+
+    #[test]
+    fn reconstruct_salvages_pending_receipts_and_contact_decisions_after_source_cleanup() {
+        for preserve_live_contact in [false, true] {
+            let (directory, storage, source_path) =
+                pending_state_salvage_fixture(preserve_live_contact);
+            let source_before = std::fs::read(&source_path).unwrap();
+            let witness_before = crate::recovery_state::read_revision_witness(&storage).unwrap();
+            let candidate_path = directory.path().join("candidate.sqlite3");
+            let stats = reconstruct_from_archive_with_private_salvage(
+                &candidate_path,
+                &storage,
+                &source_path,
+            )
+            .unwrap();
+            assert_eq!(stats.salvage, ReconstructionSalvage::Merged);
+            stats.require_recovery_state().unwrap();
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
+            assert_eq!(
+                crate::recovery_state::read_revision_witness(&storage).unwrap(),
+                witness_before,
+                "salvage must not publish or acknowledge through the source archive"
+            );
+            let candidate =
+                SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+            for (table, message, read, ack) in [
+                ("message_recipients", 41, 111, 222),
+                ("project_mailbox_receipts", 52, 333, 444),
+            ] {
+                let rows = candidate
+                    .query_sync(
+                        &format!("SELECT read_ts,ack_ts FROM {table} WHERE message_id={message}"),
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 1, "{table}");
+                assert_eq!(rows[0].get_named::<i64>("read_ts").unwrap(), read, "{table}");
+                assert_eq!(rows[0].get_named::<i64>("ack_ts").unwrap(), ack, "{table}");
+            }
+            let contacts = candidate
+                .query_sync("SELECT status,reason,updated_ts FROM agent_links", &[])
+                .unwrap();
+            assert_eq!(contacts.len(), 1);
+            assert_eq!(contacts[0].get_named::<String>("status").unwrap(), "blocked");
+            assert_eq!(
+                contacts[0].get_named::<String>("reason").unwrap(),
+                if preserve_live_contact { "live block" } else { "queued block" }
+            );
+            assert_eq!(
+                contacts[0].get_named::<i64>("updated_ts").unwrap(),
+                if preserve_live_contact { 1 } else { 7 },
+                "wall-clock rollback must not restore the older archived approval"
+            );
+            let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+            assert_eq!(
+                source
+                    .query_sync("SELECT COUNT(*) AS n FROM recovery_receipt_outbox", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("n")
+                    .unwrap(),
+                2,
+                "reconstruction never clears the retained source snapshots"
+            );
+        }
+    }
+
+    #[test]
+    fn reconstruct_pending_state_refuses_corrupt_merge_and_rolls_back_invalid_payloads() {
+        for earlier_corruption in [false, true] {
+            let (directory, storage, source_path) = pending_state_salvage_fixture(false);
+            if earlier_corruption {
+                FAIL_SALVAGE_QUERY_MESSAGES.with(|hook| hook.set(true));
+            } else {
+                let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+                source
+                    .execute_raw("UPDATE recovery_contact_outbox SET status='unknown'")
+                    .unwrap();
+            }
+            let source_before = std::fs::read(&source_path).unwrap();
+            let candidate_path = directory.path().join("refused.sqlite3");
+            let error = reconstruct_from_archive_with_private_salvage(
+                &candidate_path,
+                &storage,
+                &source_path,
+            )
+            .unwrap_err();
+            assert!(
+                error.to_string().contains("pending coordination recovery refused"),
+                "{error}"
+            );
+            assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
+            let candidate =
+                SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+            let receipts = candidate
+                .query_sync("SELECT read_ts,ack_ts FROM message_recipients WHERE message_id=41", &[])
+                .unwrap();
+            assert_eq!(receipts.len(), 1);
+            assert_eq!(receipts[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+            assert_eq!(receipts[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+            for table in ["agent_links", "project_mailbox_receipts"] {
+                assert_eq!(
+                    candidate
+                        .query_sync(&format!("SELECT COUNT(*) AS n FROM {table}"), &[])
+                        .unwrap()[0]
+                        .get_named::<i64>("n")
+                        .unwrap(),
+                    0,
+                    "the failed merge must not publish partial {table} state"
+                );
+            }
+        }
     }
 
     #[test]

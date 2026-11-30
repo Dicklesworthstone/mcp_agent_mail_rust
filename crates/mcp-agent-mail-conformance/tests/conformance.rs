@@ -3472,12 +3472,14 @@ fn backpressure_shedding_rejects_only_shedable_tools_when_enabled() {
     let original_pool_total = metrics.db.pool_total_connections.load();
     let original_pool_active = metrics.db.pool_active_connections.load();
     let original_pool_idle = metrics.db.pool_idle_connections.load();
+    let original_pool_utilization = metrics.db.pool_utilization_pct.load();
     let original_shedding_enabled = mcp_agent_mail_core::shedding_enabled();
 
     // Force a deterministic Red level via pool utilization threshold.
     metrics.db.pool_total_connections.set(100);
     metrics.db.pool_active_connections.set(95);
     metrics.db.pool_idle_connections.set(5);
+    metrics.db.pool_utilization_pct.set(95);
     let (level, _) = mcp_agent_mail_core::refresh_health_level();
     assert_eq!(
         level,
@@ -3550,6 +3552,10 @@ fn backpressure_shedding_rejects_only_shedable_tools_when_enabled() {
     metrics.db.pool_total_connections.set(original_pool_total);
     metrics.db.pool_active_connections.set(original_pool_active);
     metrics.db.pool_idle_connections.set(original_pool_idle);
+    metrics
+        .db
+        .pool_utilization_pct
+        .set(original_pool_utilization);
     mcp_agent_mail_core::set_shedding_enabled(original_shedding_enabled);
     let _ = mcp_agent_mail_core::refresh_health_level();
 }
