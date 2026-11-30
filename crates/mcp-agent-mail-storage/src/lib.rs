@@ -6949,12 +6949,16 @@ struct CoalescerSpillRepo {
     latest_enqueued_wall: DateTime<Utc>,
     dirty_all: bool,
     paths: BTreeSet<String>,
+    /// Failed partitions retain their FIFO position across worker turns.
+    /// Together they cover exactly `paths`; new paths join at the tail.
+    retry_groups: Option<VecDeque<Vec<String>>>,
     git_author_name: String,
     git_author_email: String,
     message_first_lines: VecDeque<String>,
     message_total: u64,
 }
 
+#[derive(Clone)]
 struct CoalescerSpilledWork {
     repo_root: PathBuf,
     pending_requests: u64,
@@ -6963,6 +6967,7 @@ struct CoalescerSpilledWork {
     latest_enqueued_wall: DateTime<Utc>,
     dirty_all: bool,
     paths: Vec<String>,
+    retry_groups: Option<VecDeque<Vec<String>>>,
     git_author_name: String,
     git_author_email: String,
     message_first_lines: Vec<String>,
@@ -6978,6 +6983,7 @@ struct CoalescerCommitOutcome {
 struct CoalescerSpillOutcome {
     committed_requests: u64,
     committed_commits: u64,
+    failed_attempts: u64,
     failed_work: Option<CoalescerSpilledWork>,
 }
 
@@ -7172,6 +7178,8 @@ pub const COMMIT_COALESCER_SOFT_CAP: u64 = 8_192;
 const COALESCER_SPILL_PATH_CAP: usize = 4_096;
 const COALESCER_SPILL_MESSAGE_CAP: usize = 32;
 const COALESCER_SPILL_MESSAGE_LINE_MAX_CHARS: usize = 120;
+/// Bound failure isolation, including the first aggregate attempt, per turn.
+const COALESCER_SPILL_ATTEMPTS_PER_TURN: usize = 8;
 const COALESCER_RETRY_BACKOFF_BASE_MS: u64 = 250;
 const COALESCER_RETRY_BACKOFF_MAX_MS: u64 = 30_000;
 const COALESCER_RETRY_BACKOFF_EXP_CAP: u64 = 7;
@@ -7585,6 +7593,7 @@ impl CommitCoalescer {
             latest_enqueued_wall: fields.enqueued_wall,
             dirty_all: false,
             paths: BTreeSet::new(),
+            retry_groups: None,
             git_author_name: fields.git_author_name.clone(),
             git_author_email: fields.git_author_email.clone(),
             message_first_lines: VecDeque::new(),
@@ -7612,13 +7621,26 @@ impl CommitCoalescer {
         }
 
         if !entry.dirty_all {
-            for p in fields.rel_paths {
-                entry.paths.insert(p);
+            let mut new_retry_paths = Vec::new();
+            for path in fields.rel_paths {
+                if entry.retry_groups.is_some() {
+                    if entry.paths.insert(path.clone()) {
+                        new_retry_paths.push(path);
+                    }
+                } else {
+                    entry.paths.insert(path);
+                }
                 if entry.paths.len() > COALESCER_SPILL_PATH_CAP {
                     entry.dirty_all = true;
                     entry.paths.clear();
+                    entry.retry_groups = None;
                     break;
                 }
+            }
+            if let Some(groups) = entry.retry_groups.as_mut()
+                && !new_retry_paths.is_empty()
+            {
+                groups.push_back(new_retry_paths);
             }
         }
     }
@@ -8518,16 +8540,25 @@ fn self_process_repo(
     if let Some(work) = panic_guard.inflight_spilled.as_ref() {
         let outcome = coalescer_commit_spilled_work(work, stats, batch_sizes);
         if let Some(failed_work) = outcome.failed_work {
-            had_failure = true;
             retained_failure = true;
-            rq.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-            coalescer_note_commit_failure(rq);
+            if outcome.failed_attempts > 0 {
+                had_failure = true;
+                rq.metrics
+                    .errors_total
+                    .fetch_add(outcome.failed_attempts, Ordering::Relaxed);
+                coalescer_note_commit_failure(rq);
+            }
+            // Exhausting a bounded turn with only successful partitions is
+            // continuation, not a new failure. Preserve existing retry state,
+            // but do not install another backoff before attempting the rest.
             coalescer_restore_spilled_work(rq, failed_work);
         }
 
         let metrics = mcp_agent_mail_core::global_metrics();
-        if outcome.committed_requests > 0 {
+        if outcome.committed_commits > 0 || outcome.committed_requests > 0 {
             rq.note_commit_progress();
+        }
+        if outcome.committed_requests > 0 {
             metrics
                 .storage
                 .commit_drained_total
@@ -8672,6 +8703,7 @@ fn coalescer_drain_repo_spill(rq: &RepoQueue, repo_root: &Path) -> Option<Coales
         latest_enqueued_wall: repo.latest_enqueued_wall,
         dirty_all: repo.dirty_all,
         paths: repo.paths.into_iter().collect(),
+        retry_groups: repo.retry_groups,
         git_author_name: repo.git_author_name,
         git_author_email: repo.git_author_email,
         message_first_lines: repo.message_first_lines.into_iter().collect(),
@@ -8761,6 +8793,7 @@ fn coalescer_restore_spilled_work(rq: &RepoQueue, work: CoalescerSpilledWork) {
         latest_enqueued_wall: work.latest_enqueued_wall,
         dirty_all: false,
         paths: BTreeSet::new(),
+        retry_groups: None,
         git_author_name: work.git_author_name.clone(),
         git_author_email: work.git_author_email.clone(),
         message_first_lines: VecDeque::new(),
@@ -8792,18 +8825,55 @@ fn coalescer_restore_spilled_work(rq: &RepoQueue, work: CoalescerSpilledWork) {
     if repo.dirty_all || work.dirty_all {
         repo.dirty_all = true;
         repo.paths.clear();
+        repo.retry_groups = None;
     } else {
         for path in work.paths {
             repo.paths.insert(path);
             if repo.paths.len() > COALESCER_SPILL_PATH_CAP {
                 repo.dirty_all = true;
                 repo.paths.clear();
+                repo.retry_groups = None;
                 break;
             }
+        }
+        if !repo.dirty_all {
+            // Work accepted while this spill was owned by a worker may name a
+            // path that worker already committed. Keep the new path debt and
+            // the older partitions' split/rotation progress independently.
+            repo.retry_groups = coalescer_merge_spill_retry_groups(
+                &repo.paths,
+                work.retry_groups,
+                repo.retry_groups.take(),
+            );
         }
     }
 
     rq.depth.fetch_add(work.pending_requests, Ordering::Relaxed);
+}
+
+/// Preserve partition progress without duplicating paths or losing new writes.
+/// A path already pending is published from its current working-tree contents;
+/// a new write to an already completed path is added as fresh debt.
+fn coalescer_merge_spill_retry_groups(
+    paths: &BTreeSet<String>,
+    older: Option<VecDeque<Vec<String>>>,
+    newer: Option<VecDeque<Vec<String>>>,
+) -> Option<VecDeque<Vec<String>>> {
+    if older.is_none() && newer.is_none() {
+        return None;
+    }
+    let mut remaining: BTreeSet<&str> = paths.iter().map(String::as_str).collect();
+    let mut groups = VecDeque::new();
+    for mut group in older.into_iter().chain(newer).flatten() {
+        group.retain(|path| remaining.remove(path.as_str()));
+        if !group.is_empty() {
+            groups.push_back(group);
+        }
+    }
+    if !remaining.is_empty() {
+        groups.push_back(remaining.into_iter().map(str::to_string).collect());
+    }
+    Some(groups)
 }
 
 #[cfg(test)]
@@ -8866,6 +8936,170 @@ fn coalescer_batch_commit_message(requests: &[CoalescerCommitFields]) -> String 
     )
 }
 
+/// Known repository-wide failures must not fan out into identical retries.
+/// Unclassified errors may still be path-specific; isolate them with the same
+/// per-turn attempt bound and retain every path that did not actually commit.
+fn coalescer_spill_can_isolate(repo_root: &Path, config: &Config, error: &StorageError) -> bool {
+    match error {
+        StorageError::NotInitialized
+        | StorageError::LockContention { .. }
+        | StorageError::LockTimeout(_)
+        | StorageError::GitIndexLock { .. } => return false,
+        StorageError::Git(error) if error.code() == ErrorCode::Locked => return false,
+        StorageError::Io(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::StorageFull
+                    | std::io::ErrorKind::QuotaExceeded
+                    | std::io::ErrorKind::OutOfMemory
+            ) =>
+        {
+            return false;
+        }
+        StorageError::InvalidPath(_) => return true,
+        _ => {}
+    }
+    // These checks run only after a failed attempt. A missing repository or
+    // invalid author cannot be repaired by partitioning its requested paths.
+    Repository::open(repo_root).is_ok()
+        && Signature::now(&config.git_author_name, &config.git_author_email).is_ok()
+}
+
+/// Retry a bounded FIFO of path partitions. Failed groups split at the tail;
+/// failed single paths wait for the next turn instead of consuming it again.
+fn coalescer_commit_spill_partitions(
+    repo_root: &Path,
+    config: &Config,
+    message: &str,
+    mut groups: VecDeque<Vec<String>>,
+    attempt_budget: usize,
+) -> (u64, usize, VecDeque<Vec<String>>) {
+    let mut committed_commits = 0;
+    let mut failures = 0;
+    let mut deferred = VecDeque::new();
+    for _ in 0..attempt_budget {
+        let Some(mut group) = groups.pop_front() else {
+            break;
+        };
+        if group.is_empty() {
+            continue;
+        }
+        match coalescer_commit_with_retry(repo_root, config, message, &group) {
+            Ok(()) => committed_commits += 1,
+            Err(error) => {
+                failures += 1;
+                tracing::warn!(
+                    paths = group.len(),
+                    error = %error,
+                    "[commit-coalescer] spill partition failed; preserving pending paths"
+                );
+                if !coalescer_spill_can_isolate(repo_root, config, &error) {
+                    groups.push_front(group);
+                    break;
+                }
+                if group.len() > 1 {
+                    let right = group.split_off(group.len() / 2);
+                    groups.push_back(group);
+                    groups.push_back(right);
+                } else {
+                    deferred.push_back(group);
+                }
+            }
+        }
+    }
+    groups.extend(deferred);
+    (committed_commits, failures, groups)
+}
+
+fn coalescer_spill_with_retry_groups(
+    work: &CoalescerSpilledWork,
+    groups: VecDeque<Vec<String>>,
+) -> CoalescerSpilledWork {
+    CoalescerSpilledWork {
+        repo_root: work.repo_root.clone(),
+        pending_requests: work.pending_requests,
+        earliest_enqueued_at: work.earliest_enqueued_at,
+        earliest_enqueued_wall: work.earliest_enqueued_wall,
+        latest_enqueued_wall: work.latest_enqueued_wall,
+        dirty_all: false,
+        paths: groups.iter().flatten().cloned().collect(),
+        retry_groups: Some(groups),
+        git_author_name: work.git_author_name.clone(),
+        git_author_email: work.git_author_email.clone(),
+        message_first_lines: work.message_first_lines.clone(),
+        message_total: work.message_total,
+    }
+}
+
+/// Execute one bounded spill turn without completing compacted request debt.
+fn coalescer_execute_spill(
+    work: &CoalescerSpilledWork,
+    config: &Config,
+    message: &str,
+) -> (u64, usize, Option<CoalescerSpilledWork>, bool) {
+    if !work.dirty_all
+        && let Some(groups) = &work.retry_groups
+    {
+        let (commits, failures, groups) = coalescer_commit_spill_partitions(
+            &work.repo_root,
+            config,
+            message,
+            groups.clone(),
+            COALESCER_SPILL_ATTEMPTS_PER_TURN,
+        );
+        let retained =
+            (!groups.is_empty()).then(|| coalescer_spill_with_retry_groups(work, groups));
+        return (commits, failures, retained, true);
+    }
+
+    let result = if work.dirty_all {
+        coalescer_commit_all_with_retry(&work.repo_root, config, message).map(|()| 1)
+    } else if work.paths.is_empty() {
+        Ok(0)
+    } else {
+        coalescer_commit_with_retry(&work.repo_root, config, message, &work.paths).map(|()| 1)
+    };
+    match result {
+        Ok(commits) => (commits, 0, None, false),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "[commit-coalescer] spill commit failed; retaining aggregate request debt"
+            );
+            if work.dirty_all || !coalescer_spill_can_isolate(&work.repo_root, config, &error) {
+                return (0, 1, Some(work.clone()), false);
+            }
+            let mut left = work.paths.clone();
+            let mut groups = VecDeque::new();
+            if left.len() > 1 {
+                let right = left.split_off(left.len() / 2);
+                groups.push_back(left);
+                groups.push_back(right);
+                let (commits, failures, groups) = coalescer_commit_spill_partitions(
+                    &work.repo_root,
+                    config,
+                    message,
+                    groups,
+                    COALESCER_SPILL_ATTEMPTS_PER_TURN - 1,
+                );
+                let retained =
+                    (!groups.is_empty()).then(|| coalescer_spill_with_retry_groups(work, groups));
+                (commits, failures + 1, retained, true)
+            } else {
+                // This path already failed during the aggregate attempt.
+                // Retain it once; later arrivals get their own partition.
+                groups.push_back(left);
+                (
+                    0,
+                    1,
+                    Some(coalescer_spill_with_retry_groups(work, groups)),
+                    true,
+                )
+            }
+        }
+    }
+}
+
 fn coalescer_commit_spilled_work(
     work: &CoalescerSpilledWork,
     stats: &Arc<Mutex<CommitQueueStats>>,
@@ -8875,6 +9109,7 @@ fn coalescer_commit_spilled_work(
         return CoalescerSpillOutcome {
             committed_requests: 0,
             committed_commits: 0,
+            failed_attempts: 0,
             failed_work: None,
         };
     }
@@ -8907,73 +9142,43 @@ fn coalescer_commit_spilled_work(
         msg.push_str(&format!("- ... (+{} more)\n", work.message_total - visible));
     }
 
-    let commit_result = if work.dirty_all {
-        coalescer_commit_all_with_retry(&work.repo_root, &config, &msg)
-            .map(|()| (work.pending_requests, 1))
-    } else if work.paths.is_empty() {
-        Ok((work.pending_requests, 0))
+    let (committed_commits, failures, failed_work, isolated) =
+        coalescer_execute_spill(work, &config, &msg);
+
+    // Compaction discarded path-to-request membership. Partial commits prove
+    // real Git progress, but cannot complete any particular accepted request.
+    // Keep the entire aggregate debt until every retained path has committed.
+    let committed_requests = if failed_work.is_none() {
+        work.pending_requests
     } else {
-        coalescer_commit_with_retry(&work.repo_root, &config, &msg, &work.paths)
-            .map(|()| (work.pending_requests, 1))
+        0
     };
-
-    // Update stats
-    match commit_result {
-        Ok((batch_u64, commit_count)) => {
-            let batch_size = usize::try_from(batch_u64).unwrap_or(usize::MAX);
-            let mut s = stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if commit_count > 0 {
-                s.commits += usize::try_from(commit_count).unwrap_or(usize::MAX);
-            }
-            s.batched += batch_size;
-
-            let mut sizes = batch_sizes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if commit_count > 0 {
-                record_batch_size_samples(
-                    &mut s,
-                    &mut sizes,
-                    batch_size,
-                    usize::try_from(commit_count).unwrap_or(usize::MAX),
-                );
-            }
-            CoalescerSpillOutcome {
-                committed_requests: batch_u64,
-                committed_commits: commit_count,
-                failed_work: None,
-            }
-        }
-        Err(e) => {
-            tracing::warn!("[commit-coalescer] spill commit error: {e}");
-            mcp_agent_mail_core::global_metrics()
-                .storage
-                .commit_errors_total
-                .inc();
-            let mut s = stats
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            s.errors += 1;
-            CoalescerSpillOutcome {
-                committed_requests: 0,
-                committed_commits: 0,
-                failed_work: Some(CoalescerSpilledWork {
-                    repo_root: work.repo_root.clone(),
-                    pending_requests: work.pending_requests,
-                    earliest_enqueued_at: work.earliest_enqueued_at,
-                    earliest_enqueued_wall: work.earliest_enqueued_wall,
-                    latest_enqueued_wall: work.latest_enqueued_wall,
-                    dirty_all: work.dirty_all,
-                    paths: work.paths.clone(),
-                    git_author_name: work.git_author_name.clone(),
-                    git_author_email: work.git_author_email.clone(),
-                    message_first_lines: work.message_first_lines.clone(),
-                    message_total: work.message_total,
-                }),
-            }
-        }
+    mcp_agent_mail_core::global_metrics()
+        .storage
+        .commit_errors_total
+        .add(u64::try_from(failures).unwrap_or(u64::MAX));
+    let mut stats = stats
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    stats.commits += usize::try_from(committed_commits).unwrap_or(usize::MAX);
+    stats.batched += usize::try_from(committed_requests).unwrap_or(usize::MAX);
+    stats.errors += failures;
+    if committed_commits > 0 && !isolated {
+        let mut sizes = batch_sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        record_batch_size_samples(
+            &mut stats,
+            &mut sizes,
+            usize::try_from(committed_requests).unwrap_or(usize::MAX),
+            usize::try_from(committed_commits).unwrap_or(usize::MAX),
+        );
+    }
+    CoalescerSpillOutcome {
+        committed_requests,
+        committed_commits,
+        failed_attempts: u64::try_from(failures).unwrap_or(u64::MAX),
+        failed_work,
     }
 }
 
@@ -38760,6 +38965,394 @@ mod tests {
     }
 
     #[test]
+    fn coalescer_spill_isolates_obstruction_without_claiming_partial_request_completion() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spill_isolates_obstruction_without_claiming_partial_request_completion",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(3));
+        fs::create_dir(tmp.path().join("a-blocked.md")).unwrap();
+        for path in ["a-blocked.md", "b.md", "c.md"] {
+            if path != "a-blocked.md" {
+                fs::write(tmp.path().join(path), format!("original {path}\n")).unwrap();
+            }
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                0,
+            );
+        }
+        assert!(coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for path in ["b.md", "c.md"] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                format!("original {path}\n").as_bytes()
+            );
+        }
+        assert!(tree.get_path(Path::new("a-blocked.md")).is_err());
+        assert_eq!(pending.load(Ordering::Relaxed), 3);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 3);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+        assert!(rq.progress.lock().unwrap().last_completed.is_some());
+        assert_eq!(stats.lock().unwrap().batched, 0);
+
+        // Re-admit a path already committed during isolation. It must be
+        // published again, even while older aggregate debt remains pending.
+        fs::write(tmp.path().join("b.md"), b"new b bytes\n").unwrap();
+        CommitCoalescer::enqueue_to_repo(
+            &rq,
+            coalescer_group_test_request("update b".to_string(), vec!["b.md".to_string()]),
+            0,
+        );
+        pending.fetch_add(1, Ordering::Relaxed);
+        let owned = coalescer_drain_repo_spill(&rq, tmp.path()).unwrap();
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(owned.retry_groups.as_ref().unwrap().len(), 2);
+
+        // Model the worker ownership window: these arrivals create a new spill
+        // before the older one is restored, as after a failed attempt or panic.
+        fs::write(tmp.path().join("c.md"), b"new c bytes\n").unwrap();
+        fs::write(tmp.path().join("d.md"), b"new d bytes\n").unwrap();
+        for path in ["a-blocked.md", "c.md", "d.md"] {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("new arrival".to_string(), vec![path.to_string()]),
+                0,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+        }
+        coalescer_restore_spilled_work(&rq, owned);
+        rq.set_inflight_oldest(None);
+        {
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            assert_eq!(retained.pending_requests, 7);
+            assert_eq!(retained.paths.len(), 4);
+            let groups = retained.retry_groups.as_ref().unwrap();
+            assert_eq!(groups.len(), 3);
+            assert_eq!(groups.iter().map(Vec::len).sum::<usize>(), 4);
+            assert_eq!(
+                groups
+                    .iter()
+                    .flatten()
+                    .filter(|path| *path == "a-blocked.md")
+                    .count(),
+                1,
+                "duplicate pending paths must keep all request debt without duplicate attempts"
+            );
+        }
+        assert!(coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for (path, expected) in [
+            ("b.md", b"new b bytes\n".as_slice()),
+            ("c.md", b"new c bytes\n".as_slice()),
+            ("d.md", b"new d bytes\n".as_slice()),
+        ] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), expected);
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 7);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 7);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().unwrap().commits, 3);
+        assert_eq!(stats.lock().unwrap().batched, 0);
+        assert!(sizes.lock().unwrap().is_empty());
+
+        // Repair the real obstruction without deleting it or replaying a
+        // request. Only now may all seven accepted requests be completed.
+        fs::rename(
+            tmp.path().join("a-blocked.md"),
+            tmp.path().join("preserved-blocked-directory"),
+        )
+        .unwrap();
+        fs::write(tmp.path().join("a-blocked.md"), b"recovered a bytes\n").unwrap();
+        assert!(!coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 7);
+        assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 4);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        let snapshot = stats.lock().unwrap();
+        assert_eq!(snapshot.batched, 7);
+        assert_eq!(snapshot.commits, 4);
+        assert_eq!(snapshot.retired_requests, 0);
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for path in ["a-blocked.md", "b.md", "c.md", "d.md"] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                fs::read(tmp.path().join(path)).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn coalescer_spill_rotates_more_failed_paths_than_one_turn_can_attempt() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spill_rotates_more_failed_paths_than_one_turn_can_attempt",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let blocker_count = COALESCER_SPILL_ATTEMPTS_PER_TURN + 1;
+        let pending = Arc::new(AtomicU64::new(u64::try_from(blocker_count).unwrap()));
+        let metrics = &mcp_agent_mail_core::global_metrics().storage;
+        for index in 0..blocker_count {
+            let path = format!("blocked-{index:02}.md");
+            fs::create_dir(tmp.path().join(&path)).unwrap();
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request("blocked".to_string(), vec![path]),
+                0,
+            );
+        }
+
+        // Drive real failures until each obstructed source has been isolated.
+        // Split state must survive every restore; no turn may fan out forever.
+        let mut isolated = false;
+        for _ in 0..blocker_count * 3 {
+            let before = metrics.commit_attempts_total.load();
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            let attempts = metrics.commit_attempts_total.load() - before;
+            assert!((1..=COALESCER_SPILL_ATTEMPTS_PER_TURN as u64).contains(&attempts));
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            let groups = retained.retry_groups.as_ref().unwrap();
+            if groups.len() == blocker_count && groups.iter().all(|group| group.len() == 1) {
+                isolated = true;
+                break;
+            }
+        }
+        assert!(
+            isolated,
+            "failed aggregate partitions must make bounded isolation progress"
+        );
+        assert_eq!(stats.lock().unwrap().commits, 0);
+
+        fs::write(tmp.path().join("zz-healthy.md"), b"healthy after the poison prefix\n").unwrap();
+        CommitCoalescer::enqueue_to_repo(
+            &rq,
+            coalescer_group_test_request("healthy".to_string(), vec!["zz-healthy.md".to_string()]),
+            0,
+        );
+        pending.fetch_add(1, Ordering::Relaxed);
+        // There are more permanently failing paths than fit in one turn.
+        // Rotating them, rather than sorting them afresh, reaches the new path.
+        for _ in 0..2 {
+            let before = metrics.commit_attempts_total.load();
+            assert!(coalescer_test_process_pass(
+                tmp.path(),
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            let attempts = metrics.commit_attempts_total.load() - before;
+            assert!((1..=COALESCER_SPILL_ATTEMPTS_PER_TURN as u64).contains(&attempts));
+        }
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("zz-healthy.md")).unwrap();
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"healthy after the poison prefix\n"
+        );
+        assert_eq!(stats.lock().unwrap().commits, 1);
+        assert_eq!(stats.lock().unwrap().batched, 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            u64::try_from(blocker_count + 1).unwrap()
+        );
+        assert_eq!(
+            rq.depth.load(Ordering::Relaxed),
+            u64::try_from(blocker_count + 1).unwrap()
+        );
+
+        for index in 0..blocker_count {
+            let path = format!("blocked-{index:02}.md");
+            fs::rename(
+                tmp.path().join(&path),
+                tmp.path().join(format!("preserved-directory-{index:02}")),
+            )
+            .unwrap();
+            fs::write(tmp.path().join(path), format!("recovered {index}\n")).unwrap();
+        }
+        let errors_before = stats.lock().unwrap().errors;
+        let repo_errors_before = rq.metrics.errors_total.load(Ordering::Relaxed);
+        let retries_before = rq.metrics.retries_total.load(Ordering::Relaxed);
+        assert!(!coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        assert_eq!(
+            pending.load(Ordering::Relaxed),
+            u64::try_from(blocker_count + 1).unwrap(),
+            "the ninth path is still pending after eight successful commits"
+        );
+        assert_eq!(stats.lock().unwrap().errors, errors_before);
+        assert_eq!(
+            rq.metrics.errors_total.load(Ordering::Relaxed),
+            repo_errors_before
+        );
+        assert_eq!(rq.metrics.retries_total.load(Ordering::Relaxed), retries_before);
+        assert!(!coalescer_test_process_pass(
+            tmp.path(),
+            &rq,
+            &stats,
+            &sizes,
+            &pending
+        ));
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rq.metrics.drained_total.load(Ordering::Relaxed),
+            u64::try_from(blocker_count + 1).unwrap()
+        );
+        assert_eq!(stats.lock().unwrap().errors, errors_before);
+        assert_eq!(stats.lock().unwrap().batched, blocker_count + 1);
+    }
+
+    #[test]
+    fn coalescer_spill_repo_outage_retains_all_debt_and_stops_partition_fanout() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_spill_repo_outage_retains_all_debt_and_stops_partition_fanout",
+        ) {
+            return;
+        }
+        let metrics = &mcp_agent_mail_core::global_metrics().storage;
+        for mode in ["aggregate", "partitioned", "dirty-all"] {
+            let tmp = TempDir::new().unwrap();
+            let root = tmp.path().join("repo");
+            let repo = Repository::init(&root).unwrap();
+            repo.set_head("refs/heads/main").unwrap();
+            let rq = Arc::new(RepoQueue::default());
+            let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+            let sizes = Arc::new(Mutex::new(VecDeque::new()));
+            let pending = Arc::new(AtomicU64::new(2));
+            for path in ["first.md", "second.md"] {
+                fs::write(root.join(path), format!("retained {path}\n")).unwrap();
+                CommitCoalescer::enqueue_to_repo(
+                    &rq,
+                    coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                    0,
+                );
+            }
+            {
+                let mut spill = rq.spill.lock().unwrap();
+                let retained = spill.inner.as_mut().unwrap();
+                if mode == "partitioned" {
+                    retained.retry_groups = Some(
+                        retained.paths.iter().map(|path| vec![path.clone()]).collect(),
+                    );
+                } else if mode == "dirty-all" {
+                    retained.dirty_all = true;
+                    retained.paths.clear();
+                }
+            }
+            drop(repo);
+            let preserved = tmp.path().join("preserved-git");
+            fs::rename(root.join(".git"), &preserved).unwrap();
+            let before = metrics.commit_attempts_total.load();
+            assert!(coalescer_test_process_pass(
+                &root,
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(
+                metrics.commit_attempts_total.load() - before,
+                1,
+                "a repository outage must not trigger one long retry per partition"
+            );
+            assert_eq!(pending.load(Ordering::Relaxed), 2);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 2);
+            assert_eq!(stats.lock().unwrap().commits, 0);
+            assert_eq!(stats.lock().unwrap().batched, 0);
+            assert_eq!(stats.lock().unwrap().errors, 1);
+            {
+                let spill = rq.spill.lock().unwrap();
+                let retained = spill.inner.as_ref().unwrap();
+                assert_eq!(retained.pending_requests, 2);
+                assert_eq!(retained.dirty_all, mode == "dirty-all");
+                assert_eq!(retained.retry_groups.is_some(), mode == "partitioned");
+                if mode != "dirty-all" {
+                    assert_eq!(retained.paths.len(), 2);
+                }
+            }
+
+            fs::rename(&preserved, root.join(".git")).unwrap();
+            assert!(!coalescer_test_process_pass(
+                &root,
+                &rq,
+                &stats,
+                &sizes,
+                &pending
+            ));
+            assert_eq!(pending.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 2);
+            assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+            assert_eq!(stats.lock().unwrap().batched, 2);
+            assert!(rq.spill.lock().unwrap().inner.is_none());
+            let recovered = Repository::open(&root).unwrap();
+            let tree = recovered.head().unwrap().peel_to_tree().unwrap();
+            for path in ["first.md", "second.md"] {
+                let entry = tree.get_path(Path::new(path)).unwrap();
+                assert_eq!(
+                    recovered.find_blob(entry.id()).unwrap().content(),
+                    format!("retained {path}\n").as_bytes()
+                );
+            }
+        }
+    }
+
+    #[test]
     fn coalescer_sparse_thread_conflict_commits_two_ordered_git_groups() {
         config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "32")], || {
             let tmp = TempDir::new().unwrap();
@@ -39143,6 +39736,7 @@ mod tests {
             latest_enqueued_wall: Utc::now(),
             dirty_all: false,
             paths: vec!["a.txt".to_string(), "b.txt".to_string()],
+            retry_groups: None,
             git_author_name: "Spill".to_string(),
             git_author_email: "spill@example.com".to_string(),
             message_first_lines: vec!["first".to_string()],
@@ -39227,6 +39821,7 @@ mod tests {
             latest_enqueued_wall: Utc::now(),
             dirty_all: false,
             paths: vec!["spill-a.txt".to_string(), "spill-b.txt".to_string()],
+            retry_groups: None,
             git_author_name: "Spill".to_string(),
             git_author_email: "spill@example.com".to_string(),
             message_first_lines: vec!["spill".to_string()],
@@ -42520,6 +43115,7 @@ mod tests {
             latest_enqueued_wall: Utc::now(),
             dirty_all: false,
             paths: BTreeSet::new(),
+            retry_groups: None,
             git_author_name: "test".to_string(),
             git_author_email: "test@test".to_string(),
             message_first_lines: VecDeque::new(),
