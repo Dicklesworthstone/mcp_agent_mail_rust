@@ -8998,8 +8998,9 @@ fn coalescer_restore_spilled_work(rq: &RepoQueue, work: CoalescerSpilledWork) {
         repo.latest_enqueued_wall = work.latest_enqueued_wall;
     }
 
-    repo.git_author_name = work.git_author_name;
-    repo.git_author_email = work.git_author_email;
+    // A vacant spill was initialized with the claimed work's author above.
+    // An occupied spill contains newer admissions, whose author may repair an
+    // earlier invalid configuration. Restoration must not overwrite it.
 
     for line in work.message_first_lines {
         if repo.message_first_lines.len() >= COALESCER_SPILL_MESSAGE_CAP {
@@ -42840,6 +42841,105 @@ mod tests {
             [false, true, true, true],
             "older overflow must enter Git as soon as its original queue drains"
         );
+    }
+
+    #[test]
+    fn coalescer_restored_spill_preserves_new_author_after_real_author_failure() {
+        if !isolated_coalescer_regression(
+            "tests::coalescer_restored_spill_preserves_new_author_after_real_author_failure",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = Repository::init(root).unwrap();
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(1));
+        fs::write(root.join("older.md"), b"older accepted bytes\n").unwrap();
+        let mut older = coalescer_group_test_request(
+            "older author".to_string(),
+            vec!["older.md".to_string()],
+        );
+        older.git_author_name = "Invalid\0Author".to_string();
+        older.git_author_email = "old@example.com".to_string();
+        let oldest = older.enqueued_at;
+        CommitCoalescer::enqueue_to_repo(&rq, older, 0);
+
+        // First restore into a vacant spill. Then repeat the real failure
+        // while corrected-author work arrives after the old spill is claimed.
+        for admit_correction in [false, true] {
+            assert!(!rq.processing.swap(true, Ordering::AcqRel));
+            let owned = coalescer_drain_repo_spill(&rq, root).unwrap();
+            assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+            assert!(rq.spill.lock().unwrap().inner.is_none());
+            assert!(
+                Signature::now(&owned.git_author_name, &owned.git_author_email).is_err()
+            );
+            if admit_correction {
+                fs::write(root.join("newer.md"), b"newer accepted bytes\n").unwrap();
+                let mut newer = coalescer_group_test_request(
+                    "corrected author".to_string(),
+                    vec!["newer.md".to_string()],
+                );
+                newer.git_author_name = "Corrected Author".to_string();
+                newer.git_author_email = "corrected@example.com".to_string();
+                pending.fetch_add(1, Ordering::Relaxed);
+                CommitCoalescer::enqueue_to_repo(&rq, newer, 0);
+            }
+            let outcome = coalescer_commit_spilled_work(&owned, &stats, &sizes);
+            assert_eq!(outcome.committed_requests, 0);
+            assert_eq!(outcome.committed_commits, 0);
+            assert_eq!(outcome.failed_attempts, 1);
+            coalescer_restore_spilled_work(&rq, outcome.failed_work.unwrap());
+            rq.set_inflight_oldest(None);
+            rq.processing.store(false, Ordering::Release);
+            assert!(
+                repo.head().is_err(),
+                "invalid authors must not publish a commit"
+            );
+
+            let (name, email, count) = if admit_correction {
+                ("Corrected Author", "corrected@example.com", 2)
+            } else {
+                ("Invalid\0Author", "old@example.com", 1)
+            };
+            let spill = rq.spill.lock().unwrap();
+            let restored = spill.inner.as_ref().unwrap();
+            assert_eq!(restored.git_author_name, name);
+            assert_eq!(restored.git_author_email, email);
+            assert_eq!(restored.pending_requests, count);
+            assert_eq!(restored.earliest_enqueued_at, oldest);
+            assert_eq!(rq.depth.load(Ordering::Relaxed), count);
+            assert_eq!(pending.load(Ordering::Relaxed), count);
+        }
+        assert!(!coalescer_test_process_pass(
+            root, &rq, &stats, &sizes, &pending
+        ));
+        let commit = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_eq!(commit.author().name(), Ok("Corrected Author"));
+        assert_eq!(commit.author().email(), Ok("corrected@example.com"));
+        let tree = commit.tree().unwrap();
+        for (path, bytes) in [
+            ("older.md", b"older accepted bytes\n".as_slice()),
+            ("newer.md", b"newer accepted bytes\n".as_slice()),
+        ] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
+        }
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert!(rq.queue.lock().unwrap().is_empty());
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 2);
+        assert_eq!(rq.metrics.commits_total.load(Ordering::Relaxed), 1);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        let snapshot = stats.lock().unwrap();
+        assert_eq!(snapshot.errors, 2);
+        assert_eq!(snapshot.commits, 1);
+        assert_eq!(snapshot.batched, 2);
+        assert_eq!(snapshot.retired_requests, 0);
     }
 
     #[test]
