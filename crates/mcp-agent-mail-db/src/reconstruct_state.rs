@@ -281,6 +281,7 @@ fn resolve_agent(conn: &CanonicalDbConn, agent: &AgentIdentity) -> DbResult<i64>
 fn resolve_receipt_message(
     conn: &CanonicalDbConn,
     project: i64,
+    agent: i64,
     receipt: &ReceiptRecord,
 ) -> DbResult<i64> {
     let mut messages = conn
@@ -295,13 +296,28 @@ fn resolve_receipt_message(
         )
         .map_err(error)?;
     if messages.is_empty() {
-        // Canonical message IDs can collide across generations. Reconstruction
-        // retains such messages under a fresh ID; accept exactly one matching
-        // stable identity.
+        // Reconstructed IDs can change, and distinct messages can share the
+        // same coarse headers. A remapped message must also have been
+        // delivered through the recipient or project mailbox in the receipt.
+        let (delivery, endpoint) = if receipt.shared {
+            (
+                "JOIN project_mailbox_deliveries d ON d.message_id = m.id AND d.project_id = ?",
+                project,
+            )
+        } else {
+            (
+                "JOIN message_recipients d ON d.message_id = m.id AND d.agent_id = ?",
+                agent,
+            )
+        };
         messages = conn
             .query_sync(
-                "SELECT id FROM messages WHERE project_id = ? AND created_ts = ? AND subject = ?",
+                &format!(
+                    "SELECT m.id AS id FROM messages m {delivery} \
+                     WHERE m.project_id = ? AND m.created_ts = ? AND m.subject = ? LIMIT 2"
+                ),
                 &[
+                    Value::BigInt(endpoint),
                     Value::BigInt(project),
                     Value::BigInt(receipt.message_created_ts),
                     Value::Text(receipt.message_subject.clone()),
@@ -309,20 +325,24 @@ fn resolve_receipt_message(
             )
             .map_err(error)?;
     }
-    if messages.len() != 1 {
-        return Err(error(format!(
+    match messages.as_slice() {
+        [message] => message.get_named("id").map_err(error),
+        [] => Err(error(format!(
             "receipt message {} is missing or its archived identity changed",
             receipt.message_id
-        )));
+        ))),
+        _ => Err(error(format!(
+            "receipt message {} matches multiple archived deliveries",
+            receipt.message_id
+        ))),
     }
-    messages[0].get_named("id").map_err(error)
 }
 
 /// Return whether the receipt supplies a new row or a previously absent field.
 fn restore_receipt(conn: &CanonicalDbConn, receipt: &ReceiptRecord) -> DbResult<bool> {
     let project = resolve_project(conn, &receipt.message_project)?;
     let agent = resolve_agent(conn, &receipt.agent)?;
-    let message_id = resolve_receipt_message(conn, project, receipt)?;
+    let message_id = resolve_receipt_message(conn, project, agent, receipt)?;
     let read = receipt.read_ts.map_or(Value::Null, Value::BigInt);
     let ack = receipt.ack_ts.map_or(Value::Null, Value::BigInt);
     let table = if receipt.shared {
@@ -818,14 +838,42 @@ mod tests {
              INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
              VALUES(1120,7,'Alice','test','test',1,1),(1121,7,'Bob','test','test',1,1); \
              INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
-             VALUES(6000,7,1120,'first','body',10),(6001,7,1120,'second','body',11); \
+             VALUES(6000,7,1120,'first','body',10),(6001,7,1120,'second','body',11), \
+                   (7000,7,1121,'first','another recipient',10), \
+                   (7001,7,1120,'second','direct only',11); \
              INSERT INTO message_recipients(message_id,agent_id,kind) \
-             VALUES(6000,1121,'to'),(6001,1121,'to'); \
+             VALUES(6000,1121,'to'),(6001,1121,'to'),(7000,1120,'to'),(7001,1121,'to'); \
              INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
              VALUES(6001,7,'to',11); BEGIN IMMEDIATE"
         ).unwrap();
         let restored = restore_pending_state(&source, &candidate, &recovery).unwrap();
         assert_eq!((restored.direct_receipts, restored.shared_receipts), (1, 1));
+        // Two compatible deliveries remain ambiguous. Identity resolution
+        // must fail even if only one candidate already has read timestamps.
+        for (extra_delivery, source_id) in [
+            (
+                "INSERT INTO message_recipients(message_id,agent_id,kind) \
+                 VALUES(7000,1121,'to')",
+                4000,
+            ),
+            (
+                "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+                 VALUES(7001,7,'to',11)",
+                4001,
+            ),
+        ] {
+            candidate.execute_raw("SAVEPOINT ambiguous").unwrap();
+            candidate.execute_raw(extra_delivery).unwrap();
+            let Err(ambiguity) = restore_pending_state(&source, &candidate, &recovery) else {
+                panic!("multiple compatible deliveries must refuse receipt replay");
+            };
+            assert!(ambiguity.to_string().contains(&format!(
+                "receipt message {source_id} matches multiple archived deliveries"
+            )));
+            candidate
+                .execute_raw("ROLLBACK TO ambiguous; RELEASE ambiguous")
+                .unwrap();
+        }
         let repeated = restore_pending_state(&source, &candidate, &recovery).unwrap();
         assert_eq!((repeated.direct_receipts, repeated.shared_receipts), (0, 0));
         candidate
