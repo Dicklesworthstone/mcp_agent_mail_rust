@@ -39170,7 +39170,11 @@ mod tests {
         );
         assert_eq!(stats.lock().unwrap().commits, 0);
 
-        fs::write(tmp.path().join("zz-healthy.md"), b"healthy after the poison prefix\n").unwrap();
+        fs::write(
+            tmp.path().join("zz-healthy.md"),
+            b"healthy after the poison prefix\n",
+        )
+        .unwrap();
         CommitCoalescer::enqueue_to_repo(
             &rq,
             coalescer_group_test_request("healthy".to_string(), vec!["zz-healthy.md".to_string()]),
@@ -39239,7 +39243,10 @@ mod tests {
             rq.metrics.errors_total.load(Ordering::Relaxed),
             repo_errors_before
         );
-        assert_eq!(rq.metrics.retries_total.load(Ordering::Relaxed), retries_before);
+        assert_eq!(
+            rq.metrics.retries_total.load(Ordering::Relaxed),
+            retries_before
+        );
         assert!(!coalescer_test_process_pass(
             tmp.path(),
             &rq,
@@ -39287,7 +39294,11 @@ mod tests {
                 let retained = spill.inner.as_mut().unwrap();
                 if mode == "partitioned" {
                     retained.retry_groups = Some(
-                        retained.paths.iter().map(|path| vec![path.clone()]).collect(),
+                        retained
+                            .paths
+                            .iter()
+                            .map(|path| vec![path.clone()])
+                            .collect(),
                     );
                 } else if mode == "dirty-all" {
                     retained.dirty_all = true;
@@ -39299,11 +39310,7 @@ mod tests {
             fs::rename(root.join(".git"), &preserved).unwrap();
             let before = metrics.commit_attempts_total.load();
             assert!(coalescer_test_process_pass(
-                &root,
-                &rq,
-                &stats,
-                &sizes,
-                &pending
+                &root, &rq, &stats, &sizes, &pending
             ));
             assert_eq!(
                 metrics.commit_attempts_total.load() - before,
@@ -39328,11 +39335,7 @@ mod tests {
 
             fs::rename(&preserved, root.join(".git")).unwrap();
             assert!(!coalescer_test_process_pass(
-                &root,
-                &rq,
-                &stats,
-                &sizes,
-                &pending
+                &root, &rq, &stats, &sizes, &pending
             ));
             assert_eq!(pending.load(Ordering::Relaxed), 0);
             assert_eq!(rq.depth.load(Ordering::Relaxed), 0);

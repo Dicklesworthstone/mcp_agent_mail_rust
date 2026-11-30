@@ -7274,9 +7274,8 @@ impl DispatchWorkerPool {
                         return;
                     };
                     let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(index) = idle
-                        .iter()
-                        .position(|worker| worker.thread_id == thread_id)
+                    if let Some(index) =
+                        idle.iter().position(|worker| worker.thread_id == thread_id)
                     {
                         idle.swap_remove(index);
                         return;
@@ -21590,12 +21589,18 @@ mod tests {
                 dispatch_thread, nested_thread,
                 "request-Cx blocking work must have capacity outside the dispatch worker"
             );
-            assert!(permit_released, "completed dispatch must release its permit");
+            assert!(
+                permit_released,
+                "completed dispatch must release its permit"
+            );
             assert!(
                 !request_cancelled,
                 "successful dispatch must disarm cancellation"
             );
-            assert!(stopped, "owned runtime must shut down within the test bound");
+            assert!(
+                stopped,
+                "owned runtime must shut down within the test bound"
+            );
         });
     }
 
@@ -21676,7 +21681,7 @@ mod tests {
                 )
                 .expect("dispatch submitted");
                 let result = block_on(timeout(wall_now(), Duration::from_secs(5), receiver))
-                .expect("pooled dispatch completed within bound");
+                    .expect("pooled dispatch completed within bound");
 
                 if outcome == "panic" {
                     let error = format!("{:?}", result.expect_err("panic becomes MCP error"));
@@ -21729,8 +21734,8 @@ mod tests {
                 )
                 .expect("dispatch submitted");
                 let worker_id = block_on(timeout(wall_now(), Duration::from_secs(5), receiver))
-                .expect("dispatch completion deadline")
-                .expect("worker succeeds");
+                    .expect("dispatch completion deadline")
+                    .expect("worker succeeds");
                 worker_ids.push(worker_id);
 
                 let idle_started = Instant::now();
@@ -21893,8 +21898,7 @@ mod tests {
             .expect("first job completed");
 
         let idle_started = Instant::now();
-        while lock_mutex(&pool.idle).is_empty() && idle_started.elapsed() < Duration::from_secs(5)
-        {
+        while lock_mutex(&pool.idle).is_empty() && idle_started.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
         }
         let mut idle = lock_mutex(&pool.idle);

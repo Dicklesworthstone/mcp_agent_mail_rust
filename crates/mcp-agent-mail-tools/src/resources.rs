@@ -3223,7 +3223,7 @@ fn context_snapshot_json(snapshot: &impl Serialize) -> McpResult<String> {
 /// normal resource reads keep their existing oldest-first shape and limits.
 #[resource(
     uri = "resource://thread/{thread_id}",
-    description = "List messages for a thread within a project.\n\nWhen to use\n-----------\n- Present a conversation view for a given ticket/thread key.\n- Export a thread for summarization or reporting.\n\nParameters\n----------\nthread_id : str\n    Either a string thread key or a numeric message id to seed the thread.\nproject : str\n    Project slug or human key (required).\ninclude_bodies : bool\n    Include message bodies if true (default false).\nlimit : int\n    Max number of messages to return (default 10,000).\n\nReturns\n-------\ndict\n    { project, thread_id, limit, truncated, messages: [{...}] }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r6\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://thread/TKT-123?project=/abs/path/backend&include_bodies=true\"}}\n```\n\nNumeric seed example (message id as thread seed):\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r6b\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://thread/1234?project=/abs/path/backend\"}}\n```"
+    description = "List messages for a thread within a project.\n\nWhen to use\n-----------\n- Present a conversation view for a given ticket/thread key.\n- Export a thread for summarization or reporting.\n\nParameters\n----------\nthread_id : str\n    Either a string thread key or a numeric message id to seed the thread.\nproject : str\n    Project slug or human key (required).\ninclude_bodies : bool\n    Include message bodies if true (default false).\nlimit : int\n    Max number of messages to return (default 10,000). Selects the newest messages and returns that window in chronological order.\n\nReturns\n-------\ndict\n    { project, thread_id, limit, truncated, messages: [{...}] }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r6\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://thread/TKT-123?project=/abs/path/backend&include_bodies=true\"}}\n```\n\nNumeric seed example (message id as thread seed):\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r6b\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://thread/1234?project=/abs/path/backend\"}}\n```"
 )]
 pub async fn thread_details(ctx: &McpContext, thread_id: String) -> McpResult<String> {
     let (thread_id_str, query) = split_param_and_query(&thread_id);
@@ -3303,7 +3303,10 @@ pub async fn thread_details(ctx: &McpContext, thread_id: String) -> McpResult<St
     )?;
     let truncated = rows.len() > limit;
     if truncated {
-        rows.truncate(limit);
+        // The query selects the newest rows, then returns them oldest-first.
+        // The extra row proves truncation and belongs before the requested
+        // window; dropping its tail would hide the newest message instead.
+        drop(rows.drain(..rows.len() - limit));
     }
 
     // Sender names are already materialized by `list_thread_messages`.
@@ -3913,46 +3916,31 @@ fn outbox_query(
 ) -> (String, Vec<mcp_agent_mail_db::sqlmodel::Value>) {
     use mcp_agent_mail_db::sqlmodel::Value;
     let body_select = if options.include_bodies {
-        "body_md"
+        "m.body_md"
     } else {
         "'' AS body_md"
     };
 
-    options.since_ts.map_or_else(
-        || {
-            (
-                format!(
-                    "SELECT id, project_id, sender_id, thread_id, topic, subject, {body_select}, \
-                 importance, ack_required, created_ts, attachments \
-                 FROM messages \
-                 WHERE project_id = ? AND sender_id = ? \
-                 ORDER BY created_ts + 0 DESC LIMIT ?"
-                ),
-                vec![
-                    Value::BigInt(options.project_id),
-                    Value::BigInt(options.agent_id),
-                    Value::BigInt(limit_i64),
-                ],
-            )
-        },
-        |ts| {
-            (
-                format!(
-                    "SELECT id, project_id, sender_id, thread_id, topic, subject, {body_select}, \
-                 importance, ack_required, created_ts, attachments \
-                 FROM messages \
-                 WHERE project_id = ? AND sender_id = ? AND created_ts > ? \
-                 ORDER BY created_ts + 0 DESC LIMIT ?"
-                ),
-                vec![
-                    Value::BigInt(options.project_id),
-                    Value::BigInt(options.agent_id),
-                    Value::BigInt(ts),
-                    Value::BigInt(limit_i64),
-                ],
-            )
-        },
-    )
+    // Cross-project mail lives in its destination project while retaining
+    // the sender's identity. Scope by that identity's home project, not the
+    // message's destination, so an agent can still read its own sent mail.
+    let mut sql = format!(
+        "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, {body_select}, \
+                m.importance, m.ack_required, m.created_ts, m.attachments \
+         FROM messages m JOIN agents sender ON sender.id = m.sender_id \
+         WHERE sender.project_id = ? AND m.sender_id = ?"
+    );
+    let mut params = vec![
+        Value::BigInt(options.project_id),
+        Value::BigInt(options.agent_id),
+    ];
+    if let Some(since_ts) = options.since_ts {
+        sql.push_str(" AND m.created_ts > ?");
+        params.push(Value::BigInt(since_ts));
+    }
+    sql.push_str(" ORDER BY m.created_ts + 0 DESC, m.id DESC LIMIT ?");
+    params.push(Value::BigInt(limit_i64));
+    (sql, params)
 }
 
 fn split_outbox_recipient_lists(
@@ -4036,21 +4024,34 @@ async fn load_outbox_messages(
     mcp_agent_mail_db::record_query(&sql, mcp_agent_mail_db::elapsed_us(start));
     let rows = rows.map_err(|e| resource_sync_db_error_to_mcp_error(e.to_string()))?;
 
-    // Cap at 200 to bound per-message direct-recipient lookups;
-    // shared addresses are fetched once below.
+    // Cap at 200 to bound per-message direct-recipient lookups. Shared
+    // addresses are validated against each message's actual destination,
+    // which can differ from the sender's home project.
     let capped_rows: Vec<_> = rows.into_iter().take(200).collect();
-    let message_ids: Vec<i64> = capped_rows
-        .iter()
-        .map(|row| row.get_as(0).map_err(|error| error.to_string()))
-        .collect::<Result<_, _>>()
-        .map_err(resource_sync_db_error_to_mcp_error)?;
-    let mut project_recipients =
-        mcp_agent_mail_db::project_mailbox::project_mailbox_recipients_from_conn(
-            &*conn,
-            options.project_id,
-            &message_ids,
-        )
-        .map_err(db_error_to_mcp_error)?;
+    let mut project_messages: HashMap<i64, Vec<i64>> = HashMap::new();
+    for row in &capped_rows {
+        let message_id = row
+            .get_as(0)
+            .map_err(|error| resource_sync_db_error_to_mcp_error(error.to_string()))?;
+        let project_id = row
+            .get_as(1)
+            .map_err(|error| resource_sync_db_error_to_mcp_error(error.to_string()))?;
+        project_messages
+            .entry(project_id)
+            .or_default()
+            .push(message_id);
+    }
+    let mut project_recipients = HashMap::new();
+    for (project_id, message_ids) in project_messages {
+        project_recipients.extend(
+            mcp_agent_mail_db::project_mailbox::project_mailbox_recipients_from_conn(
+                &*conn,
+                project_id,
+                &message_ids,
+            )
+            .map_err(db_error_to_mcp_error)?,
+        );
+    }
     let mut messages: Vec<OutboxMessageEntry> = Vec::with_capacity(capped_rows.len());
     for row in capped_rows {
         let id: i64 = row.get_as(0).unwrap_or(0);
@@ -4264,7 +4265,7 @@ fn mailbox_full_messages(
 /// Get combined inbox/outbox for an agent.
 #[resource(
     uri = "resource://mailbox/{agent}",
-    description = "List recent messages in an agent's mailbox with commit metadata fields. When archive commit data is unavailable, the `commit.summary` explicitly says so.\n\nReturns\n-------\ndict\n    { project, agent, count, messages: [{ id, subject, from, created_ts, importance, ack_required, kind, commit: {hexsha, summary} | null }] }"
+    description = "List recent received and sent messages for an agent, including its cross-project sends, with commit metadata fields. The project query identifies the agent's home project; each message retains its destination project_id. When archive commit data is unavailable, the `commit.summary` explicitly says so.\n\nReturns\n-------\ndict\n    { project, agent, count, messages: [{ id, subject, from, created_ts, importance, ack_required, kind, commit: {hexsha, summary} | null }] }"
 )]
 pub async fn mailbox(ctx: &McpContext, agent: String) -> McpResult<String> {
     let pool = get_resource_db_pool(ctx.cx()).await?;
@@ -4291,7 +4292,7 @@ pub async fn mailbox(ctx: &McpContext, agent: String) -> McpResult<String> {
 /// Get mailbox with recent commits for an agent.
 #[resource(
     uri = "resource://mailbox-with-commits/{agent}",
-    description = "List recent messages in an agent's mailbox with commit metadata fields, including explicit unavailable markers when no archive commit data is resolved."
+    description = "List recent received and sent messages for an agent, including its cross-project sends, with commit metadata fields. The project query identifies the agent's home project; each message retains its destination project_id. Includes explicit unavailable markers when no archive commit data is resolved."
 )]
 pub async fn mailbox_with_commits(ctx: &McpContext, agent: String) -> McpResult<String> {
     let pool = get_resource_db_pool(ctx.cx()).await?;
@@ -4348,7 +4349,7 @@ pub struct OutboxResponse {
 /// Get outbox for an agent.
 #[resource(
     uri = "resource://outbox/{agent}",
-    description = "List messages sent by the agent with commit metadata fields. When archive commit data is unavailable, the response marks that explicitly instead of fabricating values."
+    description = "List messages sent by the agent with commit metadata fields, including cross-project deliveries. The project query identifies the agent's home project; each message's project_id identifies its destination. When archive commit data is unavailable, the response marks that explicitly instead of fabricating values."
 )]
 pub async fn outbox(ctx: &McpContext, agent: String) -> McpResult<String> {
     let (agent_name, query) = split_param_and_query(&agent);
@@ -9193,6 +9194,320 @@ mod resource_shape_tests {
         })
     }
 
+    async fn read_mailbox_resource(
+        router: &fastmcp_server::Router,
+        ctx: &McpContext,
+        state: fastmcp_core::SessionState,
+        uri: String,
+    ) -> Value {
+        let response = router
+            .handle_resources_read(
+                ctx,
+                &fastmcp_protocol::ReadResourceParams { uri, meta: None },
+                state,
+                None,
+                None,
+            )
+            .await
+            .expect("read actual mailbox resource");
+        let response = serde_json::to_value(response).unwrap();
+        parse_json(response["contents"][0]["text"].as_str().unwrap())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sent_mail_resources_keep_cross_project_deliveries_and_replies() {
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+        with_serialized_resources_env(
+            &[
+                ("DATABASE_POOL_SIZE", "1"),
+                ("DATABASE_MAX_OVERFLOW", "0"),
+                ("CONTACT_ENFORCEMENT_ENABLED", "0"),
+                ("MESSAGING_SESSION_IDENTITY", "true"),
+                ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "false"),
+            ],
+            || {
+                run_async(|cx| async move {
+                    let pool = seed_pool();
+                    let home = ensure_project(&cx, &pool, "/outbox-source").await;
+                    let target = ensure_project(&cx, &pool, "/outbox-target").await;
+                    let home_id = home.id.unwrap();
+                    let target_id = target.id.unwrap();
+                    let sender = register_agent(&cx, &pool, home_id, "BlueLake").await;
+                    let colleague = register_agent(&cx, &pool, home_id, "GrayPine").await;
+                    let recipient = register_agent(&cx, &pool, target_id, "RedPeak").await;
+                    let namesake = register_agent(&cx, &pool, target_id, "BlueLake").await;
+                    for (from, to) in [(&sender, &recipient), (&recipient, &sender)] {
+                        queries::request_contact(
+                            &cx,
+                            &pool,
+                            from.project_id,
+                            from.id.unwrap(),
+                            to.project_id,
+                            to.id.unwrap(),
+                            "outbox route",
+                            3600,
+                        )
+                        .await
+                        .into_result()
+                        .expect("request real cross-project contact");
+                        queries::respond_contact(
+                            &cx,
+                            &pool,
+                            from.project_id,
+                            from.id.unwrap(),
+                            to.project_id,
+                            to.id.unwrap(),
+                            true,
+                            3600,
+                        )
+                        .await
+                        .into_result()
+                        .expect("approve real cross-project contact");
+                    }
+                    let sender_state = fastmcp_core::SessionState::new();
+                    let sender_ctx =
+                        McpContext::with_state(cx.clone(), 1, sender_state.clone());
+                    crate::session_identity::bind(&sender_ctx, &sender);
+                    let recipient_state = fastmcp_core::SessionState::new();
+                    let recipient_ctx =
+                        McpContext::with_state(cx.clone(), 2, recipient_state.clone());
+                    crate::session_identity::bind(&recipient_ctx, &recipient);
+                    let sent = parse_json(
+                        &crate::messaging::send_message(
+                            &sender_ctx,
+                            home.human_key.clone(),
+                            sender.name.clone(),
+                            vec![format!("{}@{}", recipient.name, target.slug)],
+                            "Cross-project sent mail".to_string(),
+                            "remote body".to_string(),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("real cross-project send"),
+                    );
+                    let sent_id = sent["deliveries"][0]["payload"]["id"].as_i64().unwrap();
+                    assert_eq!(sent["deliveries"][0]["payload"]["project_id"], target_id);
+                    let reply = parse_json(
+                        &crate::messaging::reply_message(
+                            &recipient_ctx,
+                            target.human_key.clone(),
+                            sent_id,
+                            recipient.name.clone(),
+                            "return body".to_string(),
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("real reply routes to the original sender's project"),
+                    );
+                    let reply_id = reply["id"].as_i64().unwrap();
+                    assert_eq!(reply["project_id"], home_id);
+                    let shared_address = format!("project:{}", home.slug);
+                    let local = parse_json(
+                        &crate::messaging::send_message(
+                            &sender_ctx,
+                            home.human_key.clone(),
+                            sender.name.clone(),
+                            vec![colleague.name.clone(), shared_address.clone()],
+                            "Local shared mail".to_string(),
+                            "local body".to_string(),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                            None,
+                            Some(false),
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("local direct and shared delivery"),
+                    );
+                    let local_id = local["deliveries"][0]["payload"]["id"].as_i64().unwrap();
+
+                    // Neither another local sender nor a same-name sender in
+                    // another project belongs to this agent's sent history.
+                    for agent in [&colleague, &namesake] {
+                        create_message(
+                            &cx,
+                            &pool,
+                            agent.project_id,
+                            agent.id.unwrap(),
+                            agent.id.unwrap(),
+                            "Someone else's message",
+                            "not this outbox",
+                            "outbox-isolation",
+                            false,
+                        )
+                        .await;
+                    }
+                    let timestamp = mcp_agent_mail_db::now_micros();
+                    {
+                        let conn = pool.acquire(&cx).await.into_result().expect("fixture writer");
+                        for (id, created_ts) in [
+                            (sent_id, timestamp),
+                            (local_id, timestamp),
+                            (reply_id, timestamp + 1),
+                        ] {
+                            conn.execute_sync(
+                                "UPDATE messages SET created_ts = ? WHERE id = ?",
+                                &[SqlValue::BigInt(created_ts), SqlValue::BigInt(id)],
+                            )
+                            .expect("deterministic outbox and mailbox order");
+                        }
+                    }
+                    let sender_before =
+                        inbox_read_only_witness(&cx, &pool, sender.id.unwrap()).await;
+                    let recipient_before =
+                        inbox_read_only_witness(&cx, &pool, recipient.id.unwrap()).await;
+                    let router = agent_mail_resource_router();
+                    let since = micros_to_iso(timestamp - 1).replace('+', "%2B");
+                    for include_bodies in [false, true] {
+                        let outbox = read_mailbox_resource(
+                            &router,
+                            &sender_ctx,
+                            sender_state.clone(),
+                            format!(
+                                "resource://outbox/{}?project={}&since_ts={since}&include_bodies={include_bodies}",
+                                sender.name, home.slug
+                            ),
+                        )
+                        .await;
+                        assert_eq!(outbox["project"], home.human_key);
+                        assert_eq!(outbox["agent"], sender.name);
+                        assert_eq!(outbox["count"], 2);
+                        let messages = outbox["messages"].as_array().unwrap();
+                        assert_eq!(
+                            messages
+                                .iter()
+                                .map(|message| message["id"].as_i64().unwrap())
+                                .collect::<Vec<_>>(),
+                            vec![local_id, sent_id]
+                        );
+                        assert_eq!(messages[0]["project_id"], home_id);
+                        assert_eq!(
+                            messages[0]["to"],
+                            serde_json::json!([colleague.name, shared_address])
+                        );
+                        assert_eq!(messages[1]["project_id"], target_id);
+                        assert_eq!(messages[1]["to"], serde_json::json!([recipient.name]));
+                        for (message, body) in messages.iter().zip(["local body", "remote body"]) {
+                            assert_eq!(message["sender_id"], sender.id.unwrap());
+                            assert_eq!(message["bcc"], serde_json::json!([]));
+                            assert_eq!(message["body_md"], if include_bodies { body } else { "" });
+                        }
+                    }
+                    let latest = read_mailbox_resource(
+                        &router,
+                        &sender_ctx,
+                        sender_state.clone(),
+                        format!("resource://outbox/{}?project={}&limit=1", sender.name, home.slug),
+                    )
+                    .await;
+                    assert_eq!(latest["messages"][0]["id"], local_id);
+                    let after_all = micros_to_iso(timestamp).replace('+', "%2B");
+                    let empty = read_mailbox_resource(
+                        &router,
+                        &sender_ctx,
+                        sender_state.clone(),
+                        format!(
+                            "resource://outbox/{}?project={}&since_ts={after_all}",
+                            sender.name, home.slug
+                        ),
+                    )
+                    .await;
+                    assert_eq!(empty["count"], 0);
+                    let reply_outbox = read_mailbox_resource(
+                        &router,
+                        &recipient_ctx,
+                        recipient_state,
+                        format!("resource://outbox/{}?project={}", recipient.name, target.slug),
+                    )
+                    .await;
+                    assert_eq!(reply_outbox["count"], 1);
+                    assert_eq!(reply_outbox["messages"][0]["id"], reply_id);
+                    assert_eq!(reply_outbox["messages"][0]["project_id"], home_id);
+                    assert_eq!(reply_outbox["messages"][0]["sender_id"], recipient.id.unwrap());
+
+                    for resource in ["mailbox", "mailbox-with-commits"] {
+                        let mailbox = read_mailbox_resource(
+                            &router,
+                            &sender_ctx,
+                            sender_state.clone(),
+                            format!("resource://{resource}/{}?project={}", sender.name, home.slug),
+                        )
+                        .await;
+                        let messages = mailbox["messages"].as_array().unwrap();
+                        assert_eq!(
+                            messages
+                                .iter()
+                                .map(|message| message["id"].as_i64().unwrap())
+                                .collect::<Vec<_>>(),
+                            vec![reply_id, local_id, sent_id],
+                            "{resource} must include the same cross-project sent history"
+                        );
+                        assert_eq!(messages[2]["project_id"], target_id);
+                        assert_eq!(messages[2]["kind"], "outbox");
+                    }
+                    let mismatch = load_outbox_messages(
+                        &sender_ctx,
+                        &pool,
+                        OutboxLoadOptions {
+                            project_id: target_id,
+                            agent_id: sender.id.unwrap(),
+                            agent_name: &sender.name,
+                            limit: 20,
+                            include_bodies: true,
+                            since_ts: None,
+                        },
+                    )
+                    .await
+                    .expect("mismatched home identity is never a wider outbox");
+                    assert!(mismatch.is_empty());
+                    assert!(
+                        outbox(&sender_ctx, format!("{}?project={}", colleague.name, home.slug))
+                            .await
+                            .is_err(),
+                        "the bound session cannot borrow another local sender's history"
+                    );
+                    assert_eq!(
+                        inbox_read_only_witness(&cx, &pool, sender.id.unwrap()).await,
+                        sender_before
+                    );
+                    assert_eq!(
+                        inbox_read_only_witness(&cx, &pool, recipient.id.unwrap()).await,
+                        recipient_before
+                    );
+                });
+            },
+        );
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn shared_delivery_roster_and_outbox_resources_preserve_receipts_and_bcc() {
@@ -12200,6 +12515,150 @@ mod resource_shape_tests {
                     message.contains("Ambiguous agent name"),
                     "unexpected error: {message}"
                 );
+            });
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn thread_resource_keeps_newest_named_and_numeric_windows() {
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project = ensure_project(&cx, &pool, "/resource-thread-window").await;
+                let other = ensure_project(&cx, &pool, "/resource-thread-window-other").await;
+                let project_id = project.id.unwrap();
+                let other_id = other.id.unwrap();
+                let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let reader = register_agent(&cx, &pool, project_id, "RedPeak").await;
+                let other_sender = register_agent(&cx, &pool, other_id, "BlueLake").await;
+                let other_reader = register_agent(&cx, &pool, other_id, "RedPeak").await;
+                let ctx = McpContext::new(cx.clone(), 1);
+
+                for named in [true, false] {
+                    let named_key = named.then_some("resource-window-thread");
+                    let root = queries::create_message_with_recipients(
+                        &cx,
+                        &pool,
+                        project_id,
+                        sender.id.unwrap(),
+                        "Thread root",
+                        "root body",
+                        named_key,
+                        "normal",
+                        false,
+                        "[]",
+                        &[(reader.id.unwrap(), "to")],
+                    )
+                    .await
+                    .into_result()
+                    .expect("real thread root");
+                    let root_id = root.id.unwrap();
+                    let thread_key = named_key.map_or_else(|| root_id.to_string(), str::to_string);
+                    let mut ids = vec![root_id];
+                    for body in ["first reply", "latest reply"] {
+                        ids.push(
+                            create_message(
+                                &cx,
+                                &pool,
+                                project_id,
+                                sender.id.unwrap(),
+                                reader.id.unwrap(),
+                                body,
+                                body,
+                                &thread_key,
+                                false,
+                            )
+                            .await
+                            .id
+                            .unwrap(),
+                        );
+                    }
+                    let foreign = create_message(
+                        &cx,
+                        &pool,
+                        other_id,
+                        other_sender.id.unwrap(),
+                        other_reader.id.unwrap(),
+                        "Foreign thread",
+                        "foreign body",
+                        &thread_key,
+                        false,
+                    )
+                    .await;
+                    {
+                        let conn = pool.acquire(&cx).await.into_result().expect("fixture writer");
+                        for (id, timestamp) in [
+                            (ids[0], 1_000_000),
+                            (ids[1], 2_000_000),
+                            (ids[2], 2_000_000),
+                            (foreign.id.unwrap(), 3_000_000),
+                        ] {
+                            conn.execute_sync(
+                                "UPDATE messages SET created_ts = ? WHERE id = ?",
+                                &[SqlValue::BigInt(timestamp), SqlValue::BigInt(id)],
+                            )
+                            .expect("deterministic thread order, including a timestamp tie");
+                        }
+                    }
+                    let mut keys = vec![thread_key];
+                    if named {
+                        // A numeric seed inside a named thread expands to that
+                        // same conversation, with the same newest window.
+                        keys.push(root_id.to_string());
+                    }
+                    let expectations = [
+                        (1, vec![ids[2]], true),
+                        (2, vec![ids[1], ids[2]], true),
+                        (3, ids.clone(), false),
+                        (4, ids.clone(), false),
+                    ];
+                    for key in keys {
+                        for include_bodies in [false, true] {
+                            for (limit, expected_ids, truncated) in &expectations {
+                                let response = parse_json(
+                                    &thread_details(
+                                        &ctx,
+                                        format!(
+                                            "{key}?project={}&limit={limit}&include_bodies={include_bodies}",
+                                            project.slug
+                                        ),
+                                    )
+                                    .await
+                                    .expect("bounded thread resource"),
+                                );
+                                assert_eq!(response["project"], project.human_key);
+                                assert_eq!(response["truncated"], *truncated);
+                                let messages = response["messages"].as_array().unwrap();
+                                let actual_ids = messages
+                                    .iter()
+                                    .map(|message| message["id"].as_i64().unwrap())
+                                    .collect::<Vec<_>>();
+                                assert_eq!(
+                                    &actual_ids, expected_ids,
+                                    "thread {key}, limit {limit}, bodies {include_bodies}"
+                                );
+                                for message in messages {
+                                    assert_eq!(message["project_id"], project_id);
+                                    if include_bodies {
+                                        let index = ids
+                                            .iter()
+                                            .position(|id| message["id"] == *id)
+                                            .unwrap();
+                                        assert_eq!(
+                                            message["body_md"],
+                                            ["root body", "first reply", "latest reply"][index]
+                                        );
+                                    } else {
+                                        assert!(message.get("body_md").is_none());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             });
         });
     }
