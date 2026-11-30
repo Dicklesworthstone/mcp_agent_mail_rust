@@ -6348,7 +6348,7 @@ first body
         assert_eq!(fetch_agents_list(&conn, None), Some(Vec::new()));
         let empty = batcher.fetch_snapshot(Some(&unavailable));
         assert_eq!(empty.agents, 0);
-        assert!(empty.agents_list.is_empty());
+        assert_eq!(empty.agents_list, Vec::<AgentSummary>::new());
     }
 
     #[test]
@@ -8348,7 +8348,7 @@ first body
         .unwrap();
         let gone = batcher.fetch_snapshot(Some(&retired));
         assert_eq!(gone.agents, 2);
-        assert!(gone.agents_list.is_empty());
+        assert_eq!(gone.agents_list, Vec::<AgentSummary>::new());
     }
 
     #[test]

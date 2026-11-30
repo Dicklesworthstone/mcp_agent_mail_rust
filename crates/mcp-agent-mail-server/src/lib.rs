@@ -22620,8 +22620,8 @@ mod tests {
         let error = pool
             .spawn_with(
                 Box::new(move || {
-                    let _payload = payload;
                     worker_entered.store(true, Ordering::Release);
+                    drop(payload);
                 }),
                 |_worker| Err(std::io::Error::other("injected native spawn refusal")),
             )
@@ -30866,7 +30866,7 @@ first body
                 assert_eq!(receipt["verified_sender"], true);
                 assert_eq!(receipt["sender_verification"], "session");
 
-                let (failed, _) = tool("send_message", send_args.clone(), 8, None);
+                let (failed, _) = tool("send_message", send_args, 8, None);
                 assert!(failed, "a stateless request has no session identity");
 
                 let mut end = make_request(

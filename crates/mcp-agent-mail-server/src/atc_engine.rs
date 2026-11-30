@@ -8550,7 +8550,10 @@ mod engine_tests {
                 if via_registration {
                     engine.register_agent(name, "claude-code", Some("/beta"));
                     engine.mark_agents_dirty();
-                    assert!(engine.evaluate_liveness(1_000_000_000).actions.is_empty());
+                    assert_eq!(
+                        engine.evaluate_liveness(1_000_000_000).actions,
+                        Vec::<(String, LivenessAction)>::new()
+                    );
                 } else {
                     engine.observe_activity(name, Some("/beta"), 3_000_000);
                 }
