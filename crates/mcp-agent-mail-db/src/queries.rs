@@ -12867,16 +12867,36 @@ pub async fn fetch_inbox_delivery_events(
         Some(guard)
     };
     let db_conn: &crate::DbConn = &conn;
-    match crate::sync::inbox_delivery_events_from_conn(db_conn, project_id, agent_id, after, limit)
-    {
-        Ok(page) => {
+    read_and_archive_inbox_delivery_events(cx, pool, db_conn, project_id, agent_id, after, limit)
+}
+
+fn read_and_archive_inbox_delivery_events(
+    cx: &Cx,
+    pool: &DbPool,
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    after: Option<i64>,
+    limit: usize,
+) -> Outcome<crate::sync::InboxDeliveryEventPage, DbError> {
+    // Sparse and currently invisible deliveries can require several bounded
+    // SQL pages before a visible window fills. Keep the caller's cancellation
+    // active after checkout, including between metadata and hydration reads.
+    // Cleanup releases only the reader's savepoint even after cancellation;
+    // a cancelled observation must not publish a cursor or a partial page.
+    let checked = crate::sync::inbox::CancellableRead::new(conn, cx);
+    let result = crate::sync::inbox_delivery_events_from_conn(
+        &checked, project_id, agent_id, after, limit,
+    );
+    match checked.finish(result) {
+        Outcome::Ok(page) => {
             if let Err(error) = archive_issued_delivery_cursor(pool, page.tail_cursor) {
                 return Outcome::Err(error);
             }
             Outcome::Ok(page)
         }
-        Err(crate::sync::InboxDeliveryEventError::Database(error)) => Outcome::Err(error),
-        Err(crate::sync::InboxDeliveryEventError::CursorExpired {
+        Outcome::Err(crate::sync::InboxDeliveryEventError::Database(error)) => Outcome::Err(error),
+        Outcome::Err(crate::sync::InboxDeliveryEventError::CursorExpired {
             after,
             oldest_available,
         }) => {
@@ -12890,7 +12910,7 @@ pub async fn fetch_inbox_delivery_events(
                 format!("cursor_expired after={after} oldest_available_cursor={oldest_available}"),
             ))
         }
-        Err(crate::sync::InboxDeliveryEventError::CursorAhead { after, tail }) => {
+        Outcome::Err(crate::sync::InboxDeliveryEventError::CursorAhead { after, tail }) => {
             if let Err(error) = archive_issued_delivery_cursor(pool, tail) {
                 return Outcome::Err(error);
             }
@@ -12899,6 +12919,8 @@ pub async fn fetch_inbox_delivery_events(
                 format!("cursor_ahead after={after} tail_cursor={tail}"),
             ))
         }
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
     }
 }
 
@@ -23879,6 +23901,187 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tracing::field::{Field, Visit};
     use tracing::{Event, Id, Metadata, Subscriber, span};
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_inbox_delivery_reads_preserve_cursor_witness_and_retry() {
+        struct Interrupt<'a> {
+            conn: &'a crate::DbConn,
+            cx: &'a Cx,
+            target: &'a str,
+            occurrence: usize,
+            seen: std::cell::Cell<usize>,
+            queries_after_cancel: std::cell::Cell<usize>,
+            releases_after_cancel: std::cell::Cell<usize>,
+        }
+        impl Interrupt<'_> {
+            fn after(&self, sql: &str) {
+                if sql.starts_with(self.target) {
+                    self.seen.set(self.seen.get() + 1);
+                    if self.seen.get() == self.occurrence {
+                        self.cx.set_cancel_requested(true);
+                    }
+                }
+            }
+        }
+        impl crate::pool::SyncQuery for Interrupt<'_> {
+            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<SqlRow>, SqlError> {
+                if self.cx.is_cancel_requested() {
+                    self.queries_after_cancel
+                        .set(self.queries_after_cancel.get() + 1);
+                }
+                let rows = self.conn.query_sync(sql, params)?;
+                self.after(sql);
+                Ok(rows)
+            }
+
+            fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
+                if self.cx.is_cancel_requested() && sql == "RELEASE SAVEPOINT am_inbox_read" {
+                    self.releases_after_cancel
+                        .set(self.releases_after_cancel.get() + 1);
+                }
+                self.conn.execute_raw(sql)?;
+                self.after(sql);
+                Ok(())
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let storage_root = directory.path().join("archive");
+        let config = crate::pool::DbPoolConfig {
+            database_url: format!("sqlite:///{}", directory.path().join("mail.db").display()),
+            storage_root: Some(storage_root.clone()),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let pool = crate::create_pool(&config).expect("create cancellation test pool");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let page_size = i64::try_from(crate::sync::inbox::PAGE_SIZE).unwrap();
+        let message_count = page_size + 1;
+        let conn = runtime
+            .block_on(acquire_conn(&cx, &pool))
+            .into_result()
+            .unwrap();
+        conn.execute_raw(
+            "BEGIN IMMEDIATE; \
+             INSERT INTO projects(id,slug,human_key,created_at) \
+             VALUES(1,'cursor-cancellation','/cursor-cancellation',1); \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+             VALUES(1,1,'BlueLake','test','test',1,1)",
+        )
+        .unwrap();
+        for id in 1..=message_count {
+            conn.execute_sync(
+                "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(?,1,1,'cancellable event','private body',1)",
+                &[Value::BigInt(id)],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(?,1,'to')",
+                &[Value::BigInt(id)],
+            )
+            .unwrap();
+        }
+        conn.execute_raw("COMMIT; PRAGMA query_only = ON")
+            .unwrap();
+        let limit = usize::try_from(message_count).unwrap();
+        let expected = crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 1, Some(0), limit)
+            .expect("complete real database control");
+        assert_eq!(expected.events.len(), limit);
+        assert!(!expected.has_more);
+        let witness_path = storage_root.join("recovery-state/delivery-cursor.json");
+        let witness_before = std::fs::read(&witness_path).expect("bootstrap cursor witness");
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&witness_before).unwrap()["issued_through"],
+            0
+        );
+
+        for (target, occurrence) in [
+            ("SELECT tail_seq AS tail_cursor", 1),
+            // The oldest-key metadata query has LIMIT 1, but shares this
+            // projection. Two metadata probes precede the first direct page;
+            // the fourth match is the second actual event page.
+            ("SELECT e.seq, e.project_id, e.agent_id", 4),
+            ("SELECT id, project_id, sender_id, created_ts, subject", 1),
+            ("SELECT id, name FROM agents", 1),
+            ("RELEASE SAVEPOINT am_inbox_read", 1),
+        ] {
+            // A nested reader must leave its caller's transaction and
+            // query-only policy intact even when cancellation is observed.
+            conn.execute_raw("BEGIN").unwrap();
+            let cancelled = Cx::for_testing();
+            let interrupt = Interrupt {
+                conn: &conn,
+                cx: &cancelled,
+                target,
+                occurrence,
+                seen: std::cell::Cell::new(0),
+                queries_after_cancel: std::cell::Cell::new(0),
+                releases_after_cancel: std::cell::Cell::new(0),
+            };
+            let outcome = read_and_archive_inbox_delivery_events(
+                &cancelled,
+                &pool,
+                &interrupt,
+                1,
+                1,
+                Some(0),
+                limit,
+            );
+            assert!(matches!(outcome, Outcome::Cancelled(_)), "{target}");
+            assert_eq!(interrupt.seen.get(), occurrence, "{target}");
+            assert_eq!(interrupt.queries_after_cancel.get(), 0, "{target}");
+            assert_eq!(
+                interrupt.releases_after_cancel.get(),
+                usize::from(target != "RELEASE SAVEPOINT am_inbox_read"),
+                "{target}"
+            );
+            assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
+            assert!(
+                conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err(),
+                "cancelled cursor read retained its snapshot: {target}"
+            );
+            assert!(conn.execute_raw("BEGIN").is_err(), "{target}");
+            conn.execute_raw("ROLLBACK").unwrap();
+            assert_eq!(
+                conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                1,
+                "{target}"
+            );
+        }
+        drop(conn);
+
+        let cancelled = Cx::for_testing();
+        cancelled.set_cancel_requested(true);
+        assert!(matches!(
+            runtime.block_on(fetch_inbox_delivery_events(
+                &cancelled,
+                &pool,
+                1,
+                1,
+                Some(0),
+                limit,
+            )),
+            Outcome::Cancelled(_)
+        ));
+        assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
+        let retry = runtime
+            .block_on(fetch_inbox_delivery_events(&cx, &pool, 1, 1, Some(0), limit))
+            .into_result()
+            .expect("a fresh request resumes the same complete delivery page");
+        assert_eq!(retry, expected);
+        let witness: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(witness_path).unwrap()).unwrap();
+        assert_eq!(witness["issued_through"], retry.tail_cursor);
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]

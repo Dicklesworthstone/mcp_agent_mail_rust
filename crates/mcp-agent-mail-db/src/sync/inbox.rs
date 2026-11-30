@@ -69,7 +69,10 @@ impl<'a, C: SyncQuery> CancellableRead<'a, C> {
         }
     }
 
-    pub(crate) fn finish<T>(&self, result: Result<T, DbError>) -> Outcome<T, DbError> {
+    // Cursor reads retain their typed expired/ahead errors alongside ordinary
+    // database failures; cancellation must not erase those when the request
+    // is still live or turn an interrupted read into a database error.
+    pub(crate) fn finish<T, E>(&self, result: Result<T, E>) -> Outcome<T, E> {
         if self.interrupted.get() || self.checkpoint().is_err() {
             return Outcome::Cancelled(
                 self.cx
