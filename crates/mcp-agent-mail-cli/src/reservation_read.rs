@@ -77,6 +77,12 @@ impl ServerResourceSession {
             .filter(|token| !token.trim().is_empty())
             .or_else(|| crate::local_server_bearer_token(config))
             .map(|token| token.trim().to_string());
+        Self::at_endpoint(server_url, bearer)
+    }
+
+    /// Use an already selected endpoint and credential without rediscovering
+    /// either from the environment during a multi-request read.
+    pub(crate) fn at_endpoint(server_url: String, bearer: Option<String>) -> CliResult<Self> {
         if bearer.as_deref().is_some_and(|token| {
             token
                 .bytes()
@@ -180,6 +186,11 @@ impl ServerResourceSession {
     }
 
     pub(crate) async fn verify_local_mailbox(&self, config: &Config) -> CliResult<()> {
+        if !is_local_mailbox_endpoint(&self.server_url)? {
+            return Err(invalid_response(
+                "remote endpoint cannot establish local mailbox identity",
+            ));
+        }
         let (payload, _) = read_resource_json(
             &self.client,
             &self.server_url,
@@ -215,6 +226,24 @@ impl ServerResourceSession {
         arguments: Value,
         timeout_seconds: u64,
     ) -> CliResult<Value> {
+        let response = self
+            .call_tool_response(tool, arguments, timeout_seconds)
+            .await?;
+        if response.get("error").is_some() {
+            return Err(self.tool_rejection(&response));
+        }
+        Self::tool_payload(&response)
+    }
+
+    /// Retain a well-formed tool rejection for callers with typed recovery
+    /// coordinates. HTTP authentication, redirects and malformed envelopes are
+    /// still errors and never authorize another endpoint or a local fallback.
+    pub(crate) async fn call_tool_response(
+        &self,
+        tool: &str,
+        arguments: Value,
+        timeout_seconds: u64,
+    ) -> CliResult<Value> {
         let id = format!("cli-read-{tool}");
         let request = serde_json::json!({
             "jsonrpc": "2.0",
@@ -234,12 +263,45 @@ impl ServerResourceSession {
         .map_err(sanitize_transport_error)?;
         if response.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
             || response.get("id").and_then(Value::as_str) != Some(id.as_str())
-            || response.get("error").is_some()
         {
-            return Err(invalid_response(
-                "tool read was rejected or its request identity mismatched",
-            ));
+            return Err(invalid_response("tool read request identity mismatched"));
         }
+        if let Some(error) = response.get("error") {
+            if response.get("result").is_some()
+                || error.get("code").and_then(Value::as_i64).is_none()
+                || error.get("message").and_then(Value::as_str).is_none()
+            {
+                return Err(invalid_response("malformed tool error envelope"));
+            }
+        } else {
+            Self::tool_payload(&response)?;
+        }
+        Ok(response)
+    }
+
+    pub(crate) fn tool_rejection(&self, response: &Value) -> CliError {
+        let error = &response["error"];
+        let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("tool read rejected");
+        let reason = error
+            .pointer("/data/error/type")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let secrets = [
+            self.bearer.as_deref().unwrap_or(""),
+            self.server_url.as_str(),
+        ];
+        CliError::Other(format!(
+            "server rejected tool read (JSON-RPC error {code}): {} {}",
+            resource_error_detail(reason, &secrets),
+            resource_error_detail(message, &secrets),
+        ))
+    }
+
+    pub(crate) fn tool_payload(response: &Value) -> CliResult<Value> {
         let result = response
             .get("result")
             .filter(|result| result.is_object())
@@ -701,7 +763,7 @@ fn is_snapshot_limit_rejection(error: &Value) -> bool {
     )
 }
 
-fn sanitize_transport_error(error: CliError) -> CliError {
+pub(crate) fn sanitize_transport_error(error: CliError) -> CliError {
     // The generic transport annotates errors with the endpoint, and a malformed
     // HTTP status line can include peer text. Neither is safe to repeat here:
     // URLs can contain credentials and peer text may reflect our bearer token.

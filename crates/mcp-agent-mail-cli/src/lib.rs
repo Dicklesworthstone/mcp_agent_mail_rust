@@ -10600,7 +10600,7 @@ fn handle_inbox_events(
             serde_json::json!({ "field": "after" }),
         );
     }
-    if limit > 1000 {
+    if !(1..=1000).contains(&limit) {
         return emit_inbox_events_error(
             fmt,
             "invalid_limit",
@@ -10645,45 +10645,45 @@ fn handle_inbox_events(
         position_now,
     };
     let config = Config::from_env();
+    let explicit_endpoint = host.is_some() || port.is_some();
     let (host, port) = hook_server_host_port(&config, host, port);
-    let daemon_reachable = direct && process_owner_port_reachable(&host, port);
-    let use_daemon = check_inbox_should_use_daemon(direct, daemon_reachable);
-    let result = if use_daemon {
-        let rpc_config = resolve_check_inbox_rpc_config_reader(
-            |key| std::env::var(key).ok(),
-            &project_key,
-            &agent_name,
-            &host,
-            port,
-            &config.http_path,
-            local_server_bearer_token(&config),
-        );
-        let server_urls = rpc_config.server_urls.clone();
-        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
-            .build()
-            .map_err(|error| CliError::Other(format!("runtime error: {error}")));
-        match runtime {
-            Ok(runtime) => {
-                let daemon_result = runtime.block_on(async {
-                    fetch_inbox_events_via_jsonrpc_with_fallback(
-                        &rpc_config,
-                        &server_urls,
-                        after,
-                        limit,
-                        position_now,
-                    )
-                    .await
-                });
-                if direct && daemon_result.is_err() {
-                    inbox_events_direct(&direct_config)
-                } else {
-                    daemon_result
-                }
+    let rpc_config = resolve_check_inbox_rpc_config_reader(
+        |key| {
+            if explicit_endpoint && key == "AGENT_MAIL_URL" {
+                None
+            } else {
+                std::env::var(key).ok()
             }
-            Err(error) => Err(InboxEventsReadError::Other(error)),
+        },
+        &project_key,
+        &agent_name,
+        &host,
+        port,
+        &config.http_path,
+        local_server_bearer_token(&config),
+    );
+    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .map_err(|error| CliError::Other(format!("runtime error: {error}")));
+    let result = match runtime {
+        Ok(runtime) => {
+            let daemon_result = runtime.block_on(fetch_inbox_events_via_jsonrpc_with_fallback(
+                &rpc_config,
+                direct.then_some(&config),
+                after,
+                limit,
+                position_now,
+            ));
+            match daemon_result {
+                // Only failure to reach the selected local endpoint before
+                // any response permits switching to the same local ledger.
+                Err(InboxEventsReadError::Unavailable(_)) if direct => {
+                    inbox_events_direct(&direct_config)
+                }
+                other => other,
+            }
         }
-    } else {
-        inbox_events_direct(&direct_config)
+        Err(error) => Err(InboxEventsReadError::Other(error)),
     };
 
     let page = match result {
@@ -10710,7 +10710,7 @@ fn handle_inbox_events(
                 serde_json::json!({ "after": after, "tail_cursor": tail_cursor }),
             );
         }
-        Err(InboxEventsReadError::Other(error)) => {
+        Err(InboxEventsReadError::Other(error) | InboxEventsReadError::Unavailable(error)) => {
             return emit_inbox_events_error(
                 fmt,
                 "inbox_events_unavailable",
@@ -51617,6 +51617,252 @@ http_headers = { Authorization = "Bearer secret" }
                 tail_cursor: 12
             })
         ));
+    }
+
+    fn inbox_events_test_page() -> serde_json::Value {
+        serde_json::json!({
+            "events": [{
+                "cursor": 7, "message_id": 123, "kind": "to",
+                "delivered_ts": "2026-08-12T00:00:00Z", "subject": "deploy",
+                "from": "RedHarbor", "importance": "normal", "ack_required": false
+            }],
+            "next_cursor": 7, "has_more": false,
+            "oldest_available_cursor": 7, "tail_cursor": 9
+        })
+    }
+
+    fn inbox_events_test_rpc(config: &Config) -> CheckInboxRpcConfig {
+        resolve_check_inbox_rpc_config_reader(
+            |_| None,
+            "/tmp/inbox-events",
+            "BlueLake",
+            &config.http_host,
+            config.http_port,
+            &config.http_path,
+            config.http_bearer_token.clone(),
+        )
+    }
+
+    fn inbox_events_test_read(
+        rpc: &CheckInboxRpcConfig,
+        local_config: Option<&Config>,
+        after: Option<i64>,
+    ) -> Result<InboxEventsPage, InboxEventsReadError> {
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(fetch_inbox_events_via_jsonrpc_with_fallback(
+                rpc,
+                local_config,
+                after,
+                2,
+                false,
+            ))
+    }
+
+    #[test]
+    fn inbox_events_page_rejects_lost_or_reordered_continuations() {
+        let page = parse_inbox_events_page(inbox_events_test_page()).unwrap();
+        validate_inbox_events_page(&page, Some(4), 2, false).unwrap();
+        // Retention may advance over a hole after the last returned event.
+        let mut retained = page.clone();
+        retained.next_cursor = 8;
+        retained.oldest_available_cursor = Some(i64::MIN);
+        validate_inbox_events_page(&retained, Some(4), 2, false).unwrap();
+        for mutation in [
+            "past_tail",
+            "before_event",
+            "before_request",
+            "repeat",
+            "missing_id",
+            "missing_ack",
+            "invalid_date",
+            "unprocessed_body",
+            "empty_more",
+            "position_events",
+        ] {
+            let mut value = inbox_events_test_page();
+            match mutation {
+                "past_tail" => value["next_cursor"] = 10.into(),
+                "before_event" => value["next_cursor"] = 6.into(),
+                "before_request" => value["next_cursor"] = 3.into(),
+                "repeat" => {
+                    value["events"] = serde_json::json!([value["events"][0], value["events"][0]])
+                }
+                "missing_id" => value["events"][0]["message_id"] = serde_json::Value::Null,
+                "missing_ack" => value["events"][0]["ack_required"] = serde_json::Value::Null,
+                "invalid_date" => value["events"][0]["delivered_ts"] = "tomorrow".into(),
+                "unprocessed_body" => value["events"][0]["body"] = "private content".into(),
+                "empty_more" => {
+                    value["events"] = serde_json::json!([]);
+                    value["has_more"] = true.into();
+                }
+                "position_events" => {}
+                _ => unreachable!(),
+            }
+            let page = parse_inbox_events_page(value).unwrap();
+            assert!(
+                validate_inbox_events_page(&page, Some(4), 2, mutation == "position_events")
+                    .is_err(),
+                "{mutation}"
+            );
+        }
+        let tail = InboxEventsPage {
+            events: Vec::new(),
+            next_cursor: 9,
+            has_more: false,
+            oldest_available_cursor: Some(7),
+            tail_cursor: 9,
+        };
+        validate_inbox_events_page(&tail, None, 2, true).unwrap();
+    }
+
+    #[test]
+    fn inbox_events_pins_local_authority_and_preserves_cursor_rejections() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        use serde_json::json;
+
+        for scenario in [
+            "page",
+            "expired",
+            "ahead",
+            "malformed",
+            "changed",
+            "wrong_mailbox",
+        ] {
+            let unused = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            unused.set_nonblocking(true).unwrap();
+            let (result, requests) = with_test_server(
+                |config| {
+                    let mailbox = mailbox_payload(config);
+                    let mut wrong = mailbox.clone();
+                    wrong["storage_root"] = "/different-mailbox".into();
+                    let mut replies = vec![
+                        TestReply::Raw(200, json!({"jsonrpc":"2.0", "result":{}})),
+                        TestReply::Resource(if scenario == "wrong_mailbox" {
+                            wrong.clone()
+                        } else {
+                            mailbox.clone()
+                        }),
+                    ];
+                    if scenario == "wrong_mailbox" {
+                        return replies;
+                    }
+                    replies.push(match scenario {
+                        "expired" | "ahead" => TestReply::Raw(200, json!({
+                            "jsonrpc":"2.0", "error": {"code":-32000, "message":"cursor refused",
+                                "data":{"error":{"type":if scenario == "expired" {"CURSOR_EXPIRED"} else {"CURSOR_AHEAD"},
+                                    "message":"cursor refused", "data":{"after":4, "oldest_available_cursor":7, "tail_cursor":2}}}}
+                        })),
+                        "malformed" => { let mut page = inbox_events_test_page(); page["next_cursor"] = 3.into(); TestReply::Tool(page) }
+                        _ => TestReply::Tool(inbox_events_test_page()),
+                    });
+                    replies.push(TestReply::Resource(if scenario == "changed" {
+                        wrong
+                    } else {
+                        mailbox
+                    }));
+                    replies
+                },
+                |config| {
+                    let mut rpc = inbox_events_test_rpc(config);
+                    rpc.server_urls
+                        .push(format!("http://{}/mcp/", unused.local_addr().unwrap()));
+                    inbox_events_test_read(&rpc, Some(config), Some(4))
+                },
+            );
+            assert_eq!(
+                unused.accept().unwrap_err().kind(),
+                std::io::ErrorKind::WouldBlock
+            );
+            assert_eq!(requests[0]["method"], "ping");
+            assert_eq!(
+                requests.len(),
+                if scenario == "wrong_mailbox" { 2 } else { 4 }
+            );
+            match scenario {
+                "page" => assert_eq!(result.unwrap().next_cursor, 7),
+                "expired" => assert!(matches!(
+                    result,
+                    Err(InboxEventsReadError::CursorExpired {
+                        after: 4,
+                        oldest_available_cursor: 7
+                    })
+                )),
+                "ahead" => assert!(matches!(
+                    result,
+                    Err(InboxEventsReadError::CursorAhead {
+                        after: 4,
+                        tail_cursor: 2
+                    })
+                )),
+                _ => assert!(
+                    matches!(result, Err(InboxEventsReadError::Other(_))),
+                    "{scenario}: {result:?}"
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn inbox_events_never_downgrades_http_or_protocol_failures() {
+        use crate::reservation_read::tests::{TestReply, with_test_server};
+        use serde_json::json;
+        for status in [200, 401, 403, 429, 500] {
+            let (result, requests) = with_test_server(
+                |_| {
+                    vec![TestReply::Raw(
+                        status,
+                        json!({"jsonrpc":"2.0", "error":{"code":-32000,"message":"rejected"}}),
+                    )]
+                },
+                |config| {
+                    let rpc = inbox_events_test_rpc(config);
+                    inbox_events_test_read(&rpc, Some(config), Some(4))
+                },
+            );
+            assert_eq!(requests.len(), 1);
+            assert!(
+                matches!(result, Err(InboxEventsReadError::Other(_))),
+                "HTTP {status}: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inbox_events_offline_fallback_requires_connection_refusal() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let config = Config {
+            http_host: "127.0.0.1".into(),
+            http_port: listener.local_addr().unwrap().port(),
+            ..Config::default()
+        };
+        let mut rpc = inbox_events_test_rpc(&config);
+        rpc.timeout_seconds = 1;
+        std::thread::scope(|scope| {
+            let (done, stop) = std::sync::mpsc::channel();
+            let listener_ref = &listener;
+            let peer = scope.spawn(move || {
+                let (_connection, _) = listener_ref.accept().unwrap();
+                stop.recv_timeout(std::time::Duration::from_secs(4))
+                    .unwrap();
+            });
+            let result = inbox_events_test_read(&rpc, Some(&config), None);
+            done.send(()).unwrap();
+            peer.join().unwrap();
+            assert!(
+                matches!(result, Err(InboxEventsReadError::Other(_))),
+                "a connected but stalled listener is not offline: {result:?}"
+            );
+        });
+        drop(listener);
+        let result = inbox_events_test_read(&rpc, Some(&config), None);
+        assert!(matches!(result, Err(InboxEventsReadError::Unavailable(_))));
+        let result = inbox_events_test_read(&rpc, None, None);
+        assert!(
+            matches!(result, Err(InboxEventsReadError::Other(_))),
+            "HTTP-only reads never authorize local fallback"
+        );
     }
 
     #[test]
@@ -100380,6 +100626,8 @@ struct InboxEventsPage {
 
 #[derive(Debug)]
 enum InboxEventsReadError {
+    /// Every connection to the selected local endpoint was refused.
+    Unavailable(CliError),
     CursorExpired {
         after: i64,
         oldest_available_cursor: i64,
@@ -101141,11 +101389,22 @@ fn connect_blocking_http(
             CliError::Other(format!("transport failure calling {server_url}: {error}"))
         })?;
     let mut last_error = None;
+    let mut all_refused = true;
     for addr in addrs {
         match std::net::TcpStream::connect_timeout(&addr, timeout) {
             Ok(stream) => return Ok(stream),
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                all_refused &= error.kind() == std::io::ErrorKind::ConnectionRefused;
+                last_error = Some(error);
+            }
         }
+    }
+
+    // Retain positive evidence that no listener accepted the request. Reads
+    // with durable cursor semantics must distinguish this from a response
+    // timeout or a reset after connecting to a live daemon.
+    if all_refused && let Some(error) = last_error.take() {
+        return Err(CliError::Io(error));
     }
 
     Err(CliError::Other(format!(
@@ -101914,6 +102173,7 @@ fn parse_inbox_events_cursor_error(payload: &serde_json::Value) -> Option<InboxE
             .get("oldest_available_cursor")
             .and_then(serde_json::Value::as_i64)
             .or_else(|| inbox_events_cursor_number(message, "oldest_available_cursor"))
+            .filter(|oldest| *oldest > after)
             .map(
                 |oldest_available_cursor| InboxEventsReadError::CursorExpired {
                     after,
@@ -101924,9 +102184,86 @@ fn parse_inbox_events_cursor_error(payload: &serde_json::Value) -> Option<InboxE
             .get("tail_cursor")
             .and_then(serde_json::Value::as_i64)
             .or_else(|| inbox_events_cursor_number(message, "tail_cursor"))
+            .filter(|tail| *tail >= 0 && *tail < after)
             .map(|tail_cursor| InboxEventsReadError::CursorAhead { after, tail_cursor }),
         _ => None,
     }
+}
+
+/// Refuse cursor regressions or structurally incomplete pages before a monitor
+/// can persist their continuation. Gaps are legitimate: sequence numbers also
+/// belong to other recipients, and retention can advance a resume floor.
+fn validate_inbox_events_page(
+    page: &InboxEventsPage,
+    after: Option<i64>,
+    limit: usize,
+    position_now: bool,
+) -> Result<(), InboxEventsReadError> {
+    let invalid = || {
+        InboxEventsReadError::Other(CliError::Other(
+            "invalid inbox-events page or continuation; no cursor accepted".into(),
+        ))
+    };
+    if page.tail_cursor < 0
+        || page.next_cursor < after.unwrap_or(0)
+        || page.next_cursor > page.tail_cursor
+        || page.events.len() > limit
+        || page
+            .oldest_available_cursor
+            .is_some_and(|cursor| cursor > page.tail_cursor)
+        || (page.has_more && (page.events.len() != limit || page.next_cursor >= page.tail_cursor))
+    {
+        return Err(invalid());
+    }
+    if position_now {
+        return if page.events.is_empty() && !page.has_more && page.next_cursor == page.tail_cursor {
+            Ok(())
+        } else {
+            Err(invalid())
+        };
+    }
+    let mut previous = after.unwrap_or(0);
+    for event in &page.events {
+        let cursor = event
+            .get("cursor")
+            .and_then(serde_json::Value::as_i64)
+            .ok_or_else(invalid)?;
+        if cursor <= previous
+            || cursor > page.next_cursor
+            || page
+                .oldest_available_cursor
+                .is_some_and(|oldest| cursor < oldest)
+            || event.get("body_md").is_some()
+            || event.get("body").is_some()
+            || event
+                .get("message_id")
+                .and_then(serde_json::Value::as_i64)
+                .is_none_or(|id| id <= 0)
+            || ["kind", "from", "importance"].iter().any(|key| {
+                event
+                    .get(key)
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(str::is_empty)
+            })
+            || event
+                .get("subject")
+                .and_then(serde_json::Value::as_str)
+                .is_none()
+            || event
+                .get("ack_required")
+                .and_then(serde_json::Value::as_bool)
+                .is_none()
+            || event
+                .get("delivered_ts")
+                .and_then(serde_json::Value::as_str)
+                .and_then(mcp_agent_mail_core::timestamps::iso_to_micros)
+                .is_none()
+        {
+            return Err(invalid());
+        }
+        previous = cursor;
+    }
+    Ok(())
 }
 
 fn inbox_events_cursor_number(message: &str, key: &str) -> Option<i64> {
@@ -101941,58 +102278,162 @@ fn inbox_events_cursor_number(message: &str, key: &str) -> Option<i64> {
 
 async fn fetch_inbox_events_via_jsonrpc_with_fallback(
     config: &CheckInboxRpcConfig,
-    server_urls: &[String],
+    local_config: Option<&Config>,
     after: Option<i64>,
     limit: usize,
     position_now: bool,
 ) -> Result<InboxEventsPage, InboxEventsReadError> {
-    let mut urls = Vec::with_capacity(config.server_urls.len() + server_urls.len() + 1);
+    use crate::reservation_read::ServerResourceSession;
+
+    let mut urls = Vec::with_capacity(config.server_urls.len() + 1);
     urls.push(config.server_url.clone());
-    for url in server_urls.iter().chain(config.server_urls.iter()) {
+    for url in &config.server_urls {
         if !urls.iter().any(|existing| existing == url) {
             urls.push(url.clone());
         }
     }
-
-    let mut last_error = None;
+    let client = asupersync::http::h1::HttpClient::builder()
+        .no_redirects()
+        .no_retries()
+        .build();
+    let probe = serde_json::json!({
+        "jsonrpc": "2.0", "id": "inbox-events-probe", "method": "ping"
+    });
+    let mut observed_response = false;
     for server_url in urls {
-        let payload = match post_jsonrpc_request(
+        let session =
+            ServerResourceSession::at_endpoint(server_url.clone(), config.bearer_token.clone())
+                .map_err(InboxEventsReadError::Other)?;
+        let payload = match post_jsonrpc_request_with_client(
             &server_url,
             config.bearer_token.as_deref(),
-            &build_fetch_inbox_events_jsonrpc_request(config, after, limit, position_now),
+            &probe,
             config.timeout_seconds,
+            &client,
+            JsonRpcHttpResponsePolicy::RequireHttpSuccess,
         )
         .await
         {
             Ok(payload) => payload,
-            Err(error) => {
-                last_error = Some(InboxEventsReadError::Other(error));
+            // Negotiate aliases only while discovering the route. A tool
+            // rejection or a malformed response never selects another source.
+            Err(CliError::Other(message))
+                if message.starts_with("unexpected HTTP status 404 ")
+                    || message.starts_with("unexpected HTTP status 405 ") =>
+            {
+                observed_response = true;
                 continue;
             }
+            Err(error) => {
+                let local_endpoint =
+                    asupersync::http::h1::ParsedUrl::parse(&server_url).is_ok_and(|url| {
+                        let host = url.host.trim_start_matches('[').trim_end_matches(']');
+                        host.eq_ignore_ascii_case("localhost")
+                            || host
+                                .parse::<std::net::IpAddr>()
+                                .is_ok_and(|address| address.is_loopback())
+                    });
+                // HTTP errors prove there is a listener; even a 5xx must not
+                // be reclassified by the ordinary tool fallback heuristic.
+                let unavailable = !observed_response
+                    && local_config.is_some()
+                    && local_endpoint
+                    && matches!(&error, CliError::Io(error)
+                        if error.kind() == std::io::ErrorKind::ConnectionRefused);
+                return Err(if unavailable {
+                    InboxEventsReadError::Unavailable(error)
+                } else {
+                    InboxEventsReadError::Other(crate::reservation_read::sanitize_transport_error(
+                        error,
+                    ))
+                });
+            }
         };
-        if let Some(cursor_error) = parse_inbox_events_cursor_error(&payload) {
-            return Err(cursor_error);
-        }
-        if let Some(error) = parse_jsonrpc_error(&payload) {
-            last_error = Some(InboxEventsReadError::Other(CliError::Other(error)));
-            continue;
-        }
-        let Some(result) = payload.get("result").cloned() else {
-            last_error = Some(InboxEventsReadError::Other(CliError::Other(
-                "missing JSON-RPC result payload".to_string(),
+        if payload["jsonrpc"] != "2.0"
+            || payload["id"] != probe["id"]
+            || payload.get("error").is_some()
+            || !payload["result"].is_object()
+        {
+            return Err(InboxEventsReadError::Other(CliError::Other(
+                "invalid MCP ping response before inbox-events; no cursor accepted".into(),
             )));
-            continue;
-        };
-        match parse_inbox_events_page(result) {
-            Ok(page) => return Ok(page),
-            Err(error) => last_error = Some(error),
         }
+
+        return fetch_pinned_inbox_events(
+            &session,
+            config,
+            local_config,
+            after,
+            limit,
+            position_now,
+        )
+        .await;
     }
-    Err(last_error.unwrap_or_else(|| {
-        InboxEventsReadError::Other(CliError::Other(
-            "no server URLs configured for inbox-events HTTP mode".to_string(),
-        ))
-    }))
+    Err(InboxEventsReadError::Other(CliError::Other(
+        "no MCP endpoint found for inbox-events HTTP mode".into(),
+    )))
+}
+
+async fn fetch_pinned_inbox_events(
+    session: &crate::reservation_read::ServerResourceSession,
+    config: &CheckInboxRpcConfig,
+    local_config: Option<&Config>,
+    after: Option<i64>,
+    limit: usize,
+    position_now: bool,
+) -> Result<InboxEventsPage, InboxEventsReadError> {
+    use crate::reservation_read::ServerResourceSession;
+
+    if let Some(local_config) = local_config {
+        // A numeric cursor from another mailbox is not a valid fallback
+        // for the locally selected SQLite/archive pair.
+        session
+            .verify_local_mailbox(local_config)
+            .await
+            .map_err(InboxEventsReadError::Other)?;
+    }
+    let request = build_fetch_inbox_events_jsonrpc_request(config, after, limit, position_now);
+    let response = session
+        .call_tool_response(
+            "fetch_inbox_events",
+            request["params"]["arguments"].clone(),
+            config.timeout_seconds,
+        )
+        .await
+        .map_err(InboxEventsReadError::Other)?;
+    let result = if let Some(error) = parse_inbox_events_cursor_error(&response) {
+        let returned_after = match &error {
+            InboxEventsReadError::CursorExpired { after, .. }
+            | InboxEventsReadError::CursorAhead { after, .. } => *after,
+            _ => return Err(error),
+        };
+        if Some(returned_after) != after || position_now {
+            return Err(InboxEventsReadError::Other(CliError::Other(
+                "inbox-events cursor error does not match the requested cursor".into(),
+            )));
+        }
+        Err(error)
+    } else if response.get("error").is_some() {
+        return Err(InboxEventsReadError::Other(
+            session.tool_rejection(&response),
+        ));
+    } else {
+        let payload =
+            ServerResourceSession::tool_payload(&response).map_err(InboxEventsReadError::Other)?;
+        parse_inbox_events_page(payload).and_then(|page| {
+            validate_inbox_events_page(&page, after, limit, position_now)?;
+            Ok(page)
+        })
+    };
+    // Bind both successful pages and cursor-error restart coordinates to
+    // the same authority. A failure after the ping never reads locally.
+    if let Some(local_config) = local_config {
+        session
+            .verify_local_mailbox(local_config)
+            .await
+            .map_err(InboxEventsReadError::Other)?;
+    }
+    result
 }
 
 fn inbox_events_page_from_direct(
