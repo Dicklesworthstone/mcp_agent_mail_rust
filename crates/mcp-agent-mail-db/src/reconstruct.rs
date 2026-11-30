@@ -4677,6 +4677,12 @@ fn message_row_identity(conn: &DbConn, message_id: i64) -> DbResult<Option<(i64,
     Ok(Some((pid, created_ts, subject)))
 }
 
+// Every archive and salvage insertion binds created_ts as an integer in
+// this newly constructed candidate. Comparing the column directly lets the
+// (project_id, created_ts) index seek to one timestamp, including on misses.
+const MESSAGE_IDENTITY_LOOKUP_SQL: &str = "SELECT id FROM messages \
+    WHERE project_id = ? AND created_ts = ? AND subject = ? LIMIT 1";
+
 /// Find a message in `project_id` matching the stable identity fields
 /// (`created_ts`, `subject`), regardless of its numeric id. Used by salvage
 /// to recognize content the candidate already carries under a different id
@@ -4689,8 +4695,7 @@ fn message_identity_existing_id(
 ) -> DbResult<Option<i64>> {
     let rows = conn
         .query_sync(
-            "SELECT id FROM messages \
-             WHERE project_id = ? AND CAST(created_ts AS INTEGER) = ? AND subject = ? LIMIT 1",
+            MESSAGE_IDENTITY_LOOKUP_SQL,
             &[
                 Value::BigInt(project_id),
                 Value::BigInt(created_ts),
@@ -16138,6 +16143,32 @@ archive body
         assert_eq!(
             rows[1].get_named::<String>("subject").unwrap(),
             "DB-only different message"
+        );
+    }
+
+    #[test]
+    fn recovery_message_identity_lookup_seeks_within_project_history() {
+        let conn = DbConn::open_memory().expect("canonical reconstruction database");
+        conn.execute_raw(&schema::init_schema_sql_base()).unwrap();
+        let plan = conn
+            .query_sync(
+                &format!("EXPLAIN QUERY PLAN {MESSAGE_IDENTITY_LOOKUP_SQL}"),
+                &[
+                    Value::BigInt(1),
+                    Value::BigInt(10),
+                    Value::Text("status".into()),
+                ],
+            )
+            .unwrap();
+        let details: Vec<String> = plan
+            .iter()
+            .map(|row| row.get_named("detail").unwrap())
+            .collect();
+        assert!(
+            details
+                .iter()
+                .any(|line| line.contains("project_id=? AND created_ts=?")),
+            "salvaging each DB-only message must seek both index keys: {details:?}"
         );
     }
 
