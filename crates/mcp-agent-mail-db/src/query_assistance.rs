@@ -451,6 +451,65 @@ fn quote_hyphenated_tokens(query: &str) -> String {
     result
 }
 
+/// Whether raw query text asks for lexical constraints that embeddings cannot
+/// enforce. Inspect it before sanitization quotes ordinary hyphenated IDs.
+/// Token boundaries mirror the characters removed by sanitization; lowercase
+/// prose, contractions and internal identifier hyphens stay plain.
+#[must_use]
+pub(crate) fn requires_lexical_semantics(query: &str) -> bool {
+    const LEXICAL_FIELDS: &[&str] = &[
+        "id",
+        "doc_kind",
+        "project_id",
+        "project_slug",
+        "created_ts",
+        "subject",
+        "body",
+        "body_md",
+        "sender",
+        "thread_id",
+        "importance",
+    ];
+    if query.contains('"') {
+        return true;
+    }
+    let mut tokens = query
+        .split(|ch: char| {
+            ch.is_whitespace() || matches!(ch, '(' | ')' | '[' | ']' | '{' | '}' | '^' | '~' | '\\')
+        })
+        .filter(|token| !token.is_empty())
+        .peekable();
+    let mut single_quote_open = false;
+    while let Some(token) = tokens.next() {
+        if single_quote_open && token.ends_with('\'') {
+            return true;
+        }
+        if let Some(tail) = token.strip_prefix('\'') {
+            if tail.ends_with('\'') {
+                return true;
+            }
+            single_quote_open = true;
+        }
+        if matches!(token, "AND" | "OR" | "NOT")
+            || (token.len() > 1
+                && (token.starts_with('+') || token.starts_with('-') || token.ends_with('*')))
+        {
+            return true;
+        }
+        let (field, has_colon) = token
+            .split_once(':')
+            .map_or((token, false), |(field, _)| (field, true));
+        if LEXICAL_FIELDS
+            .iter()
+            .any(|known| known.eq_ignore_ascii_case(field))
+            && (has_colon || tokens.peek().is_some_and(|next| next.starts_with(':')))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Extract plain terms from a query string (for fallback matching).
 ///
 /// Strips boolean operators, quotes, wildcards, and special chars;
@@ -871,6 +930,61 @@ mod tests {
             SanitizedQuery::Valid("hello".to_string())
         );
         assert!(sanitize_query("((()))").is_empty());
+    }
+
+    #[test]
+    fn lexical_constraints_are_distinct_from_prose_and_hyphenated_identifiers() {
+        for query in [
+            "auth NOT timeout",
+            "auth AND timeout",
+            "auth OR timeout",
+            "(auth OR retry) NOT timeout",
+            "auth(NOT timeout)",
+            "\"migration plan\"",
+            "'migration plan'",
+            "subject:authentication",
+            "body:\"API key\"",
+            "subject : authentication",
+            "body_md:timeout",
+            "auth -timeout",
+            "auth +timeout",
+            "migrat*",
+            "subject:auth*",
+            "body:auth*",
+            "created_ts:123",
+            "project_id:7",
+            "doc_kind:message",
+        ] {
+            assert!(requires_lexical_semantics(query), "{query:?}");
+        }
+        for query in [
+            "",
+            "natural language about retries",
+            "why auth and timeouts are related",
+            "do not retry or restart",
+            "CANDOR NOTICE ANDROID",
+            "br-123",
+            "POL-358 rollout",
+            "thread-safe state-machine design",
+            "don't retry when workers' leases expire",
+            "'tis a retry problem",
+            "'tis the driver's task",
+            "'twas a long deployment",
+            "'twasn't ready",
+            "workers' O'Reilly 'tis",
+            "C++ lifetime problems",
+            "retry - then restart",
+            "what does - mean",
+            "https://example.com/path",
+            "http://subject:80/path",
+            "src/a-b.rs",
+            "reference subject in the proposal",
+            "plain*text",
+            "from:BlueLake thread:br-123 rollback",
+            "before:2026-01-01 deployment",
+        ] {
+            assert!(!requires_lexical_semantics(query), "{query:?}");
+        }
     }
 
     // ── extract_terms tests ──
