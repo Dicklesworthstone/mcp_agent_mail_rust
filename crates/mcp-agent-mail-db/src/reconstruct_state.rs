@@ -18,6 +18,7 @@ use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlmodel_core::Value;
+use std::collections::BTreeMap;
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -365,6 +366,7 @@ fn restore_contact(
     conn: &CanonicalDbConn,
     contact: ContactRecord,
     preserve_salvage: bool,
+    versions: &mut BTreeMap<(i64, i64), i64>,
 ) -> DbResult<()> {
     let status = contact.status.trim().to_ascii_lowercase();
     if !matches!(status.as_str(), "pending" | "approved" | "blocked") {
@@ -374,6 +376,14 @@ fn restore_contact(
     let to_project = resolve_project(conn, &contact.to.project)?;
     let from = resolve_agent(conn, &contact.from)?;
     let to = resolve_agent(conn, &contact.to)?;
+    // All records belong to the one selected database generation. Source
+    // AUTOINCREMENT IDs order deleted/recreated links independently of clocks
+    // and archive directory iteration. Equal IDs still accept later deltas.
+    // Validate every identity above even when this older lifetime is skipped.
+    let key = (contact.from.id, contact.to.id);
+    if versions.get(&key).is_some_and(|version| *version > contact.id) {
+        return Ok(());
+    }
     let preserve_salvage = if preserve_salvage {
         " WHERE NOT EXISTS (SELECT 1 FROM temp.am_recovery_salvaged_contacts s \
          WHERE s.a_project_id = excluded.a_project_id AND s.a_agent_id = excluded.a_agent_id \
@@ -400,6 +410,7 @@ fn restore_contact(
         ],
     )
     .map_err(error)?;
+    versions.insert(key, contact.id);
     Ok(())
 }
 
@@ -582,6 +593,7 @@ pub(crate) fn restore(
     let publication_before = crate::recovery_state::read_revision_witness(storage_root)
         .ok()
         .flatten();
+    let mut contact_versions = BTreeMap::new();
     let records = crate::recovery_state::visit_records_with_inventory(storage_root, |record| {
         match record {
             RecoveryRecord::Project(project) => {
@@ -611,7 +623,7 @@ pub(crate) fn restore(
                 restored.receipts += 1;
             }
             RecoveryRecord::Contact(contact) => {
-                restore_contact(conn, contact, !reset_cursors)?;
+                restore_contact(conn, contact, !reset_cursors, &mut contact_versions)?;
                 restored.contacts += 1;
             }
             RecoveryRecord::ThreadAssignment(assignment) => {
@@ -690,6 +702,120 @@ mod tests {
              INSERT INTO message_recipients(message_id, agent_id, kind) VALUES (4000, 121, 'to'), (4001, 121, 'to');",
         ).unwrap();
         conn
+    }
+
+    #[test]
+    fn recreated_contact_lifetimes_restore_latest_archived_decision() {
+        for newer_baseline in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let source = mailbox();
+            let (baseline_id, baseline_status, baseline_time) = if newer_baseline {
+                (94, "blocked", 7)
+            } else {
+                (93, "approved", 100)
+            };
+            source.execute_raw(&format!(
+                "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+                 VALUES({baseline_id},41,120,41,121,'{baseline_status}','baseline',1,{baseline_time})"
+            )).unwrap();
+            let manifest =
+                crate::recovery_state::ensure_checkpoint(&source, directory.path()).unwrap();
+            crate::recovery_state::persist_contact(&source, directory.path(), 120, 121)
+                .unwrap();
+            let (later_id, later_status, later_time) = if newer_baseline {
+                // Model a delayed historical snapshot for the deleted link.
+                // Its old ID must not gain authority from traversal order.
+                (93, "approved", 100)
+            } else {
+                (94, "pending", 20)
+            };
+            source.execute_raw(&format!(
+                "DELETE FROM agent_links; \
+                 INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+                 VALUES({later_id},41,120,41,121,'{later_status}','incremental',2,{later_time})"
+            )).unwrap();
+            crate::recovery_state::persist_contact(&source, directory.path(), 120, 121)
+                .unwrap();
+            if !newer_baseline {
+                // Updates within the winning lifetime remain ordered by the
+                // baseline/incremental protocol, even when the clock rolls back.
+                source
+                    .execute_raw("UPDATE agent_links SET status='blocked',updated_ts=7 WHERE id=94")
+                    .unwrap();
+                crate::recovery_state::persist_contact(&source, directory.path(), 120, 121)
+                    .unwrap();
+            }
+            let candidate = mailbox();
+            let restored = restore(&candidate, directory.path(), true, Some(&manifest)).unwrap();
+            assert!(restored.checkpoint_complete);
+            let rows = candidate
+                .query_sync("SELECT status,updated_ts FROM agent_links", &[])
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
+            assert_eq!(rows[0].get_named::<i64>("updated_ts").unwrap(), 7);
+        }
+    }
+
+    #[test]
+    fn contact_lifetimes_ignore_visit_order_but_validate_every_identity() {
+        let project = ProjectIdentity {
+            id: 41,
+            slug: "project".to_string(),
+            human_key: "/project".to_string(),
+        };
+        let blocked = ContactRecord {
+            id: 94,
+            from: AgentIdentity {
+                id: 120,
+                name: "Alice".to_string(),
+                project: project.clone(),
+            },
+            to: AgentIdentity {
+                id: 121,
+                name: "Bob".to_string(),
+                project,
+            },
+            status: "blocked".to_string(),
+            reason: "latest".to_string(),
+            created_ts: 2,
+            updated_ts: 7,
+            expires_ts: None,
+        };
+        let mut older = blocked.clone();
+        older.id = 93;
+        older.status = "approved".to_string();
+        older.updated_ts = 100;
+        // Force both consumer orders independently of filesystem iteration.
+        // The newer lifetime wins even though its timestamp moved backwards.
+        for records in [
+            [older.clone(), blocked.clone()],
+            [blocked.clone(), older],
+        ] {
+            let candidate = mailbox();
+            let mut versions = BTreeMap::new();
+            for record in records {
+                restore_contact(&candidate, record, false, &mut versions).unwrap();
+            }
+            let rows = candidate
+                .query_sync("SELECT status,updated_ts FROM agent_links", &[])
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
+            assert_eq!(rows[0].get_named::<i64>("updated_ts").unwrap(), 7);
+        }
+
+        let candidate = mailbox();
+        let mut versions = BTreeMap::new();
+        restore_contact(&candidate, blocked.clone(), false, &mut versions).unwrap();
+        let mut invalid_older = blocked;
+        invalid_older.id = 93;
+        invalid_older.from.name = "WrongIdentity".to_string();
+        assert!(restore_contact(&candidate, invalid_older, false, &mut versions).is_err());
+        let rows = candidate
+            .query_sync("SELECT status FROM agent_links", &[])
+            .unwrap();
+        assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
     }
 
     #[test]
