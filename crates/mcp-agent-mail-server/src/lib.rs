@@ -7228,15 +7228,36 @@ struct DispatchWorkerReaperState {
     started: bool,
     closed: bool,
     workers: Vec<OwnedDispatchWorker>,
+    helpers: usize,
+    joining: usize,
 }
 
-/// Owns joins separately from the pool so a blocked TLS destructor cannot
-/// hold the idle-handoff lock or retain the pool itself. At most one reaper
-/// runs per pool; its handle collection is bounded by physical reservations.
+/// Owns joins separately from the pool so blocked TLS cleanup cannot hold
+/// the idle-handoff lock or prevent unrelated workers from releasing slots.
+/// One coordinator schedules a bounded set of reusable native join helpers.
 #[derive(Default)]
 struct DispatchWorkerReaper {
     state: Mutex<DispatchWorkerReaperState>,
     changed: Condvar,
+}
+
+/// A helper that exits unexpectedly must not advertise idle join capacity.
+/// Its current worker still owns its physical slot until the join completes.
+struct DispatchJoinHelperGuard {
+    reaper: Arc<DispatchWorkerReaper>,
+    joining: bool,
+}
+
+impl Drop for DispatchJoinHelperGuard {
+    fn drop(&mut self) {
+        let mut state = lock_mutex(&self.reaper.state);
+        if self.joining {
+            state.joining -= 1;
+        }
+        state.helpers -= 1;
+        drop(state);
+        self.reaper.changed.notify_all();
+    }
 }
 
 impl DispatchWorkerReaper {
@@ -7244,7 +7265,7 @@ impl DispatchWorkerReaper {
         let mut state = lock_mutex(&self.state);
         if !state.started {
             let reaper = Arc::clone(self);
-            // This thread only joins workers; it never executes mailbox work.
+            // The coordinator only schedules joins; native teardown can block.
             let _reaper = std::thread::Builder::new()
                 .name("dispatch-reaper".to_string())
                 .spawn(move || reaper.run())?;
@@ -7257,28 +7278,36 @@ impl DispatchWorkerReaper {
         lock_mutex(&self.state)
             .workers
             .push(OwnedDispatchWorker { thread, slot });
-        self.changed.notify_one();
+        self.changed.notify_all();
     }
 
     fn close(&self) {
         lock_mutex(&self.state).closed = true;
-        self.changed.notify_one();
+        self.changed.notify_all();
     }
 
     fn run(self: Arc<Self>) {
+        let mut next_helper_attempt = Instant::now();
         loop {
-            let completed = {
+            {
                 let mut state = lock_mutex(&self.state);
                 loop {
-                    if let Some(index) = state
-                        .workers
-                        .iter()
-                        .position(|worker| worker.thread.is_finished())
-                    {
-                        break Some(state.workers.swap_remove(index));
+                    if state.closed && state.workers.is_empty() && state.helpers == 0 {
+                        return;
                     }
-                    if state.closed && state.workers.is_empty() {
-                        break None;
+                    let has_finished =
+                        state.workers.iter().any(|worker| worker.thread.is_finished());
+                    if has_finished {
+                        // Only this coordinator polls native completion. Idle
+                        // helpers sleep without a timer, even after a burst
+                        // grew the helper pool to a high-water mark.
+                        self.changed.notify_all();
+                    }
+                    let needs_helper = state.helpers == state.joining
+                        && state.helpers < MAX_PHYSICAL_DISPATCH_WORKERS
+                        && has_finished;
+                    if needs_helper && Instant::now() >= next_helper_attempt {
+                        break;
                     }
                     let (next, _) = self
                         .changed
@@ -7286,17 +7315,91 @@ impl DispatchWorkerReaper {
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state = next;
                 }
-            };
-            let Some(OwnedDispatchWorker { thread, slot }) = completed else {
-                return;
+            }
+            // Native thread creation stays outside the registry lock. A failed
+            // spawn retains every dispatch handle and slot for a later retry.
+            let _ = self.spawn_join_helper_with(|work| {
+                std::thread::Builder::new()
+                    .name("dispatch-join".to_string())
+                    .spawn(work)
+            });
+            // Reuse available helpers before growing, and bound retry/growth
+            // churn even if native thread creation is temporarily unavailable.
+            next_helper_attempt = Instant::now() + Duration::from_millis(100);
+        }
+    }
+
+    fn spawn_join_helper_with<S>(self: &Arc<Self>, spawn: S) -> std::io::Result<()>
+    where
+        S: FnOnce(DispatchWork) -> std::io::Result<JoinHandle<()>>,
+    {
+        {
+            let mut state = lock_mutex(&self.state);
+            if state.helpers != state.joining
+                || state.helpers >= MAX_PHYSICAL_DISPATCH_WORKERS
+                || !state.workers.iter().any(|worker| worker.thread.is_finished())
+            {
+                return Ok(());
+            }
+            // Count the helper before starting it, including the launch window.
+            state.helpers += 1;
+        }
+        let reaper = Arc::clone(self);
+        if let Err(error) = spawn(Box::new(move || reaper.run_join_helper())) {
+            lock_mutex(&self.state).helpers -= 1;
+            self.changed.notify_all();
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    fn run_join_helper(self: Arc<Self>) {
+        let mut helper = DispatchJoinHelperGuard {
+            reaper: Arc::clone(&self),
+            joining: false,
+        };
+        loop {
+            let OwnedDispatchWorker { thread, slot } = {
+                let mut state = lock_mutex(&self.state);
+                loop {
+                    if let Some(index) = state
+                        .workers
+                        .iter()
+                        .position(|worker| worker.thread.is_finished())
+                    {
+                        state.joining += 1;
+                        helper.joining = true;
+                        break state.workers.swap_remove(index);
+                    }
+                    if state.closed && state.workers.is_empty() {
+                        return;
+                    }
+                    state = self
+                        .changed
+                        .wait(state)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
             };
             // is_finished alone does not prove TLS cleanup has finished.
-            // Join off the request path and outside both registry locks.
-            // A stuck destructor conservatively keeps its slot charged.
+            // Each blocked join keeps only its own slot and helper occupied.
             let outcome = thread.join();
-            drop(slot);
             // A user-defined panic payload may itself panic when dropped.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome)));
+            // Keep cleanup charged too, so stuck cleanup cannot create more
+            // outstanding helpers than the physical dispatch bound permits.
+            if let Err(payload) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(outcome)))
+            {
+                // A second user-defined payload may also panic on drop. Do
+                // not run that destructor outside the containment boundary.
+                std::mem::forget(payload);
+            }
+            drop(slot);
+            {
+                let mut state = lock_mutex(&self.state);
+                state.joining -= 1;
+                helper.joining = false;
+            }
+            self.changed.notify_all();
         }
     }
 }
@@ -22292,6 +22395,198 @@ mod tests {
         finished_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("later work executes");
+    }
+
+    mod dispatch_reaper_isolation_tests {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::mpsc::{Receiver, Sender};
+        use std::time::Instant;
+
+        const TEST_WAIT: Duration = Duration::from_secs(5);
+
+        struct BlockedTlsDestructor {
+            entered: Sender<()>,
+            release: Receiver<()>,
+            completed: Arc<AtomicBool>,
+            timed_out: Arc<AtomicBool>,
+        }
+
+        impl Drop for BlockedTlsDestructor {
+            fn drop(&mut self) {
+                let _ = self.entered.send(());
+                if self.release.recv_timeout(Duration::from_secs(15)).is_err() {
+                    self.timed_out.store(true, Ordering::Release);
+                }
+                self.completed.store(true, Ordering::Release);
+            }
+        }
+
+        thread_local! {
+            static BLOCKED_NATIVE_TLS: std::cell::RefCell<Option<BlockedTlsDestructor>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
+        // Unblock native teardown even if setup or an assertion panics.
+        struct ReleaseTlsOnDrop {
+            release: Option<Sender<()>>,
+            completed: Arc<AtomicBool>,
+            timed_out: Arc<AtomicBool>,
+        }
+
+        impl ReleaseTlsOnDrop {
+            fn release(&mut self) {
+                if let Some(release) = self.release.take() {
+                    let _ = release.send(());
+                }
+            }
+        }
+
+        impl Drop for ReleaseTlsOnDrop {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        fn wait_until(mut predicate: impl FnMut() -> bool) -> bool {
+            let deadline = Instant::now() + TEST_WAIT;
+            loop {
+                if predicate() {
+                    return true;
+                }
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        }
+
+        fn private_pool(capacity: usize) -> Arc<DispatchWorkerPool> {
+            // Retire each worker; idle reuse must not hide a leaked reservation.
+            let mut pool = DispatchWorkerPool::new(0, Duration::from_millis(10));
+            Arc::get_mut(&mut pool)
+                .expect("new pool is uniquely owned")
+                .max_physical_workers = capacity;
+            pool
+        }
+
+        fn block_native_tls(pool: &Arc<DispatchWorkerPool>) -> ReleaseTlsOnDrop {
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let completed = Arc::new(AtomicBool::new(false));
+            let timed_out = Arc::new(AtomicBool::new(false));
+            let guard = ReleaseTlsOnDrop {
+                release: Some(release_tx),
+                completed: Arc::clone(&completed),
+                timed_out: Arc::clone(&timed_out),
+            };
+            pool.spawn(Box::new(move || {
+                BLOCKED_NATIVE_TLS.with(|slot| {
+                    *slot.borrow_mut() = Some(BlockedTlsDestructor {
+                        entered: entered_tx,
+                        release: release_rx,
+                        completed,
+                        timed_out,
+                    });
+                });
+            }))
+            .expect("blocked-destructor worker starts");
+            entered_rx
+                .recv_timeout(TEST_WAIT)
+                .expect("native TLS destructor runs after the worker closure returns");
+            guard
+        }
+
+        fn execute_retiring_job(pool: &Arc<DispatchWorkerPool>) -> std::io::Result<bool> {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            pool.spawn(Box::new(move || {
+                let _ = done_tx.send(());
+            }))?;
+            Ok(done_rx.recv_timeout(TEST_WAIT).is_ok())
+        }
+
+        #[test]
+        fn blocked_tls_does_not_prevent_reclaiming_an_unrelated_worker() {
+            let pool = private_pool(2);
+            let mut blocked = block_native_tls(&pool);
+            // Ensure the old single reaper selects A before creating B.
+            assert!(
+                wait_until(|| lock_mutex(&pool.reaper.state).workers.is_empty()),
+                "reaper must select the first finished closure"
+            );
+            assert_eq!(pool.physical_workers.load(Ordering::Acquire), 1);
+            assert!(!blocked.completed.load(Ordering::Acquire));
+
+            assert!(execute_retiring_job(&pool).expect("second physical slot is free"));
+            let reclaimed = wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 1);
+            let held_before_release = pool.physical_workers.load(Ordering::Acquire);
+            let replacement = execute_retiring_job(&pool);
+            let still_blocked = !blocked.completed.load(Ordering::Acquire);
+
+            // Cleanup precedes failure assertions, including the old-code red.
+            blocked.release();
+            let all_released = wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 0);
+            assert!(!blocked.timed_out.load(Ordering::Acquire));
+            assert!(still_blocked, "the test must not silently unblock its fault");
+            assert!(
+                reclaimed,
+                "the unrelated worker's reservation stayed charged: {held_before_release}"
+            );
+            assert!(
+                replacement.is_ok_and(|executed| executed),
+                "reclaimed capacity must execute another job"
+            );
+            assert!(
+                all_released,
+                "both native workers must eventually release their slots"
+            );
+        }
+
+        #[test]
+        fn two_blocked_tls_destructors_leave_the_third_slot_reusable() {
+            let pool = private_pool(3);
+            let mut first = block_native_tls(&pool);
+            assert!(
+                wait_until(|| lock_mutex(&pool.reaper.state).workers.is_empty()),
+                "reaper must select the first finished closure"
+            );
+            let mut second = block_native_tls(&pool);
+            assert_eq!(pool.physical_workers.load(Ordering::Acquire), 2);
+
+            let completed_jobs = AtomicUsize::new(0);
+            let mut reclaimed = true;
+            for _ in 0..3 {
+                if execute_retiring_job(&pool).is_ok_and(|executed| executed) {
+                    completed_jobs.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    reclaimed = false;
+                    break;
+                }
+                if !wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 2) {
+                    reclaimed = false;
+                    break;
+                }
+            }
+            let held_before_release = pool.physical_workers.load(Ordering::Acquire);
+            let both_still_blocked = !first.completed.load(Ordering::Acquire)
+                && !second.completed.load(Ordering::Acquire);
+            first.release();
+            second.release();
+            let all_released = wait_until(|| pool.physical_workers.load(Ordering::Acquire) == 0);
+
+            assert!(!first.timed_out.load(Ordering::Acquire));
+            assert!(!second.timed_out.load(Ordering::Acquire));
+            assert!(
+                both_still_blocked,
+                "both TLS fault injections must remain active"
+            );
+            assert!(
+                reclaimed,
+                "healthy retirement stopped behind TLS teardown: {held_before_release} slots held"
+            );
+            assert_eq!(completed_jobs.load(Ordering::Relaxed), 3);
+            assert!(all_released, "cleanup must release every physical reservation");
+        }
     }
 
     #[test]
