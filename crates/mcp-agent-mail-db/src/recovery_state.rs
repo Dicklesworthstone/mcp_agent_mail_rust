@@ -2424,6 +2424,179 @@ fn publish_locked<T>(
     Ok(result)
 }
 
+const PENDING_STATE_RECOVERY_ERROR_PREFIX: &str = "pending coordination recovery refused: ";
+
+/// Source authority observed inside reconstruction's existing read snapshot.
+/// Debt may outlive its source rows, so a later merge failure cannot authorize
+/// dropping it in favor of an older archive-only candidate.
+pub(crate) struct PendingStateRecovery {
+    tables: [bool; 2],
+    has_pending: bool,
+}
+
+impl PendingStateRecovery {
+    pub(crate) fn protect_merge<T>(&self, result: DbResult<T>) -> DbResult<T> {
+        if self.has_pending {
+            result.map_err(protect_pending_state_recovery_error)
+        } else {
+            result
+        }
+    }
+}
+
+pub(crate) fn is_pending_state_recovery_refusal(error: &DbError) -> bool {
+    matches!(error, DbError::Internal(message) if message.starts_with(PENDING_STATE_RECOVERY_ERROR_PREFIX))
+}
+
+fn protect_pending_state_recovery_error(error: DbError) -> DbError {
+    if is_pending_state_recovery_refusal(&error) {
+        error
+    } else {
+        DbError::Internal(format!(
+            "{PENDING_STATE_RECOVERY_ERROR_PREFIX}committed receipt/contact snapshots must survive salvage: {error}"
+        ))
+    }
+}
+
+fn pending_state_real_table(conn: &impl SyncQuery, name: &str) -> DbResult<bool> {
+    let rows = query(
+        conn,
+        "SELECT type FROM sqlite_master WHERE name = ? COLLATE NOCASE",
+        &[Value::Text(name.to_string())],
+    )?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    if rows.len() != 1
+        || rows[0]
+            .get_named::<String>("type")
+            .map_err(|error| state_error("outbox schema", error))?
+            != "table"
+    {
+        return Err(state_error("outbox schema", "expected one real table"));
+    }
+    Ok(true)
+}
+
+const fn pending_state_payload_columns(kind: PendingStateKind) -> &'static str {
+    match kind {
+        PendingStateKind::Receipt => {
+            "message_id, agent_id, shared, read_ts, ack_ts, message_created_ts, message_subject, \
+             message_project_id, message_project_slug, message_project_human_key, \
+             agent_name, project_id, project_slug, project_human_key"
+        }
+        PendingStateKind::Contact => {
+            "contact_id AS id, status, reason, created_ts, updated_ts, expires_ts, \
+             from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
+             to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key"
+        }
+    }
+}
+
+/// Recognize legacy sources before any merge can degrade to archive-only.
+/// A recorded installation, impostor table, invalid cursor or unreadable schema
+/// is a refusal, never evidence that committed publication debt was absent.
+pub(crate) fn inspect_pending_state_source(
+    conn: &impl SyncQuery,
+) -> DbResult<PendingStateRecovery> {
+    let inspect = || {
+        let mut recovery = PendingStateRecovery {
+            tables: [false; 2],
+            has_pending: false,
+        };
+        for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+            let table = kind.table();
+            if !pending_state_real_table(conn, table)? {
+                if pending_state_real_table(conn, crate::schema::MIGRATIONS_TABLE_NAME)?
+                    && !query(
+                        conn,
+                        "SELECT 1 FROM mcp_agent_mail_migrations WHERE id = ? LIMIT 1",
+                        &[Value::Text(format!("v1_create_table_{table}"))],
+                    )?
+                    .is_empty()
+                {
+                    return Err(state_error(
+                        "outbox schema",
+                        format!("migration ledger requires missing table {table}"),
+                    ));
+                }
+                continue;
+            }
+            recovery.tables[kind.index()] = true;
+            // Validate even an empty table's complete payload projection.
+            query(
+                conn,
+                &format!(
+                    "SELECT version, {} FROM {table} LIMIT 0",
+                    pending_state_payload_columns(kind),
+                ),
+                &[],
+            )?;
+            if !query(
+                conn,
+                &format!(
+                    "SELECT 1 FROM {table} \
+                     WHERE typeof(version) <> 'integer' OR version <= 0 LIMIT 1"
+                ),
+                &[],
+            )?
+            .is_empty()
+            {
+                return Err(state_error("outbox version", "expected a positive integer"));
+            }
+            let key = match kind {
+                PendingStateKind::Receipt => "message_id, agent_id, shared",
+                PendingStateKind::Contact => "from_agent_id, to_agent_id",
+            };
+            for columns in ["version", key] {
+                if !query(
+                    conn,
+                    &format!(
+                        "SELECT 1 FROM {table} GROUP BY {columns} HAVING COUNT(*) > 1 LIMIT 1"
+                    ),
+                    &[],
+                )?
+                .is_empty()
+                {
+                    return Err(state_error("outbox schema", "duplicate version or snapshot key"));
+                }
+            }
+            recovery.has_pending |=
+                !query(conn, &format!("SELECT 1 FROM {table} LIMIT 1"), &[])?.is_empty();
+        }
+        Ok(recovery)
+    };
+    inspect().map_err(protect_pending_state_recovery_error)
+}
+
+/// Visit committed snapshots without acknowledging or changing their source.
+/// The caller retains the inspected source snapshot for the whole merge. Each
+/// payload is size-checked before loading and only one record is resident.
+pub(crate) fn visit_pending_state(
+    conn: &impl SyncQuery,
+    recovery: &PendingStateRecovery,
+    mut visit: impl FnMut(RecoveryRecord) -> DbResult<()>,
+) -> DbResult<()> {
+    let mut replay = || {
+        for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+            if !recovery.tables[kind.index()] {
+                continue;
+            }
+            let mut after = 0;
+            while let Some(pending) = next_pending_state(conn, kind, after)? {
+                let record = pending.record?;
+                // Apply the same semantic and encoded-size admission as the
+                // archive publisher, without assigning or writing a generation.
+                encode_record("salvage", record.clone())?;
+                visit(record)?;
+                after = pending.version;
+            }
+        }
+        Ok(())
+    };
+    replay().map_err(protect_pending_state_recovery_error)
+}
+
 fn pending_state_exists(conn: &impl SyncQuery) -> DbResult<bool> {
     let rows = query(
         conn,
@@ -2491,18 +2664,7 @@ fn next_pending_state(
             record: Err(state_error("outbox", "record exceeds bounded size limit")),
         }));
     }
-    let columns = match kind {
-        PendingStateKind::Receipt => {
-            "message_id, agent_id, shared, read_ts, ack_ts, message_created_ts, message_subject, \
-             message_project_id, message_project_slug, message_project_human_key, \
-             agent_name, project_id, project_slug, project_human_key"
-        }
-        PendingStateKind::Contact => {
-            "contact_id AS id, status, reason, created_ts, updated_ts, expires_ts, \
-             from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
-             to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key"
-        }
-    };
+    let columns = pending_state_payload_columns(kind);
     let rows = query(
         conn,
         &format!("SELECT {columns} FROM {} WHERE version = ?", kind.table()),
@@ -3182,6 +3344,144 @@ mod tests {
         .unwrap();
         assert_eq!(rows[0].get_named::<String>("status").unwrap(), "blocked");
         assert_eq!(rows[0].get_named::<i64>("updated_ts").unwrap(), 7);
+    }
+
+    #[test]
+    fn pending_state_salvage_distinguishes_legacy_missing_and_impostor_schema() {
+        let legacy = crate::CanonicalDbConn::open_memory().unwrap();
+        let recovery = inspect_pending_state_source(&legacy).unwrap();
+        assert!(!recovery.has_pending);
+        visit_pending_state(&legacy, &recovery, |_| {
+            panic!("legacy source has no pending coordination state")
+        })
+        .unwrap();
+
+        for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+            let required = crate::CanonicalDbConn::open_memory().unwrap();
+            required
+                .execute_raw(&format!(
+                    "CREATE TABLE mcp_agent_mail_migrations(id TEXT PRIMARY KEY); \
+                     INSERT INTO mcp_agent_mail_migrations VALUES('v1_create_table_{table}')"
+                ))
+                .unwrap();
+            let error = inspect_pending_state_source(&required)
+                .err()
+                .expect("a missing installed outbox must refuse salvage");
+            assert!(is_pending_state_recovery_refusal(&error));
+
+            let impostor = crate::CanonicalDbConn::open_memory().unwrap();
+            impostor
+                .execute_raw(&format!("CREATE VIEW {table} AS SELECT 1 AS version"))
+                .unwrap();
+            let error = inspect_pending_state_source(&impostor)
+                .err()
+                .expect("a view cannot attest durable publication debt");
+            assert!(is_pending_state_recovery_refusal(&error));
+        }
+
+        let incomplete = crate::CanonicalDbConn::open_memory().unwrap();
+        incomplete
+            .execute_raw("CREATE TABLE recovery_receipt_outbox(version INTEGER PRIMARY KEY)")
+            .unwrap();
+        assert!(inspect_pending_state_source(&incomplete).is_err());
+    }
+
+    #[test]
+    fn pending_state_salvage_is_read_only_bounded_and_protects_earlier_merge_errors() {
+        let conn = database();
+        install_pending_state_schema(&conn);
+        conn.execute_raw(
+            "UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41; \
+             UPDATE agent_links SET status = 'blocked', updated_ts = 7 WHERE id = 93; \
+             PRAGMA query_only = ON; BEGIN DEFERRED",
+        )
+        .unwrap();
+
+        struct ReadOnlySource<'a>(&'a crate::CanonicalDbConn);
+        impl SyncQuery for ReadOnlySource<'_> {
+            fn query_sync(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Row>, sqlmodel_core::Error> {
+                let rows = self.0.query_sync(sql, params)?;
+                assert!(rows.len() <= 1, "salvage must page bounded payloads");
+                Ok(rows)
+            }
+
+            fn execute_raw(&self, _sql: &str) -> Result<(), sqlmodel_core::Error> {
+                panic!("salvage must not acknowledge or mutate its source")
+            }
+        }
+
+        let source = ReadOnlySource(&conn);
+        let recovery = inspect_pending_state_source(&source).unwrap();
+        let error = recovery
+            .protect_merge::<()>(Err(DbError::Sqlite(
+                "database disk image is malformed".to_string(),
+            )))
+            .unwrap_err();
+        assert!(is_pending_state_recovery_refusal(&error));
+        let mut received = 0;
+        visit_pending_state(&source, &recovery, |record| {
+            match record {
+                RecoveryRecord::Receipt(receipt) => {
+                    assert_eq!(receipt.ack_ts, Some(444));
+                }
+                RecoveryRecord::Contact(contact) => {
+                    assert_eq!(contact.status, "blocked");
+                }
+                _ => panic!("unexpected pending record"),
+            }
+            received += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(received, 2);
+        assert!(pending_state_exists(&conn).unwrap());
+        conn.execute_raw("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn pending_state_salvage_refuses_invalid_versions_and_payloads() {
+        for invalid in ["version", "oversized", "decision", "duplicate"] {
+            let conn = database();
+            install_pending_state_schema(&conn);
+            conn.execute_raw("UPDATE agent_links SET status = 'blocked' WHERE id = 93")
+                .unwrap();
+            match invalid {
+                "version" => conn
+                    .execute_raw("UPDATE recovery_contact_outbox SET version = 0")
+                    .unwrap(),
+                "oversized" => conn
+                    .execute_sync(
+                        "UPDATE recovery_contact_outbox SET reason = ?",
+                        &[Value::Text(
+                            "x".repeat(usize::try_from(MAX_RECORD_BYTES).unwrap() + 1),
+                        )],
+                    )
+                    .map(|_| ())
+                    .unwrap(),
+                "decision" => conn
+                    .execute_raw("UPDATE recovery_contact_outbox SET status = 'unknown'")
+                    .unwrap(),
+                _ => conn
+                    .execute_raw(
+                        "ALTER TABLE recovery_contact_outbox RENAME TO retained_outbox; \
+                         CREATE TABLE recovery_contact_outbox AS \
+                         SELECT * FROM retained_outbox UNION ALL SELECT * FROM retained_outbox",
+                    )
+                    .unwrap(),
+            }
+            let result = inspect_pending_state_source(&conn).and_then(|recovery| {
+                visit_pending_state(&conn, &recovery, |_| {
+                    panic!("invalid state must never reach the reconstruction consumer")
+                })
+            });
+            let error = result.unwrap_err();
+            assert!(is_pending_state_recovery_refusal(&error), "{invalid}");
+            assert!(pending_state_exists(&conn).unwrap());
+        }
     }
 
     #[test]
