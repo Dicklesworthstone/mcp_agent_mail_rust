@@ -13130,39 +13130,55 @@ pub async fn fetch_inbox_unread_metadata(
 /// Acquire the live connection before the caller locks the notification.
 ///
 /// The returned callback checks both inbox lanes synchronously, without
-/// retries, and authorizes clearing only after a successful empty read.
+/// retries, and authorizes clearing only after a successful empty read. It owns
+/// recovery admission until dropped: callers must keep it alive through signal
+/// removal by borrowing it in their clear predicate.
 pub async fn prepare_inbox_drain_check<'a>(
     cx: &'a Cx,
     pool: &DbPool,
     project_id: i64,
     agent_id: i64,
 ) -> Outcome<impl Fn() -> bool + use<'a>, DbError> {
-    acquire_conn(cx, pool).await.map(|conn| {
-        move || {
-            // Failed or interrupted snapshot cleanup must retire the checkout.
-            conn.retire_on_drop.store(true, Ordering::Release);
-            let result = crate::sync::fetch_inbox_filtered_rows_with_cx(
-                cx,
-                &**conn,
-                project_id,
-                agent_id,
-                None,
-                1,
-                crate::sync::InboxFetchOptions {
-                    urgent_only: false,
-                    unread_only: true,
-                    ack_required_only: false,
-                    ack_overdue_before: None,
-                    topic: None,
-                    body_policy: crate::sync::InboxBodyPolicy::MetadataOnly,
-                },
-            );
-            if let Outcome::Ok(rows) = result {
-                conn.retire_on_drop.store(false, Ordering::Release);
-                rows.is_empty() && !cx.is_cancel_requested()
-            } else {
-                false
-            }
+    let conn = match acquire_conn(cx, pool).await {
+        Outcome::Ok(conn) => conn,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    // Checkout can initialize a cold pool and must precede admission. An old
+    // checkout can survive recovery; it must not clear a newer generation's
+    // wakeup after observing its own now-obsolete inbox as empty.
+    let recovery_write = match recovery_state_write_activity(pool, "notification signal clear") {
+        Ok(guard) => guard,
+        Err(error) => return Outcome::Err(error),
+    };
+    Outcome::Ok(move || {
+        // Capture ownership in the callback, not merely during this read. The
+        // caller still needs this lease when it removes the signal afterward.
+        let _recovery_write = &recovery_write;
+        // Failed or interrupted snapshot cleanup must retire the checkout.
+        conn.retire_on_drop.store(true, Ordering::Release);
+        let result = crate::sync::fetch_inbox_filtered_rows_with_cx(
+            cx,
+            &**conn,
+            project_id,
+            agent_id,
+            None,
+            1,
+            crate::sync::InboxFetchOptions {
+                urgent_only: false,
+                unread_only: true,
+                ack_required_only: false,
+                ack_overdue_before: None,
+                topic: None,
+                body_policy: crate::sync::InboxBodyPolicy::MetadataOnly,
+            },
+        );
+        if let Outcome::Ok(rows) = result {
+            conn.retire_on_drop.store(false, Ordering::Release);
+            rows.is_empty() && !cx.is_cancel_requested()
+        } else {
+            false
         }
     })
 }
@@ -23982,6 +23998,165 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ceiling["issued_through"], page.tail_cursor + 1);
+        assert_eq!(crate::write_barrier::active_writer_count(), 0);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inbox_drain_check_keeps_recovery_admission_until_callback_drop() {
+        // Promotion admission is process-global. Keep this real database and
+        // barrier schedule out of unrelated tests' pool bootstrap paths.
+        const CHILD: &str = "AM_TEST_INBOX_DRAIN_PROMOTION_CHILD";
+        let thread = std::thread::current();
+        let name = thread.name().expect("named test");
+        if std::env::var(CHILD).as_deref() != Ok(name) {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture", "--test-threads=1"])
+                .env(CHILD, name)
+                .output()
+                .expect("run isolated inbox drain admission test");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed; 0 failed"),
+                "inbox drain admission failed: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let config = crate::pool::DbPoolConfig {
+            database_url: format!("sqlite:///{}", directory.path().join("mail.db").display()),
+            storage_root: Some(directory.path().join("archive")),
+            min_connections: 1,
+            max_connections: 2,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let writer_pool = crate::get_or_create_pool(&config).expect("create inbox test pool");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects(id,slug,human_key,created_at) \
+                 VALUES(1,'inbox-drain','/inbox-drain',1); \
+                 INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(1,1,'Sender','test','test',1,1), \
+                       (2,1,'BlueLake','test','test',1,1)",
+            )
+            .unwrap();
+        });
+        let read_pool =
+            crate::get_or_create_live_query_only_pool(&config).expect("live query-only inbox pool");
+        let can_clear = runtime
+            .block_on(prepare_inbox_drain_check(&cx, &read_pool, 1, 2))
+            .into_result()
+            .expect("prepare empty inbox check");
+        assert_eq!(crate::write_barrier::active_writer_count(), 1);
+        assert!(crate::write_barrier::try_acquire_promotion_barrier_if_idle().is_none());
+        // The tool passes a borrowed predicate to signal removal. Returning
+        // true must not release its prepared callback's generation lease.
+        let clear_predicate = &can_clear;
+        assert!(clear_predicate());
+        assert_eq!(crate::write_barrier::active_writer_count(), 1);
+        assert!(
+            crate::write_barrier::try_acquire_promotion_barrier_if_idle().is_none(),
+            "recovery must remain excluded between the empty read and signal removal"
+        );
+
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(1,1,1,'direct delivery','body',10); \
+                 INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to')",
+            )
+            .unwrap();
+        });
+        assert!(!can_clear(), "a concurrent direct delivery preserves its signal");
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "UPDATE message_recipients SET read_ts = 11 WHERE message_id = 1 AND agent_id = 2; \
+                 INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(2,1,1,'shared delivery','body',20); \
+                 INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+                 VALUES(2,1,'to',20)",
+            )
+            .unwrap();
+        });
+        assert!(!can_clear(), "a concurrent shared delivery preserves its signal");
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &writer_pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts) VALUES(2,2,21)",
+            )
+            .unwrap();
+        });
+        assert!(can_clear(), "both consumed inbox lanes permit signal removal");
+        assert_eq!(crate::write_barrier::active_writer_count(), 1);
+        drop(can_clear);
+        assert_eq!(crate::write_barrier::active_writer_count(), 0);
+
+        let owner = crate::write_barrier::try_acquire_promotion_barrier_if_idle()
+            .expect("dropping the callback releases promotion admission");
+        let blocked_pool = read_pool.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let blocked_reader = std::thread::spawn(move || {
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            let cx = Cx::for_testing();
+            let refused = matches!(
+                runtime.block_on(prepare_inbox_drain_check(&cx, &blocked_pool, 1, 2)),
+                Outcome::Err(DbError::ResourceBusy(_))
+            );
+            done_tx.send(refused).unwrap();
+        });
+        let refused = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let writers_while_promoting = crate::write_barrier::active_writer_count();
+        drop(owner);
+        blocked_reader.join().expect("blocked inbox reader exits");
+        assert!(
+            refused.expect("notification preparation must promptly refuse promotion"),
+            "active promotion must not produce a clear predicate"
+        );
+        assert_eq!(writers_while_promoting, 0);
+        let can_clear = runtime
+            .block_on(prepare_inbox_drain_check(&cx, &read_pool, 1, 2))
+            .into_result()
+            .expect("retry after promotion");
+        assert!(can_clear());
+        drop(can_clear);
+        assert_eq!(crate::write_barrier::active_writer_count(), 0);
+
+        // Runtime recovery retires even a healthy file's engine after a
+        // parser-only rejection. Its already-held checkout is not permission
+        // to clear a replacement generation's signal.
+        let stale_checkout = runtime
+            .block_on(acquire_conn(&cx, &read_pool))
+            .into_result()
+            .expect("retain the pre-recovery checkout");
+        let recovery = writer_pool.try_recover_from_corruption("database disk image is malformed");
+        assert!(
+            matches!(recovery, Err(DbError::IntegrityCorruption { .. })),
+            "a healthy source returns the established terminal parser-rejection error"
+        );
+        assert!(read_pool.is_closed(), "recovery must retire the old read engine");
+        assert!(matches!(
+            recovery_state_write_activity(&read_pool, "notification signal clear"),
+            Err(DbError::ResourceBusy(_))
+        ));
+        assert_eq!(crate::write_barrier::active_writer_count(), 0);
+        drop(stale_checkout);
+        assert!(matches!(
+            runtime.block_on(prepare_inbox_drain_check(&cx, &read_pool, 1, 2)),
+            Outcome::Err(_)
+        ));
         assert_eq!(crate::write_barrier::active_writer_count(), 0);
     }
 
