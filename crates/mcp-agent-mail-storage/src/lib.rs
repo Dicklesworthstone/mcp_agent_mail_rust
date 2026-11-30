@@ -27,7 +27,7 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use git2::{ErrorCode, IndexAddOption, Repository, Signature};
+use git2::{ErrorCode, Repository, Signature};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha1::Digest as Sha1Digest;
@@ -9263,9 +9263,9 @@ fn coalescer_spill_with_retry_groups(
     }
 }
 
-/// A failed full-tree snapshot must not leave healthy overflow work behind a
-/// single unreadable artifact. Keep aggregate debt until the complete snapshot
-/// is covered, then let ordinary partitions retry the exact remaining paths.
+/// Full-tree spills must account for every source, including special files
+/// that Git's ordinary diff silently omits. Keep aggregate debt until the
+/// complete snapshot is covered, then retry exact ordinary-file blockers.
 fn coalescer_isolate_spilled_tree(
     work: &CoalescerSpilledWork,
     config: &Config,
@@ -9291,9 +9291,9 @@ fn coalescer_isolate_spilled_tree(
             };
             (
                 u64::from(outcome.committed),
-                outcome.failures.saturating_add(1),
+                outcome.failures,
                 retained,
-                true,
+                outcome.failures > 0 || !outcome.complete,
             )
         }
         Err(error) => {
@@ -9301,7 +9301,7 @@ fn coalescer_isolate_spilled_tree(
                 error = %error,
                 "[commit-coalescer] spill isolation failed; retaining full snapshot debt"
             );
-            (0, 2, Some(work.clone()), true)
+            (0, 1, Some(work.clone()), false)
         }
     }
 }
@@ -9312,9 +9312,12 @@ fn coalescer_execute_spill(
     config: &Config,
     message: &str,
 ) -> (u64, usize, Option<CoalescerSpilledWork>, bool) {
-    if !work.dirty_all
-        && let Some(groups) = &work.retry_groups
-    {
+    if work.dirty_all {
+        // add_all can succeed while ignoring an accepted FIFO/socket. Use the
+        // source-aware snapshot on every overflow turn, not only after errors.
+        return coalescer_isolate_spilled_tree(work, config, message);
+    }
+    if let Some(groups) = &work.retry_groups {
         let (commits, failures, groups) = coalescer_commit_spill_partitions(
             &work.repo_root,
             config,
@@ -9327,12 +9330,7 @@ fn coalescer_execute_spill(
         return (commits, failures, retained, true);
     }
 
-    let result = if work.dirty_all {
-        coalescer_full_tree_with_retry(&work.repo_root, |repo| {
-            commit_all(repo, config, message)
-        })
-        .map(|()| 1)
-    } else if work.paths.is_empty() {
+    let result = if work.paths.is_empty() {
         Ok(0)
     } else {
         coalescer_commit_with_retry(&work.repo_root, config, message, &work.paths).map(|()| 1)
@@ -9349,9 +9347,6 @@ fn coalescer_execute_spill(
                 CoalescerFailureScope::Repository | CoalescerFailureScope::Author
             ) {
                 return (0, 1, Some(work.clone()), false);
-            }
-            if work.dirty_all {
-                return coalescer_isolate_spilled_tree(work, config, message);
             }
             let mut left = work.paths.clone();
             let mut groups = VecDeque::new();
@@ -11034,6 +11029,25 @@ where
     note_archive_commit_for_index_sync(repo.path());
     Ok(())
 }
+/// Reject sources whose content read can block indefinitely (FIFO/device) or
+/// cannot be represented in Git (socket). Missing children below a replacement
+/// file or symlink are deletions; never follow that ancestor outside the archive.
+fn archive_commit_source_metadata(
+    workdir: &Path,
+    path: &Path,
+) -> Result<Option<fs::Metadata>> {
+    let metadata = coalescer_full_tree_metadata(workdir, path)?;
+    if metadata.as_ref().is_some_and(|metadata| {
+        !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
+    }) {
+        return Err(StorageError::InvalidPath(format!(
+            "commit source is not a regular file, symlink or directory: {}",
+            path.display()
+        )));
+    }
+    Ok(metadata)
+}
+
 fn commit_paths_lockfree(
     repo: &Repository,
     config: &Config,
@@ -11057,6 +11071,18 @@ fn commit_paths_lockfree(
     let mut updates: Vec<(String, Option<git2::Oid>)> = Vec::new();
     for path in rel_paths {
         let path = validate_repo_relative_path("lockfree commit path", path)?;
+        let Some(metadata) = archive_commit_source_metadata(workdir, Path::new(path))? else {
+            updates.push((path.to_string(), None));
+            continue;
+        };
+        // The fast tree builder writes 100644. Let the private index preserve
+        // executable files, symlinks and directory-backed Git links instead.
+        if !coalescer_full_tree_plain_file(&metadata) {
+            return Err(git2::Error::from_str(
+                "archive path requires index-based publication",
+            )
+            .into());
+        }
         let full = workdir.join(path);
         match repo.blob_path(&full) {
             Ok(blob_oid) => updates.push((path.to_string(), Some(blob_oid))),
@@ -11080,6 +11106,26 @@ fn commit_paths_lockfree(
             .map(|oid| repo.find_commit(oid))
             .transpose()?
             .and_then(|p| p.tree().ok());
+        if let Some(tree) = &base_tree {
+            for (path, blob) in &updates {
+                let needs_index = match tree.get_path(Path::new(path)) {
+                    // core.filemode=false (including Windows) can require
+                    // retaining a tracked executable mode despite a plain
+                    // worktree file. The index already implements that rule.
+                    Ok(entry) => blob.is_some() && entry.filemode() != 0o100_644,
+                    // Recursing a missing deletion through an existing parent
+                    // blob would replace that parent with an empty tree.
+                    Err(error) if error.code() == git2::ErrorCode::NotFound => blob.is_none(),
+                    Err(error) => return Err(error.into()),
+                };
+                if needs_index {
+                    return Err(git2::Error::from_str(
+                        "archive path requires index-based publication",
+                    )
+                    .into());
+                }
+            }
+        }
         build_tree_with_updates(repo, base_tree.as_ref(), &updates).map(Some)
     })?;
 
@@ -19075,6 +19121,7 @@ fn commit_paths(
         return Ok(());
     }
 
+    let workdir = repo.workdir().ok_or(StorageError::NotInitialized)?;
     let sig = Signature::now(&config.git_author_name, &config.git_author_email)?;
 
     // Build against the locked HEAD in a private index. The shared index may
@@ -19089,8 +19136,18 @@ fn commit_paths(
             let path = validate_repo_relative_path("commit path", path)?;
             // git2 expects forward-slash paths on all platforms
             let p = Path::new(path);
+            let was_tracked = index.get_path(p, 0).is_some();
+            if archive_commit_source_metadata(workdir, p)?.is_none() {
+                if let Err(error) = index.remove_path(p)
+                    && error.code() != git2::ErrorCode::NotFound
+                {
+                    return Err(error.into());
+                }
+                any_added |= was_tracked;
+                continue;
+            }
             match index.add_path(p) {
-                Ok(()) => {}
+                Ok(()) => any_added = true,
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {
                     // File doesn't exist on disk, remove it from the index
                     // (deletion/move). Ignore "path not in index" errors.
@@ -19099,6 +19156,7 @@ fn commit_paths(
                     {
                         return Err(remove_err.into());
                     }
+                    any_added |= was_tracked;
                 }
                 Err(err) => {
                     // `add_path` already performed the existence/readability
@@ -19106,7 +19164,6 @@ fn commit_paths(
                     return Err(err.into());
                 }
             }
-            any_added = true;
         }
         if !any_added {
             // Every requested path was already absent from disk and index —
@@ -19117,10 +19174,9 @@ fn commit_paths(
     })
 }
 
-/// Add all changed files to the git index and create a commit.
-///
-/// Only used as an overload escape hatch for the async commit coalescer when the
-/// spill path set grows too large to track precisely.
+/// Ordinary full-tree publication retained as a regression fixture. Production
+/// overflow uses source-aware isolation so omitted artifacts cannot clear debt.
+#[cfg(test)]
 fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
     let _mutation = ArchiveMutationGuard::begin_at(repo.path());
     // Ensure this is a non-bare repo with a workdir.
@@ -19145,7 +19201,7 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
         };
         index.add_all(
             ["*"].iter(),
-            IndexAddOption::DEFAULT,
+            git2::IndexAddOption::DEFAULT,
             Some(&mut include_path),
         )?;
 
@@ -41377,6 +41433,399 @@ mod tests {
         );
         assert_eq!(stats.lock().unwrap().errors, errors_before);
         assert_eq!(stats.lock().unwrap().batched, blocker_count + 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_fifo_sources_do_not_block_queue_or_bounded_spill() {
+        use std::os::unix::fs::FileTypeExt as _;
+
+        if !isolated_coalescer_regression(
+            "tests::coalescer_fifo_sources_do_not_block_queue_or_bounded_spill",
+        ) {
+            return;
+        }
+        let (finished, completion) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                completion.recv_timeout(Duration::from_secs(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                eprintln!("FIFO regression blocked for 30 seconds");
+                std::process::exit(124);
+            }
+        });
+        config::with_process_env_overrides_for_test(&[("AM_ARCHIVE_BATCH_EVENTS", "8")], || {
+            for queue_cap in [8, 0] {
+                let tmp = TempDir::new().unwrap();
+                let root = tmp.path().join("repo");
+                let repo = Repository::init(&root).unwrap();
+                repo.set_head("refs/heads/main").unwrap();
+                let config = test_config(&root);
+                let blocked = root.join("a-blocked.md");
+                fs::write(&blocked, b"original artifact\n").unwrap();
+                commit_paths(&repo, &config, "seed", &["a-blocked.md"]).unwrap();
+                fs::rename(&blocked, tmp.path().join("preserved-original.md")).unwrap();
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&blocked)
+                        .status()
+                        .expect("create FIFO obstruction")
+                        .success()
+                );
+                fs::write(root.join("z-healthy.md"), b"healthy sibling\n").unwrap();
+                assert!(
+                    commit_paths(&repo, &config, "refuse FIFO fallback", &["a-blocked.md"])
+                        .is_err()
+                );
+
+                let rq = Arc::new(RepoQueue::default());
+                let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+                let sizes = Arc::new(Mutex::new(VecDeque::new()));
+                let pending = Arc::new(AtomicU64::new(0));
+                let submit = |path: &str| {
+                    CommitCoalescer::enqueue_to_repo(
+                        &rq,
+                        coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                        queue_cap,
+                    );
+                    pending.fetch_add(1, Ordering::Relaxed);
+                };
+                submit("a-blocked.md");
+                submit("z-healthy.md");
+                let pass = || coalescer_test_process_pass(&root, &rq, &stats, &sizes, &pending);
+                assert!(pass());
+                let retained = if queue_cap == 0 { 2 } else { 1 };
+                assert_eq!(pending.load(Ordering::Relaxed), retained);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), retained);
+                assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 2 - retained);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                assert!(fs::symlink_metadata(&blocked).unwrap().file_type().is_fifo());
+                {
+                    let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                    for (path, expected) in [
+                        ("a-blocked.md", b"original artifact\n".as_slice()),
+                        ("z-healthy.md", b"healthy sibling\n".as_slice()),
+                    ] {
+                        let entry = tree.get_path(Path::new(path)).unwrap();
+                        assert_eq!(repo.find_blob(entry.id()).unwrap().content(), expected);
+                    }
+                }
+
+                fs::write(root.join("later.md"), b"later healthy arrival\n").unwrap();
+                submit("later.md");
+                assert!(pass());
+                let retained = if queue_cap == 0 { 3 } else { 1 };
+                assert_eq!(pending.load(Ordering::Relaxed), retained);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), retained);
+                assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 3 - retained);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                let later = tree.get_path(Path::new("later.md")).unwrap();
+                assert_eq!(
+                    repo.find_blob(later.id()).unwrap().content(),
+                    b"later healthy arrival\n"
+                );
+
+                fs::rename(&blocked, tmp.path().join("preserved-fifo")).unwrap();
+                fs::write(&blocked, b"repaired artifact\n").unwrap();
+                assert!(!pass());
+                assert_eq!(pending.load(Ordering::Relaxed), 0);
+                assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+                assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 3);
+                assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+                assert_eq!(stats.lock().unwrap().batched, 3);
+                assert_eq!(stats.lock().unwrap().retired_requests, 0);
+                assert!(rq.queue.lock().unwrap().is_empty());
+                assert!(rq.spill.lock().unwrap().inner.is_none());
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                let repaired = tree.get_path(Path::new("a-blocked.md")).unwrap();
+                assert_eq!(
+                    repo.find_blob(repaired.id()).unwrap().content(),
+                    b"repaired artifact\n"
+                );
+            }
+        });
+        drop(finished);
+        watchdog.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_dirty_all_keeps_special_source_debt_until_repair() {
+        use std::os::unix::{fs::FileTypeExt as _, net::UnixListener};
+
+        if !isolated_coalescer_regression(
+            "tests::coalescer_dirty_all_keeps_special_source_debt_until_repair",
+        ) {
+            return;
+        }
+        let (finished, completion) = std::sync::mpsc::channel::<()>();
+        let watchdog = std::thread::spawn(move || {
+            if matches!(
+                completion.recv_timeout(Duration::from_secs(30)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ) {
+                eprintln!("special-source overflow regression blocked for 30 seconds");
+                std::process::exit(124);
+            }
+        });
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        let repo = Repository::init(&root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let config = test_config(&root);
+        let sources = [
+            ("tracked-fifo", true, true),
+            ("untracked-fifo", false, true),
+            ("tracked-socket", true, false),
+            ("untracked-socket", false, false),
+        ];
+        fs::write(root.join("seed.md"), b"seed\n").unwrap();
+        for &(path, tracked, _) in &sources {
+            if tracked {
+                fs::write(root.join(path), b"original artifact\n").unwrap();
+            }
+        }
+        commit_paths(
+            &repo,
+            &config,
+            "seed tracked artifacts",
+            &["seed.md", "tracked-fifo", "tracked-socket"],
+        )
+        .unwrap();
+        let mut listeners = Vec::new();
+        for &(path, tracked, fifo) in &sources {
+            let full = root.join(path);
+            if tracked {
+                fs::rename(&full, tmp.path().join(format!("original-{path}"))).unwrap();
+            }
+            if fifo {
+                assert!(
+                    std::process::Command::new("mkfifo")
+                        .arg(&full)
+                        .status()
+                        .expect("create FIFO obstruction")
+                        .success()
+                );
+            } else {
+                listeners.push(UnixListener::bind(&full).expect("bind socket obstruction"));
+            }
+        }
+        let rq = Arc::new(RepoQueue::default());
+        let stats = Arc::new(Mutex::new(CommitQueueStats::default()));
+        let sizes = Arc::new(Mutex::new(VecDeque::new()));
+        let pending = Arc::new(AtomicU64::new(0));
+        let submit = |path: &str| {
+            CommitCoalescer::enqueue_to_repo(
+                &rq,
+                coalescer_group_test_request(path.to_string(), vec![path.to_string()]),
+                0,
+            );
+            pending.fetch_add(1, Ordering::Relaxed);
+        };
+        for &(path, _, _) in &sources {
+            submit(path);
+        }
+        let healthy_count = COALESCER_SPILL_PATH_CAP + 1;
+        fs::create_dir(root.join("healthy")).unwrap();
+        for index in 0..healthy_count {
+            let path = format!("healthy/{index:05}.md");
+            fs::write(root.join(&path), format!("healthy {index}\n")).unwrap();
+            submit(&path);
+        }
+        let admitted = u64::try_from(healthy_count + sources.len()).unwrap();
+        {
+            let spill = rq.spill.lock().unwrap();
+            let retained = spill.inner.as_ref().unwrap();
+            assert!(
+                retained.dirty_all,
+                "real admissions must overflow the path cap"
+            );
+            assert!(retained.paths.is_empty());
+        }
+        let pass = || coalescer_test_process_pass(&root, &rq, &stats, &sizes, &pending);
+        assert!(pass());
+        assert_eq!(pending.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().unwrap().batched, 0);
+        assert!(rq.spill.lock().unwrap().inner.as_ref().unwrap().dirty_all);
+        {
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            for index in [0, COALESCER_SPILL_PATH_CAP] {
+                let path = format!("healthy/{index:05}.md");
+                let entry = tree.get_path(Path::new(&path)).unwrap();
+                assert_eq!(
+                    repo.find_blob(entry.id()).unwrap().content(),
+                    format!("healthy {index}\n").as_bytes()
+                );
+            }
+            for &(path, tracked, fifo) in &sources {
+                let file_type = fs::symlink_metadata(root.join(path)).unwrap().file_type();
+                assert!(if fifo {
+                    file_type.is_fifo()
+                } else {
+                    file_type.is_socket()
+                });
+                if tracked {
+                    let entry = tree.get_path(Path::new(path)).unwrap();
+                    assert_eq!(
+                        repo.find_blob(entry.id()).unwrap().content(),
+                        b"original artifact\n"
+                    );
+                } else {
+                    assert!(tree.get_path(Path::new(path)).is_err());
+                }
+            }
+        }
+
+        let head_before_idle_retry = repo.head().unwrap().peel_to_commit().unwrap().id();
+        let commits_before_idle_retry = stats.lock().unwrap().commits;
+        assert!(pass());
+        assert_eq!(
+            repo.head().unwrap().peel_to_commit().unwrap().id(),
+            head_before_idle_retry
+        );
+        assert_eq!(stats.lock().unwrap().commits, commits_before_idle_retry);
+        assert_eq!(pending.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+
+        fs::write(root.join("000-later.md"), b"later healthy arrival\n").unwrap();
+        submit("000-later.md");
+        assert!(pass());
+        assert_eq!(pending.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let later = tree.get_path(Path::new("000-later.md")).unwrap();
+        assert_eq!(
+            repo.find_blob(later.id()).unwrap().content(),
+            b"later healthy arrival\n"
+        );
+
+        drop(listeners);
+        for &(path, _, _) in &sources {
+            fs::rename(root.join(path), tmp.path().join(format!("preserved-{path}"))).unwrap();
+            fs::write(root.join(path), format!("repaired {path}\n")).unwrap();
+        }
+        assert!(!pass());
+        assert_eq!(pending.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.depth.load(Ordering::Relaxed), 0);
+        assert_eq!(rq.metrics.drained_total.load(Ordering::Relaxed), admitted + 1);
+        assert_eq!(rq.metrics.retired_requests_total.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.lock().unwrap().batched, healthy_count + sources.len() + 1);
+        assert_eq!(stats.lock().unwrap().retired_requests, 0);
+        assert!(rq.spill.lock().unwrap().inner.is_none());
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for &(path, _, _) in &sources {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(
+                repo.find_blob(entry.id()).unwrap().content(),
+                format!("repaired {path}\n").as_bytes()
+            );
+        }
+        drop(finished);
+        watchdog.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_source_guards_preserve_modes_and_symlink_parents() {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        if !isolated_coalescer_regression(
+            "tests::coalescer_source_guards_preserve_modes_and_symlink_parents",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        let repo = Repository::init(&root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let config = test_config(&root);
+        repo.config().unwrap().set_bool("core.filemode", true).unwrap();
+        let executable = root.join("tool.sh");
+        fs::write(&executable, b"#!/bin/sh\necho original\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        coalescer_commit_with_retry(&root, &config, "new executable", &["tool.sh".to_string()])
+            .unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("tool.sh")).unwrap();
+        assert_eq!(entry.filemode(), 0o100755);
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"#!/bin/sh\necho original\n"
+        );
+
+        repo.config().unwrap().set_bool("core.filemode", false).unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&executable, b"#!/bin/sh\necho changed\n").unwrap();
+        coalescer_commit_with_retry(
+            &root,
+            &config,
+            "retain tracked mode",
+            &["tool.sh".to_string()],
+        )
+        .unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let entry = tree.get_path(Path::new("tool.sh")).unwrap();
+        assert_eq!(entry.filemode(), 0o100755);
+        assert_eq!(
+            repo.find_blob(entry.id()).unwrap().content(),
+            b"#!/bin/sh\necho changed\n"
+        );
+
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let external_bytes = b"external child must not enter this repository\n";
+        fs::write(outside.join("child.md"), external_bytes).unwrap();
+        let external_blob = git2::Oid::hash_object_ext(
+            git2::ObjectType::Blob,
+            external_bytes,
+            repo.object_format(),
+        )
+        .unwrap();
+        assert!(!repo.odb().unwrap().exists(external_blob));
+        symlink("../outside", root.join("link")).unwrap();
+        symlink("missing-target", root.join("dangling")).unwrap();
+        coalescer_commit_with_retry(
+            &root,
+            &config,
+            "publish symlink sources",
+            &["link".to_string(), "dangling".to_string()],
+        )
+        .unwrap();
+        let before_child = repo.head().unwrap().peel_to_commit().unwrap().id();
+        coalescer_commit_with_retry(
+            &root,
+            &config,
+            "absent child beneath symlink",
+            &["link/child.md".to_string()],
+        )
+        .unwrap();
+        assert_eq!(
+            repo.head().unwrap().peel_to_commit().unwrap().id(),
+            before_child
+        );
+        assert!(!repo.odb().unwrap().exists(external_blob));
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        for (path, target) in [
+            ("link", b"../outside".as_slice()),
+            ("dangling", b"missing-target".as_slice()),
+        ] {
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            assert_eq!(entry.filemode(), 0o120000);
+            assert_eq!(repo.find_blob(entry.id()).unwrap().content(), target);
+        }
+        assert!(tree.get_path(Path::new("link/child.md")).is_err());
+        assert_eq!(
+            tree.get_path(Path::new("tool.sh")).unwrap().filemode(),
+            0o100755
+        );
     }
 
     #[test]
