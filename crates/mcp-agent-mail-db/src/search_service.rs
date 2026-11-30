@@ -264,8 +264,7 @@ fn resolve_search_engine(options: &SearchOptions) -> SearchEngine {
 /// hybrid fusion would truncate cursor pagination to a fixed candidate prefix.
 fn engine_for_query(engine: SearchEngine, query: &SearchQuery) -> SearchEngine {
     if query.text_fields != TextFieldScope::SubjectAndBody
-        || (!SEMANTIC_TIER_COMPILED
-            && matches!(engine, SearchEngine::Hybrid | SearchEngine::Auto))
+        || (!SEMANTIC_TIER_COMPILED && matches!(engine, SearchEngine::Hybrid | SearchEngine::Auto))
     {
         SearchEngine::Lexical
     } else {
@@ -7580,7 +7579,10 @@ mod tests {
                         assert!(cursors.insert(cursor.clone()), "continuation must advance");
                         query.cursor = Some(cursor);
                     }
-                    assert!(exhausted, "{engine:?}/{page_size}: pagination must terminate");
+                    assert!(
+                        exhausted,
+                        "{engine:?}/{page_size}: pagination must terminate"
+                    );
                     assert_eq!(
                         ids,
                         (5..=110).collect::<Vec<_>>(),

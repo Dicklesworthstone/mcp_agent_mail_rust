@@ -1040,6 +1040,9 @@ fn push_distinct_condition(terms: &mut Vec<LikeCondition>, condition: LikeCondit
 /// a trailing `*` (a substring match already covers a prefix). Other words
 /// split on punctuation, as before, each its own condition. `OR` is not
 /// supported here and is dropped, as before.
+/// Keep scanning for exclusions after the positive keyword budget is full.
+/// Exclusions have their own bounded budget; an incomplete exclusion list
+/// produces no usable conditions rather than a broader partial query.
 fn like_conditions(
     text: &str,
     default_columns: &'static [&'static str],
@@ -1047,10 +1050,27 @@ fn like_conditions(
 ) -> Vec<LikeCondition> {
     let mut conditions = Vec::new();
     if max_terms > 0 {
-        visit_like_conditions(text, default_columns, max_terms, |c| {
+        let mut positive_count = 0;
+        let mut negative_count = 0;
+        let complete = visit_like_conditions(text, default_columns, max_terms, |c| {
+            let negated = c.negated;
+            if !negated && positive_count == max_terms {
+                return true;
+            }
+            let previous_len = conditions.len();
             push_distinct_condition(&mut conditions, c);
-            conditions.len() < max_terms
+            if conditions.len() > previous_len {
+                if negated {
+                    negative_count += 1;
+                } else {
+                    positive_count += 1;
+                }
+            }
+            negative_count <= max_terms
         });
+        if !complete {
+            conditions.clear();
+        }
     }
     conditions
 }
@@ -1293,8 +1313,15 @@ fn plan_message_search(
                     TextFieldScope::Subject => SUBJECT_COLUMN,
                     TextFieldScope::Body => BODY_COLUMN,
                 };
+                let conditions = like_conditions(&query.text, default_columns, 5);
+                if conditions.is_empty() {
+                    // Nonempty text can yield no usable condition (subject:x,
+                    // for example), or exceed the exclusion budget. It must
+                    // never turn into an unfiltered message scan.
+                    return SearchPlan::empty(scope_label);
+                }
                 let mut like_parts = Vec::new();
-                for condition in like_conditions(&query.text, default_columns, 5) {
+                for condition in conditions {
                     let any_column = condition.sql(|value| params.push(PlanParam::Text(value)));
                     like_parts.push(if condition.negated {
                         format!("NOT {any_column}")
@@ -1302,9 +1329,7 @@ fn plan_message_search(
                         any_column
                     });
                 }
-                if !like_parts.is_empty() {
-                    where_clauses.push(like_parts.join(" AND "));
-                }
+                where_clauses.push(like_parts.join(" AND "));
             }
 
             (
@@ -2432,6 +2457,125 @@ mod tests {
             "{}",
             plan.sql
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn sql_text_predicates_preserve_late_exclusions_and_refuse_empty_conditions() {
+        use sqlmodel_core::Value;
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let conn = crate::guard_db_conn(
+                crate::DbConn::open_memory().unwrap(),
+                "SQL search predicate regression",
+            );
+            for sql in [
+                "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT NOT NULL)",
+                "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, \
+                 sender_id INTEGER NOT NULL, subject TEXT NOT NULL, body_md TEXT NOT NULL, \
+                 importance TEXT NOT NULL DEFAULT 'normal', ack_required INTEGER NOT NULL DEFAULT 0, \
+                 created_ts INTEGER NOT NULL DEFAULT 1, thread_id TEXT, topic TEXT)",
+                "CREATE TABLE product_project_links (product_id INTEGER NOT NULL, project_id INTEGER NOT NULL)",
+                "INSERT INTO agents VALUES (1, 'BlueLake'), (2, 'RedPeak')",
+                "INSERT INTO product_project_links VALUES (7, 1)",
+            ] {
+                conn.execute_raw(sql).unwrap();
+            }
+            for (id, project_id, subject, body) in [
+                (1, 1, "alpha beta gamma delta epsilon", "clear"),
+                (2, 1, "alpha beta gamma delta epsilon", "forbidden"),
+                (3, 1, "alpha beta gamma delta epsilon forbidden", "clear"),
+                (4, 1, "alpha beta gamma delta epsilon", "forbidden phrase"),
+                (5, 2, "alpha beta gamma delta epsilon", "clear"),
+                (6, 1, "unrelated", "clear"),
+            ] {
+                conn.execute_sync(
+                    "INSERT INTO messages (id, project_id, sender_id, subject, body_md) \
+                     VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        Value::BigInt(id),
+                        Value::BigInt(project_id),
+                        Value::BigInt(project_id),
+                        Value::Text(subject.to_string()),
+                        Value::Text(body.to_string()),
+                    ],
+                )
+                .unwrap();
+            }
+
+            let cases: &[(&str, &[i64])] = &[
+                ("alpha beta gamma delta epsilon NOT forbidden", &[1]),
+                (
+                    "-uno -dos -tres -cuatro -forbidden alpha beta gamma delta epsilon",
+                    &[1],
+                ),
+                (
+                    "alpha beta gamma delta epsilon NOT forbidden NOT FORBIDDEN \
+                     -forbidden NOT forbidden NOT FORBIDDEN -FORBIDDEN",
+                    &[1],
+                ),
+                (
+                    "alpha beta gamma delta epsilon NOT body:\"forbidden phrase\"",
+                    &[1, 2, 3],
+                ),
+                (
+                    "alpha beta gamma delta epsilon NOT subject:forbidden",
+                    &[1, 2, 4],
+                ),
+                (
+                    "alpha beta gamma delta epsilon -forbidden -blocked -hidden -denied -secret -retired",
+                    &[],
+                ),
+                (
+                    "alpha beta gamma delta epsilon -uno:dos:tres:cuatro:cinco:forbidden",
+                    &[],
+                ),
+                ("subject:x", &[]),
+                ("body:x", &[]),
+                ("subject:\"\"", &[]),
+                ("body:", &[]),
+                ("\"!!\"", &[]),
+                ("-forbidden", &[1, 6]),
+                ("", &[1, 2, 3, 4, 6]),
+            ];
+            // Both product search and chronological project search use these
+            // actual SQL predicates. The foreign project must stay excluded.
+            for project_scope in [false, true] {
+                for &(text, expected) in cases {
+                    let query = SearchQuery {
+                        text: text.to_string(),
+                        project_id: project_scope.then_some(1),
+                        product_id: (!project_scope).then_some(7),
+                        ranking: if project_scope {
+                            RankingMode::Recency
+                        } else {
+                            RankingMode::Relevance
+                        },
+                        ..Default::default()
+                    };
+                    let plan = plan_search(&query);
+                    let params: Vec<Value> = plan
+                        .params
+                        .iter()
+                        .map(|param| match param {
+                            PlanParam::Int(value) => Value::BigInt(*value),
+                            PlanParam::Text(value) => Value::Text(value.clone()),
+                            PlanParam::Float(value) => Value::Double(*value),
+                        })
+                        .collect();
+                    let ids: Vec<i64> = conn
+                        .query_sync(&plan.sql, &params)
+                        .unwrap()
+                        .iter()
+                        .map(|row| row.get_as::<i64>(0).unwrap())
+                        .collect();
+                    assert_eq!(ids, expected, "project_scope={project_scope}, query={text:?}");
+                }
+            }
+        });
     }
 
     #[test]
