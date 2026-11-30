@@ -78,6 +78,31 @@ fn scope_fingerprint(scope: &str) -> u64 {
     hasher.finish()
 }
 
+/// A read-cache namespace, or an explicit request to bypass retained state.
+///
+/// Live query-only wrappers use [`Self::BYPASS`]: their rows must observe later
+/// writes, and their one-use namespaces must not fill the process-wide cache.
+/// Stable namespaces are fingerprinted once and reused by every cache index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadCacheScope(Option<u64>);
+
+impl ReadCacheScope {
+    /// Skip cache reads, admission, warming, invalidation and deferred touches.
+    pub const BYPASS: Self = Self(None);
+}
+
+impl From<&str> for ReadCacheScope {
+    fn from(scope: &str) -> Self {
+        Self(Some(scope_fingerprint(scope)))
+    }
+}
+
+impl From<&String> for ReadCacheScope {
+    fn from(scope: &String) -> Self {
+        Self::from(scope.as_str())
+    }
+}
+
 #[derive(Clone)]
 struct CacheEntry<T> {
     value: T,
@@ -324,8 +349,13 @@ impl ReadCache {
 
     /// Look up a project by slug in a specific DB scope.
     #[allow(clippy::significant_drop_tightening)]
-    pub fn get_project_scoped(&self, scope: &str, slug: &str) -> Option<ProjectRow> {
-        let key = (scope_fingerprint(scope), InternedStr::new(slug));
+    pub fn get_project_scoped(
+        &self,
+        scope: impl Into<ReadCacheScope>,
+        slug: &str,
+    ) -> Option<ProjectRow> {
+        let scope_fp = scope.into().0?;
+        let key = (scope_fp, InternedStr::new(slug));
         {
             let cache = self.projects_by_slug.read();
             let Some(entry) = cache.peek(&key) else {
@@ -410,10 +440,11 @@ impl ReadCache {
     #[allow(clippy::significant_drop_tightening)]
     pub fn get_project_by_human_key_scoped(
         &self,
-        scope: &str,
+        scope: impl Into<ReadCacheScope>,
         human_key: &str,
     ) -> Option<ProjectRow> {
-        let key = (scope_fingerprint(scope), InternedStr::new(human_key));
+        let scope_fp = scope.into().0?;
+        let key = (scope_fp, InternedStr::new(human_key));
         {
             let cache = self.projects_by_human_key.read();
             let Some(entry) = cache.peek(&key) else {
@@ -477,8 +508,10 @@ impl ReadCache {
     }
 
     /// Cache a project (write-through after DB mutation) in a specific DB scope.
-    pub fn put_project_scoped(&self, scope: &str, project: &ProjectRow) {
-        let scope_fp = scope_fingerprint(scope);
+    pub fn put_project_scoped(&self, scope: impl Into<ReadCacheScope>, project: &ProjectRow) {
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
         let shared = Arc::new(project.clone());
         {
             let mut cache = self.projects_by_slug.write();
@@ -508,16 +541,18 @@ impl ReadCache {
 
     /// Look up an agent by (`project_id`, name) in a specific DB scope.
     #[allow(clippy::significant_drop_tightening)]
-    pub fn get_agent_scoped(&self, scope: &str, project_id: i64, name: &str) -> Option<AgentRow> {
+    pub fn get_agent_scoped(
+        &self,
+        scope: impl Into<ReadCacheScope>,
+        project_id: i64,
+        name: &str,
+    ) -> Option<AgentRow> {
+        let scope_fp = scope.into().0?;
         // Lowercase the cache key to match SQL COLLATE NOCASE behavior.
         // Without this, "BlueLake" and "bluelake" would be different cache keys
         // but the same agent in the database.
         let name_lower = name.to_ascii_lowercase();
-        let key = (
-            scope_fingerprint(scope),
-            project_id,
-            InternedStr::new(&name_lower),
-        );
+        let key = (scope_fp, project_id, InternedStr::new(&name_lower));
         {
             let cache = self.agents_by_key.read();
             let Some(entry) = cache.peek(&key) else {
@@ -582,8 +617,13 @@ impl ReadCache {
 
     /// Look up an agent by id in a specific DB scope.
     #[allow(clippy::significant_drop_tightening)]
-    pub fn get_agent_by_id_scoped(&self, scope: &str, agent_id: i64) -> Option<AgentRow> {
-        let key = (scope_fingerprint(scope), agent_id);
+    pub fn get_agent_by_id_scoped(
+        &self,
+        scope: impl Into<ReadCacheScope>,
+        agent_id: i64,
+    ) -> Option<AgentRow> {
+        let scope_fp = scope.into().0?;
+        let key = (scope_fp, agent_id);
         {
             let cache = self.agents_by_id.read();
             let Some(entry) = cache.peek(&key) else {
@@ -653,8 +693,10 @@ impl ReadCache {
     /// and skip the by-id cleanup between the two insertions.
     /// Lock ordering (rank 22 → 23) is respected.
     #[allow(clippy::significant_drop_tightening)]
-    pub fn put_agent_scoped(&self, scope: &str, agent: &AgentRow) {
-        let scope_fp = scope_fingerprint(scope);
+    pub fn put_agent_scoped(&self, scope: impl Into<ReadCacheScope>, agent: &AgentRow) {
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
         let shared = Arc::new(agent.clone());
         let name_lower = agent.name.to_ascii_lowercase();
         // br-r3rot: hold the by_key write lock for the ENTIRE operation —
@@ -705,8 +747,10 @@ impl ReadCache {
     /// Holds the `agents_by_key` write lock for the entire operation (same
     /// rationale as `put_agent_scoped`). Lock ordering (rank 22 → 23).
     #[allow(clippy::significant_drop_tightening)]
-    pub fn warm_agents_scoped(&self, scope: &str, agents: &[AgentRow]) {
-        let scope_fp = scope_fingerprint(scope);
+    pub fn warm_agents_scoped(&self, scope: impl Into<ReadCacheScope>, agents: &[AgentRow]) {
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
         let prepared: Vec<_> = agents
             .iter()
             .map(|agent| {
@@ -742,8 +786,10 @@ impl ReadCache {
     }
 
     /// Bulk-insert projects into the cache (cache warming on startup) in a DB scope.
-    pub fn warm_projects_scoped(&self, scope: &str, projects: &[ProjectRow]) {
-        let scope_fp = scope_fingerprint(scope);
+    pub fn warm_projects_scoped(&self, scope: impl Into<ReadCacheScope>, projects: &[ProjectRow]) {
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
         let prepared: Vec<_> = projects
             .iter()
             .map(|project| {
@@ -787,12 +833,14 @@ impl ReadCache {
     #[allow(clippy::significant_drop_tightening)]
     pub fn invalidate_agent_scoped(
         &self,
-        scope: &str,
+        scope: impl Into<ReadCacheScope>,
         project_id: i64,
         name: &str,
         id: Option<i64>,
     ) {
-        let scope_fp = scope_fingerprint(scope);
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
         let name_lower = name.to_ascii_lowercase();
         let key = (scope_fp, project_id, InternedStr::new(&name_lower));
 
@@ -862,8 +910,13 @@ impl ReadCache {
 
     /// Look up cached inbox stats for an agent in a specific DB scope.
     #[allow(clippy::significant_drop_tightening)]
-    pub fn get_inbox_stats_scoped(&self, scope: &str, agent_id: i64) -> Option<InboxStatsRow> {
-        let key = (scope_fingerprint(scope), agent_id);
+    pub fn get_inbox_stats_scoped(
+        &self,
+        scope: impl Into<ReadCacheScope>,
+        agent_id: i64,
+    ) -> Option<InboxStatsRow> {
+        let scope_fp = scope.into().0?;
+        let key = (scope_fp, agent_id);
         {
             let cache = self.inbox_stats.read();
             let Some(entry) = cache.peek(&key) else {
@@ -909,8 +962,11 @@ impl ReadCache {
     }
 
     /// Insert or update cached inbox stats for an agent in a specific DB scope.
-    pub fn put_inbox_stats_scoped(&self, scope: &str, stats: &InboxStatsRow) {
-        let key = (scope_fingerprint(scope), stats.agent_id);
+    pub fn put_inbox_stats_scoped(&self, scope: impl Into<ReadCacheScope>, stats: &InboxStatsRow) {
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
+        let key = (scope_fp, stats.agent_id);
         let mut cache = self.inbox_stats.write();
         cache.insert(key, CacheEntry::new(stats.clone()));
     }
@@ -921,15 +977,20 @@ impl ReadCache {
     }
 
     /// Invalidate cached inbox stats for an agent in a specific DB scope.
-    pub fn invalidate_inbox_stats_scoped(&self, scope: &str, agent_id: i64) {
-        let key = (scope_fingerprint(scope), agent_id);
+    pub fn invalidate_inbox_stats_scoped(&self, scope: impl Into<ReadCacheScope>, agent_id: i64) {
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
+        let key = (scope_fp, agent_id);
         let mut cache = self.inbox_stats.write();
         cache.remove(&key);
     }
 
     /// Invalidate ALL cached inbox stats for a specific DB scope.
-    pub fn invalidate_all_inbox_stats_scoped(&self, scope: &str) {
-        let scope_fp = scope_fingerprint(scope);
+    pub fn invalidate_all_inbox_stats_scoped(&self, scope: impl Into<ReadCacheScope>) {
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
         let mut cache = self.inbox_stats.write();
         let to_remove: Vec<_> = cache
             .keys()
@@ -949,8 +1010,10 @@ impl ReadCache {
     /// an id now owned by an unrelated project. This operation deliberately
     /// over-invalidates the retired scope: a cache miss is safe, while a stale
     /// identity hit can cross-link all subsequent writes.
-    pub fn invalidate_scope(&self, scope: &str) {
-        let scope_fp = scope_fingerprint(scope);
+    pub fn invalidate_scope(&self, scope: impl Into<ReadCacheScope>) {
+        let Some(scope_fp) = scope.into().0 else {
+            return;
+        };
 
         {
             let mut cache = self.projects_by_slug.write();
@@ -1039,8 +1102,15 @@ impl ReadCache {
 
     /// Enqueue a deferred `touch_agent` update in a specific DB scope.
     #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
-    pub fn enqueue_touch_scoped(&self, scope: &str, agent_id: i64, ts_micros: i64) -> bool {
-        let scope_fp = scope_fingerprint(scope);
+    pub fn enqueue_touch_scoped(
+        &self,
+        scope: impl Into<ReadCacheScope>,
+        agent_id: i64,
+        ts_micros: i64,
+    ) -> bool {
+        let Some(scope_fp) = scope.into().0 else {
+            return false;
+        };
         let shard_idx = ((scope_fp ^ agent_id as u64) as usize) % NUM_TOUCH_SHARDS;
         let key = (scope_fp, agent_id);
         {
@@ -1071,8 +1141,10 @@ impl ReadCache {
 
     /// Drain pending touch entries for a specific DB scope and reset the flush clock.
     /// Returns the merged map of `agent_id` → latest timestamp for this scope.
-    pub fn drain_touches_scoped(&self, scope: &str) -> HashMap<i64, i64> {
-        let scope_fp = scope_fingerprint(scope);
+    pub fn drain_touches_scoped(&self, scope: impl Into<ReadCacheScope>) -> HashMap<i64, i64> {
+        let Some(scope_fp) = scope.into().0 else {
+            return HashMap::new();
+        };
 
         // Optimistically clear the flag BEFORE the loop.
         // If a concurrent enqueue happens while we are draining, it will set it to true.
@@ -1399,6 +1471,100 @@ mod tests {
             registration_token: None,
             retired_at: None,
         }
+    }
+
+    #[test]
+    fn bypass_scope_retains_no_rows_ghosts_or_deferred_touches() {
+        let cache = ReadCache::with_capacity(8);
+        let scope = ReadCacheScope::BYPASS;
+
+        for id in 1..=64 {
+            let project = make_project(&format!("bypass-{id}"));
+            let agent = make_agent_with_id(&format!("Agent{id}"), 1, id);
+            let stats = make_inbox_stats(id, 3, 2);
+            cache.put_project_scoped(scope, &project);
+            cache.put_agent_scoped(scope, &agent);
+            cache.put_inbox_stats_scoped(scope, &stats);
+            cache.warm_projects_scoped(scope, std::slice::from_ref(&project));
+            cache.warm_agents_scoped(scope, std::slice::from_ref(&agent));
+
+            assert!(cache.get_project_scoped(scope, &project.slug).is_none());
+            assert!(
+                cache
+                    .get_project_by_human_key_scoped(scope, &project.human_key)
+                    .is_none()
+            );
+            assert!(cache.get_agent_scoped(scope, 1, &agent.name).is_none());
+            assert!(cache.get_agent_by_id_scoped(scope, id).is_none());
+            assert!(cache.get_inbox_stats_scoped(scope, id).is_none());
+            assert!(!cache.enqueue_touch_scoped(scope, id, id));
+        }
+
+        assert_eq!(cache.entry_counts().total_live_entries(), 0);
+        assert_eq!(cache.footprint_estimate().total_estimated_bytes, 0);
+        assert_eq!(
+            [
+                cache.projects_by_slug.read().ghost_len(),
+                cache.projects_by_human_key.read().ghost_len(),
+                cache.agents_by_key.read().ghost_len(),
+                cache.agents_by_id.read().ghost_len(),
+                cache.inbox_stats.read().ghost_len(),
+            ],
+            [0; 5]
+        );
+        assert!(!cache.has_pending_touches());
+        assert!(cache.drain_touches_scoped(scope).is_empty());
+    }
+
+    #[test]
+    fn bypass_scope_cannot_read_or_mutate_a_stable_namespace() {
+        let cache = ReadCache::with_capacity(8);
+        let namespace = String::from("stable-pool");
+        let stable = ReadCacheScope::from(&namespace);
+        let bypass = ReadCacheScope::BYPASS;
+        let project = make_project("stable-project");
+        let agent = make_agent_with_id("BlueLake", 1, 7);
+        let stats = make_inbox_stats(7, 3, 2);
+        cache.put_project_scoped(stable, &project);
+        cache.put_agent_scoped(stable, &agent);
+        cache.put_inbox_stats_scoped(stable, &stats);
+        cache.enqueue_touch_scoped(stable, 7, 123);
+
+        assert!(cache.get_project_scoped(bypass, &project.slug).is_none());
+        assert!(
+            cache
+                .get_project_by_human_key_scoped(bypass, &project.human_key)
+                .is_none()
+        );
+        assert!(cache.get_agent_scoped(bypass, 1, "BlueLake").is_none());
+        assert!(cache.get_agent_by_id_scoped(bypass, 7).is_none());
+        assert!(cache.get_inbox_stats_scoped(bypass, 7).is_none());
+        cache.invalidate_agent_scoped(bypass, 1, "BlueLake", Some(7));
+        cache.invalidate_inbox_stats_scoped(bypass, 7);
+        cache.invalidate_all_inbox_stats_scoped(bypass);
+        cache.invalidate_scope(bypass);
+        assert!(cache.drain_touches_scoped(bypass).is_empty());
+        assert!(cache.has_pending_touches());
+
+        let by_slug = cache.get_project_scoped(&namespace, &project.slug).unwrap();
+        let by_path = cache
+            .get_project_by_human_key_scoped(stable, &project.human_key)
+            .unwrap();
+        assert_eq!(by_slug.id, project.id);
+        assert_eq!(by_path.id, project.id);
+        assert_eq!(
+            cache.get_agent_scoped(stable, 1, "bluelake").unwrap().id,
+            Some(7)
+        );
+        assert_eq!(cache.get_agent_by_id_scoped(stable, 7).unwrap().id, Some(7));
+        let stats = cache.get_inbox_stats_scoped(namespace.as_str(), 7).unwrap();
+        assert_eq!(stats.unread_count, 2);
+        assert_eq!(cache.entry_counts().total_live_entries(), 5);
+        assert_eq!(cache.drain_touches_scoped(stable).get(&7), Some(&123));
+
+        cache.invalidate_scope(stable);
+        assert_eq!(cache.entry_counts().total_live_entries(), 0);
+        assert!(!cache.has_pending_touches());
     }
 
     #[test]
