@@ -7158,8 +7158,9 @@ pub struct CommitCoalescer {
     work_cv: Arc<(Mutex<u64>, std::sync::Condvar)>,
     /// Signal workers to shut down.
     shutdown: Arc<AtomicBool>,
-    /// Force workers to drain immediately, bypassing the time-based batch window.
-    force_flush: Arc<AtomicBool>,
+    /// Concurrent flush callers bypass the time-based batch window until the
+    /// last caller exits, including on timeout or unwind.
+    active_flushes: Arc<AtomicUsize>,
     /// Global stats (backward-compatible aggregate view).
     stats: Arc<Mutex<CommitQueueStats>>,
     pending_requests: Arc<AtomicU64>,
@@ -7167,6 +7168,44 @@ pub struct CommitCoalescer {
     _batch_sizes: Arc<Mutex<VecDeque<usize>>>,
     /// Number of worker threads spawned.
     worker_count: usize,
+}
+
+/// Result of observing both ordinary commits and recovery publication debt.
+/// Only `Drained` confirms no active work or recorded retired failures remain.
+/// Stop producers first when a final persistence boundary is required.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AsyncCommitFlushStatus {
+    Drained,
+    Failed {
+        retired_requests: usize,
+    },
+    /// Every remaining recovery root was observed without a Git repository.
+    /// The observations can race repository creation; all debt is retained.
+    Deferred {
+        recovery_roots: usize,
+        retired_requests: usize,
+    },
+    /// Unknown control snapshots remain `None`, never successful completion.
+    TimedOut {
+        pending_requests: u64,
+        recovery_roots: Option<usize>,
+        retired_requests: Option<usize>,
+    },
+}
+
+struct CoalescerFlushGuard<'a>(&'a AtomicUsize);
+
+impl<'a> CoalescerFlushGuard<'a> {
+    fn new(active: &'a AtomicUsize) -> Self {
+        active.fetch_add(1, Ordering::AcqRel);
+        Self(active)
+    }
+}
+
+impl Drop for CoalescerFlushGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 // Coalescer defaults. Queue and worker limits still come from `Config`.
@@ -7482,7 +7521,7 @@ impl CommitCoalescer {
         let work_cv = Arc::new((Mutex::new(0_u64), std::sync::Condvar::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let startup_ready = Arc::new(AtomicBool::new(false));
-        let force_flush = Arc::new(AtomicBool::new(false));
+        let active_flushes = Arc::new(AtomicUsize::new(0));
 
         let worker_count = coalescer_worker_count();
         let mut startup = CoalescerStartup {
@@ -7497,7 +7536,7 @@ impl CommitCoalescer {
             let w_cv = Arc::clone(&work_cv);
             let w_shutdown = Arc::clone(&shutdown);
             let w_ready = Arc::clone(&startup_ready);
-            let w_force_flush = Arc::clone(&force_flush);
+            let w_active_flushes = Arc::clone(&active_flushes);
             let w_stats = Arc::clone(&stats);
             let w_sizes = Arc::clone(&batch_sizes);
             let w_pending = Arc::clone(&pending_requests);
@@ -7517,7 +7556,7 @@ impl CommitCoalescer {
                         w_repos,
                         w_cv,
                         w_shutdown,
-                        w_force_flush,
+                        w_active_flushes,
                         w_stats,
                         w_sizes,
                         w_pending,
@@ -7550,7 +7589,7 @@ impl CommitCoalescer {
             repos,
             work_cv,
             shutdown,
-            force_flush,
+            active_flushes,
             stats,
             pending_requests,
             _batch_sizes: batch_sizes,
@@ -7769,56 +7808,53 @@ impl CommitCoalescer {
         cvar.notify_one();
     }
 
-    /// Block until active commit attempts are drained or the deadline expires.
+    /// Block until this coalescer's active commit attempts drain or 30 seconds
+    /// elapse. Global recovery publication belongs to `flush_async_commits`.
     ///
-    /// Retired request-specific failures are reported by `stats().retired_requests`
-    /// and are not counted as successful commits. Their working-tree files
-    /// remain available for repair.
+    /// Retired request-specific failures are reported separately and are not
+    /// counted as successful commits. Their files remain available for repair.
     pub fn flush_sync(&self) {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        self.force_flush.store(true, Ordering::Release);
-
-        loop {
-            // Wake all workers
-            {
-                let (lock, cvar) = &*self.work_cv;
-                let mut wake_tokens = lock
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                *wake_tokens = wake_tokens
-                    .saturating_add(self.worker_count as u64)
-                    .min(self.worker_count as u64);
-                cvar.notify_all();
-            }
-
-            // Check if all repos are empty and not being processed
-            let all_empty = {
-                if self.pending_requests.load(Ordering::Relaxed) > 0 {
-                    false
-                } else {
-                    let repos = self
-                        .repos
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    repos.values().all(|rq| {
-                        rq.depth.load(Ordering::Relaxed) == 0
-                            && !rq.processing.load(Ordering::Relaxed)
-                    })
-                }
-            };
-
-            if all_empty {
-                break;
-            }
-            if Instant::now() >= deadline {
-                tracing::warn!("flush_sync timed out after 30s; some commits may still be pending");
-                break;
-            }
-
-            std::thread::sleep(Duration::from_millis(5));
+        let status = wait_for_commit_flush(
+            Some(self),
+            Instant::now(),
+            Duration::from_secs(30),
+            false,
+        );
+        if status != AsyncCommitFlushStatus::Drained {
+            tracing::warn!(?status, "commit coalescer flush incomplete");
         }
+    }
 
-        self.force_flush.store(false, Ordering::Release);
+    fn wake_for_flush(&self) {
+        let (lock, wake) = &*self.work_cv;
+        match lock.try_lock() {
+            Ok(mut tokens) => *tokens = self.worker_count as u64,
+            Err(std::sync::TryLockError::Poisoned(error)) => {
+                *error.into_inner() = self.worker_count as u64;
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        wake.notify_all();
+    }
+
+    fn try_flush_state(&self) -> Option<(bool, usize)> {
+        let repos = match self.repos.try_lock() {
+            Ok(repos) => repos,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let drained = self.pending_requests.load(Ordering::Acquire) == 0
+            && repos.values().all(|queue| {
+                queue.depth.load(Ordering::Acquire) == 0
+                    && !queue.processing.load(Ordering::Acquire)
+            });
+        drop(repos);
+        let stats = match self.stats.try_lock() {
+            Ok(stats) => stats,
+            Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some((drained, stats.retired_requests))
     }
 
     /// Current number of archive requests awaiting an active commit attempt.
@@ -8129,7 +8165,7 @@ fn coalescer_pool_worker(
     repos: Arc<Mutex<HashMap<PathBuf, Arc<RepoQueue>>>>,
     work_cv: Arc<(Mutex<u64>, std::sync::Condvar)>,
     shutdown: Arc<AtomicBool>,
-    force_flush: Arc<AtomicBool>,
+    active_flushes: Arc<AtomicUsize>,
     stats: Arc<Mutex<CommitQueueStats>>,
     batch_sizes: Arc<Mutex<VecDeque<usize>>>,
     pending_requests: Arc<AtomicU64>,
@@ -8180,7 +8216,7 @@ fn coalescer_pool_worker(
         // turn an ordinary commit backlog into a tight recovery retry loop.
         // An idle worker also revisits retained debt on its timed wake above.
         if next_recovery_attempt.is_none_or(|due| Instant::now() >= due) {
-            let busy = publish_pending_recovery_state(RecoveryPublication::Background);
+            let busy = publish_pending_recovery_state();
             next_recovery_attempt = busy.then(|| Instant::now() + Duration::from_millis(100));
         }
 
@@ -8195,7 +8231,7 @@ fn coalescer_pool_worker(
                 .system
                 .disk_pressure_level
                 .load();
-            let force_now = force_flush.load(Ordering::Acquire);
+            let force_now = active_flushes.load(Ordering::Acquire) > 0;
             let mut next_due: Option<Duration> = None;
             let chosen: Option<(PathBuf, Arc<RepoQueue>)> = {
                 let repos_guard = repos
@@ -9942,94 +9978,181 @@ pub fn enqueue_async_commit(
     );
 }
 
-/// Attempt to drain pending async commits within the coalescer's deadline.
+/// Attempt to drain ordinary commits and recovery publication within 30 seconds.
 ///
-/// Call this in tests, during graceful shutdown, or before reading git history
-/// that depends on recent writes. Check pending requests and retired-failure
-/// statistics before treating a drain as proof that every write reached Git.
+/// Incomplete results are logged. Use `flush_async_commits_with_timeout` when
+/// the caller needs to distinguish retained debt, failures, and timeout.
 pub fn flush_async_commits() {
-    publish_pending_recovery_state(RecoveryPublication::Flush);
-    if let Some(coalescer) = COMMIT_COALESCER.get() {
-        coalescer.flush_sync();
+    let status = flush_async_commits_with_timeout(Duration::from_secs(30));
+    if status != AsyncCommitFlushStatus::Drained {
+        tracing::warn!(?status, "async archive commit flush incomplete");
     }
 }
 
-#[derive(Clone, Copy)]
-enum RecoveryPublication {
-    Background,
-    Flush,
+/// Wait for ordinary commits and all pending or claimed recovery publication.
+///
+/// Filesystem inspection, archive admission, and Git I/O run only on coalescer
+/// workers. One budget covers control-lock contention and drain waiting; it
+/// starts before lazy worker initialization, but cannot bound OS thread
+/// creation or a concurrent initialization of the global coalescer. An idle
+/// flush starts no workers. Existing roots without a repository return
+/// `Deferred` after a fresh worker observation, preserving their recovery debt.
+///
+/// This does not stop producers or join workers. A timeout leaves every
+/// pending request and recovery claim available for continued publication.
+#[must_use]
+pub fn flush_async_commits_with_timeout(timeout: Duration) -> AsyncCommitFlushStatus {
+    let started = Instant::now();
+    let initial = loop {
+        if let Some(state) = mcp_agent_mail_db::recovery_state::try_begin_archive_flush() {
+            break state;
+        }
+        if started.elapsed() >= timeout {
+            return AsyncCommitFlushStatus::TimedOut {
+                pending_requests: COMMIT_COALESCER
+                    .get()
+                    .map_or(0, CommitCoalescer::pending_requests),
+                recovery_roots: None,
+                retired_requests: None,
+            };
+        }
+        flush_wait_tick(started, timeout);
+    };
+    let coalescer = if let Some(coalescer) = COMMIT_COALESCER.get() {
+        Some(coalescer)
+    } else if initial.pending_roots > 0 && started.elapsed() < timeout {
+        // Recovery-only mutations do not enqueue an ordinary commit, but they
+        // still need an owner to perform filesystem and Git work off this caller.
+        Some(get_commit_coalescer())
+    } else {
+        None
+    };
+    wait_for_commit_flush(coalescer, started, timeout, true)
+}
+
+fn flush_wait_tick(started: Instant, timeout: Duration) {
+    std::thread::sleep(Duration::from_millis(5).min(timeout.saturating_sub(started.elapsed())));
+}
+
+fn wait_for_commit_flush(
+    coalescer: Option<&CommitCoalescer>,
+    started: Instant,
+    timeout: Duration,
+    include_recovery: bool,
+) -> AsyncCommitFlushStatus {
+    let _active = coalescer.map(|coalescer| CoalescerFlushGuard::new(&coalescer.active_flushes));
+    loop {
+        if let Some(coalescer) = coalescer {
+            coalescer.wake_for_flush();
+        }
+        let ordinary = coalescer.map_or(Some((true, 0)), CommitCoalescer::try_flush_state);
+        let recovery = if include_recovery {
+            mcp_agent_mail_db::recovery_state::try_archive_flush_state()
+        } else {
+            Some(mcp_agent_mail_db::recovery_state::ArchiveFlushState::default())
+        };
+        if let (Some((true, retired_requests)), Some(recovery)) = (ordinary, recovery) {
+            if recovery.pending_roots == 0 {
+                return if retired_requests == 0 {
+                    AsyncCommitFlushStatus::Drained
+                } else {
+                    AsyncCommitFlushStatus::Failed { retired_requests }
+                };
+            }
+            if recovery.pending_roots == recovery.deferred_roots {
+                return AsyncCommitFlushStatus::Deferred {
+                    recovery_roots: recovery.pending_roots,
+                    retired_requests,
+                };
+            }
+        }
+        if started.elapsed() >= timeout {
+            return AsyncCommitFlushStatus::TimedOut {
+                pending_requests: coalescer.map_or(0, CommitCoalescer::pending_requests),
+                recovery_roots: recovery.map(|state| state.pending_roots),
+                retired_requests: ordinary.map(|(_, retired)| retired),
+            };
+        }
+        flush_wait_tick(started, timeout);
+    }
 }
 
 /// Commit each recovery publication as one consistent generation. Holding the
 /// DB-owned publication lock binds the current witness to durable per-key debt
 /// from every producer; temporary files, the outbox and locks stay out of Git.
 /// Returns true if background publication should back off before retrying.
-fn publish_pending_recovery_state(mode: RecoveryPublication) -> bool {
+fn publish_pending_recovery_state() -> bool {
     use mcp_agent_mail_db::recovery_state;
 
     let mut busy = false;
-    for root in recovery_state::pending_archive_roots(matches!(mode, RecoveryPublication::Flush)) {
+    for root in recovery_state::pending_archive_roots(false) {
         // A healthy database may be checkpointed before the first archive is
         // initialized. Retain that work; never manufacture a Git repository
         // merely because a database read opened its recovery state.
-        if !root.join(".git").exists() {
-            if root.try_exists().is_ok_and(|exists| !exists)
-                && let Some(claim) = recovery_state::claim_archive_paths(&root)
-                && root.try_exists().is_ok_and(|exists| !exists)
-            {
-                // Recheck after claiming: a producer may have recreated the
-                // directory and queued fresh hints after our first stat.
-                claim.complete();
+        let has_repository = match root.join(".git").try_exists() {
+            Ok(exists) => exists,
+            Err(error) => {
+                busy = true;
+                tracing::warn!(root = %root.display(), %error, "recovery archive inspection deferred");
+                continue;
+            }
+        };
+        if !has_repository {
+            match root.try_exists() {
+                Ok(true) => recovery_state::defer_archive_until_repository(&root),
+                Ok(false) => {
+                    if let Some(claim) = recovery_state::claim_archive_paths(&root) {
+                        // A producer may have recreated the directory and
+                        // queued fresh hints after our first stat.
+                        if root.try_exists().is_ok_and(|exists| !exists) {
+                            claim.complete();
+                        } else {
+                            busy = true;
+                        }
+                    }
+                }
+                Err(error) => {
+                    busy = true;
+                    tracing::warn!(root = %root.display(), %error, "recovery archive inspection deferred");
+                }
             }
             continue;
         }
-        // Match ordinary archive writers: enter the global publication fence
-        // before retaining recovery's state lock. A busy archive must not
-        // consume the receipt/contact writers' bounded lock budget. Nested
-        // commit guards on this thread reuse the outer mutation lease.
-        let _mutation = match mode {
-            RecoveryPublication::Flush => ArchiveMutationGuard::begin_at(&root),
-            RecoveryPublication::Background => {
-                // All coalescer workers visit this path before selecting
-                // ordinary commits. Share the bounded, fair admission used
-                // for message repair so a busy publisher cannot park the
-                // entire pool behind a checkpoint attempt. No paths have
-                // been claimed yet. Since the fence is process-wide, a
-                // timeout also ends this pass over the other pending roots.
-                match ArchiveMutationGuard::begin_message_repair(&root, || false) {
-                    Ok(guard) => guard,
-                    Err(StorageError::LockContention { .. }) => return true,
-                    Err(error) => {
-                        tracing::warn!(root = %root.display(), %error, "recovery state archive admission deferred");
-                        busy = true;
-                        continue;
-                    }
-                }
+        // All coalescer workers visit this path before ordinary commits.
+        // Bounded, fair admission must not park the pool behind a checkpoint.
+        // No paths have been claimed yet; a busy process-wide fence ends this
+        // pass without consuming receipt/contact writers' lock budget.
+        let mutation = match ArchiveMutationGuard::begin_message_repair(&root, || false) {
+            Ok(guard) => guard,
+            Err(StorageError::LockContention { .. }) => return true,
+            Err(error) => {
+                tracing::warn!(root = %root.display(), %error, "recovery state archive admission deferred");
+                busy = true;
+                continue;
             }
         };
-        // A simultaneous flush sees an in-flight root, takes this same fence,
-        // and observes either completed publication or the restored claim.
+        // The root stays visible to flush snapshots throughout the claim,
+        // including failed attempts that restore their paths on drop.
         let Some(claim) = recovery_state::claim_archive_paths(&root) else {
             continue;
         };
-        let publish = |publication: &[String]| {
-            let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
-            commit_paths_with_retry(
-                &root,
-                &Config::get(),
-                "Preserve mailbox recovery state",
-                &references,
-            )
-            .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
-        };
-        let result = match mode {
-            RecoveryPublication::Background => {
-                recovery_state::try_with_archive_publication(&root, claim.paths(), publish)
-            }
-            RecoveryPublication::Flush => {
-                recovery_state::with_archive_publication(&root, claim.paths(), publish).map(Some)
-            }
-        };
+        let result = recovery_state::try_with_archive_publication(
+            &root,
+            claim.paths(),
+            |publication| {
+                let references = publication.iter().map(String::as_str).collect::<Vec<_>>();
+                commit_paths_with_retry(
+                    &root,
+                    &Config::get(),
+                    "Preserve mailbox recovery state",
+                    &references,
+                )
+                .map_err(|error| mcp_agent_mail_db::DbError::Internal(error.to_string()))
+            },
+        );
+        // Keep the claim visible until the fence's final persisted epoch
+        // rewrite is complete, so a flush cannot outrun publication teardown.
+        drop(mutation);
         match result {
             Ok(Some(())) => claim.complete(),
             Ok(None) => busy = true,
@@ -20251,6 +20374,10 @@ mod tests {
         const CHILD: &str = "AM_TEST_IDLE_COALESCER_FLUSH_CHILD";
         if std::env::var_os(CHILD).is_some() {
             assert!(COMMIT_COALESCER.get().is_none());
+            assert_eq!(
+                flush_async_commits_with_timeout(Duration::ZERO),
+                AsyncCommitFlushStatus::Drained
+            );
             flush_async_commits();
             assert!(COMMIT_COALESCER.get().is_none());
             assert_eq!(COMMIT_COALESCER_WORKERS_EXPECTED.load(Ordering::Relaxed), 0);
@@ -21646,10 +21773,13 @@ mod tests {
         }
         assert_eq!(repo.head().unwrap().target().unwrap(), before);
 
-        // A one-shot CLI flush must publish even without starting workers or
-        // receiving a later message that could wake the ordinary queue.
-        flush_async_commits();
-        assert!(COMMIT_COALESCER.get().is_none());
+        // Recovery-only CLI flush starts an owner even without a later
+        // message that could wake the ordinary queue.
+        assert_eq!(
+            flush_async_commits_with_timeout(Duration::from_secs(10)),
+            AsyncCommitFlushStatus::Drained
+        );
+        assert!(COMMIT_COALESCER.get().is_some());
         let commit = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(commit.parent_id(0).unwrap(), before);
         let tree = commit.tree().unwrap();
@@ -21801,14 +21931,18 @@ mod tests {
 
         // The publisher has already drained an older wakeup hint when a
         // different process publishes three mutable records and a new witness.
-        recovery_state::note_pending_archive_paths(
-            &config.storage_root,
-            ["recovery-state/active.json".to_string()],
-        );
-        let (_, stale_paths) = recovery_state::take_pending_archive_paths()
-            .into_iter()
-            .find(|(root, _)| root == &config.storage_root)
-            .unwrap();
+        let stale_paths = {
+            let _mutation = ArchiveMutationGuard::begin_at(&config.storage_root);
+            recovery_state::note_pending_archive_paths(
+                &config.storage_root,
+                ["recovery-state/active.json".to_string()],
+            );
+            let (_, paths) = recovery_state::take_pending_archive_paths()
+                .into_iter()
+                .find(|(root, _)| root == &config.storage_root)
+                .unwrap();
+            paths
+        };
         assert_eq!(stale_paths, ["recovery-state/active.json"]);
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture"])
@@ -35100,7 +35234,7 @@ mod tests {
                     repos,
                     worker_cv,
                     worker_shutdown,
-                    Arc::new(AtomicBool::new(false)),
+                    Arc::new(AtomicUsize::new(0)),
                     Arc::new(Mutex::new(CommitQueueStats::default())),
                     Arc::new(Mutex::new(VecDeque::new())),
                     worker_pending,
@@ -35213,7 +35347,7 @@ mod tests {
                     repos,
                     worker_cv,
                     worker_shutdown,
-                    Arc::new(AtomicBool::new(true)),
+                    Arc::new(AtomicUsize::new(1)),
                     worker_stats,
                     Arc::new(Mutex::new(VecDeque::new())),
                     worker_pending,
@@ -43393,49 +43527,183 @@ mod tests {
         }
 
         use mcp_agent_mail_db::recovery_state;
+        for claim_inflight in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "overlap").unwrap();
+            let ordinary = "projects/overlap/ordinary.txt";
+            let fence = ArchiveMutationGuard::begin_at(&config.storage_root);
+            fs::write(archive.repo_root.join(ordinary), b"ordinary commit").unwrap();
+            let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
+            conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .unwrap();
+            recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+            drop(conn);
+            let pending = config
+                .storage_root
+                .join("recovery-state/.git-pending.jsonl");
+            let debt = fs::read(&pending).unwrap();
+            assert!(!debt.is_empty());
+            let claim = claim_inflight.then(|| {
+                recovery_state::claim_archive_paths(&config.storage_root).unwrap()
+            });
+            let coalescer = get_commit_coalescer();
+            coalescer.enqueue(
+                archive.repo_root.clone(),
+                &config,
+                "ordinary commit shares the recovery flush budget".into(),
+                vec![ordinary.to_owned()],
+            );
+
+            let (sent, received) = std::sync::mpsc::channel();
+            let flush = std::thread::Builder::new()
+                .name("bounded-recovery-flush".to_string())
+                .stack_size(mcp_agent_mail_core::worker_stack_size())
+                .spawn(move || {
+                    sent.send(flush_async_commits_with_timeout(Duration::from_millis(50)))
+                        .unwrap();
+                })
+                .unwrap();
+            // The owner remains held throughout this observation. A regression
+            // that performs foreground publication cannot report its timeout.
+            let bounded = received.recv_timeout(Duration::from_secs(2));
+            let retained = fs::read(&pending).unwrap();
+            drop(claim); // An interrupted publisher must restore its own debt.
+            drop(fence);
+            flush.join().unwrap();
+            assert!(
+                matches!(
+                    &bounded,
+                    Ok(AsyncCommitFlushStatus::TimedOut {
+                        pending_requests: 1..,
+                        recovery_roots: Some(1),
+                        ..
+                    })
+                ),
+                "claim_inflight={claim_inflight}: {bounded:?}"
+            );
+            assert_eq!(retained, debt);
+            assert_eq!(
+                flush_async_commits_with_timeout(Duration::from_secs(10)),
+                AsyncCommitFlushStatus::Drained
+            );
+            assert!(fs::read(&pending).unwrap().is_empty());
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            assert!(head_tree_contains(
+                &repo,
+                Path::new("recovery-state/active.json")
+            ));
+            assert!(head_tree_contains(&repo, Path::new(ordinary)));
+            assert!(
+                !recovery_state::pending_archive_roots(true).contains(&config.storage_root)
+            );
+        }
+    }
+
+    #[test]
+    fn recovery_only_flush_defers_uninitialized_archive_and_retries_after_creation() {
+        if !isolated_coalescer_regression(
+            "tests::recovery_only_flush_defers_uninitialized_archive_and_retries_after_creation",
+        ) {
+            return;
+        }
+
+        use mcp_agent_mail_db::recovery_state;
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
-        let archive = ensure_archive(&config, "overlap").unwrap();
         let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
         conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
             .unwrap();
         recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
         drop(conn);
+        let pending = config
+            .storage_root
+            .join("recovery-state/.git-pending.jsonl");
+        let debt = fs::read(&pending).unwrap();
+        assert!(!debt.is_empty());
+        assert!(COMMIT_COALESCER.get().is_none());
+        assert_eq!(
+            flush_async_commits_with_timeout(Duration::from_secs(5)),
+            AsyncCommitFlushStatus::Deferred {
+                recovery_roots: 1,
+                retired_requests: 0,
+            }
+        );
+        assert!(COMMIT_COALESCER.get().is_some());
+        assert!(!config.storage_root.join(".git").exists());
+        assert_eq!(fs::read(&pending).unwrap(), debt);
+        assert!(
+            recovery_state::pending_archive_roots(true).contains(&config.storage_root)
+        );
 
-        // Pause at the background worker's actual ownership boundary.
-        let fence = ArchiveMutationGuard::begin_at(&config.storage_root);
-        let claim = recovery_state::claim_archive_paths(&config.storage_root).unwrap();
-        assert!(!claim.paths().is_empty());
-        let flush = std::thread::spawn(flush_async_commits);
-        let waits = &mcp_agent_mail_core::global_metrics()
-            .storage
-            .archive_fence_wait_since_us;
+        let archive = ensure_archive(&config, "created-after-flush").unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
-        while waits.load() == 0 && !flush.is_finished() && Instant::now() < deadline {
+        loop {
+            let status = flush_async_commits_with_timeout(Duration::from_secs(2));
+            if status == AsyncCommitFlushStatus::Drained {
+                break;
+            }
+            assert!(
+                matches!(status, AsyncCommitFlushStatus::Deferred { .. })
+                    && Instant::now() < deadline,
+                "publication must resume after archive creation: {status:?}"
+            );
             std::thread::sleep(Duration::from_millis(5));
         }
-        let flush_joined_fence = waits.load() != 0;
-        drop(claim); // Refusal restores these paths before releasing the fence.
-        drop(fence);
-        flush.join().unwrap();
+        assert!(fs::read(&pending).unwrap().is_empty());
         assert!(
-            flush_joined_fence,
-            "flush returned before the in-flight outcome"
+            !recovery_state::pending_archive_roots(true).contains(&config.storage_root)
         );
-        let repo = Repository::open(&archive.repo_root).unwrap();
         assert!(head_tree_contains(
-            &repo,
+            &Repository::open(&archive.repo_root).unwrap(),
             Path::new("recovery-state/active.json")
         ));
-        assert!(
-            fs::read(
-                config
-                    .storage_root
-                    .join("recovery-state/.git-pending.jsonl")
-            )
-            .unwrap()
-            .is_empty()
-        );
+    }
+
+    #[test]
+    fn concurrent_flush_timeout_keeps_other_callers_urgent_and_bounds_control_waits() {
+        if !isolated_coalescer_regression(
+            "tests::concurrent_flush_timeout_keeps_other_callers_urgent_and_bounds_control_waits",
+        ) {
+            return;
+        }
+
+        let coalescer = get_commit_coalescer();
+        let repos = coalescer.repos.lock().unwrap();
+        let long = std::thread::Builder::new()
+            .name("long-archive-flush".to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(|| flush_async_commits_with_timeout(Duration::from_secs(10)))
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while coalescer.active_flushes.load(Ordering::Acquire) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let long_started = coalescer.active_flushes.load(Ordering::Acquire) == 1;
+        let (sent, received) = std::sync::mpsc::channel();
+        let short = std::thread::Builder::new()
+            .name("short-archive-flush".to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(move || {
+                sent.send(flush_async_commits_with_timeout(Duration::from_millis(50)))
+                    .unwrap();
+            })
+            .unwrap();
+        let short_status = received.recv_timeout(Duration::from_secs(2));
+        let long_still_urgent = coalescer.active_flushes.load(Ordering::Acquire) == 1;
+        drop(repos);
+        short.join().unwrap();
+        let long_status = long.join().unwrap();
+        assert!(long_started);
+        assert!(matches!(
+            short_status,
+            Ok(AsyncCommitFlushStatus::TimedOut { .. })
+        ));
+        assert!(long_still_urgent, "one timeout cleared another flush's urgency");
+        assert_eq!(long_status, AsyncCommitFlushStatus::Drained);
+        assert_eq!(coalescer.active_flushes.load(Ordering::Acquire), 0);
     }
 
     #[test]
@@ -43464,7 +43732,7 @@ mod tests {
         let epoch = archive_mutation_epoch();
         let (sent, received) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            let busy = publish_pending_recovery_state(RecoveryPublication::Background);
+            let busy = publish_pending_recovery_state();
             sent.send(busy)
         });
         let yielded = received.recv_timeout(Duration::from_secs(3));
@@ -43480,9 +43748,7 @@ mod tests {
         assert_eq!(retained, initial);
         assert_eq!(epoch_after, epoch, "deferral opened a mutation window");
 
-        assert!(!publish_pending_recovery_state(
-            RecoveryPublication::Background
-        ));
+        assert!(!publish_pending_recovery_state());
         assert!(fs::read(&pending).unwrap().is_empty());
         let repo = Repository::open(&archive.repo_root).unwrap();
         assert!(head_tree_contains(
@@ -43520,9 +43786,7 @@ mod tests {
             .open(state.join(".state.lock"))
             .unwrap();
         fs2::FileExt::try_lock_exclusive(&writer).unwrap();
-        assert!(publish_pending_recovery_state(
-            RecoveryPublication::Background
-        ));
+        assert!(publish_pending_recovery_state());
         assert_eq!(fs::read(&pending).unwrap(), debt);
         assert!(archive_publication_fence_holder().is_none());
 
@@ -43614,7 +43878,7 @@ mod tests {
                         panic!("a nested publication must defer instead of backoff");
                     }));
                 });
-                publish_pending_recovery_state(RecoveryPublication::Flush);
+                publish_pending_recovery_state();
                 done_tx.send(()).unwrap();
             });
             let completed_while_owned = done_rx.recv_timeout(Duration::from_secs(10));
@@ -43635,7 +43899,7 @@ mod tests {
             assert!(archive_publication_fence_holder().is_none());
             // Retry the actual outer publisher, not its inner commit helper:
             // the retained hint rebuilds one current, locked recovery snapshot.
-            publish_pending_recovery_state(RecoveryPublication::Flush);
+            publish_pending_recovery_state();
             let tree = repo.head().unwrap().peel_to_tree().unwrap();
             for path in [
                 "recovery-state/active.json".to_string(),

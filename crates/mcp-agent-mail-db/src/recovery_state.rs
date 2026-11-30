@@ -42,6 +42,7 @@ const ERROR_PREFIX: &str = "archive recovery state ";
 struct PendingPaths {
     paths: BTreeSet<String>,
     claimed: bool,
+    waiting_for_repository: bool,
 }
 
 static PENDING_ARCHIVE_PATHS: LazyLock<Mutex<BTreeMap<PathBuf, PendingPaths>>> =
@@ -65,11 +66,9 @@ pub fn note_pending_archive_paths(root: &Path, paths: impl IntoIterator<Item = S
     let mut pending = PENDING_ARCHIVE_PATHS
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    pending
-        .entry(root.to_path_buf())
-        .or_default()
-        .paths
-        .extend(paths);
+    let entry = pending.entry(root.to_path_buf()).or_default();
+    entry.waiting_for_repository = false;
+    entry.paths.extend(paths);
 }
 
 /// Take pending root-relative paths. A publisher must requeue failed groups.
@@ -91,8 +90,8 @@ pub fn take_pending_archive_paths() -> Vec<(PathBuf, Vec<String>)> {
     groups
 }
 
-/// Include roots currently claimed by another publisher. A foreground flush
-/// must still join that root's archive fence before reporting completion.
+/// Include roots currently claimed by another publisher. A flush must keep
+/// that root pending until the claim completes or restores its paths.
 #[must_use]
 pub fn pending_archive_roots(include_claimed: bool) -> Vec<PathBuf> {
     PENDING_ARCHIVE_PATHS
@@ -102,6 +101,64 @@ pub fn pending_archive_roots(include_claimed: bool) -> Vec<PathBuf> {
         .filter(|(_, entry)| include_claimed || !entry.claimed)
         .map(|(root, _)| root.clone())
         .collect()
+}
+
+/// In-memory recovery publication debt, including active claims.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveFlushState {
+    /// Roots with queued paths or an active publication claim.
+    pub pending_roots: usize,
+    /// Unclaimed roots a worker observed before their Git repository existed.
+    /// This is retained debt, not successful publication.
+    pub deferred_roots: usize,
+}
+
+fn try_archive_flush_state_inner(reset_deferrals: bool) -> Option<ArchiveFlushState> {
+    let mut pending = match PENDING_ARCHIVE_PATHS.try_lock() {
+        Ok(pending) => pending,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    if reset_deferrals {
+        for entry in pending.values_mut() {
+            entry.waiting_for_repository = false;
+        }
+    }
+    Some(ArchiveFlushState {
+        pending_roots: pending.len(),
+        deferred_roots: pending
+            .values()
+            .filter(|entry| !entry.claimed && entry.waiting_for_repository)
+            .count(),
+    })
+}
+
+/// Begin a flush without waiting for a publisher or performing filesystem I/O.
+/// Previous no-repository observations are invalidated so each flush requests
+/// a fresh worker attempt. Durable debt and active claims remain untouched.
+#[must_use]
+pub fn try_begin_archive_flush() -> Option<ArchiveFlushState> {
+    try_archive_flush_state_inner(true)
+}
+
+/// Sample pending and claimed recovery debt without waiting on its mutex.
+#[must_use]
+pub fn try_archive_flush_state() -> Option<ArchiveFlushState> {
+    try_archive_flush_state_inner(false)
+}
+
+/// Record a worker's no-repository observation without acknowledging any debt.
+/// A concurrent repository creation may make the observation stale; callers
+/// must treat deferral as incomplete publication and retry on their next flush.
+pub fn defer_archive_until_repository(root: &Path) {
+    let mut pending = PENDING_ARCHIVE_PATHS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(entry) = pending.get_mut(root)
+        && !entry.claimed
+    {
+        entry.waiting_for_repository = true;
+    }
 }
 
 /// Paths owned by one publication attempt. Producers can keep adding fresh
@@ -123,6 +180,7 @@ pub fn claim_archive_paths(root: &Path) -> Option<ArchivePublicationClaim<'_>> {
         return None;
     }
     entry.claimed = true;
+    entry.waiting_for_repository = false;
     Some(ArchivePublicationClaim {
         root,
         paths: std::mem::take(&mut entry.paths).into_iter().collect(),
@@ -148,6 +206,7 @@ impl Drop for ArchivePublicationClaim<'_> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(entry) = pending.get_mut(self.root) {
             entry.claimed = false;
+            entry.waiting_for_repository = false;
             if !self.completed {
                 entry.paths.extend(self.paths.drain(..));
             }
@@ -4328,6 +4387,91 @@ mod tests {
                 assert_eq!(std::fs::read(&journal).unwrap(), debt, "{scenario}");
             }
         }
+    }
+
+    #[test]
+    fn archive_flush_snapshots_are_nonblocking_and_keep_deferred_claims_pending() {
+        fn observe(mut sample: impl FnMut() -> Option<ArchiveFlushState>) -> ArchiveFlushState {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(state) = sample() {
+                    return state;
+                }
+                assert!(Instant::now() < deadline, "recovery snapshot mutex stayed busy");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        note_pending_archive_paths(root.path(), ["first".into()]);
+        defer_archive_until_repository(root.path());
+        assert!(observe(try_archive_flush_state).deferred_roots >= 1);
+
+        let claim = claim_archive_paths(root.path()).unwrap();
+        defer_archive_until_repository(root.path());
+        {
+            let pending = PENDING_ARCHIVE_PATHS.lock().unwrap();
+            let entry = pending.get(root.path()).unwrap();
+            assert!(entry.claimed);
+            assert!(!entry.waiting_for_repository);
+        }
+        assert!(observe(try_archive_flush_state).pending_roots >= 1);
+        drop(claim);
+        {
+            let pending = PENDING_ARCHIVE_PATHS.lock().unwrap();
+            let entry = pending.get(root.path()).unwrap();
+            assert!(!entry.claimed);
+            assert!(!entry.waiting_for_repository);
+            assert!(entry.paths.contains("first"));
+        }
+
+        defer_archive_until_repository(root.path());
+        note_pending_archive_paths(root.path(), ["second".into()]);
+        assert!(
+            !PENDING_ARCHIVE_PATHS
+                .lock()
+                .unwrap()
+                .get(root.path())
+                .unwrap()
+                .waiting_for_repository
+        );
+        defer_archive_until_repository(root.path());
+        assert!(observe(try_begin_archive_flush).pending_roots >= 1);
+        assert!(
+            !PENDING_ARCHIVE_PATHS
+                .lock()
+                .unwrap()
+                .get(root.path())
+                .unwrap()
+                .waiting_for_repository
+        );
+
+        let pending = PENDING_ARCHIVE_PATHS.lock().unwrap();
+        let (sent, received) = std::sync::mpsc::channel();
+        let observer = std::thread::Builder::new()
+            .name("recovery-flush-snapshot".to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(move || {
+                sent.send((
+                    try_begin_archive_flush().is_none(),
+                    try_archive_flush_state().is_none(),
+                ))
+                .unwrap();
+            })
+            .unwrap();
+        let observed = received.recv_timeout(Duration::from_secs(2));
+        drop(pending);
+        observer.join().unwrap();
+        assert_eq!(observed.unwrap(), (true, true));
+
+        let retry = claim_archive_paths(root.path()).unwrap();
+        assert_eq!(retry.paths(), ["first", "second"]);
+        retry.complete();
+        assert!(
+            !pending_archive_roots(true)
+                .iter()
+                .any(|path| path == root.path())
+        );
     }
 
     #[test]
