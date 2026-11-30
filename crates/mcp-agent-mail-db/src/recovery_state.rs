@@ -2881,6 +2881,11 @@ pub fn try_reconcile_pending_state(
             "database generation changed",
         ));
     }
+    // Live-database admission still protects this generation. The files and
+    // revision are sealed, so SQL acknowledgement must not retain the archive
+    // lock while waiting for a writer. Exact versions preserve a newer receipt
+    // or contact committed and published during this cleanup.
+    drop(state);
     retire_pending_state(conn, &completed)?;
     *cursor = next_cursor;
     report.published = completed.len();
