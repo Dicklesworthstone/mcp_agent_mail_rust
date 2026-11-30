@@ -22076,7 +22076,9 @@ mod tests {
     fn dispatch_physical_cap_rejects_work_and_reuses_idle_capacity() {
         with_serialized_dispatch_permits(|| {
             let mut pool = DispatchWorkerPool::new(2, Duration::from_secs(30));
-            Arc::get_mut(&mut pool).expect("unique pool").max_physical_workers = 2;
+            Arc::get_mut(&mut pool)
+                .expect("unique pool")
+                .max_physical_workers = 2;
             let physical_workers = Arc::clone(&pool.physical_workers);
             let (started_tx, started_rx) = std::sync::mpsc::channel();
             let mut releases = Vec::new();
@@ -22115,10 +22117,7 @@ mod tests {
                     .expect("second worker started"),
             ];
             started.sort_by_key(|(index, _)| *index);
-            assert_ne!(
-                started[0].1, started[1].1,
-                "two independent native workers"
-            );
+            assert_ne!(started[0].1, started[1].1, "two independent native workers");
 
             // Admission is deliberately still available. Physical capacity
             // must independently reject work, as it does after zombie expiry.
@@ -22194,10 +22193,7 @@ mod tests {
                 lock_mutex(&refused_permit).is_none(),
                 "refusal must release admission"
             );
-            assert_eq!(
-                first, reused_thread,
-                "reuse must not spawn a replacement"
-            );
+            assert_eq!(first, reused_thread, "reuse must not spawn a replacement");
             assert_eq!(physical_workers.load(Ordering::Acquire), 2);
 
             // Private-pool destruction wakes idle workers, then the independent
@@ -22233,7 +22229,9 @@ mod tests {
         }
 
         let mut pool = DispatchWorkerPool::new(0, Duration::from_millis(10));
-        Arc::get_mut(&mut pool).expect("unique pool").max_physical_workers = 1;
+        Arc::get_mut(&mut pool)
+            .expect("unique pool")
+            .max_physical_workers = 1;
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         pool.spawn(Box::new(move || {
@@ -22299,7 +22297,9 @@ mod tests {
     #[test]
     fn dispatch_worker_spawn_failure_releases_physical_reservation() {
         let mut pool = DispatchWorkerPool::new(0, Duration::from_millis(10));
-        Arc::get_mut(&mut pool).expect("unique pool").max_physical_workers = 1;
+        Arc::get_mut(&mut pool)
+            .expect("unique pool")
+            .max_physical_workers = 1;
         let payload = Arc::new(());
         let payload_weak = Arc::downgrade(&payload);
         let entered = Arc::new(AtomicBool::new(false));
