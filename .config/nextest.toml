@@ -98,6 +98,7 @@ filter = '''
 | (binary_id(mcp-agent-mail-db::it) & test(/^load_concurrency::/))
 | (binary_id(mcp-agent-mail-db::it) & test(/^load_bench::/))
 | (binary_id(mcp-agent-mail-db::it) & test(/^stress::/))
+| (binary_id(mcp-agent-mail-cli::it) & test(/^http_surface_isolation::concurrent_inbox_event_polls_/))
 | test(native_http_transport_gate)
 | test(native_share_archive_transport_gate)
 | test(native_tui_transport_gate)

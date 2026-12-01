@@ -151,10 +151,241 @@ impl Drop for ChildGuard {
     }
 }
 
+/// Build interleaved recipient histories offline. Both the cursors and the
+/// expected message IDs come from the ledger populated by the insert trigger.
+fn seed_poll_histories(
+    work: &Path,
+    agents: &[&str],
+    events_per_agent: usize,
+) -> Vec<Vec<(i64, i64)>> {
+    use mcp_agent_mail_db::{CanonicalDbConn, schema};
+    use sqlmodel_core::Value;
+
+    let path = work.join("storage.sqlite3");
+    let conn = CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+    let cx = asupersync::Cx::for_testing();
+    let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+        .build()
+        .unwrap();
+    rt.block_on(schema::migrate_to_latest_base(&cx, &conn))
+        .into_result()
+        .unwrap();
+    conn.execute_raw(
+        "BEGIN;
+         INSERT INTO projects (id, slug, human_key, created_at)
+         VALUES (1, 'polling', '/polling', unixepoch()*1000000);
+         INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts)
+         VALUES (1, 1, 'RedFox', 'test', 'test', unixepoch()*1000000, unixepoch()*1000000);",
+    )
+    .unwrap();
+    for name in agents {
+        conn.execute_sync(
+            "INSERT INTO agents (project_id, name, program, model, inception_ts, last_active_ts)
+             VALUES (1, ?, 'test', 'test', unixepoch()*1000000, unixepoch()*1000000)",
+            &[Value::Text((*name).to_owned())],
+        )
+        .unwrap();
+    }
+    // Each message is private to one recipient. Offset message IDs so a
+    // client that confuses a message ID for a delivery cursor fails.
+    conn.execute_raw(&format!(
+        "WITH RECURSIVE numbers(n) AS (
+             VALUES(0) UNION ALL SELECT n+1 FROM numbers WHERE n+1 < {messages}
+         )
+         INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts)
+         SELECT 100001+n, 1, 1, 'poll ' || n, 'body', unixepoch()*1000000+n FROM numbers;
+         INSERT INTO message_recipients (message_id, agent_id, kind)
+         SELECT id, 2 + ((id-100001) % {count}), 'to' FROM messages ORDER BY id;
+         COMMIT;",
+        count = agents.len(),
+        messages = agents.len() * events_per_agent,
+    ))
+    .unwrap();
+    agents
+        .iter()
+        .map(|name| {
+            let rows = conn
+                .query_sync(
+                    "SELECT e.seq, e.message_id FROM inbox_delivery_events e
+                     JOIN agents a ON a.id=e.agent_id WHERE a.name=? ORDER BY e.seq",
+                    &[Value::Text((*name).to_owned())],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), events_per_agent, "{name} seeded history");
+            rows.iter()
+                .map(|row| {
+                    (
+                        row.get_named("seq").unwrap(),
+                        row.get_named("message_id").unwrap(),
+                    )
+                })
+                .collect()
+        })
+        .collect()
+}
+
+const POLL_LIMIT: usize = 100;
+
+fn run_poll(
+    mut command: Command,
+    stdout: &Path,
+    stderr: &Path,
+    actor: &str,
+    after: i64,
+) -> serde_json::Value {
+    let mut child = ChildGuard(command.spawn().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "{actor} after {after}: CLI hung");
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let output = std::fs::read_to_string(stdout).unwrap();
+    assert!(
+        status.success(),
+        "{actor} after {after}: {output} {}",
+        std::fs::read_to_string(stderr).unwrap()
+    );
+    serde_json::from_str(&output)
+        .unwrap_or_else(|error| panic!("{actor} after {after}: {error}: {output}"))
+}
+
+fn assert_poll_page(
+    page: &serde_json::Value,
+    actor: &str,
+    after: i64,
+    history: &[(i64, i64)],
+) -> i64 {
+    let start = history.partition_point(|&(seq, _)| seq <= after);
+    let end = (start + POLL_LIMIT).min(history.len());
+    let expected = &history[start..end];
+    let actual: Vec<_> = page["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{actor} after {after}: {page}"))
+        .iter()
+        .map(|event| {
+            (
+                event["cursor"].as_i64().unwrap(),
+                event["message_id"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(actual, expected, "{actor} after {after}");
+    assert_eq!(page["has_more"], end < history.len(), "{actor}");
+    assert_eq!(page["oldest_available_cursor"], history[0].0, "{actor}");
+    assert_eq!(page["tail_cursor"], history.last().unwrap().0, "{actor}");
+    let next = page["next_cursor"].as_i64().unwrap();
+    assert_eq!(
+        next,
+        expected.last().map_or(after, |&(seq, _)| seq),
+        "{actor}"
+    );
+    next
+}
+
+/// Regression for `mcp_agent_mail#286`: synchronized monitors exhausted the CLI response
+/// deadline. Exercise the normal HTTP path, with its own deadline and no retries.
+#[test]
+fn concurrent_inbox_event_polls_resume_each_recipients_cursor() {
+    check_concurrent_polls(1024);
+}
+
+#[test]
+#[cfg_attr(
+    debug_assertions,
+    ignore = "run with --release for the 67,100-delivery HTTP load regression"
+)]
+fn concurrent_inbox_event_polls_at_reported_delivery_volume() {
+    check_concurrent_polls(6100);
+}
+
+fn check_concurrent_polls(events_per_agent: usize) {
+    const AGENTS: [&str; 11] = [
+        "BlueLake",
+        "GreenPeak",
+        "GoldHawk",
+        "SilverWolf",
+        "BlackStone",
+        "WhitePine",
+        "PinkHill",
+        "PurpleFox",
+        "OrangeCat",
+        "YellowBird",
+        "GrayBear",
+    ];
+    let am = Path::new(env!("CARGO_BIN_EXE_am"));
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path();
+    let histories = seed_poll_histories(work, &AGENTS, events_per_agent);
+    let token = mcp_agent_mail_core::setup::generate_token().unwrap();
+    let (_server, port) =
+        spawn_database_ready_server(am, work, &token, Duration::from_secs(120)).unwrap();
+    let poll = |cursors: &[i64]| {
+        // Prepare every command before starting a worker. The barrier releases
+        // immediately before spawn, and setup errors cannot strand other workers.
+        let commands: Vec<_> = cursors
+            .iter()
+            .enumerate()
+            .map(|(index, &after)| {
+                let actor = AGENTS[index];
+                let stdout = work.join(format!("{actor}.json"));
+                let stderr = work.join(format!("{actor}.stderr"));
+                let mut command = isolated_command(am, work).unwrap();
+                command
+                    .env("HTTP_BEARER_TOKEN", &token)
+                    .args(["inbox-events", "--json", "--host", "127.0.0.1"])
+                    .args(["--port", &port.to_string(), "--project", "polling"])
+                    .args(["--agent", actor, "--after", &after.to_string()])
+                    .args(["--limit", &POLL_LIMIT.to_string()])
+                    .stdin(Stdio::null())
+                    .stdout(std::fs::File::create(&stdout).unwrap())
+                    .stderr(std::fs::File::create(&stderr).unwrap());
+                (command, stdout, stderr, actor, after, &histories[index])
+            })
+            .collect();
+        let barrier = std::sync::Barrier::new(cursors.len());
+        std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for (command, stdout, stderr, actor, after, history) in commands {
+                let barrier = &barrier;
+                workers.push(scope.spawn(move || {
+                    barrier.wait();
+                    let page = run_poll(command, &stdout, &stderr, actor, after);
+                    assert_poll_page(&page, actor, after, history)
+                }));
+            }
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        })
+    };
+
+    let after: Vec<_> = histories
+        .iter()
+        .enumerate()
+        .map(|(index, events)| {
+            let behind = [0, 550, 1][index % 3];
+            events[events.len() - 1 - behind].0
+        })
+        .collect();
+    let four = poll(&after[..4]);
+    let eleven = poll(&after);
+    assert_eq!(
+        four,
+        eleven[..4],
+        "replaying a poll must give the same continuation"
+    );
+    poll(&eleven);
+}
+
 fn spawn_database_ready_server(
     am_bin: &Path,
     work: &Path,
     token: &str,
+    readiness_timeout: Duration,
 ) -> Result<(ChildGuard, u16), String> {
     let mut failures = Vec::new();
     for _attempt in 0..3 {
@@ -163,7 +394,7 @@ fn spawn_database_ready_server(
             spawn_server(am_bin, work, port, token)
                 .map_err(|error| format!("spawn private server: {error}"))?,
         );
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = Instant::now() + readiness_timeout;
         while Instant::now() < deadline
             && guard
                 .0
@@ -297,8 +528,9 @@ fn seeded_bench_uses_its_private_database_with_an_inherited_server_endpoint() {
     let served = tempfile::tempdir().expect("served mailbox");
     let benchmark = tempfile::tempdir().expect("benchmark workspace");
     let token = mcp_agent_mail_core::setup::generate_token().expect("private bearer token");
-    let (_server, port) = spawn_database_ready_server(am_bin, served.path(), &token)
-        .expect("private server must become ready");
+    let (_server, port) =
+        spawn_database_ready_server(am_bin, served.path(), &token, Duration::from_secs(45))
+            .expect("private server must become ready");
     let fixture = benchmark.path().join("fixture");
     let endpoint = format!("http://127.0.0.1:{port}/mcp/");
     let command = || {
