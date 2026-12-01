@@ -195,6 +195,10 @@ thread_local! {
     /// independent visibility probe decides which identity may be returned.
     static AFTER_AGENT_CREATION_COMMIT: std::cell::RefCell<Option<AgentCreationBeforeProbeHook>> =
         const { std::cell::RefCell::new(None) };
+    /// Pause one actual failed transaction after rollback, before retry sleep.
+    /// Thread-local so independent database tests cannot consume the schedule.
+    static BEFORE_MVCC_RETRY_BACKOFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 // =============================================================================
@@ -4770,6 +4774,10 @@ where
 /// stuck inside one SQLite call.
 fn mvcc_backoff(cx: &Cx, attempt: u32) -> std::result::Result<(), CancelReason> {
     use crate::retry::RetryConfig;
+    #[cfg(test)]
+    if let Some(hook) = BEFORE_MVCC_RETRY_BACKOFF.with(|slot| slot.borrow_mut().take()) {
+        hook();
+    }
     let config = RetryConfig {
         base_delay: std::time::Duration::from_millis(25),
         max_delay: std::time::Duration::from_secs(3),
@@ -9949,22 +9957,6 @@ pub async fn create_message_with_recipients_with_sender_proof(
                 .to_string(),
         });
     }
-    // Held from id election through the insert transaction, then released
-    // before the writer's post-commit sample and the fresh-handle visibility
-    // probe (br-kp1in.32, br-qbhs0).
-    let serializer_guard = match lock_message_write_serializer(cx).await {
-        Ok(guard) => guard,
-        Err(asupersync::sync::LockError::Cancelled) => {
-            return Outcome::Cancelled(CancelReason::user(
-                "create_message_with_recipients serializer lock cancelled",
-            ));
-        }
-        Err(error) => {
-            return Outcome::Err(DbError::Internal(format!(
-                "create_message_with_recipients serializer lock failed: {error}"
-            )));
-        }
-    };
     // De-duplicate resolved recipient ids before any insert. The
     // `message_recipients` primary key is `(message_id, agent_id)` — `kind` is
     // NOT part of it — so the same agent appearing twice in `recipients` (e.g.
@@ -10034,6 +10026,24 @@ pub async fn create_message_with_recipients_with_sender_proof(
                 if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
                     return Outcome::Err(error);
                 }
+                // Serialize each transaction attempt, not archive seeding or
+                // the retry loop's backoff. Once a failed attempt rolls back,
+                // another sender can make progress while this request waits.
+                // Acquire before checkout so serializer waiters do not occupy
+                // pool capacity needed by readers and the current writer.
+                let serializer_guard = match lock_message_write_serializer(cx).await {
+                    Ok(guard) => guard,
+                    Err(asupersync::sync::LockError::Cancelled) => {
+                        return Outcome::Cancelled(CancelReason::user(
+                            "create_message_with_recipients serializer lock cancelled",
+                        ));
+                    }
+                    Err(error) => {
+                        return Outcome::Err(DbError::Internal(format!(
+                            "create_message_with_recipients serializer lock failed: {error}"
+                        )));
+                    }
+                };
                 let conn = match acquire_conn(cx, pool).await {
                     Outcome::Ok(c) => c,
                     Outcome::Err(e) => return Outcome::Err(e),
@@ -10041,7 +10051,7 @@ pub async fn create_message_with_recipients_with_sender_proof(
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
                 };
                 let tracked = tracked(&*conn);
-                match create_message_with_recipients_tx(
+                let outcome = create_message_with_recipients_tx(
                     cx,
                     &tracked,
                     &id_allocator,
@@ -10064,11 +10074,26 @@ pub async fn create_message_with_recipients_with_sender_proof(
                     idempotency,
                     idempotency_expires_ts,
                 )
-                .await
-                {
-                    // Retain only the successful writer for its post-commit
-                    // sample. Failed attempts release their lease before sleep.
-                    Outcome::Ok(created) => Outcome::Ok((created, conn)),
+                .await;
+                match outcome {
+                    // Retain only a fresh successful writer for its post-commit
+                    // sample, after releasing transaction admission. On an
+                    // error, drop the connection before the serializer: failed
+                    // rollback can require retiring that still-active handle.
+                    // Both are gone before the retry wrapper sleeps.
+                    Outcome::Ok(created) => {
+                        let retained = if matches!(&created, Some(IdempotentOutcome::Fresh(_))) {
+                            Some(conn)
+                        } else {
+                            // Replay/conflict perform best-effort rollback;
+                            // retire a failed rollback before releasing write
+                            // admission even though their result is Ok.
+                            drop(conn);
+                            None
+                        };
+                        drop(serializer_guard);
+                        Outcome::Ok((created, retained))
+                    }
                     Outcome::Err(e) => Outcome::Err(e),
                     Outcome::Cancelled(r) => Outcome::Cancelled(r),
                     Outcome::Panicked(p) => Outcome::Panicked(p),
@@ -10112,13 +10137,18 @@ pub async fn create_message_with_recipients_with_sender_proof(
                 created
             }
             IdempotentOutcome::Replayed(created) => {
-                // `conn` drops on return; the fresh-handle post-commit probe is
-                // deliberately skipped because this call wrote nothing.
+                // The rolled-back connection was released with admission;
+                // this call wrote nothing and needs no post-commit probe.
                 return Outcome::Ok(IdempotentOutcome::Replayed(created));
             }
             IdempotentOutcome::Conflict(info) => {
                 return Outcome::Ok(IdempotentOutcome::Conflict(info));
             }
+        };
+        let Some(conn) = conn else {
+            return Outcome::Err(DbError::Internal(
+                "fresh message transaction did not retain its writer connection".to_string(),
+            ));
         };
         (row, conn)
     };
@@ -10129,7 +10159,6 @@ pub async fn create_message_with_recipients_with_sender_proof(
     // delete can remove these rows, and it re-takes the serializer. A probe
     // miss still cannot delete a message the writer's sample confirmed
     // (GH#179).
-    drop(serializer_guard);
     #[cfg(test)]
     SERIALIZER_LOCKED_AT_WRITER_SAMPLE.with(|seen| {
         seen.borrow_mut().push(MESSAGE_WRITE_SERIALIZER.is_locked());
@@ -10909,6 +10938,17 @@ async fn create_message_with_recipients_tx(
         ) {
             Outcome::Ok(0) => recount_agent_ids.push(*agent_id),
             Outcome::Ok(_) => delivered_agent_ids.push(*agent_id),
+            Outcome::Err(error)
+                if is_mvcc_error(&error) || is_plain_write_contention_error(&error) =>
+            {
+                // A recipient insert is part of the same atomic send. Keep
+                // the typed busy error so the caller retries the entire
+                // transaction, including ID election and every recipient.
+                // Diagnostics must not turn retryable contention into an
+                // Internal error or prolong the failed writer transaction.
+                rollback_tx(cx, tracked).await;
+                return Outcome::Err(error);
+            }
             Outcome::Err(error) => {
                 let existing_rows = match map_sql_outcome(
                     traw_query(
@@ -12885,9 +12925,8 @@ fn read_and_archive_inbox_delivery_events(
     // Cleanup releases only the reader's savepoint even after cancellation;
     // a cancelled observation must not publish a cursor or a partial page.
     let checked = crate::sync::inbox::CancellableRead::new(conn, cx);
-    let result = crate::sync::inbox_delivery_events_from_conn(
-        &checked, project_id, agent_id, after, limit,
-    );
+    let result =
+        crate::sync::inbox_delivery_events_from_conn(&checked, project_id, agent_id, after, limit);
     match checked.finish(result) {
         Outcome::Ok(page) => {
             if let Err(error) = archive_issued_delivery_cursor(pool, page.tail_cursor) {
@@ -23988,8 +24027,7 @@ mod tests {
             )
             .unwrap();
         }
-        conn.execute_raw("COMMIT; PRAGMA query_only = ON")
-            .unwrap();
+        conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
         let limit = usize::try_from(message_count).unwrap();
         let expected = crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 1, Some(0), limit)
             .expect("complete real database control");
@@ -24074,7 +24112,14 @@ mod tests {
         ));
         assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
         let retry = runtime
-            .block_on(fetch_inbox_delivery_events(&cx, &pool, 1, 1, Some(0), limit))
+            .block_on(fetch_inbox_delivery_events(
+                &cx,
+                &pool,
+                1,
+                1,
+                Some(0),
+                limit,
+            ))
             .into_result()
             .expect("a fresh request resumes the same complete delivery page");
         assert_eq!(retry, expected);
@@ -42272,6 +42317,202 @@ mod tests {
             std::thread::spawn(move || drop(next)).join().unwrap();
             assert!(!observed_at(next_line, true));
         });
+    }
+
+    /// A real recipient INSERT fails after the first delivery was inserted.
+    /// The SQL trigger supplies a deterministic busy error (R2 fault schedule),
+    /// not evidence of the engine's physical-writer failure. Both sends, the
+    /// rollback, the competing transaction, and the replay use FrankenSQLite.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn message_retry_releases_serializer_and_restarts_all_recipients() {
+        use asupersync::runtime::RuntimeBuilder;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        for busy in [
+            "database is locked",
+            "database is busy (snapshot conflict on pages: 7)",
+        ] {
+            let (cx, pool, _dir) = setup_test_pool("message-retry-admission.db");
+            let runtime = RuntimeBuilder::current_thread().build().unwrap();
+            let (project_id, sender_id, recipients) = runtime.block_on(async {
+                let project = ensure_project(&cx, &pool, "/tmp/message-retry-admission")
+                    .await
+                    .into_result()
+                    .unwrap();
+                let project_id = project.id.unwrap();
+                let mut agents = Vec::new();
+                for name in ["BlueLake", "GreenCastle", "RedFox"] {
+                    agents.push(
+                        create_agent(&cx, &pool, project_id, name, "test", "test", None, None)
+                            .await
+                            .into_result()
+                            .unwrap()
+                            .id
+                            .unwrap(),
+                    );
+                }
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.execute_raw(&format!(
+                    "CREATE TRIGGER fail_second_message_recipient \
+                     BEFORE INSERT ON message_recipients WHEN NEW.agent_id = {} \
+                     BEGIN SELECT RAISE(ABORT, '{busy}'); END",
+                    agents[2],
+                ))
+                .unwrap();
+                (project_id, agents[0], [agents[1], agents[2]])
+            });
+
+            let (start_peer, start_peer_rx) = mpsc::channel();
+            let (peer_done, peer_done_rx) = mpsc::channel();
+            let peer_pool = pool.clone();
+            let peer = std::thread::spawn(move || {
+                if start_peer_rx.recv_timeout(Duration::from_secs(10)).is_err() {
+                    return None;
+                }
+                let runtime = RuntimeBuilder::current_thread().build().unwrap();
+                let result = runtime.block_on(async {
+                    let cx = Cx::current().unwrap();
+                    create_message_with_recipients(
+                        &cx,
+                        &peer_pool,
+                        project_id,
+                        sender_id,
+                        "peer accepted during retry backoff",
+                        "peer body",
+                        None,
+                        "normal",
+                        false,
+                        "[]",
+                        &[(recipients[0], "to")],
+                    )
+                    .await
+                    .into_result()
+                });
+                let _ = peer_done.send(result.is_ok());
+                Some(result)
+            });
+
+            let peer_finished_during_backoff = Arc::new(AtomicBool::new(false));
+            let observed = Arc::clone(&peer_finished_during_backoff);
+            let database_path = pool.sqlite_path().to_string();
+            BEFORE_MVCC_RETRY_BACKOFF.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    let conn = crate::DbConn::open_file(database_path).unwrap();
+                    // The failed second recipient must roll back the message,
+                    // first recipient, event cursor, and idempotency claim.
+                    for table in [
+                        "messages",
+                        "message_recipients",
+                        "inbox_delivery_events",
+                        "idempotency_keys",
+                    ] {
+                        assert_eq!(
+                            conn.query_sync(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                                .unwrap()[0]
+                                .get_as::<i64>(0)
+                                .unwrap(),
+                            0,
+                            "partial {table} survived the failed recipient transaction",
+                        );
+                    }
+                    conn.execute_raw("DROP TRIGGER fail_second_message_recipient")
+                        .unwrap();
+                    drop(conn);
+                    start_peer.send(()).unwrap();
+                    // Park this request at its existing retry boundary. The
+                    // peer must finish before this request is allowed to retry;
+                    // releasing the serializer only on success cannot pass.
+                    observed.store(
+                        peer_done_rx
+                            .recv_timeout(Duration::from_secs(10))
+                            .unwrap_or(false),
+                        Ordering::Release,
+                    );
+                }));
+            });
+
+            let claim = IdempotencyClaim {
+                project_id,
+                tool: "send_message",
+                key: "retrying-send",
+                fingerprint: "same-recipients-and-body",
+            };
+            let addressed_recipients = [(recipients[0], "to"), (recipients[1], "cc")];
+            let send = || {
+                create_message_with_recipients_idempotent(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender_id,
+                    "retry all recipients",
+                    "original body",
+                    None,
+                    "normal",
+                    true,
+                    "[]",
+                    &addressed_recipients,
+                    claim,
+                )
+            };
+            let created = runtime.block_on(send());
+            // Clear an unconsumed hook even when the implementation returned
+            // an untyped error without reaching its retry boundary.
+            BEFORE_MVCC_RETRY_BACKOFF.with(|slot| *slot.borrow_mut() = None);
+            let peer_result = peer.join().unwrap();
+            let Outcome::Ok(IdempotentOutcome::Fresh(created)) = created else {
+                panic!("recipient contention must retry the whole send: {created:?}");
+            };
+            assert!(
+                peer_finished_during_backoff.load(Ordering::Acquire),
+                "another sender was held behind an idle retrying request: {peer_result:?}",
+            );
+            let peer_message = peer_result.unwrap().unwrap();
+            assert_eq!(created.id, peer_message.id.map(|id| id + 1));
+            match runtime.block_on(send()) {
+                Outcome::Ok(IdempotentOutcome::Replayed(replayed)) => {
+                    assert_eq!(replayed.id, created.id);
+                }
+                other => panic!("a successful retry must retain its replay identity: {other:?}"),
+            }
+            runtime.block_on(async {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                for (table, count) in [
+                    ("messages", 2),
+                    ("message_recipients", 3),
+                    ("inbox_delivery_events", 3),
+                    ("idempotency_keys", 1),
+                ] {
+                    assert_eq!(
+                        conn.query_sync(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                            .unwrap()[0]
+                            .get_as::<i64>(0)
+                            .unwrap(),
+                        count,
+                        "retry/replay changed the expected {table} cardinality",
+                    );
+                }
+                drop(conn);
+                let delivered =
+                    list_message_recipients_by_message(&cx, &pool, project_id, created.id.unwrap())
+                        .await
+                        .into_result()
+                        .unwrap();
+                assert_eq!(delivered.len(), 2);
+                assert!(
+                    delivered
+                        .iter()
+                        .any(|row| row.name == "GreenCastle" && row.kind == "to")
+                );
+                assert!(
+                    delivered
+                        .iter()
+                        .any(|row| row.name == "RedFox" && row.kind == "cc")
+                );
+            });
+        }
     }
 
     /// br-kp1in.32: the process-wide message serializer covers id election and
