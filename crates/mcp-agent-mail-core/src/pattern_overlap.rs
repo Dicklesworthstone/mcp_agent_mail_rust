@@ -6,29 +6,54 @@ use std::{
 };
 
 const PATTERN_CACHE_CAPACITY: usize = 4096;
+// This cache is per worker thread. An entry limit alone can retain megabytes
+// of caller-controlled path text per entry, multiplied by every live worker.
+const PATTERN_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
+const PATTERN_CACHE_MAX_KEY_BYTES: usize = 4096;
+const PATTERN_CACHE_MAX_MATCHERS: usize = 2048;
 
 thread_local! {
-    static PATTERN_CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::new(PATTERN_CACHE_CAPACITY));
+    static PATTERN_CACHE: RefCell<PatternCache> = RefCell::new(PatternCache::new(
+        PATTERN_CACHE_CAPACITY,
+        PATTERN_CACHE_MAX_BYTES,
+        PATTERN_CACHE_MAX_MATCHERS,
+    ));
+}
+
+#[derive(Debug)]
+struct PatternCacheEntry {
+    compiled: Arc<CompiledPattern>,
+    retained_bytes: usize,
+    matchers: usize,
 }
 
 #[derive(Debug)]
 struct PatternCache {
     capacity: usize,
-    entries: HashMap<String, Arc<CompiledPattern>>,
+    max_bytes: usize,
+    max_matchers: usize,
+    retained_bytes: usize,
+    retained_matchers: usize,
+    entries: HashMap<String, PatternCacheEntry>,
     order: VecDeque<String>,
 }
 
 impl PatternCache {
-    fn new(capacity: usize) -> Self {
+    fn new(capacity: usize, max_bytes: usize, max_matchers: usize) -> Self {
         Self {
             capacity,
+            max_bytes,
+            max_matchers,
+            retained_bytes: 0,
+            retained_matchers: 0,
             entries: HashMap::new(),
             order: VecDeque::new(),
         }
     }
 
     fn get_or_insert(&mut self, raw: &str) -> Arc<CompiledPattern> {
-        if let Some(compiled) = self.entries.get(raw).cloned() {
+        if let Some(entry) = self.entries.get(raw) {
+            let compiled = Arc::clone(&entry.compiled);
             // Move to back of order queue (LRU)
             if let Some(pos) = self.order.iter().position(|x| x == raw) {
                 let val = self.order.remove(pos).unwrap();
@@ -38,15 +63,41 @@ impl PatternCache {
         }
 
         let compiled = Arc::new(CompiledPattern::new(raw));
-        if self.entries.len() >= self.capacity
-            && let Some(oldest) = self.order.pop_front()
+        // Optional memoization must never change which patterns are accepted,
+        // and an uncacheable request must not evict useful small patterns.
+        if self.capacity == 0 || raw.len() > PATTERN_CACHE_MAX_KEY_BYTES {
+            return compiled;
+        }
+        let (retained_bytes, matchers) = compiled.cache_cost(raw.len());
+        if retained_bytes > self.max_bytes || matchers > self.max_matchers {
+            return compiled;
+        }
+
+        while self.entries.len() >= self.capacity
+            || retained_bytes > self.max_bytes.saturating_sub(self.retained_bytes)
+            || matchers > self.max_matchers.saturating_sub(self.retained_matchers)
         {
-            self.entries.remove(&oldest);
+            let Some(oldest) = self.order.pop_front() else {
+                return compiled;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.retained_bytes -= evicted.retained_bytes;
+                self.retained_matchers -= evicted.matchers;
+            }
         }
 
         let key = raw.to_owned();
-        self.entries.insert(key.clone(), Arc::clone(&compiled));
+        self.entries.insert(
+            key.clone(),
+            PatternCacheEntry {
+                compiled: Arc::clone(&compiled),
+                retained_bytes,
+                matchers,
+            },
+        );
         self.order.push_back(key);
+        self.retained_bytes += retained_bytes;
+        self.retained_matchers += matchers;
         compiled
     }
 }
@@ -289,6 +340,53 @@ fn is_directory_prefix(prefix: &str, full: &str) -> bool {
 }
 
 impl CompiledPattern {
+    /// Estimated retained cache bytes, including both raw keys and owned
+    /// normalized/segment buffers. Globset does not expose its automaton heap
+    /// size, so charge a 1 KiB base plus 32 bytes per regex byte for compiled
+    /// state, in addition to its source and regex text. This is a weighting
+    /// estimate, not an automaton heap bound or an RSS meter. The raw-key and
+    /// matcher-count limits independently bound input and opaque object counts.
+    fn cache_cost(&self, raw_bytes: usize) -> (usize, usize) {
+        let mut bytes = std::mem::size_of::<Self>()
+            .saturating_add(std::mem::size_of::<PatternCacheEntry>())
+            .saturating_add(2 * std::mem::size_of::<String>())
+            .saturating_add(2 * std::mem::size_of::<usize>())
+            .saturating_add(raw_bytes.saturating_mul(2))
+            .saturating_add(self.norm.capacity())
+            .saturating_add(
+                self.segments
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<PatternSegment>()),
+            );
+        let mut matchers = 0usize;
+        let mut add_matcher = |matcher: &GlobMatcher| {
+            matchers = matchers.saturating_add(1);
+            let glob = matcher.glob();
+            bytes = bytes
+                .saturating_add(1024)
+                .saturating_add(glob.glob().len().saturating_mul(2))
+                .saturating_add(glob.regex().len().saturating_mul(33));
+        };
+        if let Some(matcher) = &self.matcher {
+            add_matcher(matcher);
+        }
+        for segment in &self.segments {
+            if let PatternSegment::Glob { matcher, .. } = segment {
+                add_matcher(matcher);
+            }
+        }
+        for segment in &self.segments {
+            let owned = match segment {
+                PatternSegment::Literal(value) | PatternSegment::Glob { raw: value, .. } => {
+                    value.capacity()
+                }
+                PatternSegment::Recursive => 0,
+            };
+            bytes = bytes.saturating_add(owned);
+        }
+        (bytes, matchers)
+    }
+
     #[must_use]
     pub fn new(raw: &str) -> Self {
         let norm = normalize_pattern(raw);
@@ -344,7 +442,8 @@ impl CompiledPattern {
         }
     }
 
-    /// Get a compiled pattern from the thread-local cache, or compile it if missing.
+    /// Get a compiled pattern from the bounded thread-local cache, or compile
+    /// it if missing. Oversized patterns still work but are not retained.
     #[must_use]
     pub fn cached(raw: &str) -> Arc<Self> {
         PATTERN_CACHE.with(|cache| cache.borrow_mut().get_or_insert(raw))
@@ -899,6 +998,153 @@ mod tests {
         }
         assert!(patterns_overlap("src/**/*.rs", "src/main.rs"));
         assert!(!patterns_overlap("src/*.rs", "docs/readme.md"));
+    }
+
+    #[test]
+    fn pattern_cache_bounds_retained_payload_under_literal_churn() {
+        let budget = 64 * 1024;
+        let mut cache = PatternCache::new(PATTERN_CACHE_CAPACITY, budget, 128);
+        let first = cache.get_or_insert(&format!("first/{}", "x".repeat(2048)));
+        for index in 0..512 {
+            let raw = format!("project-{index}/{}", "x".repeat(2048));
+            let pattern = cache.get_or_insert(&raw);
+            assert_eq!(pattern.normalized(), raw);
+            assert!(pattern.matches(&raw));
+            assert!(cache.retained_bytes <= budget);
+            assert_eq!(cache.entries.len(), cache.order.len());
+            assert_eq!(
+                cache.retained_bytes,
+                cache
+                    .entries
+                    .values()
+                    .map(|entry| entry.retained_bytes)
+                    .sum::<usize>()
+            );
+        }
+        // All 512 keys fit the old count-only cache: their two raw copies
+        // alone retained over 2 MiB, even before normalized/segment storage.
+        assert!(cache.entries.len() < 512);
+        assert!(!cache.entries.contains_key(first.normalized()));
+        assert!(first.matches(&format!("first/{}", "x".repeat(2048))));
+    }
+
+    #[test]
+    fn pattern_cache_oversized_inputs_stay_correct_without_displacing_hot_patterns() {
+        let mut cache = PatternCache::new(16, PATTERN_CACHE_MAX_BYTES, 128);
+        let hot = cache.get_or_insert("src/*.rs");
+        let before = cache.retained_bytes;
+        let raw_inputs = [
+            "x".repeat(PATTERN_CACHE_MAX_KEY_BYTES + 1),
+            format!("{}src/main.rs", "./".repeat(PATTERN_CACHE_MAX_KEY_BYTES)),
+            format!("{}*.rs", "src/".repeat(PATTERN_CACHE_MAX_KEY_BYTES / 2)),
+        ];
+        for raw in raw_inputs {
+            let uncached = cache.get_or_insert(&raw);
+            let direct = CompiledPattern::new(&raw);
+            assert_eq!(uncached.normalized(), direct.normalized());
+            assert_eq!(uncached.is_matchable(), direct.is_matchable());
+            assert_eq!(uncached.overlaps(&hot), direct.overlaps(&hot));
+            assert!(!cache.entries.contains_key(&raw));
+            assert_eq!(cache.retained_bytes, before);
+            assert_eq!(cache.entries.len(), 1);
+        }
+        assert!(Arc::ptr_eq(&hot, &cache.get_or_insert("src/*.rs")));
+    }
+
+    #[test]
+    fn pattern_cache_accounts_for_compiled_matchers_and_segment_buffers() {
+        let raw = "src/*/lib/*.rs";
+        let compiled = CompiledPattern::new(raw);
+        let (cost, matchers) = compiled.cache_cost(raw.len());
+        assert_eq!(matchers, 3, "whole glob and two glob segments");
+        assert!(cost >= 3 * 1024);
+
+        let mut too_small = PatternCache::new(16, cost - 1, matchers);
+        let uncached = too_small.get_or_insert(raw);
+        assert!(uncached.matches("src/one/lib/main.rs"));
+        assert!(too_small.entries.is_empty());
+        assert_eq!(too_small.retained_bytes, 0);
+
+        let mut exact = PatternCache::new(16, cost, matchers);
+        let retained = exact.get_or_insert(raw);
+        assert_eq!(exact.retained_bytes, cost);
+        assert_eq!(exact.retained_matchers, matchers);
+        assert!(Arc::ptr_eq(&retained, &exact.get_or_insert(raw)));
+
+        // Even without glob engines, many short segments own a large vector.
+        let deep = CompiledPattern::new(&"a/".repeat(100));
+        let shallow = CompiledPattern::new(&"a".repeat(200));
+        assert!(deep.cache_cost(200).0 > shallow.cache_cost(200).0);
+    }
+
+    #[test]
+    fn pattern_cache_limits_matcher_count_and_keeps_returned_handles_valid() {
+        let mut cache = PatternCache::new(16, PATTERN_CACHE_MAX_BYTES, 2);
+        let first = cache.get_or_insert("first/*.rs");
+        for index in 0..32 {
+            let raw = format!("project-{index}/*.rs");
+            let pattern = cache.get_or_insert(&raw);
+            assert!(pattern.matches(&format!("project-{index}/main.rs")));
+            assert_eq!(cache.entries.len(), 1);
+            assert_eq!(cache.retained_matchers, 2);
+        }
+        assert!(first.matches("first/main.rs"));
+        assert!(!cache.entries.contains_key("first/*.rs"));
+        let before = cache.retained_bytes;
+        assert!(cache.get_or_insert("src/*/*.rs").matches("src/lib/main.rs"));
+        assert_eq!(cache.retained_bytes, before);
+        assert_eq!(cache.entries.len(), 1);
+    }
+
+    #[test]
+    fn pattern_cache_keeps_a_swarm_reservation_working_set_hot() {
+        let mut cache = PatternCache::new(
+            PATTERN_CACHE_CAPACITY,
+            PATTERN_CACHE_MAX_BYTES,
+            PATTERN_CACHE_MAX_MATCHERS,
+        );
+        // A hundred agents can each hold several independently compiled globs.
+        // The byte estimate must not turn their next conflict scan into a full
+        // recompilation: retain both the whole-path and per-segment matchers.
+        let held: Vec<_> = (0..512)
+            .map(|index| {
+                let raw = format!("src/component-{index}/**/*.rs");
+                let compiled = cache.get_or_insert(&raw);
+                (raw, compiled)
+            })
+            .collect();
+        assert_eq!(cache.entries.len(), held.len());
+        assert!(cache.retained_bytes <= PATTERN_CACHE_MAX_BYTES);
+        for (raw, compiled) in held {
+            assert!(Arc::ptr_eq(&compiled, &cache.get_or_insert(&raw)));
+        }
+    }
+
+    #[test]
+    fn pattern_cache_preserves_lru_accounting_and_allows_zero_capacity() {
+        let mut cache = PatternCache::new(2, PATTERN_CACHE_MAX_BYTES, 2);
+        let first = cache.get_or_insert("first");
+        let second = cache.get_or_insert("second");
+        let initial_bytes = cache.retained_bytes;
+        assert!(Arc::ptr_eq(&first, &cache.get_or_insert("first")));
+        assert_eq!(cache.retained_bytes, initial_bytes);
+        assert_eq!(cache.order.len(), 2);
+        let third = cache.get_or_insert("third");
+        assert!(!cache.entries.contains_key("second"));
+        assert!(second.matches("second"));
+        assert_eq!(
+            cache.retained_bytes,
+            first.cache_cost("first".len()).0 + third.cache_cost("third".len()).0
+        );
+
+        for (entries, bytes, matchers) in [(0, 1024, 2), (2, 0, 2), (2, 1024 * 1024, 0)] {
+            let mut disabled = PatternCache::new(entries, bytes, matchers);
+            assert!(disabled.get_or_insert("src/*.rs").matches("src/main.rs"));
+            assert!(disabled.entries.is_empty());
+            assert!(disabled.order.is_empty());
+            assert_eq!(disabled.retained_bytes, 0);
+            assert_eq!(disabled.retained_matchers, 0);
+        }
     }
 
     // ── edge cases ───────────────────────────────────────────────────
