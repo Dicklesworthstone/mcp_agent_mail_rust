@@ -2802,6 +2802,7 @@ fn check_path_conflicts(
     // Map glob index back to reservation record for conflict reporting.
     let mut builder = GlobSetBuilder::new();
     let mut active_indices: Vec<&FileReservationRecord> = Vec::with_capacity(reservations.len());
+    let mut unevaluable_reservation = None;
 
     for res in reservations {
         if res.exclusive && !res.agent_name.eq_ignore_ascii_case(self_agent) {
@@ -2818,9 +2819,13 @@ fn check_path_conflicts(
                 }
                 Err(err) => {
                     eprintln!(
-                        "[agent-mail guard] warning: invalid glob pattern '{}' in reservation by {}: {err}",
+                        "[agent-mail guard] warning: cannot evaluate glob pattern '{}' in reservation by {}: {err}; treating as a conflict",
                         res.normalized_pattern, res.agent_name
                     );
+                    // Match the installed hook's fail-closed contract. An active
+                    // foreign exclusive lease cannot become permission to edit
+                    // merely because its pattern cannot be compiled.
+                    unevaluable_reservation.get_or_insert(res);
                 }
             }
         }
@@ -2843,10 +2848,13 @@ fn check_path_conflicts(
 
         // Check if path matches any reservation pattern
         let matches = glob_set.matches(&normalized);
-        if !matches.is_empty() {
-            // Report the first match
-            let idx = matches[0];
-            let res = active_indices[idx];
+        if let Some(res) = matches
+            .first()
+            .map(|&idx| active_indices[idx])
+            .or(unevaluable_reservation)
+        {
+            // Prefer a proven match when available; otherwise preserve the
+            // identity of the lease whose scope could not be evaluated.
             conflicts.push(GuardConflict {
                 path: path.clone(),
                 pattern: res.path_pattern.clone(),
@@ -5297,13 +5305,92 @@ mod tests {
     }
 
     #[test]
-    fn check_path_conflicts_skips_invalid_reservation_pattern() {
-        let paths = vec!["src/main.rs".to_string()];
+    fn check_path_conflicts_fails_closed_for_invalid_reservation_pattern() {
+        let paths = vec!["src/main.rs".to_string(), "docs/readme.md".to_string()];
         let reservations = vec![reservation("src/[abc", "OtherAgent", true)];
 
         let conflicts = check_path_conflicts(&paths, &reservations, "MyAgent", false)
-            .expect("invalid reservation pattern should be ignored");
-        assert!(conflicts.is_empty());
+            .expect("unevaluable lease should produce conflicts");
+        assert_eq!(conflicts.len(), paths.len());
+        for (conflict, path) in conflicts.iter().zip(&paths) {
+            assert_eq!(&conflict.path, path);
+            assert_eq!(conflict.pattern, "src/[abc");
+            assert_eq!(conflict.holder, "OtherAgent");
+        }
+    }
+
+    #[test]
+    fn invalid_reservation_preserves_holder_shared_and_metadata_exemptions() {
+        let reservations = vec![
+            reservation("own/[abc", "MyAgent", true),
+            reservation("shared/[abc", "SharedAgent", false),
+        ];
+        let paths = vec!["src/main.rs".to_string()];
+        assert!(
+            check_path_conflicts(&paths, &reservations, "myagent", false)
+                .expect("own and shared leases are exempt")
+                .is_empty()
+        );
+
+        let foreign = vec![reservation("src/[abc", "OtherAgent", true)];
+        assert!(
+            check_path_conflicts(
+                &[
+                    ".beads/issues.jsonl".to_string(),
+                    ".BEADS/config.yaml".to_string()
+                ],
+                &foreign,
+                "MyAgent",
+                true,
+            )
+            .expect("metadata is exempt even with an unevaluable lease")
+            .is_empty()
+        );
+        assert!(matches!(
+            conflicts_for_identity(&paths, &foreign, None, false),
+            Err(GuardError::MissingAgentName)
+        ));
+    }
+
+    #[test]
+    fn archived_invalid_reservation_blocks_until_released_or_expired() {
+        let td = tempfile::TempDir::new().expect("tempdir");
+        let archive = make_archive_with_reservations(td.path());
+        let lease_path = archive.join("file_reservations/invalid.json");
+        let paths = vec!["unrelated.txt".to_string()];
+        let mut lease = serde_json::json!({
+            "path_pattern": "src/[abc",
+            "agent_name": "OtherAgent",
+            "exclusive": true,
+            "expires_ts": "2099-01-01T00:00:00Z",
+            "released_ts": null,
+        });
+        std::fs::write(&lease_path, lease.to_string()).expect("write active lease");
+        let active = read_active_reservations_from_archive(&archive, false).expect("read archive");
+        let conflicts = conflicts_for_identity(&paths, &active, Some("MyAgent"), false)
+            .expect("check active lease");
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].holder, "OtherAgent");
+        assert_eq!(conflicts[0].pattern, "src/[abc");
+
+        lease["released_ts"] = serde_json::json!("2026-01-01T00:00:00Z");
+        std::fs::write(&lease_path, lease.to_string()).expect("release lease");
+        let active = read_active_reservations_from_archive(&archive, false).expect("read release");
+        assert!(
+            conflicts_for_identity(&paths, &active, Some("MyAgent"), false)
+                .expect("released lease does not block")
+                .is_empty()
+        );
+
+        lease["released_ts"] = serde_json::Value::Null;
+        lease["expires_ts"] = serde_json::json!("2000-01-01T00:00:00Z");
+        std::fs::write(&lease_path, lease.to_string()).expect("expire lease");
+        let active = read_active_reservations_from_archive(&archive, false).expect("read expiry");
+        assert!(
+            conflicts_for_identity(&paths, &active, Some("MyAgent"), false)
+                .expect("expired lease does not block")
+                .is_empty()
+        );
     }
 
     // -----------------------------------------------------------------------
