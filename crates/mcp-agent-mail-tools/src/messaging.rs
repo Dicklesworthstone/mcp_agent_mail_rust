@@ -647,6 +647,26 @@ fn contact_ids_or_fail_open(
     )
 }
 
+/// Only an observed approval can supersede a failed automatic handshake.
+///
+/// Preserve ordinary contact-lookup fail-open behavior when no handshake
+/// failed, without turning a second store failure into invented approval.
+fn contact_ids_after_handshakes(
+    lookup: McpResult<Vec<i64>>,
+    candidate_ids: &[i64],
+    handshake_failures: &mut Vec<(String, McpError)>,
+) -> McpResult<HashSet<i64>> {
+    match lookup {
+        Err(error) if error.code == McpErrorCode::RequestCancelled => Err(error),
+        Err(_) if !handshake_failures.is_empty() => Err(handshake_failures.remove(0).1),
+        lookup => Ok(contact_ids_or_fail_open(
+            lookup,
+            candidate_ids,
+            "list_approved_contact_ids",
+        )),
+    }
+}
+
 fn reservations_prove_shared_scope_for_contact(
     sender_patterns: &[CompiledPattern],
     recipient_patterns: &[CompiledPattern],
@@ -3734,6 +3754,7 @@ effective_free_bytes={free}"
         }
 
         let mut attempted: Vec<String> = Vec::new();
+        let mut handshake_failures = Vec::new();
         if !blocked.is_empty() {
             let effective_auto_contact =
                 auto_contact_if_blocked.unwrap_or(config.messaging_auto_handshake_on_block);
@@ -3743,7 +3764,8 @@ effective_free_bytes={free}"
                     // failing on a busy/recovery/validation blip must not
                     // silently become a "Contact approval required" refusal.
                     for attempt in 0..2_u32 {
-                        match Box::pin(crate::macros::macro_contact_handshake(
+                        ensure_request_live(ctx)?;
+                        let result = Box::pin(crate::macros::macro_contact_handshake(
                             ctx,
                             project.human_key.clone(),
                             Some(sender.name.clone()),
@@ -3767,11 +3789,17 @@ effective_free_bytes={free}"
                             // that GH#237 closed.
                             sender_token.clone(),
                         ))
-                        .await
-                        {
+                        .await;
+                        #[cfg(test)]
+                        tests::run_after_auto_handshake_attempt_hook();
+                        ensure_request_live(ctx)?;
+                        match result {
                             Ok(_) => {
                                 attempted.push(name.clone());
                                 break;
+                            }
+                            Err(error) if error.code == McpErrorCode::RequestCancelled => {
+                                return Err(error);
                             }
                             Err(error) if attempt == 0 && handshake_error_is_transient(&error) => {
                                 tracing::warn!(
@@ -3781,25 +3809,33 @@ effective_free_bytes={free}"
                                 );
                                 std::thread::sleep(std::time::Duration::from_millis(150));
                             }
-                            Err(_) => break,
+                            Err(error) => {
+                                if !crate::tool_util::mcp_error_is_client_refusal(&error) {
+                                    handshake_failures.push((name.clone(), error));
+                                }
+                                break;
+                            }
                         }
                     }
                 }
 
-                let approved_set = contact_ids_or_fail_open(
-                    db_outcome_to_mcp_result(
-                        mcp_agent_mail_db::queries::list_approved_contact_ids(
-                            ctx.cx(),
-                            &pool,
-                            project_id,
-                            sender_id,
-                            &candidate_ids,
-                        )
-                        .await,
-                    ),
-                    &candidate_ids,
-                    "list_approved_contact_ids",
+                ensure_request_live(ctx)?;
+                let approval_lookup = db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::list_approved_contact_ids(
+                        ctx.cx(),
+                        &pool,
+                        project_id,
+                        sender_id,
+                        &candidate_ids,
+                    )
+                    .await,
                 );
+                ensure_request_live(ctx)?;
+                let approved_set = contact_ids_after_handshakes(
+                    approval_lookup,
+                    &candidate_ids,
+                    &mut handshake_failures,
+                )?;
 
                 // Remove agents who are STILL blocked from the delivery lists.
                 // Agents who are now approved remain in the lists (they were added by push_recipient).
@@ -3820,6 +3856,16 @@ effective_free_bytes={free}"
                     }
                     true
                 });
+
+                // A handshake can commit its approval before publication fails.
+                // Honor the fresh approval above, but preserve the actual store
+                // failure for recipients still waiting on that handshake.
+                if let Some((_, error)) = handshake_failures
+                    .into_iter()
+                    .find(|(name, _)| blocked.iter().any(|(blocked_name, _)| blocked_name == name))
+                {
+                    return Err(error);
+                }
 
                 // For any remaining blocked ones, remove them from the active lists so the
                 // final DB insert and archive write don't include them.
@@ -4768,13 +4814,15 @@ effective_free_bytes={free}"
         }
 
         let mut attempted: Vec<String> = Vec::new();
+        let mut handshake_failures = Vec::new();
         if !blocked.is_empty() && config.messaging_auto_handshake_on_block {
             for name in &blocked {
                 // Retry once on transient store contention (mirrors
                 // send_message): a busy/recovery/validation blip during the
                 // handshake must not silently become an approval refusal.
                 for attempt in 0..2_u32 {
-                    match Box::pin(crate::macros::macro_contact_handshake(
+                    ensure_request_live(ctx)?;
+                    let result = Box::pin(crate::macros::macro_contact_handshake(
                         ctx,
                         project.human_key.clone(),
                         Some(sender.name.clone()),
@@ -4798,11 +4846,17 @@ effective_free_bytes={free}"
                         // GH#237 closed.
                         sender_token.clone(),
                     ))
-                    .await
-                    {
+                    .await;
+                    #[cfg(test)]
+                    tests::run_after_auto_handshake_attempt_hook();
+                    ensure_request_live(ctx)?;
+                    match result {
                         Ok(_) => {
                             attempted.push(name.clone());
                             break;
+                        }
+                        Err(error) if error.code == McpErrorCode::RequestCancelled => {
+                            return Err(error);
                         }
                         Err(error) if attempt == 0 && handshake_error_is_transient(&error) => {
                             tracing::warn!(
@@ -4812,27 +4866,35 @@ effective_free_bytes={free}"
                             );
                             std::thread::sleep(std::time::Duration::from_millis(150));
                         }
-                        Err(_) => break,
+                        Err(error) => {
+                            if !crate::tool_util::mcp_error_is_client_refusal(&error) {
+                                handshake_failures.push((name.clone(), error));
+                            }
+                            break;
+                        }
                     }
                 }
             }
 
             // Re-check contact approval after handshake attempts (mirrors send_message)
-            if !attempted.is_empty() {
-                let approved_set = contact_ids_or_fail_open(
-                    db_outcome_to_mcp_result(
-                        mcp_agent_mail_db::queries::list_approved_contact_ids(
-                            ctx.cx(),
-                            &pool,
-                            project_id,
-                            sender_id,
-                            &candidate_ids,
-                        )
-                        .await,
-                    ),
-                    &candidate_ids,
-                    "list_approved_contact_ids",
+            ensure_request_live(ctx)?;
+            if !attempted.is_empty() || !handshake_failures.is_empty() {
+                let approval_lookup = db_outcome_to_mcp_result(
+                    mcp_agent_mail_db::queries::list_approved_contact_ids(
+                        ctx.cx(),
+                        &pool,
+                        project_id,
+                        sender_id,
+                        &candidate_ids,
+                    )
+                    .await,
                 );
+                ensure_request_live(ctx)?;
+                let approved_set = contact_ids_after_handshakes(
+                    approval_lookup,
+                    &candidate_ids,
+                    &mut handshake_failures,
+                )?;
 
                 blocked.retain(|name| {
                     if let Some(agent) = recipient_map.get(&name.to_lowercase()) {
@@ -4848,6 +4910,12 @@ effective_free_bytes={free}"
                     }
                     true
                 });
+            }
+            if let Some((_, error)) = handshake_failures
+                .into_iter()
+                .find(|(name, _)| blocked.contains(name))
+            {
+                return Err(error);
             }
         }
 
@@ -6686,6 +6754,16 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static BEFORE_INBOX_RECEIPTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        static AFTER_AUTO_HANDSHAKE_ATTEMPT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn run_after_auto_handshake_attempt_hook() {
+        AFTER_AUTO_HANDSHAKE_ATTEMPT.with_borrow_mut(|slot| {
+            if let Some(hook) = slot.as_mut() {
+                hook();
+            }
+        });
     }
 
     pub(super) fn run_before_inbox_receipts_hook() {
@@ -6716,6 +6794,7 @@ mod tests {
             BEFORE_MESSAGE_ADMISSION.with(|slot| *slot.borrow_mut() = None);
             BEFORE_MESSAGE_REPLAY.with(|slot| *slot.borrow_mut() = None);
             BEFORE_INBOX_RECEIPTS.with(|slot| *slot.borrow_mut() = None);
+            AFTER_AUTO_HANDSHAKE_ATTEMPT.with(|slot| *slot.borrow_mut() = None);
         }
     }
 
@@ -8898,6 +8977,417 @@ mod tests {
                     bypasses() > before,
                     "the fail-open lookup must count the enforcement bypass"
                 );
+            });
+        });
+    }
+
+    const AUTO_HANDSHAKE_TEST_OVERRIDES: &[(&str, &str)] = &[
+        ("CONTACT_ENFORCEMENT_ENABLED", "1"),
+        ("MESSAGING_AUTO_HANDSHAKE_ON_BLOCK", "1"),
+        ("MESSAGING_FAIL_CLOSED_SEND_PROFILE", "0"),
+        ("MESSAGING_SESSION_IDENTITY", "false"),
+    ];
+
+    async fn auto_handshake_fixture(
+        cx: &Cx,
+        pool: &DbPool,
+        project_key: &str,
+    ) -> (ProjectRow, AgentRow, AgentRow, i64) {
+        let project = ensure_project_row(cx, pool, project_key).await;
+        let project_id = project.id.unwrap();
+        let sender = register_agent_row(cx, pool, project_id, "BlueLake").await;
+        let recipient = register_agent_row(cx, pool, project_id, "RedFox").await;
+        let recipient =
+            queries::set_agent_contact_policy(cx, pool, recipient.id.unwrap(), "contacts_only")
+                .await
+                .into_result()
+                .expect("require approval even when the reply parent supplies recent contact");
+        let parent = queries::create_message_with_recipients(
+            cx,
+            pool,
+            project_id,
+            recipient.id.unwrap(),
+            "Auto-handshake parent",
+            "Reply to this message",
+            None,
+            "normal",
+            false,
+            "[]",
+            &[(sender.id.unwrap(), "to")],
+        )
+        .await
+        .into_result()
+        .expect("reply parent");
+        (project, sender, recipient, parent.id.unwrap())
+    }
+
+    async fn auto_handshake_message(
+        ctx: &McpContext,
+        project: &ProjectRow,
+        sender: &AgentRow,
+        recipient: &AgentRow,
+        reply_to: Option<i64>,
+        key: &str,
+    ) -> McpResult<String> {
+        if let Some(parent) = reply_to {
+            reply_message(
+                ctx,
+                project.human_key.clone(),
+                parent,
+                sender.name.clone(),
+                "Retain the actual handshake outcome".to_string(),
+                Some(vec![recipient.name.clone()]),
+                None,
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                Some(false),
+                None,
+                Some(key.to_string()),
+            )
+            .await
+        } else {
+            send_message(
+                ctx,
+                project.human_key.clone(),
+                sender.name.clone(),
+                vec![recipient.name.clone()],
+                "Auto-handshake outcome".to_string(),
+                "Retain the actual handshake outcome".to_string(),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                Some(false),
+                None,
+                None,
+                None,
+                Some(true),
+                None,
+                Some(key.to_string()),
+            )
+            .await
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_handshake_preserves_recovery_contention_and_same_key_retry() {
+        with_messaging_mailbox(AUTO_HANDSHAKE_TEST_OVERRIDES, |mailbox| {
+            let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+            rt.block_on(async {
+                let cx = Cx::current().expect("fixture context");
+                prepare_receipt_schema(&cx, &mailbox.database_path).await;
+                let pool = get_db_pool().expect("private mailbox");
+                let ctx = McpContext::new(cx.clone(), 1);
+                for (is_reply, fail_lookup, key) in [
+                    (false, false, "held-send"),
+                    (true, false, "held-reply"),
+                    (false, true, "lookup-failed-send"),
+                    (true, true, "lookup-failed-reply"),
+                ] {
+                    let (project, sender, recipient, parent) =
+                        auto_handshake_fixture(&cx, &pool, &format!("/auto-handshake-{key}")).await;
+                    let reply_to = is_reply.then_some(parent);
+                    mcp_agent_mail_storage::wbq_flush();
+                    mcp_agent_mail_storage::flush_async_commits();
+                    let before = bearer_admission_counts(&cx, &pool).await;
+                    let lock = std::fs::File::open(
+                        mailbox.storage_root.join("recovery-state/.state.lock"),
+                    )
+                    .expect("recovery state lock");
+                    fs2::FileExt::try_lock_exclusive(&lock).expect("hold real publication lock");
+                    let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+                    let observed = attempts.clone();
+                    let fault_pool = (*pool).clone();
+                    let hook_guard = MessageAdmissionHookGuard;
+                    AFTER_AUTO_HANDSHAKE_ATTEMPT.with_borrow_mut(|hook| {
+                        *hook = Some(Box::new(move || {
+                            observed.set(observed.get() + 1);
+                            if fail_lookup && observed.get() == 2 {
+                                // Fail the real approval query after both real
+                                // handshake attempts have reached the held lock.
+                                let conn =
+                                    fastmcp_core::block_on(fault_pool.acquire(&Cx::for_testing()))
+                                        .into_result()
+                                        .expect("lookup fault connection");
+                                conn.execute_raw(
+                                    "ALTER TABLE agent_links RENAME TO handshake_hidden_contacts",
+                                )
+                                .expect("make the approval lookup unavailable");
+                            }
+                        }));
+                    });
+                    let error =
+                        auto_handshake_message(&ctx, &project, &sender, &recipient, reply_to, key)
+                            .await
+                            .expect_err("publication contention must remain a store failure");
+                    drop(hook_guard);
+                    if fail_lookup {
+                        let conn = pool.acquire(&cx).await.into_result().unwrap();
+                        conn.execute_raw(
+                            "ALTER TABLE handshake_hidden_contacts RENAME TO agent_links",
+                        )
+                        .expect("restore contact authority for the identical retry");
+                    }
+                    assert_eq!(attempts.get(), 2, "retain the existing bounded retry");
+                    assert_eq!(
+                        crate::tool_util::tool_error_code(&error),
+                        Some("RESOURCE_BUSY")
+                    );
+                    assert!(
+                        error.data.as_ref().unwrap()["error"]["data"]["error_detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("archive recovery state lock acquisition"),
+                        "preserve the actual lock evidence: {error:?}"
+                    );
+                    assert_eq!(
+                        bearer_admission_counts(&cx, &pool).await,
+                        before,
+                        "a failed handshake must not insert mail, delivery events, or a retry claim"
+                    );
+                    let (links, _) =
+                        queries::list_contacts(&cx, &pool, project.id.unwrap(), sender.id.unwrap())
+                            .await
+                            .into_result()
+                            .expect("durable contact state");
+                    assert_eq!(links.len(), 1);
+                    assert_eq!(links[0].status, "pending");
+                    drop(lock);
+
+                    let sent: Value = serde_json::from_str(
+                        &auto_handshake_message(&ctx, &project, &sender, &recipient, reply_to, key)
+                            .await
+                            .expect("the identical call succeeds when the store recovers"),
+                    )
+                    .unwrap();
+                    let accepted_counts = bearer_admission_counts(&cx, &pool).await;
+                    let replay: Value = serde_json::from_str(
+                        &auto_handshake_message(&ctx, &project, &sender, &recipient, reply_to, key)
+                            .await
+                            .expect("same retry key replays the accepted message"),
+                    )
+                    .unwrap();
+                    assert_eq!(replay["idempotent_replay"], true);
+                    assert_eq!(
+                        replay["deliveries"][0]["payload"]["id"],
+                        sent["deliveries"][0]["payload"]["id"]
+                    );
+                    assert_eq!(bearer_admission_counts(&cx, &pool).await, accepted_counts);
+
+                    queries::respond_contact(
+                        &cx,
+                        &pool,
+                        project.id.unwrap(),
+                        sender.id.unwrap(),
+                        project.id.unwrap(),
+                        recipient.id.unwrap(),
+                        false,
+                        3600,
+                    )
+                    .await
+                    .into_result()
+                    .expect("recipient explicitly blocks the link");
+                    let before_refusal = bearer_admission_counts(&cx, &pool).await;
+                    let refused = auto_handshake_message(
+                        &ctx,
+                        &project,
+                        &sender,
+                        &recipient,
+                        reply_to,
+                        &format!("{key}-blocked"),
+                    )
+                    .await
+                    .expect_err("an automatic handshake cannot lift the recipient's block");
+                    assert_eq!(
+                        crate::tool_util::tool_error_code(&refused),
+                        Some("CONTACT_REQUIRED")
+                    );
+                    assert_eq!(bearer_admission_counts(&cx, &pool).await, before_refusal);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn auto_handshake_rechecks_approval_after_failed_attempts() {
+        with_messaging_mailbox(AUTO_HANDSHAKE_TEST_OVERRIDES, |mailbox| {
+            let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+            rt.block_on(async {
+                let cx = Cx::current().expect("fixture context");
+                prepare_receipt_schema(&cx, &mailbox.database_path).await;
+                let pool = get_db_pool().expect("private mailbox");
+                let ctx = McpContext::new(cx.clone(), 1);
+                for is_reply in [false, true] {
+                    let key = if is_reply {
+                        "approved-reply"
+                    } else {
+                        "approved-send"
+                    };
+                    let (project, sender, recipient, parent) =
+                        auto_handshake_fixture(&cx, &pool, &format!("/auto-handshake-{key}")).await;
+                    mcp_agent_mail_storage::wbq_flush();
+                    mcp_agent_mail_storage::flush_async_commits();
+                    let lock = std::fs::File::open(
+                        mailbox.storage_root.join("recovery-state/.state.lock"),
+                    )
+                    .expect("recovery state lock");
+                    fs2::FileExt::try_lock_exclusive(&lock).expect("hold real publication lock");
+                    let mut held_lock = Some(lock);
+                    let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+                    let observed = attempts.clone();
+                    let approval_pool = (*pool).clone();
+                    let project_id = project.id.unwrap();
+                    let sender_id = sender.id.unwrap();
+                    let recipient_id = recipient.id.unwrap();
+                    let hook_guard = MessageAdmissionHookGuard;
+                    AFTER_AUTO_HANDSHAKE_ATTEMPT.with_borrow_mut(|hook| {
+                        *hook = Some(Box::new(move || {
+                            observed.set(observed.get() + 1);
+                            if observed.get() == 2 {
+                                drop(held_lock.take());
+                                fastmcp_core::block_on(queries::respond_contact(
+                                    &Cx::for_testing(),
+                                    &approval_pool,
+                                    project_id,
+                                    sender_id,
+                                    project_id,
+                                    recipient_id,
+                                    true,
+                                    3600,
+                                ))
+                                .into_result()
+                                .expect("a concurrent actor commits approval");
+                            }
+                        }));
+                    });
+                    let sent = auto_handshake_message(
+                        &ctx,
+                        &project,
+                        &sender,
+                        &recipient,
+                        is_reply.then_some(parent),
+                        key,
+                    )
+                    .await
+                    .expect("fresh approval supersedes the earlier handshake failures");
+                    drop(hook_guard);
+                    assert_eq!(attempts.get(), 2);
+                    let sent: Value = serde_json::from_str(&sent).unwrap();
+                    assert_eq!(sent["count"], 1);
+                    let message_id = sent["deliveries"][0]["payload"]["id"].as_i64().unwrap();
+                    let inbox = queries::fetch_inbox(
+                        &cx,
+                        &pool,
+                        project.id.unwrap(),
+                        recipient.id.unwrap(),
+                        false,
+                        None,
+                        10,
+                    )
+                    .await
+                    .into_result()
+                    .expect("read the actual delivery");
+                    assert_eq!(inbox.len(), 1);
+                    assert_eq!(inbox[0].message.id, Some(message_id));
+                }
+            });
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_handshake_cancellation_stops_before_retry_and_message_admission() {
+        with_messaging_mailbox(AUTO_HANDSHAKE_TEST_OVERRIDES, |mailbox| {
+            let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+            rt.block_on(async {
+                let cx = Cx::current().expect("fixture context");
+                prepare_receipt_schema(&cx, &mailbox.database_path).await;
+                let pool = get_db_pool().expect("private mailbox");
+                for is_reply in [false, true] {
+                    for ending in ["token", "scope", "deadline", "ambient"] {
+                        let key = format!("cancel-{is_reply}-{ending}");
+                        let (project, sender, recipient, parent) =
+                            auto_handshake_fixture(&cx, &pool, &format!("/auto-handshake-{key}"))
+                                .await;
+                        mcp_agent_mail_storage::wbq_flush();
+                        mcp_agent_mail_storage::flush_async_commits();
+                        let before = bearer_admission_counts(&cx, &pool).await;
+                        let lock = std::fs::File::open(
+                            mailbox.storage_root.join("recovery-state/.state.lock"),
+                        )
+                        .expect("recovery state lock");
+                        fs2::FileExt::try_lock_exclusive(&lock)
+                            .expect("hold real publication lock");
+                        let request_cx = Cx::for_testing();
+                        let (ctx, lease) = McpContext::new(request_cx.clone(), 1)
+                            .begin_request_scope()
+                            .expect("request scope");
+                        let mut retained_scope = Some(lease);
+                        let mut ended_scope = if ending == "scope" {
+                            retained_scope.take()
+                        } else {
+                            None
+                        };
+                        let hook_ctx = ctx.clone();
+                        let ambient_cx = request_cx.clone();
+                        let attempts = std::rc::Rc::new(std::cell::Cell::new(0));
+                        let observed = attempts.clone();
+                        let hook_guard = MessageAdmissionHookGuard;
+                        AFTER_AUTO_HANDSHAKE_ATTEMPT.with_borrow_mut(|hook| {
+                            *hook = Some(Box::new(move || {
+                                observed.set(observed.get() + 1);
+                                match ending {
+                                    "token" => assert!(hook_ctx.request_cancellation().cancel()),
+                                    "scope" => drop(ended_scope.take()),
+                                    "deadline" => drop(
+                                        hook_ctx.with_budget_ceiling(
+                                            asupersync::Budget::new()
+                                                .with_deadline(asupersync::Time::ZERO),
+                                        ),
+                                    ),
+                                    _ => ambient_cx.set_cancel_requested(true),
+                                }
+                            }));
+                        });
+                        let error = auto_handshake_message(
+                            &ctx,
+                            &project,
+                            &sender,
+                            &recipient,
+                            is_reply.then_some(parent),
+                            &key,
+                        )
+                        .await
+                        .expect_err("cancellation cannot become CONTACT_REQUIRED");
+                        drop(hook_guard);
+                        assert_eq!(
+                            attempts.get(),
+                            1,
+                            "{key}: no second handshake after cancellation"
+                        );
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled, "{key}");
+                        assert_eq!(bearer_admission_counts(&cx, &pool).await, before);
+                        assert_eq!(request_cx.is_cancel_requested(), ending == "ambient");
+                        drop(lock);
+
+                        let live = McpContext::new(Cx::for_testing(), 2);
+                        auto_handshake_message(
+                            &live,
+                            &project,
+                            &sender,
+                            &recipient,
+                            is_reply.then_some(parent),
+                            &key,
+                        )
+                        .await
+                        .expect("a fresh request can use the unclaimed retry key");
+                    }
+                }
             });
         });
     }
