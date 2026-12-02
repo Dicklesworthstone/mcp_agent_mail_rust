@@ -119,6 +119,18 @@ fn normalize_pattern(pattern: &str) -> String {
     parts.join("/")
 }
 
+/// Index a normalized path or literal prefix under the same case policy used
+/// by overlap checks. Candidate routing must not discard case aliases before
+/// the matcher can check them on macOS or Windows.
+#[must_use]
+pub fn routing_key(normalized: &str) -> String {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        normalized.to_ascii_lowercase()
+    } else {
+        normalized.to_string()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct CompiledPattern {
     norm: String,
@@ -126,6 +138,7 @@ pub struct CompiledPattern {
     is_glob: bool,
     first_literal_segment_end: Option<usize>,
     segments: Vec<PatternSegment>,
+    segments_are_complete: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -408,6 +421,7 @@ impl CompiledPattern {
             None
         };
 
+        let mut segments_are_complete = true;
         let segments = norm
             .split('/')
             .map(|s| {
@@ -421,7 +435,13 @@ impl CompiledPattern {
                         .ok()
                         .map(|g| g.compile_matcher());
                     m.map_or_else(
-                        || PatternSegment::Literal(s.to_string()),
+                        || {
+                            // A valid whole glob can contain a slash inside
+                            // alternation or a character class. Its fragments
+                            // are not independent path-segment patterns.
+                            segments_are_complete = false;
+                            PatternSegment::Literal(s.to_string())
+                        },
                         |matcher| PatternSegment::Glob {
                             raw: s.to_string(),
                             matcher,
@@ -439,6 +459,7 @@ impl CompiledPattern {
             is_glob,
             first_literal_segment_end,
             segments,
+            segments_are_complete,
         }
     }
 
@@ -493,8 +514,64 @@ impl CompiledPattern {
         &self.segments
     }
 
+    /// Prove shared scope without relying on conservative conflict fallbacks.
+    ///
+    /// Both patterns must be valid. Identical patterns, literal ancestry and
+    /// concrete literal/glob matches are evidence; distinct glob/glob pairs
+    /// are deliberately unproven. This may refuse a real intersection when
+    /// the available representation cannot establish it, which is appropriate
+    /// for authorization but not for ruling out reservation conflicts.
+    #[must_use]
+    pub fn proves_overlap(&self, other: &Self) -> bool {
+        if !self.is_matchable() || !other.is_matchable() {
+            return false;
+        }
+        if self.norm == other.norm {
+            return true;
+        }
+        if self.is_glob && other.is_glob {
+            return false;
+        }
+        if self.segments_are_complete && other.segments_are_complete {
+            return self.overlaps(other);
+        }
+
+        // A full matcher can prove a cross-segment glob contains a concrete
+        // path, as can a literal directory above its fixed textual prefix.
+        // A conservative segment-decomposition fallback cannot.
+        if self.is_glob {
+            self.matches(&other.norm) || is_directory_prefix(&other.norm, &self.norm)
+        } else {
+            other.matches(&self.norm) || is_directory_prefix(&self.norm, &other.norm)
+        }
+    }
+
+    /// Select existing reservation scope using the supported segment grammar.
+    ///
+    /// Unlike conflict detection, a filter must not expand its authority just
+    /// because a valid whole glob could not be decomposed. Direct whole-glob
+    /// matches, equality, ancestry and the existing segment overlap semantics
+    /// remain supported; incomplete decompositions alone never select a lease.
+    /// Use [`Self::proves_overlap`] for authorization, which also refuses
+    /// ambiguous pairs of otherwise supported globs.
+    #[must_use]
+    pub fn overlaps_for_selection(&self, other: &Self) -> bool {
+        self.overlaps_with_incomplete_fallback(other, false)
+    }
+
+    /// Conservatively detect possible reservation conflicts. An uncertain
+    /// cross-segment glob intersection remains a potential conflict; it is not
+    /// evidence for authorization or a broader release/renewal filter.
     #[must_use]
     pub fn overlaps(&self, other: &Self) -> bool {
+        self.overlaps_with_incomplete_fallback(other, true)
+    }
+
+    fn overlaps_with_incomplete_fallback(
+        &self,
+        other: &Self,
+        conservative_incomplete: bool,
+    ) -> bool {
         let exact_match = if cfg!(any(target_os = "macos", target_os = "windows")) {
             self.norm.eq_ignore_ascii_case(&other.norm)
         } else {
@@ -548,6 +625,16 @@ impl CompiledPattern {
             if mismatch {
                 return false;
             }
+        }
+
+        // Splitting `{src/lib,tests}/foo.rs` on `/` produces invalid glob
+        // fragments. Treating those fragments as literals would miss its
+        // intersection with `src/**`, even though both match src/lib/foo.rs.
+        // Full-glob validity and disjoint literal prefixes were checked above;
+        // when the segment representation is incomplete, retain a potential
+        // conflict without expanding a possibly exponential set of alternates.
+        if !self.segments_are_complete || !other.segments_are_complete {
+            return conservative_incomplete;
         }
 
         // 2. Heuristic check for intersecting paths/globs
@@ -1185,6 +1272,138 @@ mod tests {
         assert!(p.matches("src/main.rs"));
         assert!(p.matches("src/Cargo.toml"));
         assert!(!p.matches("src/readme.md"));
+    }
+
+    #[test]
+    fn cross_segment_alternation_overlaps_globs_with_a_shared_path() {
+        for (left, right, witness) in [
+            ("{src/lib,tests}/foo.rs", "src/**", "src/lib/foo.rs"),
+            (
+                "src/{lib/foo,bar}/file.rs",
+                "src/**/file.rs",
+                "src/lib/foo/file.rs",
+            ),
+            (
+                "src/{api/v1,api/v2}/handler.rs",
+                "src/api/*/*.rs",
+                "src/api/v2/handler.rs",
+            ),
+            (
+                "{src/lib,docs/examples}/a*.rs",
+                "src/**/api.rs",
+                "src/lib/api.rs",
+            ),
+        ] {
+            let left_pattern = CompiledPattern::new(left);
+            let right_pattern = CompiledPattern::new(right);
+            assert!(
+                left_pattern.is_matchable(),
+                "left glob must compile: {left}"
+            );
+            assert!(
+                right_pattern.is_matchable(),
+                "right glob must compile: {right}"
+            );
+            // The actual glob matchers establish a concrete intersection
+            // independently of the overlap algorithm and its decomposition.
+            assert!(left_pattern.matches(witness), "{left} must match {witness}");
+            assert!(
+                right_pattern.matches(witness),
+                "{right} must match {witness}"
+            );
+            assert!(left_pattern.overlaps(&right_pattern), "{left} vs {right}");
+            assert!(right_pattern.overlaps(&left_pattern), "{right} vs {left}");
+            assert!(patterns_overlap(left, right), "cached {left} vs {right}");
+            assert!(patterns_overlap(right, left), "cached {right} vs {left}");
+        }
+    }
+
+    #[test]
+    fn cross_segment_alternation_cannot_hide_a_reserved_directory() {
+        let glob = CompiledPattern::new("{src/lib,tests}/foo.rs");
+        let directory = CompiledPattern::new("src/lib");
+        assert!(glob.matches("src/lib/foo.rs"));
+        assert!(glob.overlaps(&directory));
+        assert!(directory.overlaps(&glob));
+    }
+
+    #[test]
+    fn cross_segment_alternation_preserves_proven_disjointness_and_invalid_globs() {
+        let glob = CompiledPattern::new("src/{api/v1,api/v2}/handler.rs");
+        let other_root = CompiledPattern::new("docs/**");
+        assert!(glob.is_matchable());
+        assert!(!glob.overlaps(&other_root));
+        assert!(!other_root.overlaps(&glob));
+
+        let invalid = CompiledPattern::new("src/{api/v1,api/v2/handler.rs");
+        let candidate = CompiledPattern::new("src/**/handler.rs");
+        assert!(!invalid.is_matchable());
+        assert!(!invalid.overlaps(&candidate));
+        assert!(!candidate.overlaps(&invalid));
+    }
+
+    #[test]
+    fn proven_overlap_requires_evidence_instead_of_conservative_conflicts() {
+        let glob = CompiledPattern::new("src/{api/v1,api/v2}/handler.rs");
+        let unrelated = CompiledPattern::new("src/private");
+        assert!(
+            glob.overlaps(&unrelated),
+            "conflict detection stays conservative"
+        );
+        assert!(!glob.proves_overlap(&unrelated));
+        assert!(!unrelated.proves_overlap(&glob));
+
+        let concrete = CompiledPattern::new("src/api/v1/handler.rs");
+        assert!(glob.matches(concrete.normalized()));
+        assert!(glob.proves_overlap(&concrete));
+        assert!(concrete.proves_overlap(&glob));
+        let directory = CompiledPattern::new("src");
+        assert!(directory.proves_overlap(&glob));
+        assert!(glob.proves_overlap(&directory));
+
+        let invalid = CompiledPattern::new("src/[");
+        assert!(!invalid.is_matchable());
+        assert!(!directory.proves_overlap(&invalid));
+        assert!(!invalid.proves_overlap(&directory));
+        assert!(!invalid.proves_overlap(&invalid));
+
+        let other_glob = CompiledPattern::new("src/**/handler.rs");
+        assert!(glob.overlaps(&other_glob));
+        assert!(!glob.proves_overlap(&other_glob));
+        assert!(!other_glob.proves_overlap(&glob));
+        assert!(glob.proves_overlap(&glob));
+    }
+
+    #[test]
+    fn reservation_selection_does_not_expand_with_conservative_conflicts() {
+        let glob = CompiledPattern::new("src/{api/v1,api/v2}/handler.rs");
+        let unrelated = CompiledPattern::new("src/private");
+        assert!(glob.overlaps(&unrelated));
+        assert!(!glob.overlaps_for_selection(&unrelated));
+        assert!(!unrelated.overlaps_for_selection(&glob));
+
+        for selected in [
+            "src/api/v1/handler.rs",
+            "src",
+            "src/{api/v1,api/v2}/handler.rs",
+        ] {
+            let selected = CompiledPattern::new(selected);
+            assert!(glob.overlaps_for_selection(&selected));
+            assert!(selected.overlaps_for_selection(&glob));
+        }
+
+        // Existing supported glob filters remain symmetric: lease selection
+        // can express whole subtrees and intersecting simple glob patterns.
+        for (held, filter) in [
+            ("src/**", "src/main.rs"),
+            ("src/**/handler.rs", "src/api/*.rs"),
+            ("src/a*.rs", "src/*b.rs"),
+        ] {
+            let held = CompiledPattern::new(held);
+            let filter = CompiledPattern::new(filter);
+            assert!(held.overlaps_for_selection(&filter));
+            assert!(filter.overlaps_for_selection(&held));
+        }
     }
 
     #[test]

@@ -22,16 +22,8 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use mcp_agent_mail_core::pattern_overlap::CompiledPattern;
+use mcp_agent_mail_core::pattern_overlap::{CompiledPattern, routing_key};
 use std::sync::Arc;
-
-fn routing_key(s: &str) -> String {
-    if cfg!(any(target_os = "macos", target_os = "windows")) {
-        s.to_ascii_lowercase()
-    } else {
-        s.to_string()
-    }
-}
 
 /// Metadata from a reservation row needed for conflict reporting.
 #[derive(Debug, Clone)]
@@ -443,6 +435,10 @@ mod tests {
             Just("src/*.rs".to_string()),
             Just("src/auth/*".to_string()),
             Just("src/auth/**/*.rs".to_string()),
+            Just("Src/Main.rs".to_string()),
+            Just("SRC/**/*.rs".to_string()),
+            Just("{src/lib,tests}/foo.rs".to_string()),
+            Just("src/{api/v1,api/v2}/handler.rs".to_string()),
             Just("docs".to_string()),
             Just("docs/readme.md".to_string()),
             Just("docs/**".to_string()),

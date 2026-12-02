@@ -1818,10 +1818,10 @@ fn renewal_filter_matches(
                 matched = true;
                 break;
             }
-            // Match the same overlap semantics used by reservation conflict detection,
-            // so narrower literals can target broader held globs and vice versa.
+            // Preserve supported symmetric scope filters, but do not let a
+            // conservative conflict fallback widen a renewal or release.
             if mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(pat)
-                .overlaps(&row_pattern)
+                .overlaps_for_selection(&row_pattern)
             {
                 matched = true;
                 break;
@@ -10335,6 +10335,31 @@ mod tests {
             Some(&["src/main.rs".to_string()]),
             None,
         ));
+    }
+
+    #[test]
+    fn renewal_and_release_filters_do_not_expand_with_conservative_conflicts() {
+        let rows = [
+            reservation_row(42, 7, "src/{api/v1,api/v2}/handler.rs", 100, None),
+            reservation_row(43, 7, "src/private", 200, None),
+        ];
+        for (filter, selected_id, expiry) in [
+            ("src/private", 43, 200),
+            ("src/api/v1/handler.rs", 42, 100),
+            ("src/{api/v1,api/v2}/handler.rs", 42, 100),
+        ] {
+            let paths = [filter.to_string()];
+            assert_eq!(
+                collect_previous_expiries(&rows, 7, Some(&paths), None),
+                HashMap::from([(selected_id, expiry)]),
+                "renewal filter {filter} must retain its requested scope"
+            );
+            assert_eq!(
+                select_release_reservation_ids(&rows, 1, 7, Some(&paths), None, None),
+                [selected_id],
+                "release filter {filter} must retain its requested scope"
+            );
+        }
     }
 
     #[test]

@@ -1926,7 +1926,9 @@ impl ProjectConflictGraph {
     fn patterns_overlap(left: &str, right: &str) -> bool {
         let left = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(left);
         let right = mcp_agent_mail_core::pattern_overlap::CompiledPattern::cached(right);
-        left.overlaps(&right)
+        // Cleanup needs an applicable grant/release scope. A conservative
+        // possible conflict cannot justify discarding retained evidence.
+        left.overlaps_for_selection(&right)
     }
 
     fn is_wildcard_path_marker(path: &str) -> bool {
@@ -2458,6 +2460,38 @@ mod liveness_tests {
 #[cfg(test)]
 mod conflict_tests {
     use super::*;
+
+    #[test]
+    fn grant_and_release_preserve_unrelated_cross_segment_glob_conflicts() {
+        let pattern = "src/{api/v1,api/v2}/handler.rs";
+        for grant in [true, false] {
+            let mut graph = ProjectConflictGraph::default();
+            assert_eq!(
+                graph.record_blocking_conflict("Holder", "Waiter", pattern, pattern, 1, true),
+                ConflictAdmission::Added
+            );
+            let generation = graph.generation;
+            let unrelated = ["src/private".to_string()];
+            let removed = if grant {
+                graph.clear_blocked_conflicts_for_grant("Waiter", &unrelated)
+            } else {
+                graph.clear_holder_conflicts_for_release("Holder", &unrelated)
+            };
+            assert_eq!(removed, 0);
+            assert_eq!(graph.edge_count(), 1);
+            assert_eq!(graph.generation, generation);
+
+            let matched = ["src/api/v1/handler.rs".to_string()];
+            let removed = if grant {
+                graph.clear_blocked_conflicts_for_grant("Waiter", &matched)
+            } else {
+                graph.clear_holder_conflicts_for_release("Holder", &matched)
+            };
+            assert_eq!(removed, 1);
+            assert_eq!(graph.edge_count(), 0);
+            assert_eq!(graph.generation, generation + 1);
+        }
+    }
 
     #[test]
     fn empty_graph_no_cycles() {

@@ -672,22 +672,11 @@ fn reservations_prove_shared_scope_for_contact(
     recipient_patterns: &[CompiledPattern],
 ) -> bool {
     sender_patterns.iter().any(|sender_pattern| {
-        recipient_patterns.iter().any(|recipient_pattern| {
-            if sender_pattern.normalized() == recipient_pattern.normalized() {
-                return sender_pattern.is_matchable() && recipient_pattern.is_matchable();
-            }
-
-            // `CompiledPattern::overlaps` is intentionally conservative for
-            // reservation conflict detection; two unrelated globs can return
-            // true when the matcher cannot prove disjointness. Contact
-            // enforcement must fail closed, so only exact/glob or exact/exact
-            // overlaps are trusted here.
-            if sender_pattern.is_glob() && recipient_pattern.is_glob() {
-                return false;
-            }
-
-            sender_pattern.overlaps(recipient_pattern)
-        })
+        // Conflict detection may conservatively retain uncertain intersections.
+        // Permission to contact another agent requires proven shared scope.
+        recipient_patterns
+            .iter()
+            .any(|recipient_pattern| sender_pattern.proves_overlap(recipient_pattern))
     })
 }
 
@@ -8841,6 +8830,108 @@ mod tests {
         });
     }
 
+    #[test]
+    fn shared_scope_contact_requires_proven_reservation_overlap() {
+        with_messaging_mailbox(
+            &[
+                ("CONTACT_ENFORCEMENT_ENABLED", "1"),
+                ("MESSAGING_AUTO_HANDSHAKE_ON_BLOCK", "0"),
+                ("MESSAGING_SESSION_IDENTITY", "false"),
+            ],
+            |mailbox| {
+                let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+                rt.block_on(async {
+                    let cx = Cx::current().expect("runtime context");
+                    let ctx = McpContext::new(cx.clone(), 1);
+                    prepare_receipt_schema(&cx, &mailbox.database_path).await;
+                    let pool = get_db_pool().expect("private mailbox");
+                    let project =
+                        ensure_project_row(&cx, &pool, "/data/projects/shared-contact-scope").await;
+                    let project_id = project.id.unwrap();
+                    let sender = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    let recipient = register_agent_row(&cx, &pool, project_id, "RedFox").await;
+                    for (agent_id, pattern) in [
+                        (sender.id.unwrap(), "src/{api/v1,api/v2}/handler.rs"),
+                        (recipient.id.unwrap(), "src/private"),
+                    ] {
+                        queries::create_file_reservations(
+                            &cx,
+                            &pool,
+                            project_id,
+                            agent_id,
+                            &[pattern],
+                            3600,
+                            false,
+                            "contact scope evidence",
+                        )
+                        .await
+                        .into_result()
+                        .expect("reserve advisory shared scope");
+                    }
+                    let before = bearer_admission_counts(&cx, &pool).await;
+                    let denied =
+                        local_policy_probe(&ctx, &project, &sender, &recipient, 0, "send", None)
+                            .await
+                            .expect_err("a potential conflict cannot authorize contact");
+                    assert_eq!(
+                        crate::tool_util::tool_error_code(&denied),
+                        Some("CONTACT_REQUIRED")
+                    );
+                    assert_eq!(bearer_admission_counts(&cx, &pool).await, before);
+
+                    // A concrete path actually matched by the full alternation
+                    // supplies the missing proof without any contact handshake.
+                    queries::create_file_reservations(
+                        &cx,
+                        &pool,
+                        project_id,
+                        recipient.id.unwrap(),
+                        &["src/api/v1/handler.rs"],
+                        3600,
+                        false,
+                        "proven shared scope",
+                    )
+                    .await
+                    .into_result()
+                    .expect("reserve a concrete shared file");
+                    let sent: Value = serde_json::from_str(
+                        &local_policy_probe(&ctx, &project, &sender, &recipient, 0, "send", None)
+                            .await
+                            .expect("actual shared scope permits contact"),
+                    )
+                    .unwrap();
+                    let message_id = sent["deliveries"][0]["payload"]["id"].as_i64().unwrap();
+                    let inbox = queries::fetch_inbox(
+                        &cx,
+                        &pool,
+                        project_id,
+                        recipient.id.unwrap(),
+                        false,
+                        None,
+                        10,
+                    )
+                    .await
+                    .into_result()
+                    .expect("read actual scoped delivery");
+                    assert_eq!(inbox.len(), 1);
+                    assert_eq!(inbox[0].message.id, Some(message_id));
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("contact witness");
+                    assert_eq!(
+                        conn.query_sync("SELECT COUNT(*) FROM agent_links", &[])
+                            .expect("no handshake side effects")[0]
+                            .get_as::<i64>(0)
+                            .unwrap(),
+                        0
+                    );
+                });
+            },
+        );
+    }
+
     /// br-ivw0d: when the approved-contact lookup fails, an already-approved
     /// recipient must not be refused with `CONTACT_REQUIRED` ("request approval");
     /// the lookup fails open and counts the bypass (br-1i11.2.6).
@@ -13552,6 +13643,19 @@ mod tests {
             &sender_patterns,
             &recipient_patterns
         ));
+    }
+
+    #[test]
+    fn reservations_prove_shared_scope_for_contact_rejects_unproven_exact_glob_pairs() {
+        for (left, right) in [
+            ("src/{api/v1,api/v2}/handler.rs", "src/private"),
+            ("src", "src/["),
+        ] {
+            let left = [CompiledPattern::new(left)];
+            let right = [CompiledPattern::new(right)];
+            assert!(!reservations_prove_shared_scope_for_contact(&left, &right));
+            assert!(!reservations_prove_shared_scope_for_contact(&right, &left));
+        }
     }
 
     #[test]

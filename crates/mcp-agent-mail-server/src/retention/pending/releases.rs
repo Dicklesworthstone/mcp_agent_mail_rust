@@ -11,7 +11,6 @@
 //! All database pages and completion receipts in a pass precede archive work.
 //! A failed or blocked archive follow-up cannot strand that pass's closeouts.
 
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use asupersync::Cx;
@@ -20,6 +19,7 @@ use mcp_agent_mail_core::{Config, pattern_overlap::CompiledPattern};
 use mcp_agent_mail_db::{DbPool, FileReservationRow, queries};
 use mcp_agent_mail_storage::recovery::reservation_reconcile::reconcile_released_reservation;
 use mcp_agent_mail_tools::degraded_intents::{self as journal, QueuedReleaseIntentView};
+use mcp_agent_mail_tools::reservations::relativize_path;
 use mcp_agent_mail_tools::tool_util::{resolve_agent, resolve_existing_project};
 use serde_json::json;
 
@@ -183,79 +183,25 @@ pub(super) async fn replay_batch(
     Ok(report)
 }
 
-fn expand_tilde(input: &str) -> PathBuf {
-    if input == "~" || input.starts_with("~/") {
-        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-            let root = PathBuf::from(home);
-            return input
-                .strip_prefix("~/")
-                .map_or(root.clone(), |rest| root.join(rest));
-        }
-    }
-    PathBuf::from(input)
-}
-
-fn path_looks_absolute(input: &str) -> bool {
-    if input.starts_with("//") {
-        return false;
-    }
-    if Path::new(input).is_absolute() || input.starts_with("~/") || input == "~" {
-        return true;
-    }
-    let bytes = input.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'/' | b'\\')
-}
-
-fn normalize_parts(input: &str) -> Option<Vec<&str>> {
-    let mut parts = Vec::new();
-    for part in input.split(['/', '\\']) {
-        match part {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            other => parts.push(other),
-        }
-    }
-    Some(parts)
-}
-
 /// Apply the tool's lexical project-relative normalization, not filesystem
 /// canonicalization (a queued glob need not name an existing file).
 fn normalize_paths(root: &str, paths: Option<&[String]>) -> Result<Option<Vec<String>>, String> {
     let Some(paths) = paths else {
         return Ok(None);
     };
-    let root = expand_tilde(root).to_string_lossy().into_owned();
-    let root_parts =
-        normalize_parts(&root).ok_or_else(|| "invalid release project root".to_string())?;
+    if root.contains('\0') || relativize_path(root, root).is_none() {
+        return Err("invalid release project root".to_string());
+    }
     let mut normalized = Vec::with_capacity(paths.len());
     for path in paths {
         if path.contains('\0') {
             return Err("release path contains a NUL byte".to_string());
         }
-        let expanded = expand_tilde(path).to_string_lossy().into_owned();
-        let parts = normalize_parts(&expanded)
-            .ok_or_else(|| "release path escapes the project".to_string())?;
-        let relative = if path_looks_absolute(&expanded) {
-            if parts.len() < root_parts.len()
-                || !parts.iter().zip(&root_parts).all(|(part, root)| {
-                    if cfg!(windows) {
-                        part.eq_ignore_ascii_case(root)
-                    } else {
-                        part == root
-                    }
-                })
-            {
-                return Err("release path is outside the project".to_string());
-            }
-            parts[root_parts.len()..].join("/")
-        } else {
-            parts.join("/")
-        };
+        // Use the same root classification as live release/renew tools.
+        // Collapsing separators first can select an unrelated relative lease
+        // when a queued filter starts with `//` or a rooted backslash.
+        let relative = relativize_path(root, path)
+            .ok_or_else(|| "release path is outside the project".to_string())?;
         let compiled = CompiledPattern::cached(&relative);
         if relative.is_empty()
             || relative.contains("..")
@@ -286,7 +232,8 @@ fn matches_scope(
     paths.is_none_or(|patterns| {
         let row_pattern = CompiledPattern::cached(&row.path_pattern);
         patterns.iter().any(|pattern| {
-            row.path_pattern == *pattern || CompiledPattern::cached(pattern).overlaps(&row_pattern)
+            row.path_pattern == *pattern
+                || CompiledPattern::cached(pattern).overlaps_for_selection(&row_pattern)
         })
     })
 }
@@ -557,6 +504,10 @@ mod tests {
         for path in [
             "../outside",
             "/outside/a",
+            "//outside/a",
+            "\\outside\\a",
+            "C:src/a.rs",
+            "C:",
             "/replayer/a",
             "/replay",
             "src/[",
@@ -565,6 +516,12 @@ mod tests {
             assert!(
                 normalize_paths("/replay", Some(&[path.into()])).is_err(),
                 "{path:?}"
+            );
+        }
+        for root in ["../replay", "/../replay", "C:replay", "/replay\0"] {
+            assert!(
+                normalize_paths(root, Some(&["src/a.rs".into()])).is_err(),
+                "invalid root {root:?}"
             );
         }
     }
@@ -1389,6 +1346,147 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn replay_path_filter_does_not_release_a_conservative_glob_conflict() {
+        with_replay_mailbox(|cx, pool, config, _, _| {
+            let cutoff = mcp_agent_mail_db::now_micros();
+            seed_replay_lease(cx, pool, 1, "src/{api/v1,api/v2}/handler.rs", cutoff - 1);
+            seed_replay_lease(cx, pool, 2, "src/private", cutoff - 1);
+            queue_scope(
+                config,
+                cutoff,
+                "BlueLake",
+                Some(vec!["src/private".into()]),
+                None,
+            );
+            let mut cursor = Cursor::default();
+            let first = page_pass(cx, pool, config, &mut cursor);
+            assert_eq!(
+                (first.rows_released, first.completed, first.deferred),
+                (1, 1, 0)
+            );
+            let rows = fastmcp_core::block_on(queries::get_reservations_by_ids(cx, pool, &[1, 2]))
+                .into_result()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            for row in &rows {
+                assert_eq!(row.released_ts.is_some_and(|ts| ts > 0), row.id == Some(2));
+            }
+
+            // A concrete path matched by the full glob still selects the
+            // lease when its release is recovered from the durable journal.
+            queue_scope(
+                config,
+                cutoff + 1,
+                "BlueLake",
+                Some(vec!["src/api/v1/handler.rs".into()]),
+                None,
+            );
+            let second = page_pass(cx, pool, config, &mut cursor);
+            assert_eq!(
+                (second.rows_released, second.completed, second.deferred),
+                (1, 1, 0)
+            );
+            let rows = fastmcp_core::block_on(queries::get_reservations_by_ids(cx, pool, &[1, 2]))
+                .into_result()
+                .unwrap();
+            assert!(
+                rows.iter()
+                    .all(|row| row.released_ts.is_some_and(|ts| ts > 0))
+            );
+            assert!(
+                journal::read_queued_release_intents(config)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    #[cfg(not(windows))]
+    fn replay_rooted_aliases_release_intended_leases_and_preserve_relative_lookalikes() {
+        with_replay_mailbox(|cx, pool, config, _, project_key| {
+            let cutoff = mcp_agent_mail_db::now_micros();
+            let relative_root = project_key.trim_start_matches('/');
+            for (id, pattern) in [
+                (1, "src/slash.rs".to_string()),
+                (2, "src/backslash.rs".to_string()),
+                (3, format!("{relative_root}/src/slash.rs")),
+                (4, format!("{relative_root}/src/backslash.rs")),
+            ] {
+                seed_replay_lease(cx, pool, id, &pattern, cutoff - 1);
+            }
+            queue_scope(
+                config,
+                cutoff,
+                "BlueLake",
+                Some(vec![
+                    format!("/{project_key}/src/slash.rs"),
+                    format!("{project_key}/src/backslash.rs").replace('/', "\\"),
+                ]),
+                None,
+            );
+            let report = page_pass(cx, pool, config, &mut Cursor::default());
+            assert_eq!(
+                (report.rows_released, report.completed, report.deferred),
+                (2, 1, 0)
+            );
+            let rows =
+                fastmcp_core::block_on(queries::get_reservations_by_ids(cx, pool, &[1, 2, 3, 4]))
+                    .into_result()
+                    .unwrap();
+            assert_eq!(rows.len(), 4);
+            for row in rows {
+                assert_eq!(
+                    row.released_ts.is_some_and(|ts| ts > 0),
+                    row.id.is_some_and(|id| id <= 2),
+                    "rooted aliases must not select relative lookalike {}",
+                    row.path_pattern
+                );
+            }
+            assert!(
+                journal::read_queued_release_intents(config)
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+    }
+
+    #[test]
+    fn replay_foreign_or_drive_relative_paths_preserve_unrelated_leases() {
+        with_replay_mailbox(|cx, pool, config, _, _| {
+            let cutoff = mcp_agent_mail_db::now_micros();
+            seed_replay_lease(cx, pool, 1, "outside/private.rs", cutoff - 1);
+            seed_replay_lease(cx, pool, 2, "C:src/drive.rs", cutoff - 1);
+            for path in [
+                "//outside/private.rs",
+                "\\outside\\private.rs",
+                "C:src/drive.rs",
+            ] {
+                queue_scope(config, cutoff, "BlueLake", Some(vec![path.into()]), None);
+            }
+            let report = page_pass(cx, pool, config, &mut Cursor::default());
+            assert_eq!(
+                (
+                    report.attempted,
+                    report.rows_released,
+                    report.completed,
+                    report.deferred
+                ),
+                (3, 0, 0, 3)
+            );
+            let rows = fastmcp_core::block_on(queries::get_reservations_by_ids(cx, pool, &[1, 2]))
+                .into_result()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert!(rows.iter().all(|row| row.released_ts.is_none()));
+            assert_eq!(
+                journal::read_queued_release_intents(config).unwrap().len(),
+                3
+            );
+        });
     }
 
     #[test]

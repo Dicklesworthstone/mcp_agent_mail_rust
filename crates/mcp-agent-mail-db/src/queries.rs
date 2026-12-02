@@ -23,7 +23,7 @@ use crate::timestamps::now_micros;
 use asupersync::{CancelReason, Outcome};
 use mcp_agent_mail_core::experience::validate_atc_context;
 use mcp_agent_mail_core::lock_order::{LockLevel, ObservedLock, ObservedLockGuard};
-use mcp_agent_mail_core::pattern_overlap::CompiledPattern;
+use mcp_agent_mail_core::pattern_overlap::{CompiledPattern, routing_key};
 use mcp_agent_mail_core::{
     ExperienceOutcome, ExperienceRow, ExperienceState, FEATURE_SCHEMA_VERSION, FeatureExtension,
     FeatureVector, NonExecutionReason, ResolutionKind, infer_feature_schema_version,
@@ -16777,12 +16777,12 @@ impl ReservationConflictIndex {
             let compiled = CompiledPattern::cached(&raw_pattern);
             if !compiled.is_glob() {
                 exact_by_path
-                    .entry(compiled.normalized().to_owned())
+                    .entry(routing_key(compiled.normalized()))
                     .or_insert_with(Vec::new)
                     .push(compiled);
             } else if let Some(prefix) = compiled.first_literal_segment() {
                 globs_by_prefix
-                    .entry(prefix.to_owned())
+                    .entry(routing_key(prefix))
                     .or_insert_with(Vec::new)
                     .push(compiled);
             } else {
@@ -16821,9 +16821,10 @@ impl ReservationConflictIndex {
         req_norm: &str,
         req_prefix: Option<&str>,
     ) -> Option<&'a CompiledPattern> {
+        let route_norm = routing_key(req_norm);
         if let Some(exact) = self
             .exact_by_path
-            .get(req_norm)
+            .get(&route_norm)
             .and_then(|entries| entries.first())
         {
             return Some(exact.as_ref());
@@ -16831,16 +16832,17 @@ impl ReservationConflictIndex {
 
         for slash_idx in req_norm.match_indices('/').map(|(idx, _)| idx) {
             let ancestor = &req_norm[..slash_idx];
+            let route_ancestor = routing_key(ancestor);
             if let Some(exact) = self
                 .exact_by_path
-                .get(ancestor)
+                .get(&route_ancestor)
                 .and_then(|entries| entries.first())
             {
                 return Some(exact.as_ref());
             }
         }
 
-        if let Some(descendant_prefix) = reservation_descendant_prefix(req_norm) {
+        if let Some(descendant_prefix) = reservation_descendant_prefix(&route_norm) {
             for (path, entries) in self.exact_by_path.range(descendant_prefix.clone()..) {
                 if !path.starts_with(&descendant_prefix) {
                     break;
@@ -16854,7 +16856,7 @@ impl ReservationConflictIndex {
         if let Some(prefix) = req_prefix {
             return self
                 .globs_by_prefix
-                .get(prefix)
+                .get(&routing_key(prefix))
                 .and_then(|entries| entries.iter().find(|pat| pat.overlaps(request_pat)))
                 .map(Arc::as_ref);
         }
@@ -16872,7 +16874,8 @@ impl ReservationConflictIndex {
         req_prefix: Option<&str>,
     ) -> Option<&'a CompiledPattern> {
         if let Some(prefix) = req_prefix {
-            if let Some(exact) = self.exact_by_path.get(prefix).and_then(|entries| {
+            let route_prefix = routing_key(prefix);
+            if let Some(exact) = self.exact_by_path.get(&route_prefix).and_then(|entries| {
                 entries.iter().find(|exact_pat| {
                     request_pat.matches(exact_pat.normalized()) || exact_pat.overlaps(request_pat)
                 })
@@ -16880,7 +16883,7 @@ impl ReservationConflictIndex {
                 return Some(exact.as_ref());
             }
 
-            if let Some(descendant_prefix) = reservation_descendant_prefix(prefix) {
+            if let Some(descendant_prefix) = reservation_descendant_prefix(&route_prefix) {
                 for (path, entries) in self.exact_by_path.range(descendant_prefix.clone()..) {
                     if !path.starts_with(&descendant_prefix) {
                         break;
@@ -16896,7 +16899,7 @@ impl ReservationConflictIndex {
 
             return self
                 .globs_by_prefix
-                .get(prefix)
+                .get(&route_prefix)
                 .and_then(|entries| entries.iter().find(|pat| pat.overlaps(request_pat)))
                 .map(Arc::as_ref);
         }
@@ -37643,6 +37646,132 @@ mod tests {
                 .await;
             assert!(matches!(observed, Outcome::Err(_)));
             assert!(crate::corruption_circuit_breaker().is_tripped());
+        });
+    }
+
+    #[test]
+    fn reservation_conflict_index_respects_platform_case_policy() {
+        let case_insensitive = cfg!(any(target_os = "macos", target_os = "windows"));
+        for (left, right) in [
+            ("Src/Main.rs", "src/main.rs"),
+            ("Src", "src/lib.rs"),
+            ("Src/**/*.rs", "src/main.rs"),
+            ("Src/**/file.rs", "src/lib/*.rs"),
+            ("Src", "src/**/*.rs"),
+        ] {
+            for (held, requested) in [(left, right), (right, left)] {
+                let index = ReservationConflictIndex::build([held.to_string()]);
+                let request = CompiledPattern::new(requested);
+                assert_eq!(
+                    index.first_conflict(&request).is_some(),
+                    case_insensitive,
+                    "indexed case policy for {held} vs {requested}",
+                );
+            }
+        }
+
+        // Folding candidate keys must not broaden the match itself.
+        let index = ReservationConflictIndex::build(["Src/*.rs".to_string()]);
+        assert!(
+            index
+                .first_conflict(&CompiledPattern::new("src/*.txt"))
+                .is_none()
+        );
+        assert!(
+            index
+                .first_conflict(&CompiledPattern::new("other/main.rs"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn create_file_reservations_rechecks_pattern_identity_in_transaction() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (cx, pool, _dir) = setup_test_pool("reservation-pattern-identity.db");
+        let case_insensitive = cfg!(any(target_os = "macos", target_os = "windows"));
+
+        runtime.block_on(async {
+            let cases = [
+                ("{src/lib,tests}/foo.rs", "src/**", true),
+                ("src/{lib/foo,bar}/file.rs", "src/**/file.rs", true),
+                ("Src/Main.rs", "src/main.rs", case_insensitive),
+                ("Src/**", "src/main.rs", case_insensitive),
+            ];
+            for (index, (left, right, must_conflict)) in cases.into_iter().enumerate() {
+                for (reverse, (held, requested)) in
+                    [(left, right), (right, left)].into_iter().enumerate()
+                {
+                    let project = ensure_project(
+                        &cx,
+                        &pool,
+                        &format!("/reservation-pattern-identity-{index}-{reverse}"),
+                    )
+                    .await
+                    .into_result()
+                    .expect("project");
+                    let project_id = project.id.unwrap();
+                    let holder_id = register_agent(
+                        &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+                    )
+                    .await
+                    .into_result()
+                    .expect("holder")
+                    .id
+                    .unwrap();
+                    let requester_id = register_agent(
+                        &cx, &pool, project_id, "RedFox", "test", "test", None, None, None,
+                    )
+                    .await
+                    .into_result()
+                    .expect("requester")
+                    .id
+                    .unwrap();
+
+                    create_file_reservations(
+                        &cx,
+                        &pool,
+                        project_id,
+                        holder_id,
+                        &[held],
+                        3600,
+                        true,
+                        "holder",
+                    )
+                    .await
+                    .into_result()
+                    .expect("initial grant");
+                    // Call the writer directly: a stale tool-layer precheck
+                    // must never allow a second conflicting exclusive lease.
+                    let outcome = create_file_reservations(
+                        &cx,
+                        &pool,
+                        project_id,
+                        requester_id,
+                        &[requested],
+                        3600,
+                        true,
+                        "requester",
+                    )
+                    .await;
+                    if must_conflict {
+                        assert!(
+                            matches!(outcome, Outcome::Err(DbError::ResourceBusy(ref message))
+                                if message.starts_with("Reservation conflict:")),
+                            "{held} vs {requested}: {outcome:?}",
+                        );
+                    } else {
+                        assert_eq!(outcome.into_result().expect("case-distinct grant").len(), 1);
+                    }
+                    let active = get_active_reservations(&cx, &pool, project_id)
+                        .await
+                        .into_result()
+                        .expect("durable reservation state");
+                    assert_eq!(active.len(), if must_conflict { 1 } else { 2 });
+                    assert!(active.iter().any(|row| row.path_pattern == held));
+                }
+            }
         });
     }
 
