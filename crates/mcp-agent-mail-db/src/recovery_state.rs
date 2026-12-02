@@ -2395,6 +2395,44 @@ pub fn try_with_archive_publication<T>(
     publish_locked(&state, pending, publish).map(Some)
 }
 
+/// Retain one generation authority while validating its sorted publication
+/// paths. Reopening it for every receipt repeats directory discovery under the
+/// shared state lock and can silently accept a replaced generation midway
+/// through a batch. Leaf opens still revalidate the retained directory, and
+/// every artifact rechecks the lock that serializes recovery-state publishers.
+#[derive(Default)]
+struct GitPublicationReader {
+    generation: Option<(String, JournalDirectory)>,
+}
+
+impl GitPublicationReader {
+    fn directory<'a>(
+        &'a mut self,
+        state: &'a LockedState,
+        generation: Option<&str>,
+    ) -> DbResult<&'a JournalDirectory> {
+        state.validate()?;
+        let Some(generation) = generation else {
+            self.generation = None;
+            return Ok(&state.directory);
+        };
+        if self
+            .generation
+            .as_ref()
+            .is_none_or(|(current, _)| current != generation)
+        {
+            // Close the previous generation before opening its replacement,
+            // keeping descriptor use independent of the number of generations.
+            self.generation = None;
+            self.generation = Some((generation.to_string(), state.generation(generation, false)?));
+        }
+        self.generation
+            .as_ref()
+            .map(|(_, directory)| directory)
+            .ok_or_else(|| state_error("Git generation", "generation reader is unavailable"))
+    }
+}
+
 fn publish_locked<T>(
     state: &LockedState,
     pending: &[String],
@@ -2447,15 +2485,12 @@ fn publish_locked<T>(
     // A write-ahead entry can survive a failed artifact write. Never let Git's
     // missing-path behavior turn that debt into removal of a committed file.
     let mut publication = Vec::with_capacity(paths.paths.len());
+    let mut reader = GitPublicationReader::default();
     for path in paths.paths {
         let (name, generation) = git_artifact_parts(&path)?;
-        let file = if let Some(generation) = generation {
-            state
-                .generation(generation, false)?
-                .open_file(name, JournalFileMode::Read)
-        } else {
-            state.directory.open_file(name, JournalFileMode::Read)
-        };
+        let file = reader
+            .directory(state, generation)?
+            .open_file(name, JournalFileMode::Read);
         if let Err(error) = file {
             // An interrupted generation switch can leave intent for a baseline
             // that never became active, or for superseding the still-active
@@ -2474,6 +2509,7 @@ fn publish_locked<T>(
         }
         publication.push(path);
     }
+    drop(reader);
     let result = publish(&publication)?;
     state.validate()?;
     // On an error or unwind the old debt is untouched. A crash after Git's
@@ -6205,8 +6241,10 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let first = database();
         let old = ensure_checkpoint(&first, root.path()).unwrap();
+        persist_receipts(&first, root.path(), 29, &[41, 52]).unwrap();
         let replacement = database();
         let new = ensure_checkpoint(&replacement, root.path()).unwrap();
+        persist_receipts(&replacement, root.path(), 29, &[41, 52]).unwrap();
         let old_path = format!(
             "{DIRECTORY}/{}/{BASELINE_FILE}",
             generation_directory(&old.generation).unwrap()
@@ -6219,9 +6257,81 @@ mod tests {
             assert!(paths.contains(&expected));
             assert!(paths.contains(&format!("{DIRECTORY}/{MANIFEST_FILE}")));
             assert!(paths.contains(&format!("{DIRECTORY}/{READ_REVISION_FILE}")));
+            for generation in [&old.generation, &new.generation] {
+                let prefix = format!(
+                    "{DIRECTORY}/{}/receipt-",
+                    generation_directory(generation).unwrap()
+                );
+                assert_eq!(
+                    paths
+                        .iter()
+                        .filter(|path| path.starts_with(&prefix))
+                        .count(),
+                    2,
+                    "both generations retain all of their receipt publication debt"
+                );
+            }
+            assert!(paths.windows(2).all(|pair| pair[0] < pair[1]));
             Ok(())
         })
         .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_publication_reader_refuses_replaced_generation_lock_and_leaf_authority() {
+        for replacement in ["generation", "lock", "leaf_symlink", "leaf_hardlink"] {
+            let root = tempfile::tempdir().unwrap();
+            let conn = database();
+            let manifest = ensure_checkpoint(&conn, root.path()).unwrap();
+            let state = LockedState::open(root.path(), false).unwrap();
+            let mut reader = GitPublicationReader::default();
+            let generation = Some(manifest.generation.as_str());
+            reader
+                .directory(&state, generation)
+                .unwrap()
+                .open_file(BASELINE_FILE, JournalFileMode::Read)
+                .unwrap();
+            let directory = root
+                .path()
+                .join(DIRECTORY)
+                .join(generation_directory(&manifest.generation).unwrap());
+            let baseline = directory.join(BASELINE_FILE);
+            let original = std::fs::read(&baseline).unwrap();
+            let journal = root.path().join(DIRECTORY).join(GIT_PENDING_FILE);
+            let debt = std::fs::read(&journal).unwrap();
+            let preserved = root.path().join("preserved-authority");
+
+            match replacement {
+                "generation" => {
+                    std::fs::rename(&directory, &preserved).unwrap();
+                    std::fs::create_dir(&directory).unwrap();
+                    std::fs::write(&baseline, &original).unwrap();
+                }
+                "lock" => {
+                    let lock = root.path().join(DIRECTORY).join(LOCK_FILE);
+                    std::fs::rename(&lock, &preserved).unwrap();
+                    std::fs::write(lock, b"replacement lock").unwrap();
+                }
+                "leaf_symlink" => {
+                    std::fs::rename(&baseline, &preserved).unwrap();
+                    std::os::unix::fs::symlink(&preserved, &baseline).unwrap();
+                }
+                _ => {
+                    std::fs::rename(&baseline, &preserved).unwrap();
+                    std::fs::hard_link(&preserved, &baseline).unwrap();
+                }
+            }
+
+            let second_read = reader.directory(&state, generation).and_then(|directory| {
+                directory
+                    .open_file(BASELINE_FILE, JournalFileMode::Read)
+                    .map_err(|error| state_error("Git artifact", error))
+            });
+            assert!(second_read.is_err(), "{replacement}");
+            assert_eq!(std::fs::read(&journal).unwrap(), debt, "{replacement}");
+            assert_eq!(std::fs::read(&baseline).unwrap(), original, "{replacement}");
+        }
     }
 
     #[test]
