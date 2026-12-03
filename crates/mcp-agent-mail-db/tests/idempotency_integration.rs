@@ -1616,6 +1616,543 @@ fn file_reservation_idempotent_replays_and_conflicts() {
     );
 }
 
+fn assert_live_salvage_preserves_reservation_retry(released: bool, archived: bool) {
+    use mcp_agent_mail_db::{CanonicalDbConn, DbConn};
+    use sqlmodel_core::Value;
+
+    const KEY: &str = "recovered-reservation";
+    const FINGERPRINT: &str = "opaque:original-reservation-request";
+    const PATH: &str = "src/recovered.rs";
+    let (pool, dir, source_path) = make_pool();
+    let project = setup_project(&pool);
+    let owner = setup_agent(&pool, project, "GreenCastle");
+    let IdempotentOutcome::Fresh(original) =
+        reserve_idem(&pool, project, owner, PATH, KEY, FINGERPRINT)
+    else {
+        panic!("initial reservation must commit");
+    };
+    let original_id = original[0].id.unwrap();
+    let live_pool = &pool;
+    let current = block_on(|cx| async move {
+        queries::create_file_reservations(
+            &cx,
+            live_pool,
+            project,
+            owner,
+            &[PATH],
+            7200,
+            false,
+            "newer intent",
+        )
+        .await
+    })
+    .into_result()
+    .expect("advance the same lease's mutable intent");
+    assert_eq!(current[0].id, Some(original_id));
+    assert!(current[0].revision > original[0].revision);
+    assert!(current[0].expires_ts > original[0].expires_ts);
+    if released {
+        assert_eq!(
+            block_on(|cx| async move {
+                queries::release_reservations_by_ids(&cx, live_pool, &[original_id]).await
+            })
+            .into_result()
+            .unwrap(),
+            1
+        );
+        let peer = setup_agent(&pool, project, "BlueLake");
+        let peer_rows = block_on(|cx| async move {
+            queries::create_file_reservations(
+                &cx,
+                live_pool,
+                project,
+                peer,
+                &[PATH],
+                3600,
+                true,
+                "peer after release",
+            )
+            .await
+        })
+        .into_result()
+        .expect("peer may acquire a released path");
+        assert_ne!(peer_rows[0].id, Some(original_id));
+    }
+    let source = DbConn::open_file(source_path.display().to_string()).unwrap();
+    let identity = source
+        .query_sync(
+            "SELECT slug, human_key FROM projects WHERE id = ?",
+            &[Value::BigInt(project)],
+        )
+        .unwrap();
+    let slug = identity[0].get_as::<String>(0).unwrap();
+    let human_key = identity[0].get_as::<String>(1).unwrap();
+    let generation = source
+        .query_sync(
+            "SELECT generation_id FROM db_identity WHERE singleton = 0",
+            &[],
+        )
+        .unwrap()[0]
+        .get_as::<String>(0)
+        .unwrap();
+    let claim = source
+        .query_sync(
+            "SELECT result_json, created_ts, expires_ts FROM idempotency_keys \
+         WHERE project_id = ? AND tool = 'file_reservation_paths' AND idempotency_key = ?",
+            &[Value::BigInt(project), Value::Text(KEY.to_string())],
+        )
+        .unwrap();
+    let mut expected: serde_json::Value =
+        serde_json::from_str(&claim[0].get_as::<String>(0).unwrap()).unwrap();
+    assert_eq!(expected, serde_json::to_value(&original).unwrap());
+    let claim_created = claim[0].get_as::<i64>(1).unwrap();
+    let claim_expires = claim[0].get_as::<i64>(2).unwrap();
+    let original_releases = source
+        .query_sync(
+            "SELECT released_ts FROM file_reservation_releases WHERE reservation_id = ?",
+            &[Value::BigInt(original_id)],
+        )
+        .unwrap();
+    let original_release = original_releases
+        .first()
+        .map(|row| row.get_as::<i64>(0).unwrap());
+    assert_eq!(original_release.is_some(), released);
+    drop(source);
+    drop(pool);
+
+    // Occupy every original numeric identity with an unrelated archived lease.
+    // The claim must follow the validated maps rather than the old counters.
+    let storage = dir.path().join("reservation-archive");
+    let occupied = storage.join("projects/aaa-occupied");
+    std::fs::create_dir_all(occupied.join("agents/ArchiveOwner")).unwrap();
+    std::fs::create_dir_all(occupied.join("file_reservations")).unwrap();
+    std::fs::write(
+        occupied.join("project.json"),
+        serde_json::json!({
+            "id": project, "slug": "aaa-occupied", "human_key": "/aaa-occupied", "created_at": 17,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        occupied.join("agents/ArchiveOwner/profile.json"),
+        serde_json::json!({
+            "id": owner, "project_id": project, "name": "ArchiveOwner",
+            "program": "test", "model": "test", "inception_ts": 17, "last_active_ts": 17,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        occupied.join("file_reservations/occupied.json"),
+        serde_json::json!({
+            "id": original_id, "agent": "ArchiveOwner", "path_pattern": "unrelated/**",
+            "exclusive": true, "reason": "unrelated lease", "created_ts": 17,
+            "expires_ts": 18, "released_ts": 18, "revision": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    if archived {
+        // Same-generation archive provenance admits the original historical
+        // snapshot, while live salvage owns its later revision and release.
+        let home = storage.join("projects").join(&slug);
+        std::fs::create_dir_all(home.join("agents/GreenCastle")).unwrap();
+        std::fs::create_dir_all(home.join("file_reservations")).unwrap();
+        std::fs::write(
+            home.join("project.json"),
+            serde_json::json!({
+                "id": project + 100, "slug": slug, "human_key": human_key, "created_at": 17,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join("agents/GreenCastle/profile.json"),
+            serde_json::json!({
+                "id": owner + 100, "project_id": project + 100, "name": "GreenCastle",
+                "program": "test", "model": "test", "inception_ts": 17, "last_active_ts": 17,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(format!(
+                "file_reservations/id-{original_id}-g{generation}.json"
+            )),
+            serde_json::json!({
+                "id": original_id, "db_generation": generation, "agent": "GreenCastle",
+                "path_pattern": PATH, "exclusive": original[0].exclusive != 0,
+                "reason": original[0].reason, "created_ts": original[0].created_ts,
+                "expires_ts": original[0].expires_ts, "released_ts": null,
+                "revision": original[0].revision,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+
+    let candidate = dir.path().join("reconstructed-reservations.db");
+    mcp_agent_mail_db::reconstruct::reconstruct_from_archive_with_live_salvage(
+        &candidate,
+        &storage,
+        &source_path,
+    )
+    .expect("recover the committed reservation claim and lease identity");
+    let recovered = CanonicalDbConn::open_file(candidate.display().to_string()).unwrap();
+    let mapped_project = recovered
+        .query_sync(
+            "SELECT id FROM projects WHERE human_key = ?",
+            &[Value::Text(human_key)],
+        )
+        .unwrap()[0]
+        .get_as::<i64>(0)
+        .unwrap();
+    let mapped_owner = recovered
+        .query_sync(
+            "SELECT id FROM agents WHERE project_id = ? AND name = 'GreenCastle'",
+            &[Value::BigInt(mapped_project)],
+        )
+        .unwrap()[0]
+        .get_as::<i64>(0)
+        .unwrap();
+    let lease = recovered
+        .query_sync(
+            "SELECT id, expires_ts, revision, exclusive, reason FROM file_reservations \
+         WHERE project_id = ? AND agent_id = ? AND path_pattern = ? AND created_ts = ?",
+            &[
+                Value::BigInt(mapped_project),
+                Value::BigInt(mapped_owner),
+                Value::Text(PATH.to_string()),
+                Value::BigInt(original[0].created_ts),
+            ],
+        )
+        .unwrap();
+    assert_eq!(lease.len(), 1);
+    let mapped_lease = lease[0].get_as::<i64>(0).unwrap();
+    assert_ne!(mapped_project, project);
+    assert_ne!(mapped_owner, owner);
+    assert_ne!(mapped_lease, original_id);
+    assert_eq!(lease[0].get_as::<i64>(1).unwrap(), current[0].expires_ts);
+    assert_eq!(lease[0].get_as::<i64>(2).unwrap(), current[0].revision);
+    assert_eq!(lease[0].get_as::<i64>(3).unwrap(), current[0].exclusive);
+    assert_eq!(lease[0].get_as::<String>(4).unwrap(), current[0].reason);
+    let ledger = recovered
+        .query_sync(
+            "SELECT released_ts FROM file_reservation_releases WHERE reservation_id = ?",
+            &[Value::BigInt(mapped_lease)],
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.first().map(|row| row.get_as::<i64>(0).unwrap()),
+        original_release
+    );
+    expected[0]["id"] = serde_json::json!(mapped_lease);
+    expected[0]["project_id"] = serde_json::json!(mapped_project);
+    expected[0]["agent_id"] = serde_json::json!(mapped_owner);
+    let retained = recovered
+        .query_sync(
+            "SELECT result_json, payload_fingerprint, created_ts, expires_ts FROM idempotency_keys \
+         WHERE project_id = ? AND tool = 'file_reservation_paths' AND idempotency_key = ?",
+            &[Value::BigInt(mapped_project), Value::Text(KEY.to_string())],
+        )
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&retained[0].get_as::<String>(0).unwrap())
+            .unwrap(),
+        expected
+    );
+    assert_eq!(retained[0].get_as::<String>(1).unwrap(), FINGERPRINT);
+    assert_eq!(retained[0].get_as::<i64>(2).unwrap(), claim_created);
+    assert_eq!(retained[0].get_as::<i64>(3).unwrap(), claim_expires);
+    drop(recovered);
+
+    let recovered_pool = DbPool::new(&DbPoolConfig {
+        database_url: format!("sqlite:///{}", candidate.display()),
+        storage_root: Some(storage),
+        run_migrations: false,
+        warmup_connections: 0,
+        ..Default::default()
+    })
+    .expect("admit recovered reservations through the production pool");
+    let replay = reserve_idem(
+        &recovered_pool,
+        mapped_project,
+        mapped_owner,
+        PATH,
+        KEY,
+        FINGERPRINT,
+    );
+    let IdempotentOutcome::Replayed(rows) = replay else {
+        panic!("recovery must not renew or reacquire a historical grant: {replay:?}");
+    };
+    assert_eq!(serde_json::to_value(rows).unwrap(), expected);
+    assert!(matches!(
+        reserve_idem(
+            &recovered_pool,
+            mapped_project,
+            mapped_owner,
+            "different/**",
+            KEY,
+            "changed-request",
+        ),
+        IdempotentOutcome::Conflict(_)
+    ));
+    assert_eq!(active_reservation_count(&recovered_pool, mapped_project), 1);
+    let after = DbConn::open_file(candidate.display().to_string()).unwrap();
+    let state = after
+        .query_sync(
+            "SELECT expires_ts, revision, exclusive, reason FROM file_reservations WHERE id = ?",
+            &[Value::BigInt(mapped_lease)],
+        )
+        .unwrap();
+    assert_eq!(state[0].get_as::<i64>(0).unwrap(), current[0].expires_ts);
+    assert_eq!(state[0].get_as::<i64>(1).unwrap(), current[0].revision);
+    assert_eq!(state[0].get_as::<i64>(2).unwrap(), current[0].exclusive);
+    assert_eq!(state[0].get_as::<String>(3).unwrap(), current[0].reason);
+    let ledger = after
+        .query_sync(
+            "SELECT released_ts FROM file_reservation_releases WHERE reservation_id = ?",
+            &[Value::BigInt(mapped_lease)],
+        )
+        .unwrap();
+    assert_eq!(
+        ledger.first().map(|row| row.get_as::<i64>(0).unwrap()),
+        original_release
+    );
+    assert_eq!(
+        after
+            .query_sync(
+                "SELECT COUNT(*) FROM file_reservations WHERE project_id = ?",
+                &[Value::BigInt(mapped_project)],
+            )
+            .unwrap()[0]
+            .get_as::<i64>(0)
+            .unwrap(),
+        if released { 2 } else { 1 }
+    );
+    assert_eq!(
+        count_rows(&candidate, "SELECT COUNT(*) FROM idempotency_keys"),
+        1
+    );
+}
+
+#[test]
+fn live_salvage_preserves_reservation_retry_without_renewing_active_lease() {
+    for archived in [false, true] {
+        assert_live_salvage_preserves_reservation_retry(false, archived);
+    }
+}
+
+#[test]
+fn live_salvage_preserves_reservation_retry_without_reacquiring_released_lease() {
+    for archived in [false, true] {
+        assert_live_salvage_preserves_reservation_retry(true, archived);
+    }
+}
+
+#[test]
+fn live_salvage_preserves_empty_reservation_grant_without_acquiring_later() {
+    use mcp_agent_mail_db::CanonicalDbConn;
+
+    let (pool, dir, source_path) = make_pool();
+    let project = setup_project(&pool);
+    let owner = setup_agent(&pool, project, "GreenCastle");
+    let live_pool = &pool;
+    let empty = block_on(|cx| async move {
+        // The tool fingerprints requested paths even when conflicts leave no
+        // paths to grant in the atomic DB call. That empty result is durable.
+        queries::create_file_reservations_idempotent(
+            &cx,
+            live_pool,
+            project,
+            owner,
+            &[],
+            3600,
+            true,
+            "reason",
+            IdempotencyClaim {
+                project_id: project,
+                tool: "file_reservation_paths",
+                key: "empty-grant",
+                fingerprint: "requested-src-after-conflict",
+            },
+        )
+        .await
+    })
+    .into_result()
+    .unwrap();
+    assert!(matches!(empty, IdempotentOutcome::Fresh(ref rows) if rows.is_empty()));
+    drop(pool);
+    let storage = dir.path().join("empty-archive");
+    std::fs::create_dir_all(storage.join("projects")).unwrap();
+    let candidate = dir.path().join("empty-grant.db");
+    mcp_agent_mail_db::reconstruct::reconstruct_from_archive_with_live_salvage(
+        &candidate,
+        &storage,
+        &source_path,
+    )
+    .expect("retain the empty grant's retry protection");
+    let recovered = CanonicalDbConn::open_file(candidate.display().to_string()).unwrap();
+    let identities = recovered
+        .query_sync(
+            "SELECT project_id, id FROM agents WHERE name = 'GreenCastle'",
+            &[],
+        )
+        .unwrap();
+    let mapped_project = identities[0].get_as::<i64>(0).unwrap();
+    let mapped_owner = identities[0].get_as::<i64>(1).unwrap();
+    drop(recovered);
+    let recovered_pool = DbPool::new(&DbPoolConfig {
+        database_url: format!("sqlite:///{}", candidate.display()),
+        storage_root: Some(storage),
+        run_migrations: false,
+        warmup_connections: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let replay = reserve_idem(
+        &recovered_pool,
+        mapped_project,
+        mapped_owner,
+        "src/**",
+        "empty-grant",
+        "requested-src-after-conflict",
+    );
+    assert!(matches!(replay, IdempotentOutcome::Replayed(ref rows) if rows.is_empty()));
+    assert!(matches!(
+        reserve_idem(
+            &recovered_pool,
+            mapped_project,
+            mapped_owner,
+            "different/**",
+            "empty-grant",
+            "different-request",
+        ),
+        IdempotentOutcome::Conflict(_)
+    ));
+    assert_eq!(
+        count_rows(&candidate, "SELECT COUNT(*) FROM file_reservations"),
+        0
+    );
+    assert_eq!(
+        count_rows(&candidate, "SELECT COUNT(*) FROM idempotency_keys"),
+        1
+    );
+}
+
+#[test]
+fn live_salvage_refuses_unverifiable_reservation_receipt_and_rolls_back_all_leases() {
+    use mcp_agent_mail_db::{CanonicalDbConn, DbConn};
+    use sqlmodel_core::Value;
+
+    for lost_release in [false, true] {
+        let (pool, dir, source_path) = make_pool();
+        let project = setup_project(&pool);
+        let owner = setup_agent(&pool, project, "GreenCastle");
+        reserve_idem(
+            &pool,
+            project,
+            owner,
+            "first/**",
+            "A-valid",
+            "first-request",
+        );
+        let IdempotentOutcome::Fresh(second) = reserve_idem(
+            &pool,
+            project,
+            owner,
+            "second/**",
+            "Z-invalid",
+            "second-request",
+        ) else {
+            panic!("second reservation must be fresh");
+        };
+        let source = DbConn::open_file(source_path.display().to_string()).unwrap();
+        if lost_release {
+            // Ledger membership is terminal even with timestamp zero. The
+            // existing merger skips that marker, so the claim must refuse
+            // promotion instead of certifying a resurrected active lease.
+            source.execute_sync(
+                "INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (?, 0)",
+                &[Value::BigInt(second[0].id.unwrap())],
+            ).unwrap();
+        } else {
+            let mut wrong: serde_json::Value = serde_json::to_value(&second).unwrap();
+            wrong[0]["path_pattern"] = serde_json::json!("unrelated/**");
+            source.execute_sync(
+                "UPDATE idempotency_keys SET result_json = ? WHERE idempotency_key = 'Z-invalid'",
+                &[Value::Text(wrong.to_string())],
+            ).unwrap();
+        }
+        let recorded: Vec<String> = source
+            .query_sync(
+                "SELECT result_json FROM idempotency_keys ORDER BY idempotency_key",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get_as::<String>(0).unwrap())
+            .collect();
+        drop(source);
+        drop(pool);
+        let storage = dir.path().join("empty-archive");
+        std::fs::create_dir_all(storage.join("projects")).unwrap();
+        let candidate = dir.path().join("refused-reservation.db");
+        let error = mcp_agent_mail_db::reconstruct::reconstruct_from_archive_with_live_salvage(
+            &candidate,
+            &storage,
+            &source_path,
+        )
+        .expect_err("unverifiable reservation receipts must protect the entire merge");
+        let detail = error.to_string();
+        assert!(detail.contains("send idempotency recovery refused:"));
+        assert!(
+            detail.contains(if lost_release {
+                "terminal source lease became active"
+            } else {
+                "recorded immutable lease identity differs"
+            }),
+            "{detail}"
+        );
+        let refused = CanonicalDbConn::open_file(candidate.display().to_string()).unwrap();
+        for table in [
+            "idempotency_keys",
+            "file_reservations",
+            "file_reservation_releases",
+            "projects",
+            "agents",
+        ] {
+            assert_eq!(
+                refused
+                    .query_sync(&format!("SELECT COUNT(*) FROM {table}"), &[],)
+                    .unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                0,
+                "rollback {table}"
+            );
+        }
+        drop(refused);
+        let unchanged = DbConn::open_file(source_path.display().to_string()).unwrap();
+        let after: Vec<String> = unchanged
+            .query_sync(
+                "SELECT result_json FROM idempotency_keys ORDER BY idempotency_key",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get_as::<String>(0).unwrap())
+            .collect();
+        assert_eq!(after, recorded);
+        assert_eq!(
+            count_rows(&source_path, "SELECT COUNT(*) FROM file_reservations"),
+            2
+        );
+    }
+}
+
 #[test]
 fn idempotency_lookup_is_read_only_and_preserves_scope_and_expired_rows() {
     let (pool, _dir, db_path) = make_pool();

@@ -1,12 +1,12 @@
-//! Preserve committed message retry receipts when a readable database is salvaged.
+//! Preserve committed mutation retry receipts when a readable database is salvaged.
 //!
-//! Canonical message archives do not contain idempotency claims. Losing a live
-//! claim while retaining its message would make a timeout retry send twice.
+//! Canonical archives do not contain idempotency claims. Losing a live claim
+//! can make a timeout retry send twice or renew/reacquire a historical lease.
 //! This lane runs inside reconstruction's existing merge transaction, after
-//! project, agent, message and recipient identities have settled.
+//! project, agent, message, recipient and reservation identities have settled.
 
 use crate::error::{DbError, DbResult};
-use crate::models::MessageRow;
+use crate::models::{FileReservationRow, MessageRow};
 use crate::pool::SyncQuery;
 use serde::Deserialize;
 use serde_json::Value as JsonValue;
@@ -39,7 +39,7 @@ pub fn protect_error(error: DbError) -> DbError {
     if is_refusal(&error) {
         error
     } else {
-        refusal("merge must retain committed message receipts", error)
+        refusal("merge must retain committed mutation receipts", error)
     }
 }
 
@@ -125,7 +125,7 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     if !query(
         source,
         "SELECT 1 AS invalid FROM idempotency_keys \
-         WHERE tool IN ('send_message', 'reply_message') \
+         WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths') \
            AND typeof(expires_ts) <> 'integer' LIMIT 1",
         &[],
     )?
@@ -136,11 +136,25 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     recovery.has_live_claims = !query(
         source,
         "SELECT 1 AS live FROM idempotency_keys \
-         WHERE tool IN ('send_message', 'reply_message') AND expires_ts >= ? LIMIT 1",
+         WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths') \
+           AND expires_ts >= ? LIMIT 1",
         &[Value::BigInt(cutoff)],
     )?
     .is_empty();
     if !recovery.has_live_claims {
+        return Ok(recovery);
+    }
+
+    // Reservation-only receipts do not require message schema authority.
+    // Their lease identities are checked when the bounded result is read.
+    if query(
+        source,
+        "SELECT 1 AS live FROM idempotency_keys \
+         WHERE tool IN ('send_message', 'reply_message') AND expires_ts >= ? LIMIT 1",
+        &[Value::BigInt(cutoff)],
+    )?
+    .is_empty()
+    {
         return Ok(recovery);
     }
 
@@ -580,22 +594,202 @@ fn verify_reply_parent(
     verify_message(target, &parent, true, true)
 }
 
-/// Restore unexpired message-creation claims inside the caller's merge transaction.
+fn reservation_schema(conn: &impl SyncQuery) -> DbResult<(bool, bool)> {
+    if !real_table_exists(conn, "file_reservations")? {
+        return Err(refusal(
+            "reservation schema",
+            "recorded leases require their table",
+        ));
+    }
+    let mut has_revision = false;
+    for column in query(conn, "PRAGMA table_info(file_reservations)", &[])? {
+        if field!(column, "name", String).eq_ignore_ascii_case("revision") {
+            has_revision = true;
+        }
+    }
+    if !has_revision && migration_applied(conn, "v37_file_reservations_revision")? {
+        return Err(refusal(
+            "reservation schema",
+            "migration ledger requires the missing revision column",
+        ));
+    }
+    let has_release_ledger = real_table_exists(conn, "file_reservation_releases")?;
+    if !has_release_ledger && migration_applied(conn, "v14_create_file_reservation_releases")? {
+        return Err(refusal(
+            "reservation schema",
+            "migration ledger requires the missing release ledger",
+        ));
+    }
+    Ok((has_revision, has_release_ledger))
+}
+
+fn verify_reservation(
+    conn: &impl SyncQuery,
+    expected: &FileReservationRow,
+    schema: (bool, bool),
+) -> DbResult<bool> {
+    let id = expected
+        .id
+        .filter(|id| *id > 0)
+        .ok_or_else(|| refusal("reservation result", "missing positive reservation id"))?;
+    if expected.path_pattern.trim().is_empty()
+        || !matches!(expected.exclusive, 0 | 1)
+        || expected.revision < 0
+    {
+        return Err(refusal("reservation result", "invalid recorded lease"));
+    }
+    let revision = if schema.0 { "revision" } else { "0" };
+    let active = if schema.1 {
+        crate::queries::ACTIVE_RESERVATION_PREDICATE
+    } else {
+        crate::queries::ACTIVE_RESERVATION_LEGACY_PREDICATE
+    };
+    let rows = query(
+        conn,
+        &format!(
+            "SELECT project_id, agent_id, path_pattern, created_ts, exclusive, reason, expires_ts, \
+             {revision} AS revision, CASE WHEN ({active}) THEN 0 ELSE 1 END AS terminal \
+             FROM file_reservations \
+             WHERE id = ? AND length(CAST(path_pattern AS BLOB)) + length(CAST(reason AS BLOB)) <= ?"
+        ),
+        &[
+            Value::BigInt(id),
+            Value::BigInt(
+                i64::try_from(crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES).unwrap_or(i64::MAX),
+            ),
+        ],
+    )?;
+    let row = one(&rows, "reservation missing or beyond archive size limit")?;
+    if field!(row, "project_id", i64) != expected.project_id
+        || field!(row, "agent_id", i64) != expected.agent_id
+        || field!(row, "path_pattern", String) != expected.path_pattern
+        || field!(row, "created_ts", i64) != expected.created_ts
+    {
+        return Err(refusal(
+            "reservation identity",
+            "recorded immutable lease identity differs",
+        ));
+    }
+    let current_revision = field!(row, "revision", i64);
+    if current_revision < expected.revision
+        || (expected.revision > 0
+            && current_revision == expected.revision
+            && (field!(row, "exclusive", i64) != expected.exclusive
+                || field!(row, "reason", String) != expected.reason
+                || field!(row, "expires_ts", i64) != expected.expires_ts))
+    {
+        return Err(refusal(
+            "reservation revision",
+            "recorded grant contradicts the current lease revision",
+        ));
+    }
+    // Renewals, mode/reason changes and terminal releases may postdate the
+    // original grant. The receipt keeps its historical result; it must never
+    // copy that state back over the reconstructed lease or its release ledger.
+    Ok(field!(row, "terminal", i64) != 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mapped_reservation_result(
+    source: &impl SyncQuery,
+    target: &impl SyncQuery,
+    raw: &str,
+    source_scope: i64,
+    target_scope: i64,
+    agent_ids: &HashMap<i64, i64>,
+    reservation_ids: &HashMap<i64, i64>,
+    coalesced_reservation_targets: &HashSet<i64>,
+) -> DbResult<JsonValue> {
+    // Deserialize typed rows first: duplicate known identity fields must not
+    // be silently collapsed by serde_json::Value before validation.
+    let receipts: Vec<FileReservationRow> =
+        serde_json::from_str(raw).map_err(|error| refusal("reservation result", error))?;
+    let mut result: JsonValue =
+        serde_json::from_str(raw).map_err(|error| refusal("reservation result", error))?;
+    let objects = result
+        .as_array_mut()
+        .ok_or_else(|| refusal("reservation result", "expected a JSON array"))?;
+    if receipts.is_empty() {
+        // [] is a committed empty grant, not an absent claim. Retaining it needs
+        // only the verified project scope and prevents a retry from acquiring
+        // leases after the original request's conflicts have disappeared.
+        return Ok(result);
+    }
+    let source_schema = reservation_schema(source)?;
+    let target_schema = reservation_schema(target)?;
+    let source_owner = receipts.first().map(|receipt| receipt.agent_id);
+    for (mut receipt, object) in receipts.into_iter().zip(objects) {
+        if receipt.project_id != source_scope || Some(receipt.agent_id) != source_owner {
+            return Err(refusal(
+                "reservation scope",
+                "grant contains a different project or holder",
+            ));
+        }
+        let source_terminal = verify_reservation(source, &receipt, source_schema)?;
+        let target_owner = mapped_id(agent_ids, receipt.agent_id, "reservation holder")?;
+        let target_reservation =
+            mapped_id(reservation_ids, receipt.id.unwrap_or(0), "reservation")?;
+        if coalesced_reservation_targets.contains(&target_reservation) {
+            return Err(refusal(
+                "reservation mapping",
+                "distinct or unproven lease identities coalesced",
+            ));
+        }
+        verify_sender(
+            source,
+            target,
+            receipt.agent_id,
+            target_owner,
+            source_scope,
+            target_scope,
+        )?;
+        receipt.id = Some(target_reservation);
+        receipt.project_id = target_scope;
+        receipt.agent_id = target_owner;
+        let target_terminal = verify_reservation(target, &receipt, target_schema)?;
+        if source_terminal && !target_terminal {
+            return Err(refusal(
+                "reservation release authority",
+                "a terminal source lease became active in the candidate",
+            ));
+        }
+
+        let object = object
+            .as_object_mut()
+            .ok_or_else(|| refusal("reservation result", "expected a lease object"))?;
+        object.insert("id".to_string(), JsonValue::from(target_reservation));
+        object.insert("project_id".to_string(), JsonValue::from(target_scope));
+        object.insert("agent_id".to_string(), JsonValue::from(target_owner));
+    }
+    Ok(result)
+}
+
+/// Restore unexpired message and reservation claims in the merge transaction.
 ///
 /// Other tools have different recorded-result and request-identity contracts.
 /// A reply additionally requires its exact numeric parent to retain the same
 /// identity. Its opaque fingerprint is never rewritten during an id remap.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn salvage_send_claims(
     source: &impl SyncQuery,
     target: &crate::CanonicalDbConn,
     project_ids: &HashMap<i64, i64>,
     agent_ids: &HashMap<i64, i64>,
     message_ids: &HashMap<i64, i64>,
+    reservation_ids: &HashMap<i64, i64>,
+    coalesced_reservation_targets: &HashSet<i64>,
     recovery: &SendClaimRecovery,
 ) -> DbResult<()> {
     if !recovery.has_live_claims {
         return Ok(());
+    }
+
+    let mut coalesced_reservation_targets = coalesced_reservation_targets.clone();
+    let mut unique_reservation_targets = HashSet::new();
+    for target_id in reservation_ids.values() {
+        if !unique_reservation_targets.insert(*target_id) {
+            coalesced_reservation_targets.insert(*target_id);
+        }
     }
 
     let mut after: Option<(i64, String, String)> = None;
@@ -617,7 +811,7 @@ pub fn salvage_send_claims(
         } else {
             ""
         };
-        // inspect_source checked the storage type of every message expiry before
+        // inspect_source checked the storage type of every supported expiry before
         // this filter. Expired orphaned claims need no identity mapping.
         // Payloads contain entire messages; page only metadata and fetch one
         // bounded result separately. CASE bounds even corrupt key/fingerprint
@@ -636,7 +830,8 @@ pub fn salvage_send_claims(
                  created_ts, expires_ts, \
                  typeof(expires_ts) AS expires_type, typeof(created_ts) AS created_type, \
                  length(CAST(result_json AS BLOB)) AS result_bytes \
-                 FROM idempotency_keys WHERE tool IN ('send_message', 'reply_message') \
+                 FROM idempotency_keys \
+                 WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths') \
                    AND expires_ts >= ?{continuation} \
                  ORDER BY idempotency_keys.project_id, idempotency_keys.tool, idempotency_keys.idempotency_key \
                  LIMIT {METADATA_BATCH_ROWS}"
@@ -657,8 +852,11 @@ pub fn salvage_send_claims(
             }
             let source_scope = field!(row, "project_id", i64);
             let tool = field!(row, "tool", String);
-            if !matches!(tool.as_str(), "send_message" | "reply_message") {
-                return Err(refusal("claim metadata", "unexpected message tool"));
+            if !matches!(
+                tool.as_str(),
+                "send_message" | "reply_message" | "file_reservation_paths"
+            ) {
+                return Err(refusal("claim metadata", "unexpected mutation tool"));
             }
             let key = field!(row, "idempotency_key", String);
             after = Some((source_scope, tool.clone(), key.clone()));
@@ -702,64 +900,79 @@ pub fn salvage_send_claims(
                 ],
             )?;
             let raw = field!(one(&original, "recorded result")?, "result_json", String);
-            // Deserialize the typed row directly so duplicate known identity
-            // fields are rejected before building the editable JSON object.
-            let mut receipt: MessageRow =
-                serde_json::from_str(&raw).map_err(|error| refusal("recorded result", error))?;
-            verify_message(source, &receipt, false, recovery.source_has_topic)?;
-
             let target_scope = mapped_id(project_ids, source_scope, "claim project")?;
-            let target_project = mapped_id(project_ids, receipt.project_id, "delivery project")?;
-            let target_sender = mapped_id(agent_ids, receipt.sender_id, "sender")?;
-            let target_message = mapped_id(message_ids, receipt.id.unwrap_or(0), "message")?;
             verify_project(source, target, source_scope, target_scope)?;
-            verify_project(source, target, receipt.project_id, target_project)?;
-            // Cross-project sends are scoped to the sender's project while
-            // their MessageRow belongs to the recipient's delivery project.
-            verify_sender(
-                source,
-                target,
-                receipt.sender_id,
-                target_sender,
-                source_scope,
-                target_scope,
-            )?;
-            verify_deliveries(
-                source,
-                target,
-                receipt.id.unwrap_or(0),
-                target_message,
-                project_ids,
-                agent_ids,
-            )?;
-            if tool == "reply_message" {
-                verify_reply_parent(
+            let result = if tool == "file_reservation_paths" {
+                mapped_reservation_result(
+                    source,
+                    target,
+                    &raw,
+                    source_scope,
+                    target_scope,
+                    agent_ids,
+                    reservation_ids,
+                    &coalesced_reservation_targets,
+                )?
+            } else {
+                // Deserialize the typed row directly so duplicate known identity
+                // fields are rejected before building the editable JSON object.
+                let mut receipt: MessageRow = serde_json::from_str(&raw)
+                    .map_err(|error| refusal("recorded result", error))?;
+                verify_message(source, &receipt, false, recovery.source_has_topic)?;
+
+                let target_project =
+                    mapped_id(project_ids, receipt.project_id, "delivery project")?;
+                let target_sender = mapped_id(agent_ids, receipt.sender_id, "sender")?;
+                let target_message = mapped_id(message_ids, receipt.id.unwrap_or(0), "message")?;
+                verify_project(source, target, receipt.project_id, target_project)?;
+                // Cross-project sends are scoped to the sender's project while
+                // their MessageRow belongs to the recipient's delivery project.
+                verify_sender(
+                    source,
+                    target,
+                    receipt.sender_id,
+                    target_sender,
+                    source_scope,
+                    target_scope,
+                )?;
+                verify_deliveries(
                     source,
                     target,
                     receipt.id.unwrap_or(0),
                     target_message,
                     project_ids,
                     agent_ids,
-                    message_ids,
-                    recovery.source_has_topic,
                 )?;
-            }
-            receipt.id = Some(target_message);
-            receipt.project_id = target_project;
-            receipt.sender_id = target_sender;
-            verify_message(target, &receipt, true, true)?;
+                if tool == "reply_message" {
+                    verify_reply_parent(
+                        source,
+                        target,
+                        receipt.id.unwrap_or(0),
+                        target_message,
+                        project_ids,
+                        agent_ids,
+                        message_ids,
+                        recovery.source_has_topic,
+                    )?;
+                }
+                receipt.id = Some(target_message);
+                receipt.project_id = target_project;
+                receipt.sender_id = target_sender;
+                verify_message(target, &receipt, true, true)?;
 
-            // Preserve the original payload, including thread_id, list order,
-            // nested JSON strings and any future receipt fields. Only the
-            // three database identity fields need translation.
-            let mut result: JsonValue =
-                serde_json::from_str(&raw).map_err(|error| refusal("recorded result", error))?;
-            let object = result
-                .as_object_mut()
-                .ok_or_else(|| refusal("recorded result", "expected a JSON object"))?;
-            object.insert("id".to_string(), JsonValue::from(target_message));
-            object.insert("project_id".to_string(), JsonValue::from(target_project));
-            object.insert("sender_id".to_string(), JsonValue::from(target_sender));
+                // Preserve the original payload, including thread_id, list order,
+                // nested JSON strings and any future receipt fields. Only the
+                // three database identity fields need translation.
+                let mut result: JsonValue = serde_json::from_str(&raw)
+                    .map_err(|error| refusal("recorded result", error))?;
+                let object = result
+                    .as_object_mut()
+                    .ok_or_else(|| refusal("recorded result", "expected a JSON object"))?;
+                object.insert("id".to_string(), JsonValue::from(target_message));
+                object.insert("project_id".to_string(), JsonValue::from(target_project));
+                object.insert("sender_id".to_string(), JsonValue::from(target_sender));
+                result
+            };
             let result = serde_json::to_string(&result)
                 .map_err(|error| refusal("encode mapped result", error))?;
             // Never ignore a key collision introduced by coalesced projects.
@@ -891,6 +1104,8 @@ mod tests {
             &HashMap::from([(101, 1)]),
             &HashMap::from([(102, 2), (103, 3)]),
             &HashMap::from([(104, 4)]),
+            &HashMap::new(),
+            &HashSet::new(),
             &recovery,
         )
     }
@@ -930,8 +1145,383 @@ mod tests {
             &HashMap::from([(101, 1)]),
             &HashMap::from([(102, 2), (103, 3)]),
             &HashMap::from([(104, 4), (7, 7)]),
+            &HashMap::new(),
+            &HashSet::new(),
             &recovery,
         )
+    }
+
+    fn reservation_mailboxes() -> (CanonicalDbConn, CanonicalDbConn, FileReservationRow) {
+        let (source, _) = mailbox(100, true);
+        let (target, _) = mailbox(0, true);
+        for (conn, offset) in [(&source, 100), (&target, 0)] {
+            conn.execute_sync(
+                "INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, exclusive, reason, \
+                  created_ts, expires_ts, released_ts, revision) \
+                 VALUES (?, ?, ?, 'src/**', 0, 'newer intent', 42, 2000, NULL, 3)",
+                &[
+                    Value::BigInt(offset + 5),
+                    Value::BigInt(offset + 1),
+                    Value::BigInt(offset + 2),
+                ],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (?, 77)",
+                &[Value::BigInt(offset + 5)],
+            )
+            .unwrap();
+        }
+        let original = FileReservationRow {
+            id: Some(105),
+            project_id: 101,
+            agent_id: 102,
+            path_pattern: "src/**".to_string(),
+            exclusive: 1,
+            reason: "original intent".to_string(),
+            created_ts: 42,
+            expires_ts: 1000,
+            released_ts: None,
+            revision: 1,
+        };
+        (source, target, original)
+    }
+
+    fn record_reservation(conn: &CanonicalDbConn, raw: &str, key: &str, expires: i64) {
+        conn.execute_sync(
+            "INSERT INTO idempotency_keys \
+             (project_id, tool, idempotency_key, payload_fingerprint, result_json, created_ts, expires_ts) \
+             VALUES (101, 'file_reservation_paths', ?, 'reservation-fingerprint', ?, 1, ?)",
+            &[
+                Value::Text(key.to_string()),
+                Value::Text(raw.to_string()),
+                Value::BigInt(expires),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn restore_reservations(
+        source: &CanonicalDbConn,
+        target: &CanonicalDbConn,
+        ids: &HashMap<i64, i64>,
+        coalesced: &HashSet<i64>,
+    ) -> DbResult<()> {
+        let recovery = inspect_source(source)?;
+        salvage_send_claims(
+            source,
+            target,
+            &HashMap::from([(101, 1)]),
+            &HashMap::from([(102, 2), (103, 3)]),
+            &HashMap::from([(104, 4)]),
+            ids,
+            coalesced,
+            &recovery,
+        )
+    }
+
+    #[test]
+    fn reservation_receipt_remaps_identity_and_keeps_historical_released_grant() {
+        let (source, target, original) = reservation_mailboxes();
+        let mut expected = serde_json::json!([original]);
+        expected[0]["future_result_field"] = serde_json::json!({"preserve": [2, 1]});
+        record_reservation(&source, &expected.to_string(), "same-key", i64::MAX);
+        record(
+            &source,
+            &parent_message(&source, 104, true).unwrap(),
+            "same-key",
+            i64::MAX,
+        );
+        restore_reservations(
+            &source,
+            &target,
+            &HashMap::from([(105, 5)]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        let rows = target
+            .query_sync(
+                "SELECT tool, result_json, payload_fingerprint, created_ts, expires_ts \
+                 FROM idempotency_keys ORDER BY tool",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].get_as::<String>(0).unwrap(),
+            "file_reservation_paths"
+        );
+        assert_eq!(rows[1].get_as::<String>(0).unwrap(), "send_message");
+        expected[0]["id"] = JsonValue::from(5);
+        expected[0]["project_id"] = JsonValue::from(1);
+        expected[0]["agent_id"] = JsonValue::from(2);
+        assert_eq!(
+            serde_json::from_str::<JsonValue>(&rows[0].get_as::<String>(1).unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            rows[0].get_as::<String>(2).unwrap(),
+            "reservation-fingerprint"
+        );
+        assert_eq!(rows[0].get_as::<i64>(3).unwrap(), 1);
+        assert_eq!(rows[0].get_as::<i64>(4).unwrap(), i64::MAX);
+        let state = target
+            .query_sync(
+                "SELECT r.exclusive, r.reason, r.expires_ts, r.revision, l.released_ts \
+                 FROM file_reservations r JOIN file_reservation_releases l ON l.reservation_id = r.id \
+                 WHERE r.id = 5",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(state[0].get_as::<i64>(0).unwrap(), 0);
+        assert_eq!(state[0].get_as::<String>(1).unwrap(), "newer intent");
+        assert_eq!(state[0].get_as::<i64>(2).unwrap(), 2000);
+        assert_eq!(state[0].get_as::<i64>(3).unwrap(), 3);
+        assert_eq!(state[0].get_as::<i64>(4).unwrap(), 77);
+    }
+
+    #[test]
+    fn reservation_receipt_refuses_missing_or_coalesced_lease_mapping() {
+        for (ids, coalesced) in [
+            (HashMap::new(), HashSet::new()),
+            (HashMap::from([(105, 5)]), HashSet::from([5])),
+            (HashMap::from([(105, 5), (106, 5)]), HashSet::new()),
+            (HashMap::from([(105, 99)]), HashSet::new()),
+        ] {
+            let (source, target, original) = reservation_mailboxes();
+            record_reservation(
+                &source,
+                &serde_json::json!([original]).to_string(),
+                "ambiguous",
+                i64::MAX,
+            );
+            let error = restore_reservations(&source, &target, &ids, &coalesced).unwrap_err();
+            assert!(is_refusal(&error), "{ids:?}, {coalesced:?}: {error}");
+            assert!(
+                target
+                    .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn reservation_receipt_refuses_changed_immutable_identity_on_either_side() {
+        for target_side in [false, true] {
+            for mutation in [
+                "UPDATE file_reservations SET path_pattern = 'different/**'",
+                "UPDATE file_reservations SET created_ts = 43",
+                "UPDATE agents SET name = 'DifferentOwner' WHERE name = 'RedFox'",
+            ] {
+                let (source, target, original) = reservation_mailboxes();
+                record_reservation(
+                    &source,
+                    &serde_json::json!([original]).to_string(),
+                    "changed",
+                    i64::MAX,
+                );
+                if target_side { &target } else { &source }
+                    .execute_raw(mutation)
+                    .unwrap();
+                let error = restore_reservations(
+                    &source,
+                    &target,
+                    &HashMap::from([(105, 5)]),
+                    &HashSet::new(),
+                )
+                .unwrap_err();
+                assert!(
+                    is_refusal(&error),
+                    "target={target_side}, {mutation}: {error}"
+                );
+                assert!(
+                    target
+                        .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reservation_receipt_preserves_terminal_ledger_membership_not_timestamp_guessing() {
+        for released in [0, -1, 77] {
+            let (source, target, original) = reservation_mailboxes();
+            record_reservation(
+                &source,
+                &serde_json::json!([original]).to_string(),
+                "terminal",
+                i64::MAX,
+            );
+            source
+                .execute_sync(
+                    "UPDATE file_reservation_releases SET released_ts = ?",
+                    &[Value::BigInt(released)],
+                )
+                .unwrap();
+            target
+                .execute_raw("DELETE FROM file_reservation_releases")
+                .unwrap();
+            let error = restore_reservations(
+                &source,
+                &target,
+                &HashMap::from([(105, 5)]),
+                &HashSet::new(),
+            )
+            .unwrap_err();
+            assert!(is_refusal(&error));
+            assert!(
+                error
+                    .to_string()
+                    .contains("terminal source lease became active")
+            );
+            assert!(
+                target
+                    .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+            target
+                .execute_raw("INSERT INTO file_reservation_releases VALUES (5, 0)")
+                .unwrap();
+            restore_reservations(
+                &source,
+                &target,
+                &HashMap::from([(105, 5)]),
+                &HashSet::new(),
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn reservation_receipt_refuses_revision_contradictions_but_admits_legacy_rows() {
+        for target_side in [false, true] {
+            for mutation in [
+                "UPDATE file_reservations SET revision = 0",
+                "UPDATE file_reservations SET revision = 1",
+            ] {
+                let (source, target, original) = reservation_mailboxes();
+                record_reservation(
+                    &source,
+                    &serde_json::json!([original]).to_string(),
+                    "revision",
+                    i64::MAX,
+                );
+                if target_side { &target } else { &source }
+                    .execute_raw(mutation)
+                    .unwrap();
+                let error = restore_reservations(
+                    &source,
+                    &target,
+                    &HashMap::from([(105, 5)]),
+                    &HashSet::new(),
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("reservation revision"));
+            }
+        }
+        let (source, target, mut original) = reservation_mailboxes();
+        original.revision = 0;
+        source
+            .execute_raw("ALTER TABLE file_reservations DROP COLUMN revision")
+            .unwrap();
+        record_reservation(
+            &source,
+            &serde_json::json!([original]).to_string(),
+            "legacy",
+            i64::MAX,
+        );
+        restore_reservations(
+            &source,
+            &target,
+            &HashMap::from([(105, 5)]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        source
+            .execute_raw(
+                "CREATE TABLE mcp_agent_mail_migrations (id TEXT PRIMARY KEY); \
+             INSERT INTO mcp_agent_mail_migrations VALUES ('v37_file_reservations_revision');",
+            )
+            .unwrap();
+        let error = restore_reservations(
+            &source,
+            &target,
+            &HashMap::from([(105, 5)]),
+            &HashSet::new(),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("missing revision column"));
+    }
+
+    #[test]
+    fn reservation_empty_grant_pagination_needs_no_message_or_lease_schema() {
+        let source = CanonicalDbConn::open_memory().unwrap();
+        let (target, _) = mailbox(0, true);
+        source
+            .execute_raw(
+                "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT); \
+             INSERT INTO projects VALUES (101, 'mailbox', '/mailbox'); \
+             CREATE TABLE idempotency_keys \
+             (project_id INTEGER, tool TEXT, idempotency_key TEXT, payload_fingerprint TEXT, \
+              result_json TEXT, created_ts INTEGER, expires_ts INTEGER, \
+              PRIMARY KEY (project_id, tool, idempotency_key));",
+            )
+            .unwrap();
+        for index in 0..=METADATA_BATCH_ROWS {
+            record_reservation(&source, "[]", &format!("empty-{index:03}"), i64::MAX);
+        }
+        // An expired orphan is ignored before its payload or owner is decoded.
+        record_reservation(&source, "not JSON", "expired", 1);
+        restore_reservations(&source, &target, &HashMap::new(), &HashSet::new()).unwrap();
+        let rows = target
+            .query_sync(
+                "SELECT COUNT(*) AS count FROM idempotency_keys \
+             WHERE tool = 'file_reservation_paths' AND result_json = '[]'",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            rows[0].get_named::<i64>("count").unwrap(),
+            i64::try_from(METADATA_BATCH_ROWS + 1).unwrap()
+        );
+        source.execute_raw("UPDATE idempotency_keys SET expires_ts = 'invalid' WHERE idempotency_key = 'expired'").unwrap();
+        assert!(is_refusal(
+            &inspect_source(&source).err().expect("invalid expiry")
+        ));
+    }
+
+    #[test]
+    fn reservation_receipt_rejects_duplicate_identity_and_mixed_holders() {
+        let (source, target, original) = reservation_mailboxes();
+        let raw = serde_json::to_string(&original).unwrap();
+        let duplicate = format!("[{{\"id\":105,{}}}]", &raw[1..raw.len() - 1]);
+        let mut wrong_scope = serde_json::json!([original]);
+        wrong_scope[0]["project_id"] = JsonValue::from(1);
+        let mut mixed = serde_json::json!([original, original]);
+        mixed[1]["agent_id"] = JsonValue::from(103);
+        for raw in [duplicate, wrong_scope.to_string(), mixed.to_string()] {
+            source.execute_raw("DELETE FROM idempotency_keys").unwrap();
+            record_reservation(&source, &raw, "malformed", i64::MAX);
+            let error = restore_reservations(
+                &source,
+                &target,
+                &HashMap::from([(105, 5)]),
+                &HashSet::new(),
+            )
+            .unwrap_err();
+            assert!(is_refusal(&error), "{raw}: {error}");
+            assert!(
+                target
+                    .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
     }
 
     #[test]
@@ -1084,6 +1674,8 @@ mod tests {
             &HashMap::from([(101, 1)]),
             &HashMap::from([(102, 2), (103, 3)]),
             &HashMap::from([(104, 4)]),
+            &HashMap::new(),
+            &HashSet::new(),
             &recovery,
         )
         .unwrap();
@@ -1184,6 +1776,8 @@ mod tests {
             &HashMap::from([(101, 1)]),
             &HashMap::from([(102, 2), (103, 3)]),
             &HashMap::from([(104, 4), (7, 8)]),
+            &HashMap::new(),
+            &HashSet::new(),
             &recovery,
         )
         .unwrap_err();

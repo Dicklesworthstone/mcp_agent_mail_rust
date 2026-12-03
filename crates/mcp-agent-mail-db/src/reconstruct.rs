@@ -7660,6 +7660,8 @@ fn merge_salvaged_database_inner(
             &project_id_map,
             &agent_id_map,
             &message_id_map,
+            &reservation_id_map,
+            &coalesced_reservation_targets,
             send_recovery,
         )?;
 
