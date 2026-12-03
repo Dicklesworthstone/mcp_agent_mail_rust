@@ -595,6 +595,184 @@ fn project_mailbox_count_page(
     })
 }
 
+/// Read and acknowledgement state of one visible ACK-required message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InboxAckStatusRow {
+    pub id: i64,
+    pub subject: String,
+    pub sender_id: i64,
+    pub sender_name: String,
+    pub created_ts: i64,
+    pub read_ts: Option<i64>,
+    pub ack_ts: Option<i64>,
+}
+
+type AckStatusWindow = std::collections::BTreeMap<(i64, i64), InboxAckStatusRow>;
+
+/// Recent ACK-required mail, including both pending and acknowledged messages.
+///
+/// Direct and eligible shared delivery use one snapshot, order and limit.
+/// Receipt and delivery candidates are paged; only a bounded metadata lookup
+/// is performed for each page. No message bodies or per-agent shared receipts
+/// are created. Direct receipts take precedence over shared delivery.
+pub fn inbox_ack_status_rows_from_conn(
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    limit: usize,
+) -> Result<Vec<InboxAckStatusRow>, DbError> {
+    i64::try_from(limit).map_err(|_| DbError::invalid("limit", "limit exceeds i64::MAX"))?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    crate::sync::inbox::with_snapshot(conn, || {
+        let shared = has_project_deliveries(conn, project_id)?;
+        let mut newest = AckStatusWindow::new();
+        let mut after = None;
+        loop {
+            let page = crate::sync::inbox::receipt_page(conn, agent_id, after)?;
+            let finished = page.len() < crate::sync::inbox::PAGE_SIZE;
+            let mut receipts = Vec::with_capacity(page.len());
+            for (id, row) in page {
+                if after.is_some_and(|previous| id <= previous) {
+                    return Err(DbError::Internal(
+                        "acknowledgement status receipt cursor did not advance".into(),
+                    ));
+                }
+                after = Some(id);
+                receipts.push((
+                    id,
+                    receipt_timestamp(&row, "read_ts")?,
+                    receipt_timestamp(&row, "ack_ts")?,
+                ));
+            }
+            extend_ack_status_window(conn, project_id, receipts, limit, &mut newest)?;
+            if finished {
+                break;
+            }
+        }
+        if shared {
+            let mut floor = None;
+            let mut skip_at_floor = 0;
+            loop {
+                let ids =
+                    project_mailbox_delivery_ids(conn, project_id, &mut floor, &mut skip_at_floor)?;
+                let receipts = visible_receipts(conn, agent_id, &ids)?;
+                extend_ack_status_window(conn, project_id, receipts, limit, &mut newest)?;
+                if ids.len() < 128 {
+                    break;
+                }
+            }
+        }
+        let mut rows: Vec<_> = newest.into_values().rev().collect();
+        for chunk in rows.chunks_mut(crate::sync::inbox::PAGE_SIZE) {
+            let mut ids: Vec<_> = chunk.iter().map(|row| row.sender_id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            let (sql, params) = crate::sync::inbox::lookup_query("agents", "id, name", &ids);
+            let sender_rows = conn
+                .query_sync(&sql, &params)
+                .map_err(|error| DbError::Sqlite(error.to_string()))?;
+            let mut senders = HashMap::new();
+            for sender in sender_rows {
+                let id = sender
+                    .get_named::<i64>("id")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?;
+                let name = sender
+                    .get_named::<Option<String>>("name")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?;
+                if !ids.contains(&id) || senders.insert(id, name).is_some() {
+                    return Err(DbError::Internal(
+                        "unrequested or duplicate acknowledgement sender".into(),
+                    ));
+                }
+            }
+            for row in chunk {
+                row.sender_name = senders
+                    .get(&row.sender_id)
+                    .and_then(Clone::clone)
+                    .unwrap_or_else(|| crate::queries::UNKNOWN_SENDER_DISPLAY.to_string());
+            }
+        }
+        Ok(rows)
+    })
+}
+
+fn extend_ack_status_window(
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+    receipts: Vec<VisibleReceipt>,
+    limit: usize,
+    newest: &mut AckStatusWindow,
+) -> Result<(), DbError> {
+    if receipts.is_empty() {
+        return Ok(());
+    }
+    let mut state = HashMap::new();
+    for (id, read_ts, ack_ts) in receipts {
+        if state.insert(id, (read_ts, ack_ts)).is_some() {
+            return Err(DbError::Internal(
+                "duplicate acknowledgement status receipt".into(),
+            ));
+        }
+    }
+    let ids: Vec<_> = state.keys().copied().collect();
+    let (sql, params) = crate::sync::inbox::lookup_query(
+        "messages",
+        "id, project_id, sender_id, subject, created_ts, ack_required",
+        &ids,
+    );
+    let rows = conn
+        .query_sync(&sql, &params)
+        .map_err(|error| DbError::Sqlite(error.to_string()))?;
+    for row in rows {
+        let id = row
+            .get_named::<i64>("id")
+            .map_err(|error| DbError::Sqlite(error.to_string()))?;
+        let (read_ts, ack_ts) = state.remove(&id).ok_or_else(|| {
+            DbError::Internal("unrequested or duplicate acknowledgement header".into())
+        })?;
+        if row
+            .get_named::<i64>("project_id")
+            .map_err(|error| DbError::Sqlite(error.to_string()))?
+            != project_id
+            || row
+                .get_named::<i64>("ack_required")
+                .map_err(|error| DbError::Sqlite(error.to_string()))?
+                != 1
+        {
+            continue;
+        }
+        let created_ts = row
+            .get_named::<i64>("created_ts")
+            .map_err(|error| DbError::Sqlite(error.to_string()))?;
+        let key = (created_ts, id);
+        if newest.len() == limit && newest.first_key_value().is_some_and(|(old, _)| key <= *old) {
+            continue;
+        }
+        newest.insert(
+            key,
+            InboxAckStatusRow {
+                id,
+                subject: row
+                    .get_named("subject")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?,
+                sender_id: row
+                    .get_named("sender_id")
+                    .map_err(|error| DbError::Sqlite(error.to_string()))?,
+                sender_name: String::new(),
+                created_ts,
+                read_ts,
+                ack_ts,
+            },
+        );
+        if newest.len() > limit {
+            newest.pop_first();
+        }
+    }
+    Ok(())
+}
+
 /// Shared-mailbox inbox rows for one agent, newest first, with the same
 /// filter set as the direct inbox. Each row carries
 /// [`PROJECT_MAILBOX_KIND`] and the agent's own lazily-recorded read/ack state.

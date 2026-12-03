@@ -23512,6 +23512,7 @@ fn handle_list_acks(project_key: &str, agent_name: &str, limit: i64) -> CliResul
         Some(&config.storage_root),
         "list-acks",
     )?;
+    opened.require_receipt_state()?;
     handle_list_acks_with_conn(opened.conn(), project_key, agent_name, limit)
 }
 
@@ -23533,26 +23534,13 @@ fn handle_list_acks_with_conn(
         }
         Err(error) => return Err(error),
     };
-    let rows = conn
-        .query_sync(
-            &format!(
-                "SELECT m.id, m.subject, m.importance, m.created_ts, \
-                    i.ack_ts, i.read_ts, COALESCE(sender_a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name \
-             FROM messages m \
-             JOIN message_recipients i ON i.message_id = m.id \
-             JOIN agents recv_a ON recv_a.id = i.agent_id \
-             LEFT JOIN agents sender_a ON sender_a.id = m.sender_id \
-             WHERE m.project_id = ? AND recv_a.id = ? AND m.ack_required = 1 \
-             ORDER BY m.created_ts DESC \
-             LIMIT ?"
-            ),
-            &[
-                sqlmodel_core::Value::BigInt(project_id),
-                sqlmodel_core::Value::BigInt(agent_id),
-                sqlmodel_core::Value::BigInt(limit),
-            ],
-        )
-        .map_err(|e| CliError::Other(format!("query failed: {e}")))?;
+    // Retain the command's SQLite LIMIT semantics: zero is empty and a
+    // negative limit includes all matching messages.
+    let limit = usize::try_from(if limit < 0 { i64::MAX } else { limit }).unwrap_or(usize::MAX);
+    let rows = mcp_agent_mail_db::project_mailbox::inbox_ack_status_rows_from_conn(
+        conn, project_id, agent_id, limit,
+    )
+    .map_err(|error| CliError::Other(format!("query failed: {error}")))?;
 
     if rows.is_empty() {
         output::empty_result(
@@ -23562,19 +23550,18 @@ fn handle_list_acks_with_conn(
         return Ok(());
     }
     let mut table = output::CliTable::new(vec!["ID", "FROM", "SUBJECT", "STATUS", "CREATED"]);
-    for r in &rows {
-        let id: i64 = r.get_named("id").unwrap_or(0);
-        let subject: String = r.get_named("subject").unwrap_or_default();
-        let sender: String = r.get_named("sender_name").unwrap_or_default();
-        let ack_ts: Option<i64> = r.get_named("ack_ts").ok();
-        let created: i64 = r.get_named("created_ts").unwrap_or(0);
-        let status = if ack_ts.is_some() { "acked" } else { "pending" };
-        let created_str = mcp_agent_mail_db::timestamps::micros_to_iso(created);
-        let subject_display = subject.get(..35).unwrap_or(&subject).to_string();
+    for row in &rows {
+        let status = if row.ack_ts.is_some() {
+            "acked"
+        } else {
+            "pending"
+        };
+        let created_str = mcp_agent_mail_db::timestamps::micros_to_iso(row.created_ts);
+        let subject_display = row.subject.get(..35).unwrap_or(&row.subject).to_string();
         let created_display = created_str.get(..19).unwrap_or(&created_str).to_string();
         table.add_row(vec![
-            id.to_string(),
-            sender,
+            row.id.to_string(),
+            row.sender_name.clone(),
             subject_display,
             status.to_string(),
             created_display,
@@ -53793,6 +53780,10 @@ http_headers = { Authorization = "Bearer secret" }
                     assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
                 }
 
+                let error = handle_list_acks("ahead-project", "Alice", 10)
+                    .expect_err("archive-only history cannot prove acknowledgement status");
+                assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+
                 let history = fetch_mail_inbox_direct_with_database_url(
                     &db_url,
                     "ahead-project",
@@ -80767,6 +80758,203 @@ startup_timeout_sec = 42
         assert_eq!(saturating_seconds_to_micros(i64::MAX), i64::MAX);
         assert_eq!(saturating_age_minutes_since(60_000_000, 120_000_000), 0);
         assert_eq!(saturating_age_minutes_since(180_000_000, 60_000_000), 2);
+    }
+
+    #[test]
+    fn integration_list_acks_merges_shared_statuses_before_limit() {
+        use mcp_agent_mail_db::project_mailbox::inbox_ack_status_rows_from_conn;
+
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+        conn.execute_raw(
+            "UPDATE agents SET inception_ts = 0 WHERE id = 1;
+             UPDATE messages SET created_ts = 1000, subject = 'Direct acknowledged' WHERE id = 100;
+             UPDATE message_recipients SET read_ts = 8, ack_ts = 9
+                 WHERE message_id = 100 AND agent_id = 1;
+             INSERT INTO messages
+                 (id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, attachments)
+             VALUES
+                 (200, 1, 2, 'Shared read pending', '', 'normal', 1, 900, '[]'),
+                 (201, 1, 2, 'Shared acknowledged', '', 'normal', 1, 1000, '[]'),
+                 (202, 1, 2, 'Direct pending collision', '', 'normal', 1, 1100, '[]'),
+                 (203, 1, 2, 'Shared no acknowledgement', '', 'normal', 0, 1200, '[]');
+             INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+             VALUES (100, 1, 'to', 9000), (200, 1, 'to', 8000), (201, 1, 'cc', 7000),
+                    (202, 1, 'to', 6000), (203, 1, 'to', 5000);
+             INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (202, 1, 'to');
+             INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (100, 1, NULL, NULL), (200, 1, 5, NULL), (201, 1, 5, 6),
+                    (202, 1, 777, 777);
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+
+        let rows = inbox_ack_status_rows_from_conn(&conn, 1, 1, 20).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.read_ts, row.ack_ts))
+                .collect::<Vec<_>>(),
+            vec![
+                (202, None, None),
+                (201, Some(5), Some(6)),
+                (100, Some(8), Some(9)),
+                (200, Some(5), None),
+            ],
+            "direct receipts win both collision directions; read is independent of ACK"
+        );
+        assert!(rows.iter().all(|row| row.sender_name == "RedFox"));
+        assert_eq!(
+            inbox_ack_status_rows_from_conn(&conn, 1, 1, 2)
+                .unwrap()
+                .iter()
+                .map(|row| row.id)
+                .collect::<Vec<_>>(),
+            vec![202, 201],
+            "both lanes and ACK states share a creation-time window"
+        );
+        assert!(
+            inbox_ack_status_rows_from_conn(&conn, 1, 1, 0)
+                .unwrap()
+                .is_empty()
+        );
+
+        let capture = ftui_runtime::StdioCapture::install().unwrap();
+        handle_list_acks_with_conn(&conn, "test-proj", "BlueLake", 1).unwrap();
+        let bounded = capture.drain_to_string();
+        assert!(bounded.contains("Direct pending collision"), "{bounded}");
+        assert!(!bounded.contains("Shared acknowledged"), "{bounded}");
+        assert!(!bounded.contains("FYI update"), "{bounded}");
+        handle_list_acks_with_conn(&conn, "test-proj", "BlueLake", -1).unwrap();
+        let all = capture.drain_to_string();
+        for subject in [
+            "Direct pending collision",
+            "Shared acknowledged",
+            "Direct acknowledged",
+            "Shared read pending",
+        ] {
+            assert_eq!(all.matches(subject).count(), 1, "{all}");
+        }
+        assert!(all.contains("acked") && all.contains("pending"), "{all}");
+        assert!(!all.contains("Shared no acknowledgement"), "{all}");
+        assert!(!all.contains("FYI update"), "{all}");
+    }
+
+    #[test]
+    fn list_acks_shared_visibility_preserves_direct_history() {
+        use mcp_agent_mail_db::project_mailbox::inbox_ack_status_rows_from_conn;
+
+        for (change, visible) in [
+            ("UPDATE agents SET inception_ts = 1000 WHERE id = 1", true),
+            (
+                "UPDATE agents SET contact_policy = 'BLOCK_ALL' WHERE id = 1",
+                false,
+            ),
+            ("UPDATE agents SET retired_at = 1 WHERE id = 1", false),
+            (
+                "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (1, 1)",
+                false,
+            ),
+            ("UPDATE agents SET inception_ts = 1001 WHERE id = 1", false),
+            ("UPDATE messages SET sender_id = 1 WHERE id = 200", false),
+            ("UPDATE messages SET project_id = 2 WHERE id = 200", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+            conn.execute_raw(
+                "UPDATE agents SET inception_ts = 1000 WHERE id = 1;
+                 UPDATE messages SET created_ts = 900 WHERE id = 100;
+                 INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (2, 'other-proj', '/tmp/other-proj', 0);
+                 INSERT INTO messages
+                     (id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, attachments)
+                 VALUES (200, 1, 999, 'Shared from orphaned sender', '', 'normal', 1, 1000, '[]');
+                 INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                 VALUES (200, 1, 'to', 1)",
+            )
+            .unwrap();
+            conn.execute_raw(change).unwrap();
+            conn.execute_raw("PRAGMA query_only=ON").unwrap();
+
+            let rows = inbox_ack_status_rows_from_conn(&conn, 1, 1, 20).unwrap();
+            let expected = if visible { vec![200, 100] } else { vec![100] };
+            assert_eq!(
+                rows.iter().map(|row| row.id).collect::<Vec<_>>(),
+                expected,
+                "{change}"
+            );
+            if visible {
+                assert_eq!(rows[0].sender_name, UNKNOWN_SENDER_DISPLAY);
+                assert_eq!((rows[0].read_ts, rows[0].ack_ts), (None, None));
+            }
+        }
+    }
+
+    #[test]
+    fn list_acks_pages_both_delivery_lanes_and_keeps_timestamp_ties() {
+        use mcp_agent_mail_db::project_mailbox::inbox_ack_status_rows_from_conn;
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+        let dir = tempfile::tempdir().unwrap();
+        let conn = seed_acks_and_reservations_db(&dir.path().join("test.sqlite3"));
+        conn.execute_raw(
+            "BEGIN IMMEDIATE;
+             UPDATE agents SET inception_ts = 0 WHERE id = 1;
+             UPDATE messages SET created_ts = 0 WHERE id = 100",
+        )
+        .unwrap();
+        for (start, count) in [(1000_i64, 257_i64), (2000, 129)] {
+            for offset in 0..count {
+                let id = start + offset;
+                let created = if offset == count - 1 { 2000 } else { 1000 };
+                conn.execute_sync(
+                    "INSERT INTO messages
+                         (id, project_id, sender_id, subject, body_md, importance, ack_required, created_ts, attachments)
+                     VALUES (?, 1, 2, 'Paged obligation', '', 'normal', 1, ?, '[]')",
+                    &[SqlValue::BigInt(id), SqlValue::BigInt(created)],
+                )
+                .unwrap();
+                if start == 1000 {
+                    conn.execute_sync(
+                        "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
+                         VALUES (?, 1, 'to', 1, 2)",
+                        &[SqlValue::BigInt(id)],
+                    )
+                    .unwrap();
+                } else {
+                    conn.execute_sync(
+                        "INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                         VALUES (?, 1, 'to', ?)",
+                        &[SqlValue::BigInt(id), SqlValue::BigInt(offset)],
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (2128, 1, 5, 6);
+             COMMIT;
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+
+        let rows = inbox_ack_status_rows_from_conn(&conn, 1, 1, 5).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.id, row.read_ts, row.ack_ts))
+                .collect::<Vec<_>>(),
+            vec![
+                (2128, Some(5), Some(6)),
+                (1256, Some(1), Some(2)),
+                (2127, None, None),
+                (2126, None, None),
+                (2125, None, None),
+            ],
+            "both last pages participate; creation time and ID determine the global order"
+        );
     }
 
     #[test]

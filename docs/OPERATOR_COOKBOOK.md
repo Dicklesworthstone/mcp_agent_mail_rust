@@ -318,10 +318,15 @@ AGENT=BlueLake
 am robot status --project "$PROJECT" --agent "$AGENT" --format toon
 am robot inbox --project "$PROJECT" --agent "$AGENT" --urgent --format toon
 am robot inbox --project "$PROJECT" --agent "$AGENT" --ack-overdue --format toon
+am list-acks --project "$PROJECT" --agent "$AGENT" --limit 20
 ```
 
 **Expected output:** A compact status summary, then the urgent inbox, then a
-focused list of ack-overdue items. (`--format md` is only accepted by
+focused list of ack-overdue items. `am list-acks` then shows both `pending` and
+`acked` acknowledgement-required messages across direct deliveries and the
+project's shared mailbox, newest first. Reading a message leaves it pending
+until that agent acknowledges it. The limit applies to acknowledgement-required
+messages; ordinary mail cannot displace them. (`--format md` is only accepted by
 `am robot thread` and `am robot message`.)
 
 **Troubleshooting:** If the inbox comes back empty unexpectedly, confirm the
