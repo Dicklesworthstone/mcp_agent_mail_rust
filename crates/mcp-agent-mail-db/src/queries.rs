@@ -22,7 +22,6 @@ use crate::pool::DbPool;
 use crate::timestamps::now_micros;
 use asupersync::{CancelReason, Outcome};
 use mcp_agent_mail_core::experience::validate_atc_context;
-use mcp_agent_mail_core::lock_order::{LockLevel, ObservedLock, ObservedLockGuard};
 use mcp_agent_mail_core::pattern_overlap::{CompiledPattern, routing_key};
 use mcp_agent_mail_core::{
     ExperienceOutcome, ExperienceRow, ExperienceState, FEATURE_SCHEMA_VERSION, FeatureExtension,
@@ -145,30 +144,6 @@ pub async fn archive_message_receipts_for_recovery(
         Ok(()) => Outcome::Ok(()),
         Err(error) => Outcome::Err(error),
     }
-}
-
-static MESSAGE_WRITE_SERIALIZER: LazyLock<Arc<asupersync::sync::Mutex<()>>> =
-    LazyLock::new(|| Arc::new(asupersync::sync::Mutex::new(())));
-static MESSAGE_WRITE_ACTIVITY: ObservedLock =
-    ObservedLock::new(LockLevel::DbMessageWriteSerializer);
-
-/// Serialize in-process message inserts (br-5e8ew): id election and the insert
-/// transaction. Owned guard because the section spans async database and
-/// archive I/O; the borrowed guard is thread-affine, which would make the
-/// public future non-Send.
-#[track_caller]
-fn lock_message_write_serializer(
-    cx: &Cx,
-) -> impl std::future::Future<
-    Output = std::result::Result<
-        ObservedLockGuard<asupersync::sync::OwnedMutexGuard<()>>,
-        asupersync::sync::LockError,
-    >,
-> {
-    MESSAGE_WRITE_ACTIVITY.observe_acquisition(asupersync::sync::OwnedMutexGuard::lock(
-        Arc::clone(&MESSAGE_WRITE_SERIALIZER),
-        cx,
-    ))
 }
 
 #[cfg(test)]
@@ -2624,7 +2599,8 @@ async fn verify_message_recipients_visible_after_commit(
 ) -> Outcome<(), DbError> {
     #[cfg(test)]
     SERIALIZER_LOCKED_AT_PROBE.with(|seen| {
-        seen.borrow_mut().push(MESSAGE_WRITE_SERIALIZER.is_locked());
+        seen.borrow_mut()
+            .push(pool.message_id_allocator().message_write_is_locked());
     });
     let fresh_result = verify_message_recipients_visible_with_probe_mode(
         cx,
@@ -9980,6 +9956,7 @@ pub async fn create_message_with_recipients_with_sender_proof(
     let now = now_micros();
     let idempotency_expires_ts =
         now.saturating_add(idempotency_retention_secs().saturating_mul(1_000_000));
+    let id_allocator = pool.message_id_allocator();
     let (row, conn) = {
         // mcp_agent_mail#176 / br-sa58k: the canonical message id is elected
         // durably inside the insert transaction (see
@@ -9996,7 +9973,6 @@ pub async fn create_message_with_recipients_with_sender_proof(
         // regardless of which surface is authoritative. MVCC retries re-elect
         // inside the retried transaction, so a rolled-back attempt never
         // burns an id.
-        let id_allocator = pool.message_id_allocator();
         if let Err(error) = ensure_message_id_allocator_live(&id_allocator) {
             return Outcome::Err(error);
         }
@@ -10031,7 +10007,7 @@ pub async fn create_message_with_recipients_with_sender_proof(
                 // another sender can make progress while this request waits.
                 // Acquire before checkout so serializer waiters do not occupy
                 // pool capacity needed by readers and the current writer.
-                let serializer_guard = match lock_message_write_serializer(cx).await {
+                let serializer_guard = match id_allocator.lock_message_write(cx).await {
                     Ok(guard) => guard,
                     Err(asupersync::sync::LockError::Cancelled) => {
                         return Outcome::Cancelled(CancelReason::user(
@@ -10154,14 +10130,15 @@ pub async fn create_message_with_recipients_with_sender_proof(
     };
     // The insert is committed. The writer samples its own rows and the
     // fresh-handle probe re-proves them without the serializer, so neither
-    // holds every other in-process send behind it (br-kp1in.32, br-qbhs0: the
+    // holds other sends into this database behind it (br-kp1in.32, br-qbhs0: the
     // sample was ~10% of the serializer's hold). Only this call's compensating
     // delete can remove these rows, and it re-takes the serializer. A probe
     // miss still cannot delete a message the writer's sample confirmed
     // (GH#179).
     #[cfg(test)]
     SERIALIZER_LOCKED_AT_WRITER_SAMPLE.with(|seen| {
-        seen.borrow_mut().push(MESSAGE_WRITE_SERIALIZER.is_locked());
+        seen.borrow_mut()
+            .push(id_allocator.message_write_is_locked());
     });
     let writer_post_commit_counts = {
         let tracked = tracked(&*conn);
@@ -10258,7 +10235,7 @@ pub async fn create_message_with_recipients_with_sender_proof(
             );
             // The compensating delete is serialized like the insert it undoes;
             // if the lock wait is cancelled the ghost is still cleaned up.
-            let _cleanup_guard = lock_message_write_serializer(cx).await.ok();
+            let _cleanup_guard = id_allocator.lock_message_write(cx).await.ok();
             return Outcome::Err(
                 cleanup_message_after_post_commit_probe_failure(
                     cx,
@@ -42369,6 +42346,124 @@ mod tests {
         );
     }
 
+    /// Hold one mailbox's actual write admission while a different file-backed
+    /// mailbox commits and independently reads its recipient. This deterministic
+    /// schedule proves isolation; it does not reproduce an engine writer stall.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn message_serializer_in_one_database_does_not_block_delivery_to_another() {
+        use asupersync::runtime::RuntimeBuilder;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = tempfile::tempdir().expect("isolated mailbox directory");
+        let config = |name: &str| crate::pool::DbPoolConfig {
+            database_url: format!(
+                "sqlite:///{}",
+                directory.path().join(format!("{name}.db")).display()
+            ),
+            storage_root: Some(directory.path().join(format!("{name}-archive"))),
+            min_connections: 1,
+            max_connections: 2,
+            run_migrations: true,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let held_pool = crate::create_pool(&config("held")).expect("held mailbox pool");
+        let other_pool = crate::create_pool(&config("other")).expect("other mailbox pool");
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let (project_id, sender_id, recipient_id) = runtime.block_on(async {
+            let cx = Cx::current().expect("mailbox setup context");
+            ensure_file_backed_atc_pool_initialized(&cx, &held_pool)
+                .await
+                .into_result()
+                .expect("initialize held mailbox");
+            let project_id = ensure_project(&cx, &other_pool, "/tmp/independent-mailbox")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let mut agents = Vec::new();
+            for name in ["BlueLake", "GreenCastle"] {
+                let agent = create_agent(
+                    &cx,
+                    &other_pool,
+                    project_id,
+                    name,
+                    "codex-cli",
+                    "gpt-5",
+                    Some("independent mailbox admission"),
+                    Some("auto"),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                agents.push(agent.id.unwrap());
+            }
+            other_pool
+                .archive_seed(&cx, "independent mailbox fixture")
+                .await
+                .into_result()
+                .expect("seed independent mailbox before the schedule");
+            (project_id, agents[0], agents[1])
+        });
+        let held = runtime.block_on(async {
+            let cx = Cx::current().expect("held mailbox context");
+            held_pool
+                .message_id_allocator()
+                .lock_message_write(&cx)
+                .await
+                .unwrap()
+        });
+        let (completed, completion) = mpsc::sync_channel(1);
+        let peer = std::thread::spawn(move || {
+            RuntimeBuilder::current_thread()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    let cx = Cx::current().expect("independent mailbox sender context");
+                    let message = create_message_with_recipients(
+                        &cx,
+                        &other_pool,
+                        project_id,
+                        sender_id,
+                        "independent delivery",
+                        "body",
+                        None,
+                        "normal",
+                        false,
+                        "[]",
+                        &[(recipient_id, "to")],
+                    )
+                    .await
+                    .into_result()
+                    .expect("deliver into the independent mailbox");
+                    let recipients = list_message_recipients_by_message(
+                        &cx,
+                        &other_pool,
+                        project_id,
+                        message.id.unwrap(),
+                    )
+                    .await
+                    .into_result()
+                    .expect("read committed independent delivery");
+                    assert_eq!(recipients.len(), 1);
+                    assert_eq!(recipients[0].name, "GreenCastle");
+                    assert_eq!(recipients[0].kind, "to");
+                    completed.send(()).unwrap();
+                });
+        });
+        let delivered_while_other_mailbox_held = completion.recv_timeout(Duration::from_secs(10));
+        // Always release and join, including the failing global-lock baseline.
+        drop(held);
+        peer.join().expect("independent mailbox sender");
+        assert!(
+            delivered_while_other_mailbox_held.is_ok(),
+            "one mailbox's write admission blocked an independent database: {delivered_while_other_mailbox_held:?}"
+        );
+    }
+
     #[test]
     fn message_serializer_exposes_cancelled_and_dropped_waits_without_losing_its_owner() {
         use mcp_agent_mail_core::lock_order::lock_activity_snapshot;
@@ -42380,8 +42475,9 @@ mod tests {
             .expect("serializer observation runtime");
         runtime.block_on(async {
             let cx = Cx::current().expect("runtime request context");
+            let allocator = crate::id_floor::MessageIdAllocator::new();
             let owner_line = line!() + 1;
-            let owner = lock_message_write_serializer(&cx).await.unwrap();
+            let owner = allocator.lock_message_write(&cx).await.unwrap();
             let observed_at = |line, holding| {
                 lock_activity_snapshot().locks.iter().any(|lock| {
                     lock.lock_name == "DbMessageWriteSerializer"
@@ -42400,7 +42496,7 @@ mod tests {
 
             let cancelled = Cx::for_testing();
             let waiter_line = line!() + 1;
-            let mut waiter = Box::pin(lock_message_write_serializer(&cancelled));
+            let mut waiter = Box::pin(allocator.lock_message_write(&cancelled));
             assert!(
                 waiter
                     .as_mut()
@@ -42424,7 +42520,7 @@ mod tests {
             assert!(observed_at(owner_line, true));
 
             let dropped_line = line!() + 1;
-            let mut dropped = Box::pin(lock_message_write_serializer(&cx));
+            let mut dropped = Box::pin(allocator.lock_message_write(&cx));
             assert!(
                 dropped
                     .as_mut()
@@ -42441,7 +42537,7 @@ mod tests {
             // The underlying Asupersync queue remains usable after both forms
             // of cancellation, including guard release on another thread.
             let next_line = line!() + 1;
-            let next = lock_message_write_serializer(&cx).await.unwrap();
+            let next = allocator.lock_message_write(&cx).await.unwrap();
             assert!(observed_at(next_line, true));
             std::thread::spawn(move || drop(next)).join().unwrap();
             assert!(!observed_at(next_line, true));
@@ -42644,7 +42740,7 @@ mod tests {
         }
     }
 
-    /// br-kp1in.32: the process-wide message serializer covers id election and
+    /// br-kp1in.32: the database's message serializer covers id election and
     /// the insert transaction, not the fresh-handle visibility probe (two new
     /// connections per send). Held through the probe, it kept release send
     /// throughput flat at ~9-13 sends/s from 1 to 16 clients.
@@ -42718,12 +42814,11 @@ mod tests {
             3,
             "one post-commit probe per fresh send: {seen:?}"
         );
-        // Another test in this process may hold the serializer at a probe
-        // instant; this call never does, so at least one probe sees it free.
-        // Holding the guard through the probe makes every entry `true`.
+        // This isolated database has no competing sender. Neither the writer
+        // sample nor the independent probe should retain its write admission.
         assert!(
-            seen.iter().any(|locked| !locked),
-            "every post-commit probe ran with the message serializer still held: {seen:?}"
+            seen.iter().all(|locked| !locked),
+            "a post-commit probe ran with the message serializer still held: {seen:?}"
         );
         // br-qbhs0: the writer's own post-commit sample also runs after the
         // release; it was ~10% of the serializer's hold under swarm load.
@@ -42734,8 +42829,8 @@ mod tests {
             "one writer sample per fresh send: {sampled:?}"
         );
         assert!(
-            sampled.iter().any(|locked| !locked),
-            "every writer sample ran with the message serializer still held: {sampled:?}"
+            sampled.iter().all(|locked| !locked),
+            "a writer sample ran with the message serializer still held: {sampled:?}"
         );
     }
 

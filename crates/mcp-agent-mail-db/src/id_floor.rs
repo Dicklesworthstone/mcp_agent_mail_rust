@@ -27,6 +27,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use asupersync::runtime::JoinError;
 use asupersync::sync::{LockError, Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
 use asupersync::{CancelReason, Cx, Outcome, PanicPayload};
+use mcp_agent_mail_core::lock_order::{LockLevel, ObservedLock, ObservedLockGuard};
 use sqlmodel_core::Value;
 use sqlmodel_sqlite::SqliteConnection;
 
@@ -982,8 +983,8 @@ where
 /// live `MAX(id)` at every election, so the degraded-engine mode stays
 /// reuse-proof without per-process memory.
 ///
-/// This struct's remaining job is the one input the database cannot know on
-/// its own: the canonical archive's high-water mark. The scan is deduplicated
+/// This struct supplies the one input the database cannot know on its own:
+/// the canonical archive's high-water mark. The scan is deduplicated
 /// per process with a cancel-aware `OnceCell` (concurrent first callers wait
 /// without spinning; a failed, cancelled, or panicked scan stays retryable)
 /// and is consumed only while the durable election floor would otherwise
@@ -991,7 +992,9 @@ where
 ///
 /// File-backed allocators are keyed by normalized SQLite identity (see
 /// [`DbPool::message_id_allocator`](crate::DbPool::message_id_allocator)), so
-/// independent pools for the same live database share one scan.
+/// independent pools for the same live database share one scan and one
+/// cancel-aware message-write admission lock. Unrelated databases must not
+/// queue behind each other's message transactions or stalled writers.
 /// In-memory databases remain scoped to their underlying pool `Arc`.
 pub struct MessageIdAllocator {
     /// Terminal invalidation published before recovery exposes a replacement
@@ -1008,6 +1011,12 @@ pub struct MessageIdAllocator {
     /// their own `Cx` so cancellation does not depend on the elected scanner
     /// finishing first.
     archive_init_lock: Arc<AsyncMutex<()>>,
+    /// Serialize message id election and insertion only within this database
+    /// generation. All aliases share this allocator; recovery retires it.
+    message_write_lock: Arc<AsyncMutex<()>>,
+    /// Observe this particular mutex, preserving distinct holders and waiters
+    /// when several independent mailboxes write at the same time.
+    message_write_activity: ObservedLock,
 }
 
 impl std::fmt::Debug for MessageIdAllocator {
@@ -1099,7 +1108,30 @@ impl MessageIdAllocator {
             retired: AtomicBool::new(false),
             archive_floor: OnceCell::new(),
             archive_init_lock: Arc::new(AsyncMutex::new(())),
+            message_write_lock: Arc::new(AsyncMutex::new(())),
+            message_write_activity: ObservedLock::new(LockLevel::DbMessageWriteSerializer),
         }
+    }
+
+    /// Serialize id election and the message insert transaction (br-5e8ew).
+    /// The owned guard remains Send across async database I/O. Callers retain
+    /// this allocator through the operation so cleanup cannot silently switch
+    /// to a replacement database generation's admission lock.
+    #[track_caller]
+    pub(crate) fn lock_message_write<'a>(
+        &'a self,
+        cx: &'a Cx,
+    ) -> impl Future<Output = Result<ObservedLockGuard<OwnedMutexGuard<()>>, LockError>> + 'a {
+        self.message_write_activity
+            .observe_acquisition(OwnedMutexGuard::lock(
+                Arc::clone(&self.message_write_lock),
+                cx,
+            ))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn message_write_is_locked(&self) -> bool {
+        self.message_write_lock.is_locked()
     }
 
     /// Whether the canonical archive still needs to be scanned to seed the

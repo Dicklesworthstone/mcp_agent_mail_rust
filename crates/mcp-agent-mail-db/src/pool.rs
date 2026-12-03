@@ -27868,6 +27868,9 @@ mod tests {
 
     #[test]
     fn independent_file_pools_share_allocator_by_normalized_sqlite_identity() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("shared-allocator.sqlite3");
         std::fs::File::create(&db_path).expect("create allocator identity fixture");
@@ -27905,8 +27908,33 @@ mod tests {
             "normalized aliases of one SQLite file must share an allocator"
         );
 
-        // Registry sharing still matters: both pools funnel their archive
-        // seeds through one allocator Arc. Distinct *elected ids* across
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("aliased mailbox context");
+            let first_allocator = first_pool.message_id_allocator();
+            let alias_allocator = second_pool.message_id_allocator();
+            let owner = first_allocator.lock_message_write(&cx).await.unwrap();
+            let mut alias_waiter = Box::pin(alias_allocator.lock_message_write(&cx));
+            assert!(
+                alias_waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "independent pools for one SQLite file must serialize message writes"
+            );
+            drop(owner);
+            assert!(matches!(
+                alias_waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(_))
+            ));
+        });
+
+        // Both pools funnel their archive seeds and message-write admission
+        // through one allocator Arc. Distinct *elected ids* across
         // independent pools/processes are proven by the in-transaction
         // election (`elect_message_id_in_tx`) and the multi-process
         // integration test, which exercise the durable `sqlite_sequence`
@@ -28012,6 +28040,9 @@ mod tests {
 
     #[test]
     fn independent_memory_pools_keep_allocator_and_cache_generation_isolated() {
+        use std::future::Future;
+        use std::task::{Context, Poll, Waker};
+
         let config = DbPoolConfig {
             database_url: "sqlite:///:memory:".to_string(),
             storage_root: None,
@@ -28033,6 +28064,39 @@ mod tests {
             ),
             "distinct in-memory databases must never share an allocator"
         );
+
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("memory mailbox context");
+            let first_allocator = first_pool.message_id_allocator();
+            let cloned_allocator = first_pool.clone().message_id_allocator();
+            let other_allocator = second_pool.message_id_allocator();
+            let owner = first_allocator.lock_message_write(&cx).await.unwrap();
+            let mut clone_waiter = Box::pin(cloned_allocator.lock_message_write(&cx));
+            assert!(
+                clone_waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "clones of one memory database must share write admission"
+            );
+            let mut independent = Box::pin(other_allocator.lock_message_write(&cx));
+            assert!(matches!(
+                independent
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(_))
+            ));
+            drop(owner);
+            assert!(matches!(
+                clone_waiter
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop())),
+                Poll::Ready(Ok(_))
+            ));
+        });
     }
 
     #[test]
