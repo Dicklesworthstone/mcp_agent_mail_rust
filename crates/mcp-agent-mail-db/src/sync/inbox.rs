@@ -1093,6 +1093,16 @@ fn hydrate_delivery_event_page(
         let key = candidates
             .remove(&id)
             .ok_or_else(|| DbError::Internal("unrequested inbox delivery message header".into()))?;
+        // A retained event is a cursor coordinate, not authority to expose a
+        // different project's message after an inconsistent import or repair.
+        // Missing messages remain legitimate orphan candidates, but an extant
+        // contradictory row must not become either a foreign header or a
+        // successful empty page whose cursor a monitor could persist.
+        if viewer.is_none() && row.get_named::<i64>("project_id").map_err(db_error)? != project_id {
+            return Err(DbError::Internal(
+                "inbox delivery event and message disagree on project scope".into(),
+            ));
+        }
         let sender = row.get_named::<i64>("sender_id").map_err(db_error)?;
         if let Some(viewer) = viewer
             && (row.get_named::<i64>("project_id").map_err(db_error)? != viewer.project_id
@@ -4298,6 +4308,114 @@ mod tests {
             );
             cursor = last;
         }
+    }
+
+    #[test]
+    fn direct_delivery_scope_conflict_refuses_the_page_and_retries_from_the_same_cursor() {
+        use crate::sync::{InboxDeliveryEventError, inbox_delivery_events_from_conn};
+
+        let conn = seed(3);
+        let first = inbox_delivery_events_from_conn(&conn, 1, 2, Some(0), 1).unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].message_id, 1);
+        assert!(first.has_more);
+
+        // Reproduce a contradictory imported/repaired link with valid foreign
+        // keys: the durable event still belongs to project one, while its
+        // message ID now names a message in project two. A cursor read must
+        // never expose that project's subject or author, even alongside valid
+        // events in the same requested page.
+        conn.execute_raw(
+            "UPDATE messages SET project_id=2, sender_id=4, \
+             subject='foreign-private-subject', body_md='foreign-private-body' WHERE id=2; \
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        let observed = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        for after in [None, Some(first.next_cursor)] {
+            let error = inbox_delivery_events_from_conn(&observed, 1, 2, after, 1)
+                .expect_err("contradictory authority must not return a page or advance its cursor");
+            assert!(matches!(
+                &error,
+                InboxDeliveryEventError::Database(DbError::Internal(detail))
+                    if detail == "inbox delivery event and message disagree on project scope"
+            ));
+            let detail = error.to_string();
+            for private in ["foreign-private-subject", "foreign-private-body", "GoldFox"] {
+                assert!(
+                    !detail.contains(private),
+                    "error must not disclose foreign mail"
+                );
+            }
+            // A refused read must release only its own snapshot. It neither
+            // leaves a transaction open nor needs to disable query-only mode.
+            conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+        }
+        assert!(
+            observed.calls.borrow().iter().all(|(sql, params, rows)| {
+                !sql.contains("body_md") && *params <= PAGE_SIZE && *rows <= PAGE_SIZE
+            }),
+            "scope validation stays body-free and uses bounded existing header reads"
+        );
+
+        conn.execute_raw(
+            "PRAGMA query_only=OFF; \
+             UPDATE messages SET project_id=1, sender_id=1, subject='subject-2', \
+             body_md='body-2' WHERE id=2; PRAGMA query_only=ON",
+        )
+        .unwrap();
+        let resumed = inbox_delivery_events_from_conn(&conn, 1, 2, Some(first.next_cursor), 1)
+            .expect("the same cursor remains usable once the authority is repaired");
+        assert_eq!(resumed.events.len(), 1);
+        assert_eq!(resumed.events[0].message_id, 2);
+        assert_eq!(resumed.events[0].subject, "subject-2");
+        assert_eq!(resumed.events[0].sender_name, "BlueLake");
+        assert_eq!(resumed.next_cursor, resumed.events[0].seq);
+        assert_eq!(resumed.tail_cursor, first.tail_cursor);
+        assert_eq!(
+            resumed.oldest_available_cursor,
+            first.oldest_available_cursor
+        );
+        assert!(resumed.has_more);
+
+        let last = inbox_delivery_events_from_conn(&conn, 1, 2, Some(resumed.next_cursor), 1)
+            .expect("refusal and retry must not lose the following event");
+        assert_eq!(last.events.len(), 1);
+        assert_eq!(last.events[0].message_id, 3);
+        assert_eq!(last.next_cursor, first.tail_cursor);
+        assert!(!last.has_more);
+    }
+
+    #[test]
+    fn direct_delivery_events_preserve_cross_project_authors_and_historical_receipts() {
+        let conn = seed(3);
+        // Qualified sends legitimately keep a foreign sender while storing
+        // the message in the recipient's project. Delivery events are also
+        // durable historical facts: removing a mutable recipient row does
+        // not revoke or rewrite the earlier delivered event.
+        conn.execute_raw(
+            "UPDATE messages SET sender_id=4 WHERE id=2; \
+             DELETE FROM message_recipients WHERE message_id=2 AND agent_id=2; \
+             PRAGMA query_only=ON",
+        )
+        .unwrap();
+        let page = crate::sync::inbox_delivery_events_from_conn(&conn, 1, 2, None, 3).expect(
+            "message project, rather than current sender or receipt membership, owns scope",
+        );
+        assert_eq!(
+            page.events
+                .iter()
+                .map(|event| event.message_id)
+                .collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        assert_eq!(page.events[1].sender_name, "GoldFox");
+        assert_eq!(page.events[1].kind, "bcc");
+        assert_eq!(page.next_cursor, page.tail_cursor);
+        assert!(!page.has_more);
     }
 
     #[test]
