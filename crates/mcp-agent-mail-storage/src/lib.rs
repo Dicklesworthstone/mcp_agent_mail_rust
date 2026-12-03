@@ -11110,7 +11110,11 @@ fn commit_paths_lockfree(
         let base_tree = resolve_head_commit_oid(repo)?
             .map(|oid| repo.find_commit(oid))
             .transpose()?
-            .and_then(|p| p.tree().ok());
+            // A loadable commit with an unreadable tree is not an unborn
+            // archive. Refuse publication rather than replace unknown history
+            // with a tree containing only this batch's files.
+            .map(|parent| parent.tree())
+            .transpose()?;
         if let Some(tree) = &base_tree {
             for (path, blob) in &updates {
                 let needs_index = match tree.get_path(Path::new(path)) {
@@ -11182,7 +11186,10 @@ fn build_tree_with_updates(
             .and_then(|t| t.get_name(prefix))
             .filter(|e| e.kind() == Some(git2::ObjectType::Tree))
             .map(|e| e.id());
-        let sub_tree = sub_tree_oid.and_then(|oid| repo.find_tree(oid).ok());
+        // A referenced subtree owns existing archive history. Only an absent
+        // entry may start empty; a failed object lookup must leave HEAD intact
+        // so repair and retry cannot silently discard historical siblings.
+        let sub_tree = sub_tree_oid.map(|oid| repo.find_tree(oid)).transpose()?;
 
         let new_sub_oid = build_tree_with_updates(repo, sub_tree.as_ref(), sub_updates)?;
         builder.insert(prefix, new_sub_oid, 0o040_000)?;
@@ -44382,6 +44389,146 @@ mod tests {
             .expect("non-git storage root must yield a null generation, not a hard error");
         assert!(gen_plain.head.is_none());
         assert_eq!(gen_plain.index, ArchiveReadIndexStamp::default());
+    }
+
+    fn assert_unreadable_archive_tree_preserves_history(
+        damaged_subtree: Option<&str>,
+        coalesced: bool,
+    ) {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let historical = [
+            ("messages/2026/12/older.md", "older message"),
+            ("messages/2026/12/sibling.md", "sibling message"),
+            ("agents/BlueLake/profile.json", "historical identity"),
+        ];
+        for (path, body) in historical {
+            let path = tmp.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+        let (original_head, damaged_tree, historical_blobs, index_before) = {
+            let repo = Repository::init(tmp.path()).unwrap();
+            let updates: Vec<_> = historical
+                .iter()
+                .map(|&(path, body)| (path, Some(body)))
+                .collect();
+            let head = recent_history_fixture_commit(&repo, &[], &updates, 1_000, "history");
+            recent_history_fixture_head(&repo, head);
+            let tree = repo.find_commit(head).unwrap().tree().unwrap();
+            let damaged_tree = damaged_subtree.map_or_else(
+                || tree.id(),
+                |path| tree.get_path(Path::new(path)).unwrap().id(),
+            );
+            let historical_blobs: Vec<_> = historical
+                .iter()
+                .map(|&(path, _)| (path, tree.get_path(Path::new(path)).unwrap().id()))
+                .collect();
+
+            // Staged-only evidence must also survive the failed publication,
+            // including its index-based fallback. It belongs to another writer.
+            fs::write(tmp.path().join("staged-only.txt"), "unpublished evidence").unwrap();
+            let mut index = repo.index().unwrap();
+            index.read_tree(&tree).unwrap();
+            index.add_path(Path::new("staged-only.txt")).unwrap();
+            index.write().unwrap();
+            (
+                head,
+                damaged_tree,
+                historical_blobs,
+                fs::read(repo.path().join("index")).unwrap(),
+            )
+        };
+
+        // Preserve the real loose object so the same repository can recover.
+        // Every repository handle above is closed before making it unreadable;
+        // libgit2 must not satisfy the fault from an earlier object cache.
+        let object_name = damaged_tree.to_string();
+        let object_path = tmp
+            .path()
+            .join(".git/objects")
+            .join(&object_name[..2])
+            .join(&object_name[2..]);
+        let object_bytes = fs::read(&object_path).unwrap();
+        let quarantine = tmp.path().join("quarantined-tree-object");
+        fs::rename(&object_path, &quarantine).unwrap();
+        {
+            let repo = Repository::open(tmp.path()).unwrap();
+            assert!(repo.find_tree(damaged_tree).is_err());
+            assert!(
+                !head_target_object_is_unloadable(&repo),
+                "a readable parent commit must not authorize broken-HEAD recovery"
+            );
+        }
+
+        let new_path = "messages/2026/12/new.md";
+        fs::write(tmp.path().join(new_path), "newly accepted message").unwrap();
+        let publish = || {
+            if coalesced {
+                coalescer_commit_with_retry(
+                    tmp.path(),
+                    &config,
+                    "publish new message",
+                    &[new_path.to_string()],
+                )
+            } else {
+                commit_paths_with_retry(tmp.path(), &config, "publish new message", &[new_path])
+            }
+        };
+        let error = publish().expect_err("unreadable history must refuse the whole publication");
+        assert!(matches!(error, StorageError::Git(_)), "{error}");
+        assert_eq!(
+            Repository::open(tmp.path())
+                .unwrap()
+                .refname_to_id("HEAD")
+                .unwrap(),
+            original_head,
+            "neither the fast path nor its fallback may replace unknown history"
+        );
+        assert_eq!(
+            fs::read(tmp.path().join(".git/index")).unwrap(),
+            index_before
+        );
+        assert_eq!(fs::read(&quarantine).unwrap(), object_bytes);
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(new_path)).unwrap(),
+            "newly accepted message"
+        );
+
+        fs::rename(&quarantine, &object_path).unwrap();
+        publish().expect("the identical publication must succeed after object repair");
+        let repo = Repository::open(tmp.path()).unwrap();
+        let head = repo.head().unwrap().peel_to_commit().unwrap();
+        assert_ne!(head.id(), original_head);
+        assert_eq!(head.parent_id(0).unwrap(), original_head);
+        let tree = head.tree().unwrap();
+        for (path, blob) in historical_blobs {
+            assert_eq!(
+                tree.get_path(Path::new(path)).unwrap().id(),
+                blob,
+                "repair and retry must retain historical content at {path}"
+            );
+        }
+        let new_blob = tree.get_path(Path::new(new_path)).unwrap().id();
+        assert_eq!(
+            repo.find_blob(new_blob).unwrap().content(),
+            b"newly accepted message"
+        );
+        assert!(tree.get_path(Path::new("staged-only.txt")).is_err());
+    }
+
+    #[test]
+    fn unreadable_archive_root_tree_refuses_publication_and_recovers() {
+        for coalesced in [false, true] {
+            assert_unreadable_archive_tree_preserves_history(None, coalesced);
+        }
+    }
+
+    #[test]
+    fn unreadable_archive_nested_tree_refuses_publication_and_recovers() {
+        for coalesced in [false, true] {
+            assert_unreadable_archive_tree_preserves_history(Some("messages/2026/12"), coalesced);
+        }
     }
 
     #[test]
