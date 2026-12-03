@@ -349,6 +349,8 @@ docker run -d --name agent-mail -p 127.0.0.1:8765:8765 \
 
 The image runs `mcp-agent-mail serve --no-tui` as the non-root `appuser`, serving MCP on port 8765 at `/mcp/`, with the whole mailbox (Git archive and SQLite) under `/data/mailbox`. Mount a volume there so mail survives replacing the container. Every request needs the token (`Authorization: Bearer <token>`); clients connect to `http://127.0.0.1:8765/mcp/` with it. Keep the published port on loopback unless remote agents should reach it. Docker's healthcheck polls `/health/liveness`. The image packages the release's Linux glibc binaries unchanged ([`Dockerfile.release`](Dockerfile.release)).
 
+Inside the container the server listens on all interfaces (`HTTP_HOST=0.0.0.0`), so the image's entrypoint refuses to start it without authentication: it exits with a one-line message unless `HTTP_BEARER_TOKEN`, `HTTP_BEARER_TOKEN_FILE` (for example a mounted secret) or JWT auth (`HTTP_JWT_ENABLED=true` with its settings) is configured, or `HTTP_HOST` is a loopback address. To run without authentication on purpose, for instance behind a reverse proxy that authenticates every request, set `-e AM_ALLOW_UNAUTHENTICATED_NETWORK=1`. This check belongs to the images only; `am serve-http` outside a container keeps its own startup behaviour.
+
 For a local source image, resolve the revision before building and tag the
 result by both the source commit and its image ID. A rebuild that produces
 different bytes receives a different tag. Run these commands from the checkout
