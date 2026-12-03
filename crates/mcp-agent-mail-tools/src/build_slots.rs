@@ -7,6 +7,8 @@
 //! - Conflicts are detected by scanning active (non-expired) leases.
 //! - A per-slot filesystem lock serializes scan/resolve/write transactions.
 //!   Contention is retryable; unreadable lease state never means an empty slot.
+//! - Lease publication uses the locked directory's retained handles, private
+//!   staging files, and durable replacement before returning a receipt.
 //! - Retired/deregistered identities cannot acquire or renew a lease. An
 //!   authorized inactive holder may still release its existing lease.
 //! - Renew/release update the files actually inspected, including all owned
@@ -16,9 +18,8 @@ use fastmcp::prelude::*;
 use mcp_agent_mail_core::Config;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(test)]
 use crate::tool_util::get_db_pool;
@@ -26,7 +27,6 @@ use crate::tool_util::{
     db_outcome_to_mcp_result, get_db_pool_for_request, legacy_tool_error, resolve_project,
 };
 
-static LEASE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 // Leases are small control records, like archived profiles and reservations.
 // Bound every reader and writer alike so a successful write remains readable.
 const MAX_BUILD_SLOT_LEASE_BYTES: u64 = 1024 * 1024;
@@ -334,24 +334,62 @@ fn slot_io_error(error: std::io::Error) -> McpError {
     McpError::internal_error(format!("build slot I/O failed: {error}"))
 }
 
-fn unique_tmp_lease_path(path: &Path) -> PathBuf {
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
-    let pid = std::process::id();
-    let seq = LEASE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    parent.join(format!(".{file_name}.{pid}.{nanos}.{seq}.tmp"))
+fn encode_lease_json(lease: &BuildSlotLease) -> std::io::Result<String> {
+    let text =
+        serde_json::to_string_pretty(lease).map_err(|e| std::io::Error::other(e.to_string()))?;
+    if text.len() as u64 > MAX_BUILD_SLOT_LEASE_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("build slot lease exceeds the {MAX_BUILD_SLOT_LEASE_BYTES}-byte limit"),
+        ));
+    }
+    Ok(text)
 }
 
-fn write_lease_json(path: &Path, lease: &BuildSlotLease) -> std::io::Result<()> {
-    // Production callers hold the slot lock. A preferred or legacy filename
-    // is not ownership evidence, including for an expired or released lease.
-    // Refuse before staging so a failed acquisition preserves the incumbent.
-    match read_lease_json(path) {
-        Ok(existing) => {
+fn write_lease_json(
+    directory: &mcp_agent_mail_core::journal_io::JournalDirectory,
+    path: &Path,
+    lease: &BuildSlotLease,
+) -> std::io::Result<()> {
+    let text = encode_lease_json(lease)?;
+    let parent = path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if std::path::absolute(parent)? != directory.directory_path() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "build slot lease does not belong to the locked directory",
+        ));
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "build slot lease must have a Unicode filename",
+            )
+        })?;
+
+    // A preferred or legacy filename is not ownership evidence, including for
+    // an expired or released lease. Read through the same retained directory
+    // that owns the slot lock; never re-resolve the parent for publication.
+    match directory.open_file(name, mcp_agent_mail_core::journal_io::JournalFileMode::Read) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            (&file)
+                .take(MAX_BUILD_SLOT_LEASE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() as u64 > MAX_BUILD_SLOT_LEASE_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "existing build slot lease exceeds the byte limit",
+                ));
+            }
+            let existing: BuildSlotLease = serde_json::from_slice(&bytes)
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
+            directory.validate_file(name, &file)?;
             if !lease_matches_holder(&existing, &lease.agent, lease.branch.as_deref()) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
@@ -366,31 +404,11 @@ fn write_lease_json(path: &Path, lease: &BuildSlotLease) -> std::io::Result<()> 
         Err(error) => return Err(error),
     }
 
-    let text =
-        serde_json::to_string_pretty(lease).map_err(|e| std::io::Error::other(e.to_string()))?;
-    if text.len() as u64 > MAX_BUILD_SLOT_LEASE_BYTES {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!(
-                "build slot lease {} exceeds the {MAX_BUILD_SLOT_LEASE_BYTES}-byte limit",
-                path.display(),
-            ),
-        ));
-    }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    // Write atomically to prevent race conditions during read_active_leases
-    let tmp_path = unique_tmp_lease_path(path);
-    std::fs::write(&tmp_path, text)?;
-    match std::fs::rename(&tmp_path, path) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(e)
-        }
-    }
+    // The private staging file is created exclusively, synced before rename,
+    // and published through retained handles. Directory sync and authority
+    // checks complete before returning a successful lease receipt. Failed
+    // staging evidence is preserved by the shared journal primitive.
+    directory.atomic_write(name, |file| file.write_all(text.as_bytes()))
 }
 
 fn compute_renewed_expiry(
@@ -565,7 +583,7 @@ fn acquire_slot_lease(
         released_ts: None,
     };
     slot_lock.validate()?;
-    write_lease_json(&lease_path, &granted)?;
+    write_lease_json(&slot_lock.directory, &lease_path, &granted)?;
     // Branch-keyed versions could leave several files for one logical holder.
     // Reacquiring replaces that holder's mode and expiry, so an older exclusive
     // alias must not continue conflicting after a successful shared acquisition.
@@ -580,7 +598,7 @@ fn acquire_slot_lease(
         }
         entry.lease.released_ts = Some(granted.acquired_ts.clone());
         slot_lock.validate()?;
-        write_lease_json(&entry.path, &entry.lease)?;
+        write_lease_json(&slot_lock.directory, &entry.path, &entry.lease)?;
     }
     slot_lock.validate()?;
     Ok(AcquireBuildSlotResponse { granted, conflicts })
@@ -617,7 +635,7 @@ fn renew_slot_lease(
     for mut entry in owned {
         entry.lease.expires_ts.clone_from(&new_exp);
         slot_lock.validate()?;
-        write_lease_json(&entry.path, &entry.lease)?;
+        write_lease_json(&slot_lock.directory, &entry.path, &entry.lease)?;
     }
     slot_lock.validate()?;
     Ok(RenewBuildSlotResponse {
@@ -651,7 +669,7 @@ fn release_slot_lease(
         } else {
             entry.lease.released_ts = Some(released_now.clone());
             slot_lock.validate()?;
-            write_lease_json(&entry.path, &entry.lease)?;
+            write_lease_json(&slot_lock.directory, &entry.path, &entry.lease)?;
             released_now.clone()
         };
         // A previously released alias must not short-circuit a remaining
@@ -790,6 +808,27 @@ pub async fn release_build_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Fixtures may need to seed leases before installing a deliberately invalid
+    // slot lock. Exercise the production publisher with a real directory handle
+    // while leaving lock ownership to each test's operation under examination.
+    fn write_lease_json(path: &Path, lease: &BuildSlotLease) -> std::io::Result<()> {
+        encode_lease_json(lease)?;
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let parent = std::path::absolute(parent)?;
+        let root = parent
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing slot parent"))?;
+        let name = parent
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| std::io::Error::other("missing slot name"))?;
+        let directory = mcp_agent_mail_core::journal_io::JournalDirectory::open(root, name, true)?;
+        super::write_lease_json(&directory, path, lease)
+    }
 
     // -----------------------------------------------------------------------
     // safe_component
@@ -1635,6 +1674,105 @@ mod tests {
         assert_eq!(std::fs::read_link(&linked).unwrap(), target);
         assert_eq!(std::fs::read(&target).unwrap(), original);
         let _lock = try_lock_slot(&slot, false).unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn build_slot_publications_are_private_and_preserve_hardlinked_evidence() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot");
+        let owned = lease_path_for_holder(&slot, "BlueLake", None);
+        for operation in ["acquire", "renew", "release"] {
+            match operation {
+                "acquire" => {
+                    acquire_slot_lease(&slot, "slot-a", "BlueLake", None, 3600, true).unwrap();
+                }
+                "renew" => {
+                    assert!(
+                        renew_slot_lease(&slot, "BlueLake", None, 600)
+                            .unwrap()
+                            .renewed
+                    );
+                }
+                "release" => {
+                    assert!(
+                        release_slot_lease(&slot, "BlueLake", None)
+                            .unwrap()
+                            .released
+                    );
+                }
+                _ => unreachable!(),
+            }
+            let metadata = std::fs::metadata(&owned).unwrap();
+            assert_eq!(metadata.mode() & 0o777, 0o600, "{operation}");
+            assert_eq!(metadata.nlink(), 1, "{operation}");
+            assert_eq!(read_lease_json(&owned).unwrap().agent, "BlueLake");
+            assert_eq!(std::fs::read_dir(&slot).unwrap().count(), 2, "{operation}");
+        }
+
+        let retained = dir.path().join("retained-lease.json");
+        std::fs::hard_link(&owned, &retained).unwrap();
+        let before = std::fs::read(&owned).unwrap();
+        let inode = std::fs::metadata(&owned).unwrap().ino();
+        assert!(acquire_slot_lease(&slot, "slot-a", "BlueLake", None, 3600, true).is_err());
+        assert_eq!(std::fs::read(&owned).unwrap(), before);
+        assert_eq!(std::fs::read(&retained).unwrap(), before);
+        let metadata = std::fs::metadata(&owned).unwrap();
+        assert_eq!(metadata.ino(), inode);
+        assert_eq!(metadata.nlink(), 2);
+        assert_eq!(std::fs::read_dir(&slot).unwrap().count(), 2);
+    }
+
+    #[test]
+    fn lease_publication_refuses_a_path_outside_the_locked_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let locked_slot = dir.path().join("locked");
+        let peer_slot = dir.path().join("peer");
+        let lock = try_lock_slot(&locked_slot, true).unwrap().unwrap();
+        acquire_slot_lease(&peer_slot, "slot-a", "BlueLake", None, 3600, true).unwrap();
+        let peer = lease_path_for_holder(&peer_slot, "BlueLake", None);
+        let before = std::fs::read(&peer).unwrap();
+        let error =
+            super::write_lease_json(&lock.directory, &peer, &make_lease("BlueLake", None, true))
+                .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(std::fs::read(&peer).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&locked_slot).unwrap().count(), 1);
+        lock.validate().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_publication_keeps_the_original_slot_authority_after_directory_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = dir.path().join("slot");
+        let displaced = dir.path().join("displaced");
+        let peer_slot = dir.path().join("peer");
+        acquire_slot_lease(&slot, "slot-a", "BlueLake", None, 3600, true).unwrap();
+        acquire_slot_lease(&peer_slot, "slot-a", "BlueLake", None, 7200, false).unwrap();
+        let owned = lease_path_for_holder(&slot, "BlueLake", None);
+        let peer = lease_path_for_holder(&peer_slot, "BlueLake", None);
+        let original = std::fs::read(&owned).unwrap();
+        let peer_original = std::fs::read(&peer).unwrap();
+        let lock = try_lock_slot(&slot, false).unwrap().unwrap();
+        lock.validate().unwrap();
+        std::fs::rename(&slot, &displaced).unwrap();
+        std::os::unix::fs::symlink(&peer_slot, &slot).unwrap();
+
+        assert!(
+            super::write_lease_json(&lock.directory, &owned, &make_lease("BlueLake", None, true),)
+                .is_err()
+        );
+        assert_eq!(std::fs::read_link(&slot).unwrap(), peer_slot);
+        assert_eq!(std::fs::read(&peer).unwrap(), peer_original);
+        assert_eq!(
+            std::fs::read(lease_path_for_holder(&displaced, "BlueLake", None)).unwrap(),
+            original
+        );
+        assert_eq!(std::fs::read_dir(&peer_slot).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&displaced).unwrap().count(), 2);
     }
 
     #[test]
