@@ -28239,12 +28239,23 @@ fn collect_files_recursive(root: &Path) -> CliResult<Vec<PathBuf>> {
         for entry in std::fs::read_dir(&dir)? {
             let entry = entry?;
             let ty = entry.file_type()?;
+            if entry.file_name() == ".git" || ty.is_symlink() {
+                return Err(CliError::InvalidArgument(format!(
+                    "project adoption refuses linked paths or nested repositories: {}",
+                    entry.path().display()
+                )));
+            }
             if ty.is_dir() {
                 stack.push(entry.path());
                 continue;
             }
             if ty.is_file() {
                 files.push(entry.path());
+            } else {
+                return Err(CliError::InvalidArgument(format!(
+                    "project adoption requires regular archive files: {}",
+                    entry.path().display()
+                )));
             }
         }
     }
@@ -28252,12 +28263,59 @@ fn collect_files_recursive(root: &Path) -> CliResult<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn move_archive_files(
+/// Validate existing ancestors without creating a dry-run destination.
+fn validate_adoption_directory(path: &Path) -> CliResult<()> {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(_) => return validate_real_existing_directory(ancestor, "adoption archive"),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn validate_adoption_project_metadata(path: &Path, project: &ProjectsAdoptRecord) -> CliResult<()> {
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(CliError::InvalidArgument(format!(
+                "adoption project metadata must be a regular file: {}",
+                path.display()
+            )));
+        }
+    }
+    let metadata: serde_json::Value = serde_json::from_reader(
+        doctor::platform::open_regular_file_no_follow(path)?,
+    )
+    .map_err(|error| CliError::Other(format!("adoption project metadata failed: {error}")))?;
+    if metadata.get("id").and_then(serde_json::Value::as_i64) != Some(project.id)
+        || metadata.get("slug").and_then(serde_json::Value::as_str) != Some(project.slug.as_str())
+        || metadata
+            .get("human_key")
+            .and_then(serde_json::Value::as_str)
+            != Some(project.human_key.as_str())
+    {
+        return Err(CliError::InvalidArgument(format!(
+            "adoption project metadata has a conflicting identity: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn plan_project_adoption_files(
     src_root: &Path,
     dst_root: &Path,
-    repo_root: &Path,
-) -> CliResult<Vec<String>> {
-    let mut changed_paths: Vec<String> = Vec::new();
+    source: &ProjectsAdoptRecord,
+) -> CliResult<Vec<(PathBuf, PathBuf)>> {
+    use std::io::Read;
+
+    validate_adoption_directory(src_root)?;
+    validate_adoption_directory(dst_root)?;
+    let mut moves = Vec::new();
     for path in collect_files_recursive(src_root)? {
         let skip = path
             .file_name()
@@ -28266,35 +28324,580 @@ fn move_archive_files(
         if skip {
             continue;
         }
-        let Ok(rel) = path.strip_prefix(src_root) else {
-            continue;
-        };
-        let dest_path = dst_root.join(rel);
-        if dest_path.exists() {
+        let rel = path.strip_prefix(src_root).map_err(|error| {
+            CliError::Other(format!("adoption archive path escaped its source: {error}"))
+        })?;
+        // These artifacts bind stable project/agent identities. An aliases.json
+        // file is not reconstruction authority, and moving the bytes would
+        // make the next reconstruction reject the adopted project. Keep this
+        // unsupported history intact until adoption has a durable rekey log.
+        if rel == Path::new("project.json") {
+            validate_adoption_project_metadata(&path, source)?;
+            // The source project itself is not deleted or renamed. Retain its
+            // identity at its original path, including for reconstruction.
             continue;
         }
-        if let Some(parent) = dest_path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if rel == Path::new("aliases.json") {
+            load_project_alias_doc_for_update(&path)?;
+            continue;
         }
-
-        match std::fs::rename(&path, &dest_path) {
-            Ok(()) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::CrossesDevices => {
-                std::fs::copy(&path, &dest_path)?;
-                std::fs::remove_file(&path)?;
+        if rel.file_name().is_some_and(|name| name == "profile.json")
+            || rel.starts_with("file_reservations")
+        {
+            return Err(CliError::InvalidArgument(format!(
+                "project adoption cannot migrate identity-bearing archive history safely: {}; nothing was changed",
+                path.display()
+            )));
+        }
+        if path.extension().is_some_and(|extension| extension == "md") {
+            let mut file = doctor::platform::open_regular_file_no_follow(&path)?;
+            let mut prefix = [0_u8; 3];
+            if file.read(&mut prefix)? == prefix.len() && &prefix == b"---" {
+                return Err(CliError::InvalidArgument(format!(
+                    "project adoption cannot rewrite immutable message envelopes: {}; nothing was changed",
+                    path.display()
+                )));
             }
-            Err(err) => return Err(err.into()),
         }
-
-        let repo_rel = dest_path
-            .strip_prefix(repo_root)
-            .ok()
-            .unwrap_or(&dest_path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        changed_paths.push(repo_rel);
+        let dest_path = dst_root.join(rel);
+        if let Some(parent) = dest_path.parent() {
+            validate_adoption_directory(parent)?;
+        }
+        match std::fs::symlink_metadata(&dest_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+            Ok(_) => {
+                return Err(CliError::InvalidArgument(format!(
+                    "project adoption archive conflict: {}; nothing was changed",
+                    dest_path.display()
+                )));
+            }
+        }
+        moves.push((path, dest_path));
     }
-    Ok(changed_paths)
+    Ok(moves)
+}
+
+fn project_adoption_has_rows(
+    conn: &mcp_agent_mail_db::DbConn,
+    sql: &str,
+    params: &[sqlmodel_core::Value],
+) -> CliResult<bool> {
+    conn.query_sync(sql, params)
+        .map(|rows| !rows.is_empty())
+        .map_err(|error| CliError::Other(format!("project adoption preflight failed: {error}")))
+}
+
+/// Admit only state whose scope can be moved without rewriting an opaque
+/// historical identity. A checkpoint belonging solely to other projects does
+/// not block adoption. This deliberately does not claim crash-atomic migration
+/// of the archive and database; that needs a durable adoption journal.
+#[allow(clippy::too_many_lines)]
+fn preflight_project_adoption_state(
+    conn: &mcp_agent_mail_db::DbConn,
+    config: &Config,
+    source: &ProjectsAdoptRecord,
+    target: &ProjectsAdoptRecord,
+) -> CliResult<std::collections::BTreeSet<String>> {
+    use mcp_agent_mail_db::recovery_state::{ProjectIdentity, RecoveryRecord};
+    use sqlmodel_core::Value;
+
+    let tables = conn
+        .query_sync("SELECT name FROM sqlite_master WHERE type = 'table'", &[])
+        .map_err(|error| CliError::Other(format!("adoption schema inventory failed: {error}")))?
+        .iter()
+        .map(|row| row.get_named::<String>("name"))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()
+        .map_err(|error| CliError::Other(format!("adoption schema name failed: {error}")))?;
+    let source_id = [Value::BigInt(source.id)];
+    let source_target = [Value::BigInt(source.id), Value::BigInt(target.id)];
+    let refuse = |reason: &str| {
+        CliError::InvalidArgument(format!(
+            "project adoption refused: {reason}; nothing was changed"
+        ))
+    };
+    for project in [source, target] {
+        if !project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM projects WHERE id = ? AND slug = ? AND human_key = ?",
+            &[
+                Value::BigInt(project.id),
+                Value::Text(project.slug.clone()),
+                Value::Text(project.human_key.clone()),
+            ],
+        )? {
+            return Err(refuse("project identity changed after planning"));
+        }
+    }
+    if project_adoption_has_rows(
+        conn,
+        "SELECT 1 FROM agents s JOIN agents t ON lower(s.name) = lower(t.name) \
+         WHERE s.project_id = ? AND t.project_id = ? LIMIT 1",
+        &source_target,
+    )? {
+        return Err(refuse("source and target contain conflicting agent names"));
+    }
+    let target_archive = config.storage_root.join("projects").join(&target.slug);
+    validate_adoption_directory(&target_archive)?;
+    validate_adoption_project_metadata(&target_archive.join("project.json"), target)?;
+    let target_agents = target_archive.join("agents");
+    validate_adoption_directory(&target_agents)?;
+    match std::fs::read_dir(&target_agents) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                    continue;
+                };
+                if project_adoption_has_rows(
+                    conn,
+                    "SELECT 1 FROM agents WHERE project_id = ? AND lower(name) = lower(?) LIMIT 1",
+                    &[Value::BigInt(source.id), Value::Text(name)],
+                )? && (!entry.file_type()?.is_dir()
+                    || std::fs::read_dir(entry.path())?.next().is_some())
+                {
+                    return Err(refuse(
+                        "target archive already contains history for a source agent",
+                    ));
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    if tables.contains("idempotency_keys")
+        && project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM idempotency_keys WHERE project_id = ? AND expires_ts > ? LIMIT 1",
+            &[
+                Value::BigInt(source.id),
+                Value::BigInt(mcp_agent_mail_db::timestamps::now_micros()),
+            ],
+        )?
+    {
+        return Err(refuse(
+            "source has unexpired idempotency results bound to its original project identity",
+        ));
+    }
+    if project_adoption_has_rows(
+        conn,
+        "SELECT 1 FROM messages WHERE project_id = ? \
+         AND archive_metadata_json IS NOT NULL AND archive_metadata_json != '{}' LIMIT 1",
+        &source_id,
+    )? {
+        return Err(refuse("source has identity-bound message archive metadata"));
+    }
+    if project_adoption_has_rows(
+        conn,
+        "SELECT 1 FROM messages m JOIN agents a ON a.id = m.sender_id \
+         WHERE a.project_id = ? AND m.project_id != ? LIMIT 1",
+        &[Value::BigInt(source.id), Value::BigInt(source.id)],
+    )? {
+        return Err(refuse("source agents have cross-project sender history"));
+    }
+    if tables.contains("atc_experiences")
+        && project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM atc_experiences WHERE project_key = ? OR project_key = ? LIMIT 1",
+            &[
+                Value::Text(source.human_key.clone()),
+                Value::Text(source.slug.clone()),
+            ],
+        )?
+    {
+        return Err(refuse("source has identity-bound ATC experience history"));
+    }
+    if tables.contains("embeddings")
+        && project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM embeddings WHERE project_id = ? AND doc_kind NOT IN ('message', 'agent', 'project') LIMIT 1",
+            &source_id,
+        )?
+    {
+        return Err(refuse(
+            "source has embeddings with a compound project identity",
+        ));
+    }
+    if tables.contains("inbox_delivery_cursor_state")
+        && project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM inbox_delivery_cursor_state s JOIN inbox_delivery_cursor_state t \
+             ON s.scope = t.scope AND s.scope_id = t.scope_id \
+             WHERE s.project_id = ? AND t.project_id = ? AND s.scope = 'agent' LIMIT 1",
+            &source_target,
+        )?
+    {
+        return Err(refuse(
+            "source and target contain conflicting agent cursor scopes",
+        ));
+    }
+    if project_adoption_has_rows(
+        conn,
+        "SELECT 1 FROM agent_links s JOIN agent_links t \
+         ON s.id != t.id AND s.a_agent_id = t.a_agent_id AND s.b_agent_id = t.b_agent_id \
+         AND (CASE WHEN s.a_project_id = ?1 THEN ?2 ELSE s.a_project_id END) = \
+             (CASE WHEN t.a_project_id = ?1 THEN ?2 ELSE t.a_project_id END) \
+         AND (CASE WHEN s.b_project_id = ?1 THEN ?2 ELSE s.b_project_id END) = \
+             (CASE WHEN t.b_project_id = ?1 THEN ?2 ELSE t.b_project_id END) \
+         WHERE s.a_project_id = ?1 OR s.b_project_id = ?1 LIMIT 1",
+        &source_target,
+    )? {
+        return Err(refuse(
+            "source and target contain conflicting contact identities",
+        ));
+    }
+    if tables.contains("project_sibling_suggestions") {
+        let params = [Value::BigInt(source.id), Value::BigInt(target.id)];
+        if project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM project_sibling_suggestions \
+             WHERE project_a_id IN (?1, ?2) AND project_b_id IN (?1, ?2) \
+             AND (project_a_id = ?1 OR project_b_id = ?1) LIMIT 1",
+            &params,
+        )? || project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM project_sibling_suggestions s JOIN project_sibling_suggestions t \
+             ON s.id != t.id \
+             AND MIN(CASE WHEN s.project_a_id = ?1 THEN ?2 ELSE s.project_a_id END, \
+                     CASE WHEN s.project_b_id = ?1 THEN ?2 ELSE s.project_b_id END) = \
+                 MIN(CASE WHEN t.project_a_id = ?1 THEN ?2 ELSE t.project_a_id END, \
+                     CASE WHEN t.project_b_id = ?1 THEN ?2 ELSE t.project_b_id END) \
+             AND MAX(CASE WHEN s.project_a_id = ?1 THEN ?2 ELSE s.project_a_id END, \
+                     CASE WHEN s.project_b_id = ?1 THEN ?2 ELSE s.project_b_id END) = \
+                 MAX(CASE WHEN t.project_a_id = ?1 THEN ?2 ELSE t.project_a_id END, \
+                     CASE WHEN t.project_b_id = ?1 THEN ?2 ELSE t.project_b_id END) \
+             WHERE s.project_a_id = ?1 OR s.project_b_id = ?1 LIMIT 1",
+            &params,
+        )? {
+            return Err(refuse(
+                "adoption would collide with or collapse sibling suggestions",
+            ));
+        }
+    }
+    let affected =
+        |project: &ProjectIdentity| project.id == source.id || project.slug == source.slug;
+    let mut affected_history = false;
+    mcp_agent_mail_db::recovery_state::visit_records(&config.storage_root, |record| {
+        affected_history |= match record {
+            // The source project itself remains registered after adoption.
+            RecoveryRecord::Project(_) => false,
+            RecoveryRecord::Agent(agent) => affected(&agent.project),
+            RecoveryRecord::Receipt(receipt) => {
+                affected(&receipt.message_project) || affected(&receipt.agent.project)
+            }
+            RecoveryRecord::Contact(contact) => {
+                affected(&contact.from.project) || affected(&contact.to.project)
+            }
+            RecoveryRecord::ThreadAssignment(assignment) => {
+                affected(&assignment.message_project) || affected(&assignment.sender.project)
+            }
+        };
+        Ok(())
+    })
+    .map_err(|error| CliError::Other(format!("adoption recovery preflight failed: {error}")))?;
+    if affected_history {
+        return Err(refuse("source has identity-bound archive recovery history"));
+    }
+    if tables.contains("message_thread_assignments") {
+        let mut after = i64::MIN;
+        loop {
+            let rows = conn
+                .query_sync(
+                    "SELECT message_id, assignment_json FROM message_thread_assignments \
+                 WHERE message_id > ? ORDER BY message_id LIMIT 256",
+                    &[Value::BigInt(after)],
+                )
+                .map_err(|error| {
+                    CliError::Other(format!("adoption thread inventory failed: {error}"))
+                })?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in rows {
+                after = row.get_named("message_id").map_err(|error| {
+                    CliError::Other(format!("adoption thread key failed: {error}"))
+                })?;
+                let raw: String = row.get_named("assignment_json").map_err(|error| {
+                    CliError::Other(format!("adoption thread state failed: {error}"))
+                })?;
+                let assignment: mcp_agent_mail_db::recovery_state::ThreadAssignmentRecord =
+                    serde_json::from_str(&raw).map_err(|error| {
+                        CliError::Other(format!("adoption thread identity failed: {error}"))
+                    })?;
+                if affected(&assignment.message_project) || affected(&assignment.sender.project) {
+                    return Err(refuse("source has retained logical thread history"));
+                }
+            }
+        }
+    }
+    Ok(tables)
+}
+
+/// Called inside the adoption transaction, before the first archive rename.
+#[allow(clippy::too_many_lines)]
+fn rekey_project_adoption_state(
+    conn: &mcp_agent_mail_db::DbConn,
+    tables: &std::collections::BTreeSet<String>,
+    source: &ProjectsAdoptRecord,
+    target: &ProjectsAdoptRecord,
+) -> CliResult<()> {
+    use sqlmodel_core::Value;
+    let ids = [Value::BigInt(target.id), Value::BigInt(source.id)];
+    let execute = |sql: &str, params: &[Value]| {
+        conn.execute_sync(sql, params)
+            .map(|_| ())
+            .map_err(|error| CliError::Other(format!("project adoption rekey failed: {error}")))
+    };
+    for table in [
+        "agents",
+        "messages",
+        "file_reservations",
+        "project_mailbox_deliveries",
+        "inbox_delivery_events",
+    ] {
+        if tables.contains(table) {
+            execute(
+                &format!("UPDATE {table} SET project_id = ? WHERE project_id = ?"),
+                &ids,
+            )?;
+        }
+    }
+    // Both endpoints must move together: the recovery trigger validates them
+    // against the already-moved agents and captures a complete new snapshot.
+    execute(
+        "UPDATE agent_links SET \
+         a_project_id = CASE WHEN a_project_id = ?2 THEN ?1 ELSE a_project_id END, \
+         b_project_id = CASE WHEN b_project_id = ?2 THEN ?1 ELSE b_project_id END \
+         WHERE a_project_id = ?2 OR b_project_id = ?2",
+        &ids,
+    )?;
+    if tables.contains("inbox_delivery_cursor_state") {
+        execute(
+            "INSERT INTO inbox_delivery_cursor_state(project_id, scope, scope_id, tail_seq, pruned_through_seq) \
+             SELECT ?1, scope, CASE WHEN scope = 'project' THEN ?1 ELSE scope_id END, tail_seq, pruned_through_seq \
+             FROM inbox_delivery_cursor_state WHERE project_id = ?2 \
+             ON CONFLICT(project_id, scope, scope_id) DO UPDATE SET \
+             tail_seq = MAX(inbox_delivery_cursor_state.tail_seq, excluded.tail_seq), \
+             pruned_through_seq = MAX(inbox_delivery_cursor_state.pruned_through_seq, excluded.pruned_through_seq)",
+            &ids,
+        )?;
+        execute(
+            "DELETE FROM inbox_delivery_cursor_state WHERE project_id = ?",
+            &[Value::BigInt(source.id)],
+        )?;
+    }
+    for (table, prefixes) in [
+        ("recovery_receipt_outbox", ["message_project", "project"]),
+        ("recovery_contact_outbox", ["from_project", "to_project"]),
+    ] {
+        if tables.contains(table) {
+            let [first, second] = prefixes;
+            execute(
+                &format!(
+                    "UPDATE {table} SET \
+                     {first}_id = CASE WHEN {first}_id = ?1 THEN ?2 ELSE {first}_id END, \
+                     {first}_slug = CASE WHEN {first}_id = ?1 THEN ?3 ELSE {first}_slug END, \
+                     {first}_human_key = CASE WHEN {first}_id = ?1 THEN ?4 ELSE {first}_human_key END, \
+                     {second}_id = CASE WHEN {second}_id = ?1 THEN ?2 ELSE {second}_id END, \
+                     {second}_slug = CASE WHEN {second}_id = ?1 THEN ?3 ELSE {second}_slug END, \
+                     {second}_human_key = CASE WHEN {second}_id = ?1 THEN ?4 ELSE {second}_human_key END \
+                     WHERE {first}_id = ?1 OR {second}_id = ?1"
+                ),
+                &[
+                    Value::BigInt(source.id),
+                    Value::BigInt(target.id),
+                    Value::Text(target.slug.clone()),
+                    Value::Text(target.human_key.clone()),
+                ],
+            )?;
+        }
+    }
+    if tables.contains("project_sibling_suggestions") {
+        execute(
+            "UPDATE project_sibling_suggestions SET \
+             project_a_id = MIN(CASE WHEN project_a_id = ?2 THEN ?1 ELSE project_a_id END, \
+                                CASE WHEN project_b_id = ?2 THEN ?1 ELSE project_b_id END), \
+             project_b_id = MAX(CASE WHEN project_a_id = ?2 THEN ?1 ELSE project_a_id END, \
+                                CASE WHEN project_b_id = ?2 THEN ?1 ELSE project_b_id END) \
+             WHERE project_a_id = ?2 OR project_b_id = ?2",
+            &ids,
+        )?;
+    }
+    execute(
+        "INSERT OR IGNORE INTO product_project_links(product_id, project_id, created_at) \
+         SELECT product_id, ?, created_at FROM product_project_links WHERE project_id = ?",
+        &ids,
+    )?;
+    execute(
+        "DELETE FROM product_project_links WHERE project_id = ?",
+        &[Value::BigInt(source.id)],
+    )?;
+    for table in ["search_recipes", "query_history"] {
+        if tables.contains(table) {
+            execute(
+                &format!(
+                    "UPDATE {table} SET scope_id = ? WHERE scope_id = ? AND scope_mode IN ('project', 'product')"
+                ),
+                &ids,
+            )?;
+        }
+    }
+    if tables.contains("embeddings") {
+        // The source project row remains registered; its project document must
+        // not be mislabeled as the target project. Message/agent IDs stay stable.
+        execute(
+            "UPDATE embeddings SET project_id = ? WHERE project_id = ? AND doc_kind IN ('message', 'agent')",
+            &ids,
+        )?;
+    }
+    if tables.contains("idempotency_keys") {
+        // Unexpired opaque results were refused; expired results cannot be
+        // replayed and must not become active keys under a different identity.
+        execute(
+            "DELETE FROM idempotency_keys WHERE project_id = ?",
+            &[Value::BigInt(source.id)],
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce() -> CliResult<()>>>> =
+        const { std::cell::RefCell::new(None) };
+    static PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce() -> CliResult<()>>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn replace_project_adoption_aliases(path: &Path, bytes: &[u8]) -> CliResult<()> {
+    use std::io::Write;
+
+    ensure_real_file_target_path(path, "adoption aliases")?;
+    let parent = path
+        .parent()
+        .ok_or_else(|| CliError::Other("adoption aliases have no parent".to_string()))?;
+    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
+    staged.write_all(bytes)?;
+    staged.as_file().sync_all()?;
+    validate_real_file_target_path(path, "adoption aliases")?;
+    staged
+        .persist(path)
+        .map_err(|error| CliError::Io(error.error))?;
+    Ok(())
+}
+
+/// SQL is all-or-nothing. Completed archive renames are reversed on ordinary
+/// pre-commit failures; this is not a cross-filesystem crash-recovery protocol.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn apply_project_adoption(
+    conn: &mcp_agent_mail_db::DbConn,
+    config: &Config,
+    source: &ProjectsAdoptRecord,
+    target: &ProjectsAdoptRecord,
+    moves: &[(PathBuf, PathBuf)],
+    aliases_path: &Path,
+    alias_doc: &serde_json::Value,
+) -> CliResult<Vec<String>> {
+    let alias_bytes = format!(
+        "{}\n",
+        serde_json::to_string_pretty(alias_doc).map_err(|error| CliError::Other(format!(
+            "serialize adoption aliases failed: {error}"
+        )))?
+    )
+    .into_bytes();
+    let original_aliases = match std::fs::read(aliases_path) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    conn.execute_raw("BEGIN IMMEDIATE")
+        .map_err(|error| CliError::Other(format!("begin project adoption failed: {error}")))?;
+    let mut moved = Vec::new();
+    let mut aliases_written = false;
+    let attempt = (|| -> CliResult<()> {
+        // Recheck live scopes under the writer reservation. Cooperative CLI
+        // and runtime writers are also excluded by the outer mailbox locks.
+        let tables = preflight_project_adoption_state(conn, config, source, target)?;
+        rekey_project_adoption_state(conn, &tables, source, target)?;
+        for (from, to) in moves {
+            ensure_real_file_target_path(to, "adoption destination")?;
+            if std::fs::symlink_metadata(to).is_ok() {
+                return Err(CliError::InvalidArgument(format!(
+                    "adoption destination appeared after preflight: {}",
+                    to.display()
+                )));
+            }
+            // Never turn an EXDEV failure into a lossy copy/delete operation.
+            mcp_agent_mail_db::pool::rename_noreplace_preserving_source(from, to)?;
+            moved.push((from.clone(), to.clone()));
+            #[cfg(test)]
+            if let Some(hook) = PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK.with_borrow_mut(Option::take)
+            {
+                hook()?;
+            }
+        }
+        replace_project_adoption_aliases(aliases_path, &alias_bytes)?;
+        aliases_written = true;
+        #[cfg(test)]
+        if let Some(hook) = PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK.with_borrow_mut(Option::take) {
+            hook()?;
+        }
+        conn.execute_raw("COMMIT")
+            .map_err(|error| CliError::Other(format!("commit project adoption failed: {error}")))?;
+        Ok(())
+    })();
+    if let Err(error) = attempt {
+        if let Err(rollback) = conn.execute_raw("ROLLBACK") {
+            // A failed COMMIT can have an uncertain outcome. Reversing files
+            // without confirming SQL rollback could undo a committed adoption.
+            return Err(CliError::Other(format!(
+                "{error}; adoption rollback could not be confirmed: {rollback}; archive state was preserved for inspection"
+            )));
+        }
+        let mut failures = Vec::new();
+        if aliases_written {
+            let restored = if let Some(bytes) = original_aliases.as_deref() {
+                replace_project_adoption_aliases(aliases_path, bytes)
+            } else {
+                std::fs::remove_file(aliases_path).map_err(CliError::Io)
+            };
+            if let Err(restore) = restored {
+                failures.push(format!("aliases: {restore}"));
+            }
+        }
+        for (from, to) in moved.iter().rev() {
+            if std::fs::symlink_metadata(from).is_ok() {
+                failures.push(format!(
+                    "refused to overwrite {} during rollback",
+                    from.display()
+                ));
+            } else if let Err(restore) =
+                mcp_agent_mail_db::pool::rename_noreplace_preserving_source(to, from)
+            {
+                failures.push(format!("{}: {restore}", from.display()));
+            }
+        }
+        return if failures.is_empty() {
+            Err(error)
+        } else {
+            Err(CliError::Other(format!(
+                "{error}; archive rollback incomplete: {}",
+                failures.join("; ")
+            )))
+        };
+    }
+    let mut changed_paths = std::collections::BTreeSet::new();
+    for path in moves
+        .iter()
+        .flat_map(|(from, to)| [from.as_path(), to.as_path()])
+        .chain(std::iter::once(aliases_path))
+    {
+        let relative = path.strip_prefix(&config.storage_root).map_err(|error| {
+            CliError::Other(format!("adoption Git path escaped archive: {error}"))
+        })?;
+        changed_paths.insert(relative.to_string_lossy().replace('\\', "/"));
+    }
+    Ok(changed_paths.into_iter().collect())
 }
 
 enum GitCommitOutcome {
@@ -28313,14 +28916,65 @@ fn git_add_and_commit(
         return GitCommitOutcome::NothingToCommit;
     }
 
+    // A moved archive file may never have been tracked. Git refuses an absent
+    // pathspec in that case, but tracked source paths must still stage deletions.
+    let mut missing_paths = std::collections::BTreeSet::new();
+    for path in rel_paths {
+        if matches!(std::fs::symlink_metadata(repo_root.join(path)), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            missing_paths.insert(path.as_str());
+        }
+    }
+    let mut tracked_missing_paths = std::collections::BTreeSet::new();
+    if !missing_paths.is_empty() {
+        let mut cmd = mcp_agent_mail_core::git_cmd::GitCmd::new(repo_root)
+            .arg("ls-files")
+            .arg("-z")
+            .arg("--");
+        for path in &missing_paths {
+            cmd = cmd.arg(*path);
+        }
+        let output = match cmd.run() {
+            Ok(output) if output.status.success() => output,
+            Ok(output) => {
+                return GitCommitOutcome::Failed(format!(
+                    "git tracked-path lookup failed: {}",
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
+            }
+            Err(error) => {
+                return GitCommitOutcome::Failed(format!(
+                    "git tracked-path lookup failed: {error}"
+                ));
+            }
+        };
+        for path in output.stdout.split(|byte| *byte == 0) {
+            if !path.is_empty() {
+                tracked_missing_paths.insert(String::from_utf8_lossy(path).into_owned());
+            }
+        }
+    }
+    let paths_to_stage: Vec<_> = rel_paths
+        .iter()
+        .filter(|path| {
+            !missing_paths.contains(path.as_str()) || tracked_missing_paths.contains(*path)
+        })
+        .collect();
+    if paths_to_stage.is_empty() {
+        return GitCommitOutcome::NothingToCommit;
+    }
+
     // br-8ujfs.4.1 (D1): route the `add` + `commit` pair through
     // GitCmd so per-repo flock serializes against concurrent writers.
     // Both calls share the same lock acquisition because they run
     // back-to-back in the same thread (ReentrancyGuard would panic if
     // we nested, but we acquire+release between calls).
     let add_output = {
-        let mut cmd = mcp_agent_mail_core::git_cmd::GitCmd::new(repo_root).arg("add");
-        for p in rel_paths {
+        let mut cmd = mcp_agent_mail_core::git_cmd::GitCmd::new(repo_root)
+            .arg("add")
+            .arg("--all")
+            .arg("--");
+        for p in paths_to_stage {
             cmd = cmd.arg(p);
         }
         match cmd.run() {
@@ -28438,8 +29092,21 @@ fn handle_project_discovery_init(project_path: &Path, product: Option<String>) -
 }
 
 fn load_project_alias_doc_for_update(path: &Path) -> CliResult<serde_json::Value> {
-    if !path.exists() {
-        return Ok(serde_json::json!({}));
+    if let Some(parent) = path.parent() {
+        validate_adoption_directory(parent)?;
+    }
+    match std::fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(serde_json::json!({}));
+        }
+        Err(error) => return Err(error.into()),
+        Ok(metadata) if metadata.is_file() => {}
+        Ok(_) => {
+            return Err(CliError::InvalidArgument(format!(
+                "{} must be a regular aliases file",
+                path.display()
+            )));
+        }
     }
 
     let text = std::fs::read_to_string(path)
@@ -28449,6 +29116,18 @@ fn load_project_alias_doc_for_update(path: &Path) -> CliResult<serde_json::Value
     if !doc.is_object() {
         return Err(CliError::Other(format!(
             "{} must contain a JSON object",
+            path.display()
+        )));
+    }
+    if doc.get("former_slugs").is_some_and(|value| {
+        value.as_array().is_none_or(|values| {
+            values
+                .iter()
+                .any(|value| value.as_str().is_none_or(str::is_empty))
+        })
+    }) {
+        return Err(CliError::InvalidArgument(format!(
+            "{} former_slugs must be an array of nonempty strings",
             path.display()
         )));
     }
@@ -28470,6 +29149,17 @@ fn handle_projects_adopt_with_conn(
     if source_project.id == target_project.id {
         ftui_runtime::ftui_println!("Source and target refer to the same project; nothing to do.");
         return Ok(());
+    }
+
+    for project in [&source_project, &target_project] {
+        let mut components = Path::new(&project.slug).components();
+        if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+            || components.next().is_some()
+        {
+            return Err(CliError::InvalidArgument(
+                "project adoption requires single-component archive slugs".to_string(),
+            ));
+        }
     }
 
     let source_common = git_common_dir(Path::new(&source_project.human_key));
@@ -28508,7 +29198,7 @@ fn handle_projects_adopt_with_conn(
         target_archive.display()
     );
     ftui_runtime::ftui_println!(
-        "- Re-key DB rows: source project_id -> target project_id (agents/messages/file_reservations)"
+        "- Re-key DB rows: source project_id -> target project_id (identities, mail, delivery cursors, contacts, products, search scopes)"
     );
     ftui_runtime::ftui_println!(
         "- Write aliases.json under target project archive with former_slugs"
@@ -28565,13 +29255,6 @@ fn handle_projects_adopt_with_conn(
         )));
     }
 
-    // Safety contract: adoption is dry-run by default; --apply is required to mutate.
-    let effective_dry_run = !apply;
-    if effective_dry_run {
-        ftui_runtime::ftui_println!("- Plan status: executable; rerun with --apply to perform it");
-        return Ok(());
-    }
-
     let aliases_path = target_archive.join("aliases.json");
     let mut alias_doc = load_project_alias_doc_for_update(&aliases_path)?;
     let mut former_slugs: std::collections::BTreeSet<String> = alias_doc
@@ -28590,67 +29273,22 @@ fn handle_projects_adopt_with_conn(
             .map(serde_json::Value::String)
             .collect(),
     );
-
-    std::fs::create_dir_all(&source_archive)?;
-    std::fs::create_dir_all(&target_archive)?;
-
-    let mut changed_paths =
-        move_archive_files(&source_archive, &target_archive, &config.storage_root)?;
-
-    conn.execute_sync(
-        "UPDATE agents SET project_id = ? WHERE project_id = ?",
-        &[
-            sqlmodel_core::Value::BigInt(target_project.id),
-            sqlmodel_core::Value::BigInt(source_project.id),
-        ],
-    )
-    .map_err(|e| CliError::Other(format!("rekey agents failed: {e}")))?;
-    conn.execute_sync(
-        "UPDATE messages SET project_id = ? WHERE project_id = ?",
-        &[
-            sqlmodel_core::Value::BigInt(target_project.id),
-            sqlmodel_core::Value::BigInt(source_project.id),
-        ],
-    )
-    .map_err(|e| CliError::Other(format!("rekey messages failed: {e}")))?;
-    conn.execute_sync(
-        "UPDATE file_reservations SET project_id = ? WHERE project_id = ?",
-        &[
-            sqlmodel_core::Value::BigInt(target_project.id),
-            sqlmodel_core::Value::BigInt(source_project.id),
-        ],
-    )
-    .map_err(|e| CliError::Other(format!("rekey file_reservations failed: {e}")))?;
-
-    conn.execute_sync(
-        "INSERT OR IGNORE INTO product_project_links (product_id, project_id, created_at) \
-         SELECT product_id, ?, created_at FROM product_project_links WHERE project_id = ?",
-        &[
-            sqlmodel_core::Value::BigInt(target_project.id),
-            sqlmodel_core::Value::BigInt(source_project.id),
-        ],
-    )
-    .map_err(|e| CliError::Other(format!("rekey product links failed: {e}")))?;
-    conn.execute_sync(
-        "DELETE FROM product_project_links WHERE project_id = ?",
-        &[sqlmodel_core::Value::BigInt(source_project.id)],
-    )
-    .map_err(|e| CliError::Other(format!("cleanup source product links failed: {e}")))?;
-    std::fs::write(
+    let moves = plan_project_adoption_files(&source_archive, &target_archive, &source_project)?;
+    preflight_project_adoption_state(conn, config, &source_project, &target_project)?;
+    // Dry-run performs the same scope, collision and archive checks as apply.
+    if !apply {
+        ftui_runtime::ftui_println!("- Plan status: executable; rerun with --apply to perform it");
+        return Ok(());
+    }
+    let changed_paths = apply_project_adoption(
+        conn,
+        config,
+        &source_project,
+        &target_project,
+        &moves,
         &aliases_path,
-        format!(
-            "{}\n",
-            serde_json::to_string_pretty(&alias_doc)
-                .map_err(|e| CliError::Other(format!("serialize aliases.json failed: {e}")))?
-        ),
+        &alias_doc,
     )?;
-    let aliases_rel = aliases_path
-        .strip_prefix(&config.storage_root)
-        .ok()
-        .unwrap_or(&aliases_path)
-        .to_string_lossy()
-        .replace('\\', "/");
-    changed_paths.push(aliases_rel);
 
     let commit_message = format!(
         "adopt: move {} into {}",
@@ -82079,6 +82717,16 @@ startup_timeout_sec = 42
                     db_path.display()
                 )
             });
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("adoption schema runtime")
+            .block_on(async {
+                let cx = asupersync::Cx::current().expect("adoption schema context");
+                mcp_agent_mail_db::schema::migrate_to_latest_base(&cx, &conn)
+                    .await
+                    .into_result()
+                    .expect("current adoption schema and transaction-coupled triggers");
+            });
         // Transaction ensures atomicity: SQLite auto-rollbacks on connection drop if
         // any operation panics before COMMIT.
         conn.execute_raw("BEGIN IMMEDIATE").unwrap_or_else(|e| {
@@ -82197,6 +82845,587 @@ startup_timeout_sec = 42
         });
 
         conn
+    }
+
+    fn project_adoption_fixture(
+        unrelated_checkpoint: bool,
+    ) -> (tempfile::TempDir, mcp_agent_mail_db::DbConn, Config) {
+        let directory = tempfile::tempdir().unwrap();
+        let workspace = directory.path().join("workspace");
+        let archive = directory.path().join("archive");
+        for path in [&workspace, &archive] {
+            std::fs::create_dir_all(path).unwrap();
+            assert!(
+                std::process::Command::new("git")
+                    .args(["init", "-q", "-b", "main"])
+                    .current_dir(path)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        let source = workspace.join("source");
+        let target = workspace.join("target");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let database = directory.path().join("mailbox.sqlite3");
+        if unrelated_checkpoint {
+            let initial =
+                mcp_agent_mail_db::DbConn::open_file(database.display().to_string()).unwrap();
+            initial
+                .execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .unwrap();
+            initial.execute_raw(
+                "INSERT INTO projects(id,slug,human_key,created_at) VALUES(99,'unrelated','/unrelated',1); \
+                 INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(99,99,'OtherAgent','test','test',1,1);"
+            ).unwrap();
+            mcp_agent_mail_db::recovery_state::ensure_checkpoint(&initial, &archive).unwrap();
+        }
+        let conn = seed_projects_adopt_db(&database, &source, &target);
+        let config = Config {
+            storage_root: archive,
+            ..Config::default()
+        };
+        (directory, conn, config)
+    }
+
+    fn adoption_scalar(conn: &mcp_agent_mail_db::DbConn, sql: &str) -> i64 {
+        conn.query_sync(sql, &[]).unwrap()[0]
+            .get_named("n")
+            .unwrap()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn integration_projects_adopt_preserves_live_scopes_and_committed_archive_moves() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (_directory, conn, config) = project_adoption_fixture(true);
+        let source = find_project_for_adopt(&conn, "src-proj").unwrap();
+        let previous_target = find_project_for_adopt(&conn, "dst-proj").unwrap();
+        conn.execute_sync(
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(10,'later-proj',?,1)",
+            &[sqlmodel_core::Value::Text(previous_target.human_key)],
+        )
+        .unwrap();
+        conn.execute_raw(
+            "BEGIN IMMEDIATE; \
+             INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(3,1,'SrcPeer','test','test',1,1); \
+             INSERT INTO agent_deregistrations(agent_id,deregistered_at) VALUES(1,50); \
+             INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(1,60); \
+             INSERT INTO message_recipients(message_id,agent_id,kind,read_ts,ack_ts) VALUES(1,3,'to',300,400); \
+             INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,ack_required) \
+                 VALUES(2,1,1,'shared','body',200,1); \
+             INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES(2,1,'to',200); \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(2,3,500,600); \
+             INSERT INTO inbox_delivery_events(seq,project_id,agent_id,message_id,kind,delivered_ts) \
+                 VALUES(100,1,NULL,2,'project',200); \
+             INSERT OR REPLACE INTO inbox_delivery_cursor_state(project_id,scope,scope_id,tail_seq,pruned_through_seq) \
+                 VALUES(1,'project',1,100,40),(10,'project',10,90,20),(1,'agent',3,150,70); \
+             INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id,status,reason,created_ts,updated_ts) \
+                 VALUES(1,1,1,1,3,'blocked','retain decision',10,20); \
+             INSERT INTO products(id,product_uid,name,created_at) VALUES(1,'product','Product',1); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(1,1,1),(1,10,2); \
+             INSERT INTO project_sibling_suggestions(project_a_id,project_b_id,score,status,rationale,created_ts,evaluated_ts) \
+                 VALUES(1,2,0.9,'suggested','same repository',1,1); \
+             INSERT INTO search_recipes(name,scope_mode,scope_id,created_ts,updated_ts) \
+                 VALUES('project','project',1,1,1),('product','product',1,1,1),('global','global',1,1,1); \
+             INSERT INTO query_history(query_text,scope_mode,scope_id,executed_ts) \
+                 VALUES('project','project',1,1),('product','product',1,1),('global','global',1,1); \
+             COMMIT;"
+        ).unwrap();
+        let source_archive = config.storage_root.join("projects/src-proj");
+        let target_archive = config.storage_root.join("projects/later-proj");
+        std::fs::create_dir_all(source_archive.join("messages")).unwrap();
+        let source_file = source_archive.join("messages/legacy.md");
+        std::fs::write(&source_file, "legacy message without an identity envelope").unwrap();
+        let metadata = serde_json::json!({"id":source.id,"slug":source.slug,"human_key":source.human_key,"created_at":1});
+        std::fs::write(
+            source_archive.join("project.json"),
+            serde_json::to_vec(&metadata).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            source_archive.join("aliases.json"),
+            "{\"former_slugs\":[\"older-source\"]}",
+        )
+        .unwrap();
+        assert!(matches!(
+            git_add_and_commit(
+                &config.storage_root,
+                &config,
+                &[
+                    "projects/src-proj/messages/legacy.md".to_string(),
+                    "projects/src-proj/project.json".to_string(),
+                    "projects/src-proj/aliases.json".to_string()
+                ],
+                "seed adoption archive",
+            ),
+            GitCommitOutcome::Committed
+        ));
+        std::fs::write(
+            source_archive.join("messages/untracked.md"),
+            "untracked legacy message",
+        )
+        .unwrap();
+        let event_rows = conn
+            .query_sync(
+                "SELECT seq,cursor_seq FROM inbox_delivery_events ORDER BY seq",
+                &[],
+            )
+            .unwrap();
+        let event_ids: Vec<(i64, i64)> = event_rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named("seq").unwrap(),
+                    row.get_named("cursor_seq").unwrap(),
+                )
+            })
+            .collect();
+        let rewrite_before = adoption_scalar(
+            &conn,
+            "SELECT rewrite_revision AS n FROM lexical_change_clock WHERE id=1",
+        );
+        handle_projects_adopt_with_conn(&conn, &config, "src-proj", "later-proj", true, true)
+            .unwrap();
+        for table in [
+            "agents",
+            "messages",
+            "file_reservations",
+            "project_mailbox_deliveries",
+            "inbox_delivery_events",
+        ] {
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    &format!("SELECT COUNT(*) AS n FROM {table} WHERE project_id=1")
+                ),
+                0,
+                "{table}"
+            );
+        }
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM agents WHERE project_id=10"
+            ),
+            2
+        );
+        assert_eq!(
+            adoption_scalar(&conn, "SELECT project_id AS n FROM agents WHERE id=2"),
+            2
+        );
+        assert_eq!(
+            adoption_scalar(&conn, "SELECT project_id AS n FROM agents WHERE id=99"),
+            99
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM agent_links WHERE a_project_id=10 AND b_project_id=10 AND status='blocked' AND updated_ts=20"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM recovery_contact_outbox WHERE from_project_id=10 AND to_project_id=10 AND from_project_slug='later-proj' AND to_project_slug='later-proj'"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM recovery_receipt_outbox WHERE project_id=10 AND message_project_id=10 AND project_slug='later-proj' AND message_project_slug='later-proj'"
+            ),
+            2
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT ack_ts AS n FROM project_mailbox_receipts WHERE message_id=2 AND agent_id=3"
+            ),
+            600
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT deregistered_at AS n FROM agent_deregistrations WHERE agent_id=1"
+            ),
+            50
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT released_ts AS n FROM file_reservation_releases WHERE reservation_id=1"
+            ),
+            60
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM inbox_delivery_cursor_state WHERE project_id=10 AND scope='project' AND scope_id=10 AND tail_seq=100 AND pruned_through_seq=40"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM inbox_delivery_cursor_state WHERE project_id=10 AND scope='agent' AND scope_id=3 AND tail_seq=150 AND pruned_through_seq=70"
+            ),
+            1
+        );
+        let after_ids: Vec<(i64, i64)> = conn
+            .query_sync(
+                "SELECT seq,cursor_seq FROM inbox_delivery_events ORDER BY seq",
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named("seq").unwrap(),
+                    row.get_named("cursor_seq").unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            event_ids, after_ids,
+            "adoption must not regenerate event cursors"
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM project_sibling_suggestions WHERE project_a_id=2 AND project_b_id=10"
+            ),
+            1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id=1 AND project_id=10"
+            ),
+            1
+        );
+        for table in ["search_recipes", "query_history"] {
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM {table} WHERE scope_mode IN ('project','product') AND scope_id=10"
+                    )
+                ),
+                2
+            );
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM {table} WHERE scope_mode='global' AND scope_id=1"
+                    )
+                ),
+                1
+            );
+        }
+        assert!(
+            adoption_scalar(
+                &conn,
+                "SELECT rewrite_revision AS n FROM lexical_change_clock WHERE id=1"
+            ) > rewrite_before
+        );
+        assert!(!source_file.exists());
+        assert!(target_archive.join("messages/legacy.md").exists());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(source_archive.join("project.json")).unwrap()
+            )
+            .unwrap(),
+            metadata
+        );
+        assert!(source_archive.join("aliases.json").exists());
+        let tracked = git_output_text(&config.storage_root, &["ls-files"]).unwrap();
+        assert!(
+            !tracked
+                .lines()
+                .any(|path| path == "projects/src-proj/messages/legacy.md")
+        );
+        assert!(
+            tracked
+                .lines()
+                .any(|path| path == "projects/later-proj/messages/legacy.md")
+        );
+        assert!(
+            tracked
+                .lines()
+                .any(|path| path == "projects/later-proj/messages/untracked.md"),
+            "an untracked source must not prevent the adoption commit"
+        );
+        mcp_agent_mail_db::recovery_state::visit_records(&config.storage_root, |record| {
+            if let mcp_agent_mail_db::recovery_state::RecoveryRecord::Agent(agent) = record {
+                assert_eq!(
+                    agent.project.id, 99,
+                    "unrelated checkpoint remains unchanged"
+                );
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn integration_projects_adopt_rolls_back_sql_files_aliases_and_derived_state() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for failure in ["sql", "first_move", "before_commit"] {
+            let (_directory, conn, config) = project_adoption_fixture(false);
+            let source = config.storage_root.join("projects/src-proj/messages");
+            let target = config.storage_root.join("projects/dst-proj");
+            std::fs::create_dir_all(&source).unwrap();
+            std::fs::create_dir_all(&target).unwrap();
+            for name in ["a.md", "b.md"] {
+                std::fs::write(source.join(name), name).unwrap();
+            }
+            let aliases = b"{\"former_slugs\":[\"existing\"],\"keep\":true}";
+            std::fs::write(target.join("aliases.json"), aliases).unwrap();
+            let clock = adoption_scalar(
+                &conn,
+                "SELECT revision AS n FROM lexical_change_clock WHERE id=1",
+            );
+            match failure {
+                "sql" => conn.execute_raw("CREATE TRIGGER reject_adoption BEFORE UPDATE ON file_reservations BEGIN SELECT RAISE(ABORT, 'injected adoption SQL failure'); END;").unwrap(),
+                "first_move" => PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(|| Err(CliError::Other("injected first move failure".to_string()))))),
+                "before_commit" => PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK.with_borrow_mut(|hook| *hook = Some(Box::new(|| Err(CliError::Other("injected pre-commit failure".to_string()))))),
+                _ => unreachable!(),
+            }
+            let error =
+                handle_projects_adopt_with_conn(&conn, &config, "src-proj", "dst-proj", true, true)
+                    .expect_err("scheduled failure must abort adoption");
+            assert!(error.to_string().contains("injected"), "{failure}: {error}");
+            assert!(PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK.with_borrow(Option::is_none));
+            assert!(PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK.with_borrow(Option::is_none));
+            for table in ["agents", "messages", "file_reservations"] {
+                assert_eq!(
+                    adoption_scalar(
+                        &conn,
+                        &format!("SELECT COUNT(*) AS n FROM {table} WHERE project_id=1")
+                    ),
+                    1,
+                    "{failure}: {table}"
+                );
+            }
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    "SELECT revision AS n FROM lexical_change_clock WHERE id=1"
+                ),
+                clock,
+                "derived index state rolls back"
+            );
+            for name in ["a.md", "b.md"] {
+                assert_eq!(std::fs::read(source.join(name)).unwrap(), name.as_bytes());
+                assert!(!target.join("messages").join(name).exists());
+            }
+            assert_eq!(std::fs::read(target.join("aliases.json")).unwrap(), aliases);
+            conn.execute_raw("BEGIN IMMEDIATE; ROLLBACK;")
+                .expect("failed adoption releases the transaction");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn integration_projects_adopt_refuses_ambiguous_or_identity_bound_state_before_mutation() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        for case in [
+            "archive_collision",
+            "profile",
+            "envelope",
+            "claim",
+            "cursor",
+            "sibling",
+            "recovery",
+            "thread",
+            "project_identity",
+            "target_project_identity",
+            "target_profile",
+        ] {
+            let (_directory, conn, config) = project_adoption_fixture(false);
+            let source = config.storage_root.join("projects/src-proj");
+            let target = config.storage_root.join("projects/dst-proj");
+            std::fs::create_dir_all(source.join("messages")).unwrap();
+            std::fs::write(source.join("messages/a.md"), "first source file").unwrap();
+            std::fs::write(source.join("messages/b.md"), "second source file").unwrap();
+            let expected = match case {
+                "archive_collision" => {
+                    std::fs::create_dir_all(target.join("messages")).unwrap();
+                    std::fs::write(target.join("messages/b.md"), "keep target bytes").unwrap();
+                    "archive conflict"
+                }
+                "profile" => {
+                    std::fs::create_dir_all(source.join("agents/SrcAgent")).unwrap();
+                    std::fs::write(
+                        source.join("agents/SrcAgent/profile.json"),
+                        "{\"id\":1,\"project_id\":1,\"deregistered_at\":50}",
+                    )
+                    .unwrap();
+                    "identity-bearing archive"
+                }
+                "envelope" => {
+                    std::fs::write(
+                        source.join("messages/b.md"),
+                        "---json\n{\"project\":1}\n---\nbody",
+                    )
+                    .unwrap();
+                    "immutable message envelopes"
+                }
+                "claim" => {
+                    conn.execute_raw("INSERT INTO idempotency_keys(project_id,tool,idempotency_key,payload_fingerprint,result_json,created_ts,expires_ts) VALUES(1,'send_message','retry','original','{\"project_id\":1}',1,9223372036854775807)").unwrap();
+                    "unexpired idempotency"
+                }
+                "cursor" => {
+                    conn.execute_raw("INSERT INTO inbox_delivery_cursor_state(project_id,scope,scope_id,tail_seq,pruned_through_seq) VALUES(1,'agent',1,80,30),(2,'agent',1,90,40)").unwrap();
+                    "conflicting agent cursor"
+                }
+                "sibling" => {
+                    conn.execute_raw("INSERT INTO projects(id,slug,human_key,created_at) VALUES(3,'third','/third',1); INSERT INTO project_sibling_suggestions(project_a_id,project_b_id,score,status,rationale,created_ts,evaluated_ts) VALUES(1,3,0.8,'suggested','source',1,1),(2,3,0.9,'confirmed','target',2,2);").unwrap();
+                    "sibling suggestions"
+                }
+                "recovery" => {
+                    mcp_agent_mail_db::recovery_state::ensure_checkpoint(
+                        &conn,
+                        &config.storage_root,
+                    )
+                    .unwrap();
+                    "archive recovery history"
+                }
+                "thread" => {
+                    let project = find_project_for_adopt(&conn, "src-proj").unwrap();
+                    let identity = mcp_agent_mail_db::recovery_state::ProjectIdentity {
+                        id: project.id,
+                        slug: project.slug,
+                        human_key: project.human_key,
+                    };
+                    let assignment = mcp_agent_mail_db::recovery_state::ThreadAssignmentRecord {
+                        message_id: 1,
+                        message_project: identity.clone(),
+                        sender: mcp_agent_mail_db::recovery_state::AgentIdentity {
+                            id: 1,
+                            name: "SrcAgent".to_string(),
+                            project: identity,
+                        },
+                        message_created_ts: 1,
+                        message_subject: "Subject".to_string(),
+                        message_body_sha256: "0".repeat(64),
+                        message_body_prefix: String::new(),
+                        original_thread_id: None,
+                        thread_id: "moved-thread".to_string(),
+                        revision: 1,
+                    };
+                    conn.execute_sync("INSERT INTO message_thread_assignments(message_id,assignment_json) VALUES(1,?)", &[sqlmodel_core::Value::Text(serde_json::to_string(&assignment).unwrap())]).unwrap();
+                    "retained logical thread history"
+                }
+                "project_identity" => {
+                    std::fs::write(
+                        source.join("project.json"),
+                        "{\"id\":900,\"slug\":\"src-proj\",\"human_key\":\"/elsewhere\"}",
+                    )
+                    .unwrap();
+                    "conflicting identity"
+                }
+                "target_project_identity" => {
+                    std::fs::create_dir_all(&target).unwrap();
+                    std::fs::write(
+                        target.join("project.json"),
+                        "{\"id\":900,\"slug\":\"dst-proj\",\"human_key\":\"/elsewhere\"}",
+                    )
+                    .unwrap();
+                    "conflicting identity"
+                }
+                "target_profile" => {
+                    std::fs::create_dir_all(target.join("agents/srcagent")).unwrap();
+                    std::fs::write(
+                        target.join("agents/srcagent/profile.json"),
+                        "{\"id\":900,\"project_id\":2}",
+                    )
+                    .unwrap();
+                    "history for a source agent"
+                }
+                _ => unreachable!(),
+            };
+            let source_files: Vec<(PathBuf, Vec<u8>)> = collect_files_recursive(&source)
+                .unwrap()
+                .into_iter()
+                .map(|path| {
+                    let bytes = std::fs::read(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect();
+            for apply in [false, true] {
+                let error = handle_projects_adopt_with_conn(
+                    &conn, &config, "src-proj", "dst-proj", true, apply,
+                )
+                .expect_err("dry-run and apply must both reject the same unsupported state");
+                assert!(
+                    error.to_string().contains(expected),
+                    "{case}/{apply}: {error}"
+                );
+                assert_eq!(
+                    adoption_scalar(&conn, "SELECT project_id AS n FROM agents WHERE id=1"),
+                    1
+                );
+                assert_eq!(
+                    adoption_scalar(&conn, "SELECT project_id AS n FROM messages WHERE id=1"),
+                    1
+                );
+                for (path, bytes) in &source_files {
+                    assert_eq!(&std::fs::read(path).unwrap(), bytes);
+                }
+                assert!(!target.join("messages/a.md").exists());
+                assert!(!target.join("aliases.json").exists());
+                if case == "archive_collision" {
+                    assert_eq!(
+                        std::fs::read(target.join("messages/b.md")).unwrap(),
+                        b"keep target bytes"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integration_projects_adopt_dry_run_refuses_linked_aliases_without_touching_target() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let (directory, conn, config) = project_adoption_fixture(false);
+        let target = config.storage_root.join("projects/dst-proj");
+        std::fs::create_dir_all(&target).unwrap();
+        let external = directory.path().join("external-aliases.json");
+        std::fs::write(&external, "{\"former_slugs\":[\"external\"]}").unwrap();
+        std::os::unix::fs::symlink(&external, target.join("aliases.json")).unwrap();
+        for apply in [false, true] {
+            assert!(
+                handle_projects_adopt_with_conn(
+                    &conn, &config, "src-proj", "dst-proj", true, apply
+                )
+                .is_err()
+            );
+            assert_eq!(
+                std::fs::read(&external).unwrap(),
+                b"{\"former_slugs\":[\"external\"]}"
+            );
+            assert_eq!(
+                adoption_scalar(&conn, "SELECT project_id AS n FROM agents WHERE id=1"),
+                1
+            );
+        }
     }
 
     #[test]
