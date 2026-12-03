@@ -150,6 +150,9 @@ pub async fn archive_message_receipts_for_recovery(
 type StaleReleaseBeforeCommitHook = Box<dyn FnOnce(&crate::DbConn) + Send>;
 
 #[cfg(test)]
+type ReceiptBeforeCommitHook = Box<dyn FnOnce(&crate::DbConn) + Send>;
+
+#[cfg(test)]
 type AgentCreationBeforeProbeHook = Box<dyn FnOnce(&AgentRow) + Send>;
 
 #[cfg(test)]
@@ -165,6 +168,9 @@ thread_local! {
     static DURABILITY_PROBE_OPENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Inspect staged release writes and revoke request authority before commit.
     static BEFORE_STALE_RELEASE_COMMIT: std::cell::RefCell<Option<StaleReleaseBeforeCommitHook>> =
+        const { std::cell::RefCell::new(None) };
+    /// Inspect staged receipt writes and end request authority before commit.
+    static BEFORE_RECEIPT_COMMIT: std::cell::RefCell<Option<ReceiptBeforeCommitHook>> =
         const { std::cell::RefCell::new(None) };
     /// Schedule a competing write after agent creation commits, before its
     /// independent visibility probe decides which identity may be returned.
@@ -14839,16 +14845,48 @@ async fn record_project_mailbox_receipt_in_tx(
     Outcome::Ok(Some((integer(0), integer(1))))
 }
 
+fn receipt_request_cancellation(
+    cx: &Cx,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Option<CancelReason> {
+    (cx.checkpoint().is_err() || !request_live()).then(|| {
+        cx.cancel_reason()
+            .unwrap_or_else(|| CancelReason::user("mail receipt request is no longer live"))
+    })
+}
+
 pub async fn mark_message_read(
     cx: &Cx,
     pool: &DbPool,
     agent_id: i64,
     message_id: i64,
 ) -> Outcome<i64, DbError> {
+    mark_message_read_if_live(cx, pool, agent_id, message_id, &|| true).await
+}
+
+/// Mark a message read while the caller's request still authorizes the write.
+///
+/// Request tokens, scope leases and deadlines may end independently of `Cx`.
+/// Recheck after checkout and before commit so cancellation rolls back both
+/// the receipt and its inbox statistics. A committed result remains success.
+pub async fn mark_message_read_if_live(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    message_id: i64,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<i64, DbError> {
     let now = now_micros();
 
     run_with_mvcc_retry(cx, "mark_message_read", || async {
-    let conn = match acquire_conn(cx, pool).await {
+    if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+        return Outcome::Cancelled(reason);
+    }
+    let acquired = acquire_conn(cx, pool).await;
+    if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+        return Outcome::Cancelled(reason);
+    }
+    let conn = match acquired {
         Outcome::Ok(c) => c,
         Outcome::Err(e) => return Outcome::Err(e),
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -14951,6 +14989,14 @@ pub async fn mark_message_read(
             }
         };
 
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RECEIPT_COMMIT.with_borrow_mut(Option::take) {
+            hook(tracked.inner);
+        }
+        if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Cancelled(reason);
+        }
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         // Invalidate cached inbox stats AFTER commit, not inside the tx: an
         // in-tx invalidate lets a concurrent get_inbox_stats repopulate the
@@ -15249,6 +15295,29 @@ pub async fn mark_messages_read_bulk(
     older_than_us: Option<i64>,
     limit: usize,
 ) -> Outcome<BulkMarkReadOutcome, DbError> {
+    mark_messages_read_bulk_if_live(
+        cx,
+        pool,
+        project_id,
+        agent_id,
+        older_than_us,
+        limit,
+        &|| true,
+    )
+    .await
+}
+
+/// Request-aware bulk read receipts; cancellation before commit rolls back the
+/// entire batch, including direct and lazy shared-mailbox receipts.
+pub async fn mark_messages_read_bulk_if_live(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+    older_than_us: Option<i64>,
+    limit: usize,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<BulkMarkReadOutcome, DbError> {
     if limit == 0 {
         return Outcome::Ok(BulkMarkReadOutcome {
             marked: 0,
@@ -15258,7 +15327,14 @@ pub async fn mark_messages_read_bulk(
     let now = now_micros();
 
     run_with_mvcc_retry(cx, "mark_messages_read_bulk", || async {
-        let conn = match acquire_conn(cx, pool).await {
+        if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+            return Outcome::Cancelled(reason);
+        }
+        let acquired = acquire_conn(cx, pool).await;
+        if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+            return Outcome::Cancelled(reason);
+        }
+        let conn = match acquired {
             Outcome::Ok(c) => c,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -15337,6 +15413,14 @@ pub async fn mark_messages_read_bulk(
             verify_bulk_read_receipts_in_tx(cx, &tracked, agent_id, now, &receipts).await
         );
 
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RECEIPT_COMMIT.with_borrow_mut(Option::take) {
+            hook(tracked.inner);
+        }
+        if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Cancelled(reason);
+        }
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         // Post-commit invalidation — see mark_message_read.
         crate::cache::read_cache()
@@ -15894,7 +15978,19 @@ pub async fn acknowledge_message(
     agent_id: i64,
     message_id: i64,
 ) -> Outcome<(i64, i64), DbError> {
-    match acknowledge_message_impl(cx, pool, agent_id, message_id, None, None).await {
+    acknowledge_message_if_live(cx, pool, agent_id, message_id, &|| true).await
+}
+
+/// Acknowledge only while the caller's request remains live, including after
+/// database checkout and immediately before committing the receipt.
+pub async fn acknowledge_message_if_live(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    message_id: i64,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<(i64, i64), DbError> {
+    match acknowledge_message_impl(cx, pool, agent_id, message_id, None, None, request_live).await {
         Outcome::Ok(IdempotentOutcome::Fresh(ts) | IdempotentOutcome::Replayed(ts)) => {
             Outcome::Ok(ts)
         }
@@ -15926,7 +16022,29 @@ pub async fn acknowledge_message_idempotent(
     message_id: i64,
     claim: IdempotencyClaim<'_>,
 ) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
-    acknowledge_message_impl(cx, pool, agent_id, message_id, Some(claim), None).await
+    acknowledge_message_idempotent_if_live(cx, pool, agent_id, message_id, claim, &|| true).await
+}
+
+/// Request-aware acknowledgement with an atomic idempotency claim. Cancelling
+/// before commit rolls back both the receipt and the claimed retry key.
+pub async fn acknowledge_message_idempotent_if_live(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    message_id: i64,
+    claim: IdempotencyClaim<'_>,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
+    acknowledge_message_impl(
+        cx,
+        pool,
+        agent_id,
+        message_id,
+        Some(claim),
+        None,
+        request_live,
+    )
+    .await
 }
 
 /// Replay an acknowledgement accepted while the database was unavailable.
@@ -15945,6 +16063,29 @@ pub async fn acknowledge_message_with_replay_cutoff(
     created_at_or_before: i64,
     claim: Option<IdempotencyClaim<'_>>,
 ) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
+    acknowledge_message_with_replay_cutoff_if_live(
+        cx,
+        pool,
+        agent_id,
+        message_id,
+        created_at_or_before,
+        claim,
+        &|| true,
+    )
+    .await
+}
+
+/// Replay a queued acknowledgement under both its original identity bound and
+/// the foreground request's cancellation authority.
+pub async fn acknowledge_message_with_replay_cutoff_if_live(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    message_id: i64,
+    created_at_or_before: i64,
+    claim: Option<IdempotencyClaim<'_>>,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
     acknowledge_message_impl(
         cx,
         pool,
@@ -15952,6 +16093,7 @@ pub async fn acknowledge_message_with_replay_cutoff(
         message_id,
         claim,
         Some(created_at_or_before),
+        request_live,
     )
     .await
 }
@@ -15963,13 +16105,21 @@ async fn acknowledge_message_impl(
     message_id: i64,
     idempotency: Option<IdempotencyClaim<'_>>,
     created_at_or_before: Option<i64>,
+    request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
     let now = now_micros();
     let idempotency_expires_ts =
         now.saturating_add(idempotency_retention_secs().saturating_mul(1_000_000));
 
     run_with_mvcc_retry(cx, "acknowledge_message", || async {
-    let conn = match acquire_conn(cx, pool).await {
+    if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+        return Outcome::Cancelled(reason);
+    }
+    let acquired = acquire_conn(cx, pool).await;
+    if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+        return Outcome::Cancelled(reason);
+    }
+    let conn = match acquired {
         Outcome::Ok(c) => c,
         Outcome::Err(e) => return Outcome::Err(e),
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -16173,6 +16323,14 @@ async fn acknowledge_message_impl(
             );
         }
 
+        #[cfg(test)]
+        if let Some(hook) = BEFORE_RECEIPT_COMMIT.with_borrow_mut(Option::take) {
+            hook(tracked.inner);
+        }
+        if let Some(reason) = receipt_request_cancellation(cx, request_live) {
+            rollback_tx(cx, &tracked).await;
+            return Outcome::Cancelled(reason);
+        }
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         // Post-commit invalidation — see mark_message_read.
         crate::cache::read_cache()
@@ -32411,6 +32569,162 @@ mod tests {
                 )
                 .expect("select ledger");
             assert!(ledger.is_empty(), "pruned reservation's ledger row is removed");
+        });
+    }
+
+    async fn guarded_receipt_for_test(
+        cx: &Cx,
+        pool: &DbPool,
+        mode: &str,
+        message_id: i64,
+        request_live: &(dyn Fn() -> bool + Sync),
+    ) -> Outcome<(), DbError> {
+        let claim = IdempotencyClaim {
+            project_id: 1,
+            tool: "acknowledge_message",
+            key: "receipt-cancellation",
+            fingerprint: "same receipt retry",
+        };
+        match mode {
+            "read" => mark_message_read_if_live(cx, pool, 2, message_id, request_live)
+                .await
+                .map(|_| ()),
+            "bulk" => mark_messages_read_bulk_if_live(cx, pool, 1, 2, None, 10, request_live)
+                .await
+                .map(|_| ()),
+            "ack" => acknowledge_message_if_live(cx, pool, 2, message_id, request_live)
+                .await
+                .map(|_| ()),
+            "keyed_ack" => {
+                acknowledge_message_idempotent_if_live(cx, pool, 2, message_id, claim, request_live)
+                    .await
+                    .map(|_| ())
+            }
+            "replay_ack" => acknowledge_message_with_replay_cutoff_if_live(
+                cx,
+                pool,
+                2,
+                message_id,
+                1000,
+                Some(claim),
+                request_live,
+            )
+            .await
+            .map(|_| ()),
+            _ => unreachable!("known receipt mutation"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn receipt_request_cancellation_before_commit_rolls_back_receipts_stats_and_keys() {
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                BEFORE_RECEIPT_COMMIT.with_borrow_mut(|hook| *hook = None);
+            }
+        }
+        let _clear_hook = ClearHook;
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("receipt-cancel-before-commit.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            {
+                let conn = pool.acquire(&cx).await.into_result().expect("fixture connection");
+                conn.execute_raw(
+                    "INSERT INTO projects (id, slug, human_key, created_at)
+                     VALUES (1, 'receipt-cancel', '/tmp/receipt-cancel', 0);
+                     INSERT INTO agents
+                         (id, project_id, name, program, model, inception_ts, last_active_ts)
+                     VALUES (1, 1, 'Sender', 'test', 'test', 0, 0),
+                            (2, 1, 'Viewer', 'test', 'test', 0, 0);
+                     INSERT INTO messages
+                         (id, project_id, sender_id, subject, body_md, created_ts, ack_required)
+                     VALUES (1, 1, 1, 'direct', '', 100, 1),
+                            (2, 1, 1, 'shared', '', 200, 1);
+                     INSERT INTO message_recipients (message_id, agent_id, kind)
+                     VALUES (1, 2, 'to');
+                     INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+                     VALUES (2, 1, 'to', 200);
+                     INSERT OR REPLACE INTO inbox_stats
+                         (agent_id, total_count, unread_count, ack_pending_count)
+                     VALUES (2, 99, 99, 99);",
+                ).expect("seed unread direct/shared mail and rollback witness");
+            }
+            for (mode, message_id) in [
+                ("read", 1), ("read", 2), ("bulk", 1), ("ack", 1), ("ack", 2),
+                ("keyed_ack", 1), ("keyed_ack", 2), ("replay_ack", 1), ("replay_ack", 2),
+            ] {
+                let cancelled = Arc::new(AtomicBool::new(false));
+                let cancelled_at_commit = Arc::clone(&cancelled);
+                BEFORE_RECEIPT_COMMIT.with_borrow_mut(|hook| {
+                    *hook = Some(Box::new(move |conn| {
+                        // Observe the writer's own transaction: cancellation
+                        // occurs after real SQL changed the receipt and claim.
+                        let receipt_sql = if message_id == 1 {
+                            "SELECT read_ts, ack_ts FROM message_recipients WHERE message_id = 1 AND agent_id = 2"
+                        } else {
+                            "SELECT read_ts, ack_ts FROM project_mailbox_receipts WHERE message_id = 2 AND agent_id = 2"
+                        };
+                        let rows = conn.query_sync(receipt_sql, &[]).expect("staged receipt");
+                        assert!(rows[0].get_named::<i64>("read_ts").unwrap() > 0);
+                        assert_eq!(
+                            rows[0].get_named::<Option<i64>>("ack_ts").unwrap().is_some(),
+                            mode.contains("ack"),
+                        );
+                        if mode == "bulk" {
+                            let rows = conn.query_sync(
+                                "SELECT read_ts, ack_ts FROM project_mailbox_receipts WHERE message_id = 2 AND agent_id = 2", &[],
+                            ).expect("staged shared receipt in the same batch");
+                            assert!(rows[0].get_named::<i64>("read_ts").unwrap() > 0);
+                            assert_eq!(rows[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                        }
+                        let stats = conn.query_sync(
+                            "SELECT total_count FROM inbox_stats WHERE agent_id = 2", &[],
+                        ).expect("staged stats rebuild");
+                        assert_ne!(stats[0].get_named::<i64>("total_count").unwrap(), 99);
+                        let claims = conn.query_sync(
+                            "SELECT COUNT(*) AS n FROM idempotency_keys", &[],
+                        ).expect("staged idempotency claim");
+                        assert_eq!(
+                            claims[0].get_named::<i64>("n").unwrap(),
+                            i64::from(matches!(mode, "keyed_ack" | "replay_ack")),
+                        );
+                        cancelled_at_commit.store(true, Ordering::SeqCst);
+                    }));
+                });
+                let outcome = guarded_receipt_for_test(
+                    &cx, &pool, mode, message_id, &|| !cancelled.load(Ordering::SeqCst),
+                ).await;
+                assert!(matches!(outcome, Outcome::Cancelled(_)), "{mode}/{message_id}: {outcome:?}");
+                assert!(cancelled.load(Ordering::SeqCst), "reached the real pre-commit boundary");
+                assert!(BEFORE_RECEIPT_COMMIT.with_borrow(Option::is_none));
+                assert!(!cx.is_cancel_requested(), "request cancellation leaves ambient work live");
+                let conn = pool.acquire(&cx).await.into_result().expect("rollback verifier");
+                let direct = conn.query_sync(
+                    "SELECT read_ts, ack_ts FROM message_recipients WHERE message_id = 1 AND agent_id = 2", &[],
+                ).expect("direct receipt after rollback");
+                assert_eq!(direct[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+                assert_eq!(direct[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                for table in ["project_mailbox_receipts", "idempotency_keys"] {
+                    let rows = conn.query_sync(&format!("SELECT COUNT(*) AS n FROM {table}"), &[])
+                        .expect("no lazy receipt or key survives cancellation");
+                    assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 0, "{mode}/{message_id}: {table}");
+                }
+                let stats = conn.query_sync(
+                    "SELECT total_count, unread_count, ack_pending_count FROM inbox_stats WHERE agent_id = 2", &[],
+                ).expect("stats after rollback");
+                for column in ["total_count", "unread_count", "ack_pending_count"] {
+                    assert_eq!(stats[0].get_named::<i64>(column).unwrap(), 99, "{column} rolls back");
+                }
+                conn.execute_sync("BEGIN IMMEDIATE", &[]).expect("cancelled receipt releases transaction");
+                conn.execute_sync("ROLLBACK", &[]).unwrap();
+            }
+            let control = mark_messages_read_bulk_if_live(&cx, &pool, 1, 2, None, 10, &|| true)
+                .await.into_result().expect("fresh request can commit the rolled-back batch");
+            assert_eq!(control.marked, 2);
         });
     }
 

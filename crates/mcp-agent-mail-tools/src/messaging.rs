@@ -5974,8 +5974,17 @@ pub async fn mark_message_read(
     // all projects), so the DB query `WHERE agent_id = ? AND message_id = ?`
     // implicitly scopes to the correct project. An agent in project A cannot
     // match a message_recipients row for project B because the agent_ids differ.
+    #[cfg(test)]
+    tests::run_before_explicit_receipt_hook();
     let read_ts = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::mark_message_read(ctx.cx(), &pool, agent_id, message_id).await,
+        mcp_agent_mail_db::queries::mark_message_read_if_live(
+            ctx.cx(),
+            &pool,
+            agent_id,
+            message_id,
+            &|| ctx.ensure_live().is_ok(),
+        )
+        .await,
     )?;
 
     let response = ReadStatusResponse {
@@ -6079,14 +6088,17 @@ pub async fn mark_all_read(
     let agent_id = agent.id.unwrap_or(0);
     // Operator cleanup preserves the target agent's last activity timestamp.
 
+    #[cfg(test)]
+    tests::run_before_explicit_receipt_hook();
     let outcome = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::mark_messages_read_bulk(
+        mcp_agent_mail_db::queries::mark_messages_read_bulk_if_live(
             ctx.cx(),
             &pool,
             project_id,
             agent_id,
             older_than_us,
             effective_limit,
+            &|| ctx.ensure_live().is_ok(),
         )
         .await,
     )?;
@@ -6272,13 +6284,14 @@ async fn replay_single_ack_intent(
     // A queued acknowledgement is not permission to acknowledge a message or
     // identity created later at the same ID. The DB guard covers direct and
     // lazy shared-mailbox receipts atomically, including unkeyed intents.
-    match mcp_agent_mail_db::queries::acknowledge_message_with_replay_cutoff(
+    match mcp_agent_mail_db::queries::acknowledge_message_with_replay_cutoff_if_live(
         ctx.cx(),
         pool,
         agent_id,
         intent.message_id,
         intent.created_ts,
         claim,
+        &|| ctx.ensure_live().is_ok(),
     )
     .await
     {
@@ -6602,6 +6615,8 @@ pub async fn acknowledge_message(
     // replays the stored (read_ts, ack_ts); a differing payload (same key, other
     // agent/message) is a typed conflict. Ack has no archive/notification side
     // effects, so a replay only marks the response.
+    #[cfg(test)]
+    tests::run_before_explicit_receipt_hook();
     let (read_ts, ack_ts, idempotent_replay) = if let Some(idempotency) = &idempotency {
         let claim = mcp_agent_mail_db::IdempotencyClaim {
             project_id,
@@ -6609,12 +6624,13 @@ pub async fn acknowledge_message(
             key: &idempotency.key,
             fingerprint: &idempotency.fingerprint,
         };
-        let idem_outcome = mcp_agent_mail_db::queries::acknowledge_message_idempotent(
+        let idem_outcome = mcp_agent_mail_db::queries::acknowledge_message_idempotent_if_live(
             ctx.cx(),
             &pool,
             agent_id,
             message_id,
             claim,
+            &|| ctx.ensure_live().is_ok(),
         )
         .await;
         // Same fail-soft ack-intent queuing as the plain path on a supported error.
@@ -6644,11 +6660,12 @@ pub async fn acknowledge_message(
             }
         }
     } else {
-        let (read_ts, ack_ts) = match mcp_agent_mail_db::queries::acknowledge_message(
+        let (read_ts, ack_ts) = match mcp_agent_mail_db::queries::acknowledge_message_if_live(
             ctx.cx(),
             &pool,
             agent_id,
             message_id,
+            &|| ctx.ensure_live().is_ok(),
         )
         .await
         {
@@ -6743,6 +6760,8 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static BEFORE_INBOX_RECEIPTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        static BEFORE_EXPLICIT_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
         static AFTER_AUTO_HANDSHAKE_ATTEMPT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -6757,6 +6776,13 @@ mod tests {
 
     pub(super) fn run_before_inbox_receipts_hook() {
         let hook = BEFORE_INBOX_RECEIPTS.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn run_before_explicit_receipt_hook() {
+        let hook = BEFORE_EXPLICIT_RECEIPT.with(|slot| slot.borrow_mut().take());
         if let Some(hook) = hook {
             hook();
         }
@@ -6783,6 +6809,7 @@ mod tests {
             BEFORE_MESSAGE_ADMISSION.with(|slot| *slot.borrow_mut() = None);
             BEFORE_MESSAGE_REPLAY.with(|slot| *slot.borrow_mut() = None);
             BEFORE_INBOX_RECEIPTS.with(|slot| *slot.borrow_mut() = None);
+            BEFORE_EXPLICIT_RECEIPT.with(|slot| *slot.borrow_mut() = None);
             AFTER_AUTO_HANDSHAKE_ATTEMPT.with(|slot| *slot.borrow_mut() = None);
         }
     }
@@ -6867,6 +6894,127 @@ mod tests {
             Outcome::Ok(agent) => agent,
             other => panic!("register_agent({name}, None) failed: {other:?}"),
         }
+    }
+
+    async fn explicit_receipt_tool_call(
+        ctx: &McpContext,
+        project_key: &str,
+        agent_name: &str,
+        message_id: i64,
+        mode: &str,
+    ) -> McpResult<String> {
+        match mode {
+            "read" => {
+                mark_message_read(ctx, project_key.into(), agent_name.into(), message_id).await
+            }
+            "bulk" => mark_all_read(ctx, project_key.into(), agent_name.into(), None, None).await,
+            "ack" | "keyed_ack" => {
+                acknowledge_message(
+                    ctx,
+                    project_key.into(),
+                    agent_name.into(),
+                    message_id,
+                    (mode == "keyed_ack").then(|| "cancelled-receipt-retry".to_string()),
+                )
+                .await
+            }
+            _ => unreachable!("known explicit receipt operation"),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn explicit_receipts_observe_request_cancellation_after_admission() {
+        with_messaging_mailbox(&[("MESSAGING_SESSION_IDENTITY", "false")], |mailbox| {
+            let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+            rt.block_on(async {
+                let cx = Cx::current().expect("fixture context");
+                prepare_receipt_schema(&cx, &mailbox.database_path).await;
+                let pool = get_db_pool().expect("private mailbox");
+                for mode in ["read", "bulk", "ack", "keyed_ack"] {
+                    for ending in ["token", "scope", "deadline"] {
+                        let key = format!("/receipt-cancellation-{mode}-{ending}");
+                        let project = ensure_project_row(&cx, &pool, &key).await;
+                        let project_id = project.id.unwrap();
+                        let sender = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                        let agent = register_agent_row(&cx, &pool, project_id, "RedFox").await;
+                        let agent_id = agent.id.unwrap();
+                        let message = queries::create_message_with_recipients(
+                            &cx, &pool, project_id, sender.id.unwrap(), "Receipt cancellation",
+                            "This coordination request still needs handling.", None, "normal",
+                            true, "[]", &[(agent_id, "to")],
+                        ).await.into_result().expect("unread unacknowledged message");
+                        let message_id = message.id.unwrap();
+                        let request_cx = Cx::for_testing();
+                        let (ctx, lease) = McpContext::new(request_cx.clone(), 1)
+                            .begin_request_scope().expect("request scope");
+                        let mut retained_scope = Some(lease);
+                        let ended_scope = if ending == "scope" {
+                            retained_scope.take()
+                        } else {
+                            None
+                        };
+                        let hook_ctx = ctx.clone();
+                        let called = std::rc::Rc::new(std::cell::Cell::new(false));
+                        let observed = called.clone();
+                        let hook_guard = MessageAdmissionHookGuard;
+                        BEFORE_EXPLICIT_RECEIPT.with_borrow_mut(|hook| {
+                            *hook = Some(Box::new(move || {
+                                observed.set(true);
+                                match ending {
+                                    "token" => assert!(hook_ctx.request_cancellation().cancel()),
+                                    "scope" => drop(ended_scope),
+                                    "deadline" => drop(hook_ctx.with_budget_ceiling(
+                                        asupersync::Budget::new()
+                                            .with_deadline(asupersync::Time::ZERO),
+                                    )),
+                                    _ => unreachable!(),
+                                }
+                            }));
+                        });
+                        let error = explicit_receipt_tool_call(
+                            &ctx, &key, &agent.name, message_id, mode,
+                        ).await.expect_err("ended request cannot consume or acknowledge mail");
+                        drop(hook_guard);
+                        assert!(called.get(), "{mode}/{ending}: cancellation follows admission");
+                        assert_eq!(error.code, McpErrorCode::RequestCancelled, "{mode}/{ending}");
+                        assert!(!request_cx.is_cancel_requested(), "MCP-only cancellation keeps Cx live");
+                        {
+                            let conn = pool.acquire(&cx).await.into_result().expect("receipt verifier");
+                            let rows = conn.query_sync(
+                                "SELECT read_ts, ack_ts FROM message_recipients WHERE message_id = ? AND agent_id = ?",
+                                &[sqlmodel_core::Value::BigInt(message_id), sqlmodel_core::Value::BigInt(agent_id)],
+                            ).expect("stored receipt");
+                            assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+                            assert_eq!(rows[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                            let claims = conn.query_sync(
+                                "SELECT COUNT(*) AS n FROM idempotency_keys WHERE project_id = ?",
+                                &[sqlmodel_core::Value::BigInt(project_id)],
+                            ).expect("idempotency claims");
+                            assert_eq!(claims[0].get_named::<i64>("n").unwrap(), 0);
+                        }
+                        assert!(
+                            !mailbox.storage_root.join("degraded_intents/acknowledge_message.jsonl").exists(),
+                            "a cancelled ACK must not accept a deferred mutation",
+                        );
+                        let live = McpContext::new(Cx::for_testing(), 2);
+                        let completed = explicit_receipt_tool_call(
+                            &live, &key, &agent.name, message_id, mode,
+                        ).await.expect("fresh request can handle unchanged mail and retry key");
+                        if mode == "keyed_ack" {
+                            let original: Value = serde_json::from_str(&completed).unwrap();
+                            let replay: Value = serde_json::from_str(&explicit_receipt_tool_call(
+                                &live, &key, &agent.name, message_id, mode,
+                            ).await.expect("committed ACK remains replayable")).unwrap();
+                            assert_eq!(replay["idempotent_replay"], true);
+                            assert_eq!(replay["read_at"], original["read_at"]);
+                            assert_eq!(replay["acknowledged_at"], original["acknowledged_at"]);
+                        }
+                        drop(retained_scope);
+                    }
+                }
+            });
+        });
     }
 
     fn seed_handled_archive_inbox(
