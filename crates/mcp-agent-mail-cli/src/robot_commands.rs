@@ -11129,6 +11129,151 @@ fn timeline_source_matches(filter: Option<&str>, source: &str) -> bool {
     filter.is_none_or(|filter| filter.eq_ignore_ascii_case(source))
 }
 
+fn invalid_server_timeline(detail: &str) -> CliError {
+    CliError::Other(format!(
+        "invalid server timeline: {detail}; refusing incomplete or unverified events"
+    ))
+}
+
+fn timeline_events_from_snapshot(
+    payload: serde_json::Value,
+    project: &crate::context::ResolvedProject,
+    since_ts: i64,
+    kind: Option<&str>,
+    source: Option<&str>,
+) -> Result<Vec<TimelineEvent>, CliError> {
+    use mcp_agent_mail_db::sync::{
+        PROJECT_TIMELINE_MAX_BYTES, PROJECT_TIMELINE_MAX_EVENTS, ProjectTimelineEventDetail,
+        ProjectTimelineSnapshot,
+    };
+    if payload.to_string().len() > PROJECT_TIMELINE_MAX_BYTES {
+        return Err(invalid_server_timeline("snapshot exceeds its byte bound"));
+    }
+    let snapshot: ProjectTimelineSnapshot = serde_json::from_value(payload)
+        .map_err(|_| invalid_server_timeline("missing or invalid snapshot fields"))?;
+    if snapshot.project.id != project.id
+        || snapshot.project.slug != project.slug
+        || snapshot.project.human_key != project.human_key
+        || snapshot.project.created_at != project.created_at
+    {
+        return Err(invalid_server_timeline("project identity mismatch"));
+    }
+    if snapshot.schema_version != 1
+        || !snapshot.complete
+        || snapshot.captured_ts <= 0
+        || snapshot.since_ts != since_ts
+        || snapshot.kind.as_deref() != kind
+        || snapshot.source.as_deref() != source
+        || snapshot.event_count != snapshot.events.len()
+        || snapshot.event_count > PROJECT_TIMELINE_MAX_EVENTS
+    {
+        return Err(invalid_server_timeline(
+            "request filters, completeness marker, or event count mismatch",
+        ));
+    }
+    let mut identities = HashSet::new();
+    let mut previous_ts = None;
+    let mut events = Vec::with_capacity(snapshot.events.len());
+    for event in snapshot.events {
+        let event_kind = event.detail.kind();
+        let released = matches!(
+            event.detail,
+            ProjectTimelineEventDetail::Reservation { released: true, .. }
+        );
+        if event.id <= 0
+            || event.project_id != project.id
+            || event.timestamp <= since_ts
+            || previous_ts.is_some_and(|previous| previous > event.timestamp)
+            || kind.is_some_and(|kind| kind != event_kind)
+            || !timeline_source_matches(source, &event.source)
+            || !identities.insert((event_kind, event.id, released))
+        {
+            return Err(invalid_server_timeline(
+                "event identity, scope, ordering, or filter mismatch",
+            ));
+        }
+        previous_ts = Some(event.timestamp);
+        let summary = match event.detail {
+            ProjectTimelineEventDetail::Message {
+                subject,
+                importance,
+            } => format!(
+                "#{} [{importance}] {}: {}",
+                event.id,
+                event.source,
+                truncate_str(&subject, 60)
+            ),
+            ProjectTimelineEventDetail::Reservation {
+                path_pattern,
+                released,
+            } => format!(
+                "{} {} {path_pattern}",
+                event.source,
+                if released { "released" } else { "reserved" }
+            ),
+            ProjectTimelineEventDetail::Agent { program } => {
+                format!("{} registered ({program})", event.source)
+            }
+        };
+        events.push(TimelineEvent {
+            seq: events.len() + 1,
+            timestamp: mcp_agent_mail_db::micros_to_iso(event.timestamp),
+            kind: event_kind.to_string(),
+            summary,
+            source: event.source,
+        });
+    }
+    Ok(events)
+}
+
+/// Use the live daemon's admitted read pool when it advertises a complete
+/// timeline contract. Unsupported/unavailable daemons keep the existing local
+/// route; failures after authority selection never trigger a second DB open.
+fn timeline_via_server(
+    config: &mcp_agent_mail_core::Config,
+    selection: &crate::message_read::ProjectSelection,
+    since_ts: i64,
+    kind: Option<&str>,
+    source: Option<&str>,
+) -> Result<Option<(crate::context::ResolvedProject, Vec<TimelineEvent>)>, CliError> {
+    let kind = parse_timeline_kind(kind)?;
+    let source = source.map(str::trim).filter(|source| !source.is_empty());
+    if !selection.permits_automatic_read(config) {
+        return Ok(None);
+    }
+    crate::context::run_async(async {
+        let Some(session) =
+            crate::reservation_read::ServerResourceSession::for_local_mailbox(config).await?
+        else {
+            return Ok(None);
+        };
+        if !session.supports_timeline_snapshot() || !selection.supported_by(&session) {
+            return Ok(None);
+        }
+        let (project_uri, project) =
+            crate::message_read::project_before(&session, selection).await?;
+        let encode = crate::reservation_read::encode_resource_component;
+        let mut uri = format!(
+            "resource://project/{}?timeline=true&since_ts={since_ts}",
+            encode(&project.slug)
+        );
+        if let Some(kind) = kind.as_deref() {
+            uri.push_str("&kind=");
+            uri.push_str(&encode(kind));
+        }
+        if let Some(source) = source {
+            uri.push_str("&source=");
+            uri.push_str(&encode(source));
+        }
+        let payload = session.read(&uri).await?;
+        let events =
+            timeline_events_from_snapshot(payload, &project, since_ts, kind.as_deref(), source)?;
+        crate::message_read::project_after(&session, &project_uri, selection, &project).await?;
+        session.verify_local_mailbox(config).await?;
+        Ok(Some((project, events)))
+    })
+}
+
 fn build_timeline(
     conn: &DbConn,
     project_id: i64,
@@ -18024,14 +18169,38 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             kind,
             source,
         } => {
-            let scope = resolve_robot_project_scope(args.project.as_deref())?;
-            let events = build_timeline(
-                scope.conn(),
-                scope.project_id,
-                since.as_deref(),
+            // Freeze the default 24-hour window before negotiating authority.
+            // --agent remains irrelevant: timeline is always project-scoped.
+            let since_ts = since
+                .as_deref()
+                .map(parse_since_micros)
+                .transpose()?
+                .unwrap_or_else(|| micros_ago(mcp_agent_mail_db::now_micros(), MICROS_PER_DAY));
+            let kind = parse_timeline_kind(kind.as_deref())?;
+            let source = source
+                .as_deref()
+                .map(str::trim)
+                .filter(|source| !source.is_empty());
+            let selection = automatic_robot_project_selection(args.project.as_deref())?;
+            let (project_slug, events) = if let Some((project, events)) = timeline_via_server(
+                &mcp_agent_mail_core::Config::get(),
+                &selection,
+                since_ts,
                 kind.as_deref(),
-                source.as_deref(),
-            )?;
+                source,
+            )? {
+                (project.slug, events)
+            } else {
+                let scope = resolve_robot_project_scope(args.project.as_deref())?;
+                let events = build_timeline(
+                    scope.conn(),
+                    scope.project_id,
+                    Some(&mcp_agent_mail_db::micros_to_iso(since_ts)),
+                    kind.as_deref(),
+                    source,
+                )?;
+                (scope.project_slug, events)
+            };
 
             #[derive(Serialize)]
             struct TimelineData {
@@ -18041,7 +18210,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
 
             let count = events.len();
             let mut env = RobotEnvelope::new(cmd_name, format, TimelineData { count, events });
-            env._meta.project = Some(scope.project_slug);
+            env._meta.project = Some(project_slug);
             format_output(&env, format)?
         }
         RobotSubcommand::Overview { counts } => {
@@ -24449,6 +24618,255 @@ mod tests {
                     }
                 }
             },
+        );
+    }
+
+    fn with_timeline_capability(mut payload: serde_json::Value) -> serde_json::Value {
+        payload["timeline_snapshot"] = mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY.into();
+        payload
+    }
+
+    fn server_timeline_fixture() -> (serde_json::Value, serde_json::Value) {
+        let project = serde_json::json!({
+            "id":7,"slug":"registered-project","human_key":"/work/demo",
+            "created_at":"1970-01-01T00:00:01.000000Z","agents":[]
+        });
+        let snapshot = serde_json::json!({
+            "schema_version":1,"complete":true,
+            "project":{"id":7,"slug":"registered-project","human_key":"/work/demo","created_at":1_000_000},
+            "captured_ts":2_000_000,"since_ts":1_000_000,"kind":null,"source":null,"event_count":4,
+            "events":[
+                {"id":41,"project_id":7,"timestamp":1_000_010,"source":"BlueLake","detail":{"kind":"message","subject":"Deploy","importance":"high"}},
+                {"id":12,"project_id":7,"timestamp":1_000_020,"source":"RedFox","detail":{"kind":"reservation","path_pattern":"src/lib.rs","released":false}},
+                {"id":12,"project_id":7,"timestamp":1_000_030,"source":"RedFox","detail":{"kind":"reservation","path_pattern":"src/lib.rs","released":true}},
+                {"id":5,"project_id":7,"timestamp":1_000_040,"source":"GreenPine","detail":{"kind":"agent","program":"codex"}}
+            ]
+        });
+        (project, snapshot)
+    }
+
+    #[test]
+    fn robot_timeline_command_uses_daemon_without_local_files_or_agent_narrowing() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        let _lock = ROBOT_COMMAND_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (project, snapshot) = server_timeline_fixture();
+        let ((result, output), requests) = with_test_server(
+            |config| {
+                vec![
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                    TestReply::Resource(project.clone()),
+                    TestReply::Resource(snapshot),
+                    TestReply::Resource(project),
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                ]
+            },
+            |_| {
+                let capture = ftui_runtime::StdioCapture::install().unwrap();
+                let result = handle_robot(RobotArgs {
+                    format: Some(OutputFormat::Json),
+                    json: true,
+                    project: Some("registered-project".into()),
+                    agent: Some("UnrelatedAgent".into()),
+                    command: RobotSubcommand::Timeline {
+                        since: Some("1970-01-01T00:00:01Z".into()),
+                        kind: None,
+                        source: None,
+                    },
+                });
+                (result, capture.drain_to_string())
+            },
+        );
+        assert!(result.is_ok(), "{result:?}");
+        let payload: serde_json::Value = serde_json::from_str(output.trim()).unwrap();
+        assert_eq!(payload["count"], 4);
+        let events = payload["events"].as_array().unwrap();
+        assert_eq!(events[0]["summary"], "#41 [high] BlueLake: Deploy");
+        assert_eq!(events[1]["summary"], "RedFox reserved src/lib.rs");
+        assert_eq!(events[2]["summary"], "RedFox released src/lib.rs");
+        assert_eq!(events[3]["summary"], "GreenPine registered (codex)");
+        for (index, event) in events.iter().enumerate() {
+            assert_eq!(event["seq"], serde_json::json!(index + 1));
+        }
+        assert_eq!(requests.len(), 5);
+        assert_eq!(
+            requests[2]["params"]["uri"],
+            "resource://project/registered-project?timeline=true&since_ts=1000000"
+        );
+    }
+
+    #[test]
+    fn robot_timeline_negotiates_capability_before_selecting_authority() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        for fault in ["missing", "future", "malformed", "auth"] {
+            let (result, requests) = with_test_server(
+                |config| {
+                    if fault == "auth" {
+                        return vec![TestReply::Raw(401, serde_json::json!({"error":"denied"}))];
+                    }
+                    let mut payload = mailbox_payload(config);
+                    match fault {
+                        "future" => payload["timeline_snapshot"] = "timeline_v2".into(),
+                        "malformed" => payload["timeline_snapshot"] = true.into(),
+                        _ => (),
+                    }
+                    vec![TestReply::Resource(payload)]
+                },
+                |config| {
+                    timeline_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        1_000_000,
+                        None,
+                        None,
+                    )
+                },
+            );
+            if matches!(fault, "missing" | "future") {
+                assert!(result.unwrap().is_none());
+            } else {
+                assert!(result.is_err(), "{fault} must fail closed");
+            }
+            assert_eq!(requests.len(), 1);
+        }
+    }
+
+    #[test]
+    fn robot_timeline_rejects_partial_changed_or_unscoped_server_results() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        for fault in [
+            "partial",
+            "count",
+            "scope",
+            "source_marker",
+            "order",
+            "duplicate",
+            "cutoff",
+            "project_changed",
+            "mailbox_changed",
+            "capability_changed",
+            "capacity",
+        ] {
+            let (project, mut snapshot) = server_timeline_fixture();
+            match fault {
+                "partial" => snapshot["complete"] = false.into(),
+                "count" => snapshot["event_count"] = 5.into(),
+                "scope" => snapshot["events"][0]["project_id"] = 8.into(),
+                "source_marker" => snapshot["source"] = "RedFox".into(),
+                "order" => snapshot["events"].as_array_mut().unwrap().swap(0, 3),
+                "duplicate" => {
+                    let last = snapshot["events"][3].clone();
+                    snapshot["events"].as_array_mut().unwrap().push(last);
+                    snapshot["event_count"] = 5.into();
+                }
+                "cutoff" => snapshot["events"][0]["timestamp"] = 1_000_000.into(),
+                _ => (),
+            }
+            let after_snapshot = matches!(
+                fault,
+                "project_changed" | "mailbox_changed" | "capability_changed"
+            );
+            let (result, requests) = with_test_server(
+                |config| {
+                    let snapshot_reply = if fault == "capacity" {
+                        TestReply::Raw(
+                            200,
+                            serde_json::json!({
+                                "jsonrpc":"2.0","error":{"code":-32602,
+                                    "message":"complete timeline exceeds its 10000-event or 4 MiB limit"}
+                            }),
+                        )
+                    } else {
+                        TestReply::Resource(snapshot)
+                    };
+                    let mut replies = vec![
+                        TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                        TestReply::Resource(project.clone()),
+                        snapshot_reply,
+                    ];
+                    if after_snapshot {
+                        let mut after = project;
+                        if fault == "project_changed" {
+                            after["human_key"] = "/work/replaced".into();
+                        }
+                        replies.push(TestReply::Resource(after));
+                        if fault != "project_changed" {
+                            let mut mailbox = with_timeline_capability(mailbox_payload(config));
+                            if fault == "mailbox_changed" {
+                                mailbox["storage_root"] = "/different/mailbox".into();
+                            } else {
+                                mailbox.as_object_mut().unwrap().remove("timeline_snapshot");
+                            }
+                            replies.push(TestReply::Resource(mailbox));
+                        }
+                    }
+                    replies
+                },
+                |config| {
+                    timeline_via_server(
+                        config,
+                        &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                        1_000_000,
+                        None,
+                        None,
+                    )
+                },
+            );
+            assert!(
+                result.is_err(),
+                "{fault} must not silently fall back or return partial data"
+            );
+            assert_eq!(
+                requests.len(),
+                if fault == "project_changed" {
+                    4
+                } else if after_snapshot {
+                    5
+                } else {
+                    3
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn robot_timeline_normalizes_kind_and_source_without_losing_release_events() {
+        use crate::reservation_read::tests::{TestReply, mailbox_payload, with_test_server};
+        let (project, mut snapshot) = server_timeline_fixture();
+        let events =
+            serde_json::json!([snapshot["events"][1].clone(), snapshot["events"][2].clone()]);
+        snapshot["events"] = events;
+        snapshot["event_count"] = 2.into();
+        snapshot["kind"] = "reservation".into();
+        snapshot["source"] = "redfox".into();
+        let (result, requests) = with_test_server(
+            |config| {
+                vec![
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                    TestReply::Resource(project.clone()),
+                    TestReply::Resource(snapshot),
+                    TestReply::Resource(project),
+                    TestReply::Resource(with_timeline_capability(mailbox_payload(config))),
+                ]
+            },
+            |config| {
+                timeline_via_server(
+                    config,
+                    &crate::message_read::ProjectSelection::Exact("registered-project".into()),
+                    1_000_000,
+                    Some(" ResERVation "),
+                    Some(" redfox "),
+                )
+            },
+        );
+        let (_, events) = result.unwrap().unwrap();
+        assert_eq!(events.len(), 2);
+        assert!(events.iter().all(|event| event.source == "RedFox"));
+        assert!(events[1].summary.contains("released"));
+        assert_eq!(
+            requests[2]["params"]["uri"],
+            "resource://project/registered-project?timeline=true&since_ts=1000000&kind=reservation&source=redfox"
         );
     }
 

@@ -873,6 +873,8 @@ pub struct EnvironmentSnapshot {
     pub search_recipient_kind: String,
     #[serde(default)]
     pub search_cursor_scope: String,
+    #[serde(default)]
+    pub timeline_snapshot: String,
     pub http: HttpSnapshot,
 }
 
@@ -910,6 +912,7 @@ pub fn config_environment(_ctx: &McpContext) -> McpResult<String> {
         search_recipient_kind: "delivery_v1".to_string(),
         search_cursor_scope:
             mcp_agent_mail_db::search_planner::MessageSearchCursorScope::CAPABILITY.to_string(),
+        timeline_snapshot: mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY.to_string(),
         http: HttpSnapshot {
             host: config.http_host.clone(),
             port: config.http_port,
@@ -2903,11 +2906,65 @@ pub async fn project_details_query(
     project_details_impl(ctx, slug, parse_query(&query)).await
 }
 
+async fn project_timeline_resource(
+    ctx: &McpContext,
+    pool: &mcp_agent_mail_db::DbPool,
+    project: &mcp_agent_mail_db::models::ProjectRow,
+    since_ts: i64,
+    query: &HashMap<String, String>,
+) -> McpResult<String> {
+    ensure_request_live(ctx)?;
+    let conn = acquire_resource_conn(ctx.cx(), pool).await?;
+    let snapshot = mcp_agent_mail_db::sync::project_timeline_snapshot_from_conn(
+        &*conn,
+        project,
+        since_ts,
+        query.get("kind").map(String::as_str),
+        query.get("source").map(String::as_str),
+    )
+    .map_err(db_error_to_mcp_error)?;
+    drop(conn);
+    ensure_request_live(ctx)?;
+    let json = serde_json::to_string(&snapshot)
+        .map_err(|error| McpError::internal_error(format!("JSON error: {error}")))?;
+    if json.len() > mcp_agent_mail_db::sync::PROJECT_TIMELINE_MAX_BYTES {
+        return Err(McpError::invalid_params(
+            "complete timeline exceeds the 4 MiB JSON limit; narrow --since, --kind, or --source",
+        ));
+    }
+    Ok(json)
+}
+
 async fn project_details_impl(
     ctx: &McpContext,
     slug: String,
     query: HashMap<String, String>,
 ) -> McpResult<String> {
+    let timeline = match query.get("timeline").map(String::as_str) {
+        None | Some("false") => false,
+        Some("true") => true,
+        Some(_) => return Err(McpError::invalid_params("timeline must be true or false")),
+    };
+    let timeline_since = if timeline {
+        Some(
+            query
+                .get("since_ts")
+                .and_then(|value| value.parse::<i64>().ok())
+                .ok_or_else(|| {
+                    McpError::invalid_params("timeline requires since_ts in integer microseconds")
+                })?,
+        )
+    } else {
+        None
+    };
+    let timeline_kind = query.get("kind").map(String::as_str);
+    if timeline
+        && timeline_kind.is_some_and(|kind| !matches!(kind, "message" | "reservation" | "agent"))
+    {
+        return Err(McpError::invalid_params(
+            "timeline kind must be message, reservation, or agent",
+        ));
+    }
     let include_retired = match query.get("include_retired").map(String::as_str) {
         None | Some("false") => false,
         Some("true") => true,
@@ -2945,6 +3002,10 @@ async fn project_details_impl(
     };
 
     let project_id = project.id.unwrap_or(0);
+
+    if let Some(since_ts) = timeline_since {
+        return project_timeline_resource(ctx, &pool, &project, since_ts, &query).await;
+    }
 
     // Preserve canonical identity and deregistration rules in both modes.
     // Default discovery advertises active recipients; history readers can
@@ -10699,6 +10760,85 @@ mod resource_shape_tests {
             thread_value["messages"][0]["body_md"],
             "Hello from integration test."
         );
+    }
+
+    #[test]
+    fn project_timeline_resource_uses_complete_filtered_snapshot() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project_key = format!("/tmp/resources-timeline-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let project_id = project.id.unwrap();
+                let sender = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                let recipient = register_agent(&cx, &pool, project_id, "RedPeak").await;
+                let message = create_message(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    recipient.id.unwrap(),
+                    "Timeline subject",
+                    "Message bodies do not belong in the timeline.",
+                    "timeline-thread",
+                    false,
+                )
+                .await;
+                let ctx = McpContext::new(cx, 1);
+                let snapshot = parse_json(
+                    &project_details_query(
+                        &ctx,
+                        project.slug.clone(),
+                        "timeline=true&since_ts=0&kind=message&source=bluelake".into(),
+                    )
+                    .await
+                    .expect("complete timeline resource"),
+                );
+                assert_eq!(snapshot["schema_version"], 1);
+                assert_eq!(snapshot["complete"], true);
+                assert_eq!(snapshot["project"]["id"], project_id);
+                assert_eq!(snapshot["event_count"], 1);
+                assert_eq!(snapshot["kind"], "message");
+                assert_eq!(snapshot["source"], "bluelake");
+                assert_eq!(snapshot["events"][0]["id"], message.id.unwrap());
+                assert_eq!(snapshot["events"][0]["timestamp"], message.created_ts);
+                assert_eq!(snapshot["events"][0]["source"], "BlueLake");
+                assert_eq!(
+                    snapshot["events"][0]["detail"]["subject"],
+                    "Timeline subject"
+                );
+                assert!(
+                    !snapshot
+                        .to_string()
+                        .contains("Message bodies do not belong")
+                );
+
+                let ordinary = parse_json(
+                    &project_details(&ctx, project.slug.clone())
+                        .await
+                        .expect("ordinary project descriptor"),
+                );
+                assert_eq!(ordinary["id"], project_id);
+                assert_eq!(ordinary["agents"].as_array().unwrap().len(), 2);
+                assert!(ordinary.get("complete").is_none());
+                let environment = parse_json(&config_environment(&ctx).unwrap());
+                assert_eq!(
+                    environment["timeline_snapshot"],
+                    mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY
+                );
+                for query in [
+                    "timeline=maybe",
+                    "timeline=true",
+                    "timeline=true&since_ts=bad",
+                    "timeline=true&since_ts=0&kind=mail",
+                ] {
+                    let error = project_details_query(&ctx, project.slug.clone(), query.into())
+                        .await
+                        .expect_err("malformed timeline options must fail before a read");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                }
+            });
+        });
     }
 
     #[test]

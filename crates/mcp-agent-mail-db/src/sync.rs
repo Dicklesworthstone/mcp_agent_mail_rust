@@ -16,6 +16,370 @@ pub(crate) use inbox::with_snapshot as with_read_snapshot;
 
 const MAX_SYNC_IN_CLAUSE_ITEMS: usize = 500;
 
+/// Negotiated by project-resource readers before selecting the live daemon.
+pub const PROJECT_TIMELINE_CAPABILITY: &str = "timeline_v1";
+pub const PROJECT_TIMELINE_MAX_EVENTS: usize = 10_000;
+pub const PROJECT_TIMELINE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Complete project history for one time window, from one read snapshot.
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub struct ProjectTimelineSnapshot {
+    pub schema_version: u32,
+    pub complete: bool,
+    pub project: crate::message_context::ContextProject,
+    pub captured_ts: i64,
+    pub since_ts: i64,
+    pub kind: Option<String>,
+    pub source: Option<String>,
+    pub event_count: usize,
+    pub events: Vec<ProjectTimelineEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ProjectTimelineEvent {
+    pub id: i64,
+    pub project_id: i64,
+    pub timestamp: i64,
+    pub source: String,
+    pub detail: ProjectTimelineEventDetail,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProjectTimelineEventDetail {
+    Message {
+        subject: String,
+        importance: String,
+    },
+    Reservation {
+        path_pattern: String,
+        released: bool,
+    },
+    Agent {
+        program: String,
+    },
+}
+
+impl ProjectTimelineEventDetail {
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Message { .. } => "message",
+            Self::Reservation { .. } => "reservation",
+            Self::Agent { .. } => "agent",
+        }
+    }
+}
+
+fn timeline_limit_error() -> DbError {
+    DbError::invalid(
+        "timeline",
+        "complete timeline exceeds its 10000-event or 4 MiB limit; narrow --since, --kind, or --source",
+    )
+}
+
+fn timeline_sql_error(error: sqlmodel_core::Error) -> DbError {
+    DbError::Sqlite(error.to_string())
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn timeline_numeric_micros(value: f64) -> Option<i64> {
+    if !value.is_finite() {
+        return None;
+    }
+    let truncated = value.trunc();
+    if !(i64::MIN as f64..=i64::MAX as f64).contains(&truncated) {
+        return None;
+    }
+    Some(truncated as i64)
+}
+
+/// Match the existing robot timeline's historical timestamp interpretation.
+/// SQL date conversion can round subsecond values or reinterpret numeric text.
+fn timeline_release_micros(value: Option<&Value>) -> Option<i64> {
+    match value? {
+        Value::Null => None,
+        Value::Bool(value) => Some(i64::from(*value)),
+        Value::TinyInt(value) => Some(i64::from(*value)),
+        Value::SmallInt(value) => Some(i64::from(*value)),
+        Value::Int(value) | Value::Date(value) => Some(i64::from(*value)),
+        Value::BigInt(value)
+        | Value::Time(value)
+        | Value::Timestamp(value)
+        | Value::TimestampTz(value) => Some(*value),
+        Value::Float(value) => timeline_numeric_micros(f64::from(*value)),
+        Value::Double(value) => timeline_numeric_micros(*value),
+        Value::Decimal(text) | Value::Text(text) => {
+            let text = text.trim();
+            text.parse::<i64>()
+                .ok()
+                .or_else(|| text.parse::<f64>().ok().and_then(timeline_numeric_micros))
+                .or_else(|| crate::iso_to_micros(text))
+        }
+        _ => None,
+    }
+}
+
+/// Bound strings before materializing them, and reject a changed/truncated
+/// result rather than passing an apparently complete window to the client.
+fn timeline_rows(
+    conn: &impl crate::pool::SyncQuery,
+    columns: &str,
+    from: &str,
+    order: &str,
+    bytes_expression: &str,
+    params: &[Value],
+    remaining_bytes: &mut i64,
+) -> Result<Vec<sqlmodel_core::Row>, DbError> {
+    let bounds = conn
+        .query_sync(
+            &format!(
+                "SELECT COUNT(*) AS n, COALESCE(SUM({bytes_expression}),0) AS bytes FROM {from}"
+            ),
+            params,
+        )
+        .map_err(timeline_sql_error)?;
+    let bound = bounds
+        .first()
+        .ok_or_else(|| DbError::Internal("missing timeline bounds".into()))?;
+    let count = bound.get_named::<i64>("n").map_err(timeline_sql_error)?;
+    let bytes = bound
+        .get_named::<i64>("bytes")
+        .map_err(timeline_sql_error)?;
+    *remaining_bytes = remaining_bytes
+        .checked_sub(bytes)
+        .ok_or_else(timeline_limit_error)?;
+    if count < 0
+        || count > i64::try_from(PROJECT_TIMELINE_MAX_EVENTS).unwrap_or(i64::MAX)
+        || bytes < 0
+        || *remaining_bytes < 0
+    {
+        return Err(timeline_limit_error());
+    }
+    let rows = conn
+        .query_sync(
+            &format!(
+                "SELECT {columns} FROM {from} ORDER BY {order} LIMIT {}",
+                PROJECT_TIMELINE_MAX_EVENTS + 1
+            ),
+            params,
+        )
+        .map_err(timeline_sql_error)?;
+    if usize::try_from(count).ok() != Some(rows.len()) {
+        return Err(DbError::Internal(
+            "timeline row count changed inside its read snapshot".into(),
+        ));
+    }
+    Ok(rows)
+}
+
+/// Read the same message, reservation and registration events as robot
+/// timeline, without opening another connection to the serving mailbox.
+/// Historical agents remain visible, and the release ledger takes precedence
+/// over the legacy release column. No read/ack receipts or identities change.
+#[allow(clippy::too_many_lines)]
+pub fn project_timeline_snapshot_from_conn(
+    conn: &impl crate::pool::SyncQuery,
+    expected_project: &crate::models::ProjectRow,
+    since_ts: i64,
+    kind: Option<&str>,
+    source: Option<&str>,
+) -> Result<ProjectTimelineSnapshot, DbError> {
+    if kind.is_some_and(|kind| !matches!(kind, "message" | "reservation" | "agent")) {
+        return Err(DbError::invalid(
+            "kind",
+            "expected message, reservation, or agent",
+        ));
+    }
+    let source = source.map(str::trim).filter(|source| !source.is_empty());
+    let project_id = expected_project
+        .id
+        .ok_or_else(|| DbError::invalid("project", "stored project required"))?;
+    with_read_snapshot(conn, || {
+        let mut remaining_bytes = i64::try_from(PROJECT_TIMELINE_MAX_BYTES).unwrap_or(i64::MAX);
+        let projects = timeline_rows(
+            conn,
+            "id,slug,human_key,created_at",
+            "projects WHERE id=?",
+            "id",
+            "192 + COALESCE(length(CAST(slug AS BLOB)),0) + COALESCE(length(CAST(human_key AS BLOB)),0)",
+            &[Value::BigInt(project_id)],
+            &mut remaining_bytes,
+        )?;
+        let row = projects
+            .first()
+            .ok_or_else(|| DbError::not_found("Project", project_id.to_string()))?;
+        let project = crate::message_context::ContextProject {
+            id: row.get_named("id").map_err(timeline_sql_error)?,
+            slug: row.get_named("slug").map_err(timeline_sql_error)?,
+            human_key: row.get_named("human_key").map_err(timeline_sql_error)?,
+            created_at: row.get_named("created_at").map_err(timeline_sql_error)?,
+        };
+        if project.slug != expected_project.slug
+            || project.human_key != expected_project.human_key
+            || project.created_at != expected_project.created_at
+        {
+            return Err(DbError::invalid(
+                "project",
+                "project identity changed during timeline read",
+            ));
+        }
+        let captured_ts = crate::now_micros();
+        let mut events = Vec::new();
+        let params = [
+            Value::BigInt(project_id),
+            Value::BigInt(since_ts),
+            source.map_or(Value::Null, |name| Value::Text(name.to_string())),
+        ];
+
+        if kind.is_none_or(|kind| kind == "message") {
+            let mut params = params.to_vec();
+            params.push(Value::Text(UNKNOWN_SENDER_DISPLAY.to_string()));
+            let from = "messages m LEFT JOIN agents a ON a.id=m.sender_id \
+                WHERE m.project_id=?1 AND m.created_ts>?2 \
+                AND (?3 IS NULL OR COALESCE(a.name,?4)=?3 COLLATE NOCASE)";
+            for row in timeline_rows(
+                conn,
+                "m.id,m.created_ts,m.subject,m.importance,COALESCE(a.name,?4) AS source",
+                from,
+                "m.created_ts,m.id",
+                "192 + COALESCE(length(CAST(m.subject AS BLOB)),0) + COALESCE(length(CAST(m.importance AS BLOB)),0) \
+                    + length(CAST(COALESCE(a.name,?4) AS BLOB))",
+                &params,
+                &mut remaining_bytes,
+            )? {
+                events.push(ProjectTimelineEvent {
+                    id: row.get_named("id").map_err(timeline_sql_error)?,
+                    project_id,
+                    timestamp: row.get_named("created_ts").map_err(timeline_sql_error)?,
+                    source: row.get_named("source").map_err(timeline_sql_error)?,
+                    detail: ProjectTimelineEventDetail::Message {
+                        subject: row.get_named("subject").map_err(timeline_sql_error)?,
+                        importance: row.get_named("importance").map_err(timeline_sql_error)?,
+                    },
+                });
+            }
+        }
+
+        if kind.is_none_or(|kind| kind == "reservation") {
+            let has_legacy_release = conn
+                .query_sync("PRAGMA table_info(file_reservations)", &[])
+                .map_err(timeline_sql_error)?
+                .iter()
+                .any(|row| {
+                    row.get_named::<String>("name")
+                        .is_ok_and(|name| name == "released_ts")
+                });
+            let has_ledger = !conn
+                .query_sync("PRAGMA table_info(file_reservation_releases)", &[])
+                .map_err(timeline_sql_error)?
+                .is_empty();
+            let legacy = if has_legacy_release {
+                "fr.released_ts"
+            } else {
+                "NULL"
+            };
+            let (release_join, ledger) = if has_ledger {
+                (
+                    " LEFT JOIN file_reservation_releases rr ON rr.reservation_id=fr.id",
+                    "rr.released_ts",
+                )
+            } else {
+                ("", "NULL")
+            };
+            let holder = "COALESCE(NULLIF(a.name,''),'[unknown-agent-' || fr.agent_id || ']')";
+            // Look up releases by primary key, with no release anti-join under
+            // the holder join (GH#274). Modern integers are time-filtered in
+            // SQL. Other historical storage types are conservatively included
+            // and parsed in Rust so precision and legacy fallback stay exact.
+            let from = format!(
+                "file_reservations fr{release_join} LEFT JOIN agents a ON a.id=fr.agent_id \
+                 WHERE fr.project_id=?1 AND (fr.created_ts>?2 OR COALESCE({ledger},{legacy})>?2 \
+                     OR typeof({ledger}) NOT IN ('integer','null') OR typeof({legacy}) NOT IN ('integer','null')) \
+                 AND (?3 IS NULL OR {holder}=?3 COLLATE NOCASE)"
+            );
+            let rows = timeline_rows(
+                conn,
+                &format!(
+                    "fr.id,fr.path_pattern,fr.created_ts,{legacy} AS legacy_released_ts,\
+                     {ledger} AS ledger_released_ts,{holder} AS source"
+                ),
+                &from,
+                "fr.created_ts,fr.id",
+                &format!(
+                    "384 + 2*COALESCE(length(CAST(fr.path_pattern AS BLOB)),0) + 2*length(CAST({holder} AS BLOB)) \
+                     + COALESCE(length(CAST({legacy} AS BLOB)),0) + COALESCE(length(CAST({ledger} AS BLOB)),0)"
+                ),
+                &params,
+                &mut remaining_bytes,
+            )?;
+            for row in rows {
+                let id = row.get_named("id").map_err(timeline_sql_error)?;
+                let path_pattern: String =
+                    row.get_named("path_pattern").map_err(timeline_sql_error)?;
+                let source: String = row.get_named("source").map_err(timeline_sql_error)?;
+                let created: i64 = row.get_named("created_ts").map_err(timeline_sql_error)?;
+                let released = timeline_release_micros(row.get_by_name("ledger_released_ts"))
+                    .or_else(|| timeline_release_micros(row.get_by_name("legacy_released_ts")));
+                for (timestamp, released) in [(Some(created), false), (released, true)] {
+                    if let Some(timestamp) = timestamp.filter(|timestamp| *timestamp > since_ts) {
+                        events.push(ProjectTimelineEvent {
+                            id,
+                            project_id,
+                            timestamp,
+                            source: source.clone(),
+                            detail: ProjectTimelineEventDetail::Reservation {
+                                path_pattern: path_pattern.clone(),
+                                released,
+                            },
+                        });
+                    }
+                }
+            }
+        }
+
+        if kind.is_none_or(|kind| kind == "agent") {
+            for row in timeline_rows(
+                conn,
+                "id,name,program,inception_ts",
+                "agents WHERE project_id=?1 AND inception_ts>?2 \
+                 AND (?3 IS NULL OR name=?3 COLLATE NOCASE)",
+                "inception_ts,id",
+                "192 + COALESCE(length(CAST(name AS BLOB)),0) + COALESCE(length(CAST(program AS BLOB)),0)",
+                &params,
+                &mut remaining_bytes,
+            )? {
+                events.push(ProjectTimelineEvent {
+                    id: row.get_named("id").map_err(timeline_sql_error)?,
+                    project_id,
+                    timestamp: row.get_named("inception_ts").map_err(timeline_sql_error)?,
+                    source: row.get_named("name").map_err(timeline_sql_error)?,
+                    detail: ProjectTimelineEventDetail::Agent {
+                        program: row.get_named("program").map_err(timeline_sql_error)?,
+                    },
+                });
+            }
+        }
+        if events.len() > PROJECT_TIMELINE_MAX_EVENTS {
+            return Err(timeline_limit_error());
+        }
+        // Stable sorting preserves message/reservation/registration lane order
+        // for equal timestamps, as the local timeline has always done.
+        events.sort_by_key(|event| event.timestamp);
+        Ok(ProjectTimelineSnapshot {
+            schema_version: 1,
+            complete: true,
+            project,
+            captured_ts,
+            since_ts,
+            kind: kind.map(str::to_string),
+            source: source.map(str::to_string),
+            event_count: events.len(),
+            events,
+        })
+    })
+}
+
 /// Keep request cancellation distinct from SQL failures while synchronous
 /// receipt transactions unwind. A rollback failure remains a database error.
 #[derive(Debug, thiserror::Error)]
@@ -2325,6 +2689,232 @@ mod tests {
             .next()
             .and_then(|r| r.get_named::<i64>("id").ok())
             .expect("get message id")
+    }
+
+    fn timeline_test_project() -> crate::models::ProjectRow {
+        crate::models::ProjectRow {
+            id: Some(1),
+            slug: "timeline".into(),
+            human_key: "/work/timeline".into(),
+            created_at: 1_000_000,
+        }
+    }
+
+    fn timeline_test_schema(
+        conn: &impl crate::pool::SyncQuery,
+        legacy_release: bool,
+        release_ledger: bool,
+    ) {
+        for sql in [
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT, created_at INTEGER)",
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, program TEXT, inception_ts INTEGER, retired_at INTEGER)",
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER, sender_id INTEGER, subject TEXT, importance TEXT, created_ts INTEGER)",
+            "INSERT INTO projects VALUES (1,'timeline','/work/timeline',1000000),(2,'other','/work/other',1000000)",
+            "INSERT INTO agents VALUES (1,1,'BlueLake','codex',100,160),(2,1,'RedFox','claude',110,NULL),(3,2,'OtherAgent','codex',120,NULL)",
+        ] {
+            conn.execute_raw(sql).expect("create timeline fixture");
+        }
+        let release_column = if legacy_release { ", released_ts" } else { "" };
+        conn.execute_raw(&format!(
+            "CREATE TABLE file_reservations (id INTEGER PRIMARY KEY, project_id INTEGER, agent_id INTEGER, path_pattern TEXT, created_ts INTEGER{release_column})"
+        ))
+        .expect("create reservation fixture");
+        if release_ledger {
+            conn.execute_raw(
+                "CREATE TABLE file_reservation_releases (reservation_id INTEGER PRIMARY KEY, released_ts)",
+            )
+            .expect("create release ledger");
+        }
+    }
+
+    fn timeline_test_conn(legacy_release: bool, release_ledger: bool) -> DbConn {
+        let conn = DbConn::open_memory().expect("open timeline fixture");
+        timeline_test_schema(&conn, legacy_release, release_ledger);
+        conn
+    }
+
+    #[test]
+    fn timeline_snapshot_preserves_all_event_lanes_and_filters_without_writes() {
+        assert_timeline_snapshot_events(timeline_test_conn(true, true));
+        let canonical = crate::CanonicalDbConn::open_memory().expect("canonical timeline fixture");
+        timeline_test_schema(&canonical, true, true);
+        assert_timeline_snapshot_events(canonical);
+    }
+
+    fn assert_timeline_snapshot_events(conn: impl crate::pool::SyncQuery) {
+        for sql in [
+            "INSERT INTO messages VALUES (10,1,1,'Ready','high',130),(11,1,2,'Review','normal',140),(12,2,3,'Foreign','normal',150),(13,1,999,'Orphan','normal',145)",
+            "INSERT INTO file_reservations VALUES (20,1,1,'src/old.rs',50,70),(21,1,2,'src/new.rs',120,170),(22,1,999,'src/orphan.rs',125,NULL),(23,2,3,'foreign.rs',125,180),(24,1,1,'overridden.rs',90,190)",
+            "INSERT INTO file_reservation_releases VALUES (20,150),(24,90)",
+            "PRAGMA query_only=ON",
+        ] {
+            conn.execute_raw(sql).expect("populate timeline fixture");
+        }
+        let project = timeline_test_project();
+        let snapshot = project_timeline_snapshot_from_conn(&conn, &project, 100, None, None)
+            .expect("complete read-only timeline");
+        assert!(snapshot.complete);
+        assert_eq!(snapshot.event_count, 8);
+        assert_eq!(
+            snapshot
+                .events
+                .iter()
+                .map(|event| (event.id, event.timestamp, event.detail.kind()))
+                .collect::<Vec<_>>(),
+            vec![
+                (2, 110, "agent"),
+                (21, 120, "reservation"),
+                (22, 125, "reservation"),
+                (10, 130, "message"),
+                (11, 140, "message"),
+                (13, 145, "message"),
+                (20, 150, "reservation"),
+                (21, 170, "reservation")
+            ]
+        );
+        assert_eq!(snapshot.events[2].source, "[unknown-agent-999]");
+        assert_eq!(snapshot.events[5].source, UNKNOWN_SENDER_DISPLAY);
+        let filtered =
+            project_timeline_snapshot_from_conn(&conn, &project, 99, None, Some(" bluelake "))
+                .expect("case-insensitive source across all lanes");
+        assert_eq!(filtered.source.as_deref(), Some("bluelake"));
+        assert_eq!(
+            filtered
+                .events
+                .iter()
+                .map(|event| event.timestamp)
+                .collect::<Vec<_>>(),
+            vec![100, 130, 150]
+        );
+        assert_eq!(
+            filtered.events[0].detail.kind(),
+            "agent",
+            "retired identities retain their registration history"
+        );
+        let reservations =
+            project_timeline_snapshot_from_conn(&conn, &project, 120, Some("reservation"), None)
+                .expect("strict cutoff for create and release events");
+        assert_eq!(
+            reservations
+                .events
+                .iter()
+                .map(|event| event.timestamp)
+                .collect::<Vec<_>>(),
+            vec![125, 150, 170]
+        );
+        let mut changed = project;
+        changed.human_key = "/work/replaced".into();
+        assert!(project_timeline_snapshot_from_conn(&conn, &changed, 100, None, None).is_err());
+    }
+
+    #[test]
+    fn timeline_snapshot_keeps_legacy_timestamp_precision_and_release_fallback() {
+        let conn = timeline_test_conn(true, true);
+        conn.execute_raw(
+            "INSERT INTO file_reservations VALUES \
+             (20,1,1,'iso.rs',50,'1970-01-01T00:00:00.000180Z'),\
+             (21,1,1,'numeric.rs',50,'190'),\
+             (22,1,1,'precision.rs',50,'1970-01-01T00:00:00.999999Z'),\
+             (23,1,1,'sentinel.rs',50,'none'),\
+             (24,1,1,'nonfinite.rs',50,195)",
+        )
+        .unwrap();
+        conn.execute_raw("INSERT INTO file_reservation_releases VALUES (20,'invalid'),(21,X'00')")
+            .unwrap();
+        // An invalid numeric ledger value must not hide the valid legacy
+        // timestamp merely because SQL COALESCE selects the numeric value.
+        conn.execute_sync(
+            "INSERT INTO file_reservation_releases VALUES (24,?)",
+            &[Value::Double(f64::NEG_INFINITY)],
+        )
+        .unwrap();
+        let project = timeline_test_project();
+        let snapshot =
+            project_timeline_snapshot_from_conn(&conn, &project, 100, Some("reservation"), None)
+                .unwrap();
+        assert_eq!(
+            snapshot
+                .events
+                .iter()
+                .map(|event| event.timestamp)
+                .collect::<Vec<_>>(),
+            vec![180, 190, 195, 999_999]
+        );
+        assert!(snapshot.events.iter().all(|event| matches!(
+            event.detail,
+            ProjectTimelineEventDetail::Reservation { released: true, .. }
+        )));
+        assert!(
+            project_timeline_snapshot_from_conn(
+                &conn,
+                &project,
+                999_999,
+                Some("reservation"),
+                None
+            )
+            .unwrap()
+            .events
+            .is_empty()
+        );
+
+        for (legacy, ledger) in [(false, false), (true, false), (false, true)] {
+            let conn = timeline_test_conn(legacy, ledger);
+            conn.execute_raw("INSERT INTO file_reservations (id,project_id,agent_id,path_pattern,created_ts) VALUES (20,1,1,'file.rs',110)").unwrap();
+            if ledger {
+                conn.execute_raw("INSERT INTO file_reservation_releases VALUES (20,120)")
+                    .unwrap();
+            }
+            let snapshot = project_timeline_snapshot_from_conn(
+                &conn,
+                &project,
+                100,
+                Some("reservation"),
+                None,
+            )
+            .unwrap();
+            assert_eq!(snapshot.events.len(), if ledger { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn timeline_snapshot_refuses_oversize_data_without_null_poisoning_or_partial_results() {
+        let project = timeline_test_project();
+        let conn = timeline_test_conn(false, false);
+        conn.execute_sync(
+            "INSERT INTO messages VALUES (1,1,1,NULL,?,130)",
+            &[Value::Text("x".repeat(PROJECT_TIMELINE_MAX_BYTES))],
+        )
+        .unwrap();
+        let error =
+            project_timeline_snapshot_from_conn(&conn, &project, 100, Some("message"), None)
+                .unwrap_err();
+        assert!(error.to_string().contains("4 MiB"));
+        assert!(
+            project_timeline_snapshot_from_conn(
+                &conn,
+                &project,
+                100,
+                Some("message"),
+                Some("RedFox")
+            )
+            .unwrap()
+            .events
+            .is_empty()
+        );
+
+        let conn = timeline_test_conn(false, false);
+        conn.execute_raw("INSERT INTO messages VALUES (1,1,1,'small','normal',130)")
+            .unwrap();
+        for shift in 0..14 {
+            conn.execute_sync(
+                "INSERT INTO messages SELECT id+?,project_id,sender_id,subject,importance,created_ts FROM messages",
+                &[Value::BigInt(1_i64 << shift)],
+            ).unwrap();
+        }
+        let error =
+            project_timeline_snapshot_from_conn(&conn, &project, 100, Some("message"), None)
+                .unwrap_err();
+        assert!(error.to_string().contains("10000-event"));
     }
 
     fn priority_options() -> InboxPriorityOptions {

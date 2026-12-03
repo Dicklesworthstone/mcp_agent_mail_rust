@@ -68,6 +68,7 @@ pub(crate) struct ServerResourceSession {
     inbox_priority_snapshot: bool,
     search_recipient_kind: bool,
     search_cursor_scope: bool,
+    timeline_snapshot: bool,
 }
 
 impl ServerResourceSession {
@@ -103,6 +104,7 @@ impl ServerResourceSession {
             inbox_priority_snapshot: false,
             search_recipient_kind: false,
             search_cursor_scope: false,
+            timeline_snapshot: false,
         })
     }
 
@@ -166,6 +168,7 @@ impl ServerResourceSession {
         session.inbox_priority_snapshot = supports_inbox_priority_snapshot(&payload)?;
         session.search_recipient_kind = supports_search_recipient_kind(&payload)?;
         session.search_cursor_scope = supports_search_cursor_scope(&payload)?;
+        session.timeline_snapshot = supports_timeline_snapshot(&payload)?;
         Ok(Some(session))
     }
 
@@ -183,6 +186,10 @@ impl ServerResourceSession {
 
     pub(crate) const fn supports_search_cursor_scope(&self) -> bool {
         self.search_cursor_scope
+    }
+
+    pub(crate) const fn supports_timeline_snapshot(&self) -> bool {
+        self.timeline_snapshot
     }
 
     pub(crate) async fn verify_local_mailbox(&self, config: &Config) -> CliResult<()> {
@@ -204,6 +211,7 @@ impl ServerResourceSession {
             || (self.inbox_priority_snapshot && !supports_inbox_priority_snapshot(&payload)?)
             || (self.search_recipient_kind && !supports_search_recipient_kind(&payload)?)
             || (self.search_cursor_scope && !supports_search_cursor_scope(&payload)?)
+            || (self.timeline_snapshot && !supports_timeline_snapshot(&payload)?)
         {
             return Err(invalid_response(
                 "mailbox identity changed during server read",
@@ -375,6 +383,16 @@ fn supports_search_cursor_scope(value: &Value) -> CliResult<bool> {
         None => Ok(false),
         Some(Value::String(capability)) => Ok(capability == MessageSearchCursorScope::CAPABILITY),
         Some(_) => Err(invalid_response("invalid search cursor scope capability")),
+    }
+}
+
+fn supports_timeline_snapshot(value: &Value) -> CliResult<bool> {
+    match value.get("timeline_snapshot") {
+        None => Ok(false),
+        Some(Value::String(capability)) => {
+            Ok(capability == mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY)
+        }
+        Some(_) => Err(invalid_response("invalid timeline snapshot capability")),
     }
 }
 
