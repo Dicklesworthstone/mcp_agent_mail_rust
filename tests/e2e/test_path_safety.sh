@@ -18,15 +18,15 @@ source "${SCRIPT_DIR}/../../scripts/e2e_lib.sh"
 e2e_init_artifacts
 e2e_banner "Path Safety E2E Test Suite"
 
-# Build the am binary
-e2e_ensure_binary "am" >/dev/null
-export PATH="${CARGO_TARGET_DIR}/debug:${PATH}"
-e2e_log "am binary: $(command -v am 2>/dev/null || echo NOT_FOUND)"
+AM_BIN="$(e2e_ensure_binary am | tail -n 1)"
+e2e_log "am binary: $AM_BIN"
 
 # Temp workspace
 WORK="$(e2e_mktemp "e2e_path_safety")"
 PS_DB="${WORK}/path_safety_test.sqlite3"
-PROJECT_PATH="/tmp/e2e_path_safety_$$"
+PROJECT_ROOT="${WORK}/project"
+mkdir -p "$PROJECT_ROOT"
+PROJECT_PATH="$(_e2e_json_escape "$PROJECT_ROOT")"
 
 INIT_REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"e2e-path-safety","version":"1.0"}}}'
 
@@ -35,126 +35,58 @@ INIT_REQ='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersi
 # ---------------------------------------------------------------------------
 
 send_jsonrpc_session() {
-    local db_path="$1"; shift
-    local requests=("$@")
-    local output_file="${WORK}/session_response_$$.txt"
-    local srv_work
-    srv_work="$(mktemp -d "${WORK}/srv.XXXXXX")"
-    local fifo="${srv_work}/stdin_fifo"
-    mkfifo "$fifo"
-
-    DATABASE_URL="sqlite:////${db_path}" RUST_LOG=error \
-        am serve-stdio < "$fifo" > "$output_file" 2>"${srv_work}/stderr.txt" &
-    local srv_pid=$!
-    sleep 0.3
-
-    {
-        for req in "${requests[@]}"; do
-            echo "$req"
-            sleep 0.3
-        done
-    } > "$fifo" &
-    local write_pid=$!
-
-    local timeout_s=25
-    local elapsed=0
-    while [ "$elapsed" -lt "$timeout_s" ]; do
-        if ! kill -0 "$srv_pid" 2>/dev/null; then break; fi
-        sleep 0.5
-        elapsed=$((elapsed + 1))
-    done
-
-    wait "$write_pid" 2>/dev/null || true
-    kill "$srv_pid" 2>/dev/null || true
-    wait "$srv_pid" 2>/dev/null || true
-
-    [ -f "$output_file" ] && cat "$output_file"
+    E2E_STDIO_BINARY="$AM_BIN" AM_INTERFACE_MODE=cli e2e_stdio_session "$@"
 }
 
 extract_result() {
-    local response="$1"
-    local req_id="$2"
-    echo "$response" | python3 -c "
-import sys, json
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    try:
-        d = json.loads(line)
-        if d.get('id') == $req_id and 'result' in d:
-            content = d['result'].get('content', [])
-            if content:
-                print(content[0].get('text', ''))
-                sys.exit(0)
-    except (json.JSONDecodeError, KeyError, IndexError):
-        pass
-" 2>/dev/null
+    local response="$1" req_id="$2" error_type="${3:-}" reason="${4:-}"
+    printf '%s\n' "$response" | python3 -c '
+import json
+import sys
+
+request_id = int(sys.argv[1])
+error_type, reason = sys.argv[2:]
+frames = [json.loads(line) for line in sys.stdin if line.strip()]
+matches = [frame for frame in frames if frame.get("id") == request_id]
+if len(matches) != 1:
+    sys.exit(f"Expected one reply for request {request_id}, got {len(matches)}")
+reply = matches[0]
+result = reply.get("result")
+if not isinstance(result, dict):
+    sys.exit(f"Request {request_id} did not reach the tool: {reply}")
+if result.get("isError", False) is not bool(error_type):
+    sys.exit(f"Unexpected tool status for request {request_id}")
+body = json.loads(result["content"][0]["text"])
+if error_type:
+    error = body.get("error", {})
+    if error.get("type") != error_type or (reason and error.get("data", {}).get("reason") != reason):
+        sys.exit(f"Unexpected tool error for request {request_id}: {error}")
+print(json.dumps(body))
+' "$req_id" "$error_type" "$reason"
 }
 
-is_error_result() {
-    local response="$1"
-    local req_id="$2"
-    echo "$response" | python3 -c "
-import sys, json
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    try:
-        d = json.loads(line)
-        if d.get('id') == $req_id:
-            # JSON-RPC level error
-            if 'error' in d:
-                print('true')
-                sys.exit(0)
-            # MCP tool error (isError in result)
-            if 'result' in d and d['result'].get('isError', False):
-                print('true')
-                sys.exit(0)
-    except (json.JSONDecodeError, KeyError, IndexError):
-        pass
-print('false')
-" 2>/dev/null
+expect_error() {
+    local label="$1"
+    shift
+    if extract_result "$@" >/dev/null; then
+        e2e_pass "$label"
+    else
+        e2e_fail "$label"
+    fi
 }
 
-has_response() {
-    local response="$1"
-    local req_id="$2"
-    echo "$response" | python3 -c "
-import sys, json
-for line in sys.stdin:
-    line = line.strip()
-    if not line: continue
-    try:
-        d = json.loads(line)
-        if d.get('id') == $req_id:
-            print('true')
-            sys.exit(0)
-    except (json.JSONDecodeError, KeyError, IndexError):
-        pass
-print('false')
-" 2>/dev/null
-}
+check_project() {
+    local response="$1" id="$2" project="$3"
+    extract_result "$response" "$id" | python3 -c '
+import json
+import re
+import sys
 
-parse_json_field() {
-    local text="$1"
-    local field="$2"
-    echo "$text" | python3 -c "
-import sys, json
-try:
-    d = json.loads(sys.stdin.read())
-    val = d
-    for key in '$field'.split('.'):
-        if isinstance(val, dict):
-            val = val.get(key, '')
-        elif isinstance(val, list) and key.isdigit():
-            val = val[int(key)]
-        else:
-            val = ''
-            break
-    print(val if val is not None else '')
-except Exception:
-    print('')
-" 2>/dev/null
+body = json.load(sys.stdin)
+assert type(body["id"]) is int and body["id"] > 0
+assert body["human_key"] == sys.argv[1], body["human_key"]
+assert re.fullmatch(r"[a-z0-9-]+", body["slug"]), body["slug"]
+' "$project"
 }
 
 # ===========================================================================
@@ -170,22 +102,22 @@ SETUP_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_01_setup.txt" "$SETUP_RESP"
 
-PROJ_ERR="$(is_error_result "$SETUP_RESP" 10)"
-GF_ERR="$(is_error_result "$SETUP_RESP" 11)"
-SW_ERR="$(is_error_result "$SETUP_RESP" 12)"
-if [ "$PROJ_ERR" = "false" ] && [ "$GF_ERR" = "false" ] && [ "$SW_ERR" = "false" ]; then
-    e2e_pass "setup: project + 2 agents registered"
+if check_project "$SETUP_RESP" 10 "$PROJECT_ROOT" &&
+    project="$(extract_result "$SETUP_RESP" 10)" &&
+    gold="$(extract_result "$SETUP_RESP" 11)" &&
+    silver="$(extract_result "$SETUP_RESP" 12)" &&
+    printf '%s\n' "$project" "$gold" "$silver" | python3 -c '
+import json
+import sys
+project, gold, silver = map(json.loads, sys.stdin)
+for agent, name in [(gold, "GoldFox"), (silver, "SilverWolf")]:
+    assert agent["name"] == name and agent["project_id"] == project["id"]
+    assert type(agent["id"]) is int and agent["id"] > 0
+assert gold["id"] != silver["id"]
+'; then
+    e2e_pass "setup registered both agents in the isolated project"
 else
-    e2e_fail "setup failed (proj=$PROJ_ERR, GoldFox=$GF_ERR, SilverWolf=$SW_ERR)"
-fi
-
-# Verify project response has expected fields
-PROJ_TEXT="$(extract_result "$SETUP_RESP" 10)"
-PROJ_SLUG="$(parse_json_field "$PROJ_TEXT" "slug")"
-if [ -n "$PROJ_SLUG" ]; then
-    e2e_pass "setup: project slug returned: $PROJ_SLUG"
-else
-    e2e_fail "setup: project slug missing"
+    e2e_fail "setup did not register the expected project and agents"
 fi
 
 # ===========================================================================
@@ -193,8 +125,7 @@ fi
 # ===========================================================================
 e2e_case_banner "ensure_project with path traversal (/../../../etc/passwd)"
 
-# The path traversal input should either be treated as a literal path
-# or be sanitized. It must not crash the server.
+# Project identifiers are normalized before computing their archive slug.
 TRAVERSAL_PATH="/../../../etc/passwd"
 
 TRAVERSAL_RESP="$(send_jsonrpc_session "$PS_DB" \
@@ -203,33 +134,10 @@ TRAVERSAL_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_02_traversal.txt" "$TRAVERSAL_RESP"
 
-TRAVERSAL_HAS_RESP="$(has_response "$TRAVERSAL_RESP" 20)"
-if [ "$TRAVERSAL_HAS_RESP" = "true" ]; then
-    e2e_pass "ensure_project with traversal path returned a valid JSON-RPC response"
+if check_project "$TRAVERSAL_RESP" 20 "/etc/passwd"; then
+    e2e_pass "ensure_project returned a normalized identity and a safe slug"
 else
-    e2e_fail "ensure_project with traversal path did not return a response"
-fi
-
-TRAVERSAL_ERR="$(is_error_result "$TRAVERSAL_RESP" 20)"
-TRAVERSAL_TEXT="$(extract_result "$TRAVERSAL_RESP" 20)"
-
-if [ "$TRAVERSAL_ERR" = "true" ]; then
-    # Rejected -- good, the server caught the traversal attempt
-    e2e_pass "ensure_project traversal path rejected (error returned)"
-else
-    # Accepted -- verify the slug is safe (does not contain "..")
-    TRAVERSAL_SLUG="$(parse_json_field "$TRAVERSAL_TEXT" "slug")"
-    if [ -n "$TRAVERSAL_SLUG" ]; then
-        e2e_pass "ensure_project traversal path accepted as literal (slug=$TRAVERSAL_SLUG)"
-        # Verify slug does not contain path separator or ".."
-        if echo "$TRAVERSAL_SLUG" | grep -q '\.\.'; then
-            e2e_fail "traversal slug contains '..', potential path traversal"
-        else
-            e2e_pass "traversal slug is safe (no '..' component)"
-        fi
-    else
-        e2e_pass "ensure_project traversal handled gracefully (empty slug)"
-    fi
+    e2e_fail "ensure_project did not normalize the original traversal fixture"
 fi
 
 # ===========================================================================
@@ -247,27 +155,10 @@ LONG_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_03_long_path.txt" "$LONG_RESP"
 
-LONG_HAS_RESP="$(has_response "$LONG_RESP" 30)"
-if [ "$LONG_HAS_RESP" = "true" ]; then
-    e2e_pass "ensure_project with long path returned a valid JSON-RPC response"
+if check_project "$LONG_RESP" 30 "$LONG_PATH"; then
+    e2e_pass "ensure_project returned metadata for the full long path"
 else
-    e2e_fail "ensure_project with long path did not return a response"
-fi
-
-LONG_ERR="$(is_error_result "$LONG_RESP" 30)"
-LONG_TEXT="$(extract_result "$LONG_RESP" 30)"
-
-if [ "$LONG_ERR" = "true" ]; then
-    # The server may reject extremely long paths -- acceptable behavior
-    e2e_pass "ensure_project long path gracefully rejected"
-else
-    # Accepted -- verify a slug was computed
-    LONG_SLUG="$(parse_json_field "$LONG_TEXT" "slug")"
-    if [ -n "$LONG_SLUG" ]; then
-        e2e_pass "ensure_project long path accepted, slug computed: ${LONG_SLUG:0:40}..."
-    else
-        e2e_pass "ensure_project long path handled (no slug)"
-    fi
+    e2e_fail "ensure_project did not retain the long path in project metadata"
 fi
 
 # ===========================================================================
@@ -281,52 +172,15 @@ RESERVE_TRAVERSAL_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_04_reserve_traversal.txt" "$RESERVE_TRAVERSAL_RESP"
 
-RESERVE_T_HAS_RESP="$(has_response "$RESERVE_TRAVERSAL_RESP" 40)"
-if [ "$RESERVE_T_HAS_RESP" = "true" ]; then
-    e2e_pass "file_reservation_paths traversal returned valid JSON-RPC response"
-else
-    e2e_fail "file_reservation_paths traversal did not return a response"
-fi
-
-RESERVE_T_ERR="$(is_error_result "$RESERVE_TRAVERSAL_RESP" 40)"
-RESERVE_T_TEXT="$(extract_result "$RESERVE_TRAVERSAL_RESP" 40)"
-
-if [ "$RESERVE_T_ERR" = "true" ]; then
-    # Rejected -- good, path traversal blocked
-    e2e_pass "file_reservation traversal path rejected (error returned)"
-else
-    # Accepted -- verify the reserved path pattern is stored literally/safely
-    RESERVE_T_CHECK="$(echo "$RESERVE_T_TEXT" | python3 -c "
-import sys, json
-try:
-    result = json.loads(sys.stdin.read())
-    granted = result.get('granted', [])
-    conflicts = result.get('conflicts', [])
-    granted_len = len(granted)
-    conflicts_len = len(conflicts)
-    pattern = granted[0].get('path_pattern', '') if granted else ''
-    print(f'granted_len={granted_len}|conflicts_len={conflicts_len}|pattern={pattern}')
-except Exception as e:
-    print(f'PARSE_ERROR: {e}')
-" 2>/dev/null)"
-    e2e_save_artifact "case_04_parsed.txt" "$RESERVE_T_CHECK"
-
-    # The reservation was granted but the path is stored as-is (advisory reservation).
-    # Verify the path is stored literally (not resolved to /etc/shadow).
-    if echo "$RESERVE_T_CHECK" | grep -q "granted_len=1"; then
-        e2e_pass "file_reservation traversal path stored as advisory reservation"
-    else
-        e2e_pass "file_reservation traversal handled gracefully"
-    fi
-fi
+expect_error "reservation rejects traversal outside the project" \
+    "$RESERVE_TRAVERSAL_RESP" 40 INVALID_PATH path_outside_project
 
 # ===========================================================================
 # Case 5: file_reservation_paths with NUL byte in path
 # ===========================================================================
 e2e_case_banner "file_reservation_paths with NUL byte in path"
 
-# Build JSON with an escaped NUL byte (\u0000) in the path.
-# JSON allows \u0000, but it should be rejected or sanitized.
+# A NUL byte is valid JSON but cannot be written to the Git archive as a path.
 NUL_REQ="{\"jsonrpc\":\"2.0\",\"id\":50,\"method\":\"tools/call\",\"params\":{\"name\":\"file_reservation_paths\",\"arguments\":{\"project_key\":\"${PROJECT_PATH}\",\"agent_name\":\"GoldFox\",\"paths\":[\"app/\\u0000evil.py\"],\"ttl_seconds\":3600,\"exclusive\":true,\"reason\":\"NUL byte test\"}}}"
 
 NUL_RESP="$(send_jsonrpc_session "$PS_DB" \
@@ -335,45 +189,8 @@ NUL_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_05_nul_byte.txt" "$NUL_RESP"
 
-NUL_HAS_RESP="$(has_response "$NUL_RESP" 50)"
-if [ "$NUL_HAS_RESP" = "true" ]; then
-    e2e_pass "file_reservation with NUL byte returned valid JSON-RPC response"
-else
-    # Even if server disconnects or has no response, it should not crash.
-    # A missing response is acceptable for malformed input.
-    e2e_pass "file_reservation with NUL byte handled (server did not crash)"
-fi
-
-NUL_ERR="$(is_error_result "$NUL_RESP" 50)"
-NUL_TEXT="$(extract_result "$NUL_RESP" 50)"
-
-if [ "$NUL_ERR" = "true" ]; then
-    e2e_pass "file_reservation NUL byte path rejected (error returned)"
-else
-    # If it was accepted, verify the reservation was stored (even with NUL stripped/sanitized)
-    NUL_CHECK="$(echo "$NUL_TEXT" | python3 -c "
-import sys, json
-try:
-    result = json.loads(sys.stdin.read())
-    granted = result.get('granted', [])
-    granted_len = len(granted)
-    pattern = granted[0].get('path_pattern', '') if granted else ''
-    has_nul = chr(0) in pattern
-    print(f'granted_len={granted_len}|pattern_repr={repr(pattern)}|has_nul={has_nul}')
-except Exception as e:
-    print(f'PARSE_ERROR: {e}')
-" 2>/dev/null)"
-    e2e_save_artifact "case_05_parsed.txt" "$NUL_CHECK"
-
-    # File reservations are advisory (not filesystem operations), so storing
-    # a NUL byte is not a security issue per se. The important thing is that
-    # the server did not crash and returned a valid response.
-    if echo "$NUL_CHECK" | grep -q "has_nul=True"; then
-        e2e_pass "file_reservation accepted NUL byte path (advisory, non-filesystem)"
-    else
-        e2e_pass "file_reservation NUL byte sanitized from path pattern"
-    fi
-fi
+expect_error "reservation rejects a NUL byte in the path" \
+    "$NUL_RESP" 50 INVALID_PATH nul_in_path
 
 # ===========================================================================
 # Case 6: send_message with special characters in subject
@@ -395,16 +212,6 @@ SPECIAL_MSG_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_06_special_subject.txt" "$SPECIAL_MSG_RESP"
 
-SPECIAL_ERR="$(is_error_result "$SPECIAL_MSG_RESP" 60)"
-SPECIAL_TEXT="$(extract_result "$SPECIAL_MSG_RESP" 60)"
-
-if [ "$SPECIAL_ERR" = "true" ]; then
-    e2e_fail "send_message with special subject returned error (should accept)"
-    echo "    text: $SPECIAL_TEXT"
-else
-    e2e_pass "send_message with special characters accepted"
-fi
-
 # Verify the message was stored by fetching inbox
 INBOX_RESP="$(send_jsonrpc_session "$PS_DB" \
     "$INIT_REQ" \
@@ -412,49 +219,22 @@ INBOX_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_06_inbox.txt" "$INBOX_RESP"
 
-INBOX_ERR="$(is_error_result "$INBOX_RESP" 61)"
-INBOX_TEXT="$(extract_result "$INBOX_RESP" 61)"
+if sent="$(extract_result "$SPECIAL_MSG_RESP" 60)" &&
+    inbox="$(extract_result "$INBOX_RESP" 61)" &&
+    printf '%s\n' "$sent" "$inbox" | python3 -c '
+import json
+import sys
 
-if [ "$INBOX_ERR" = "true" ]; then
-    e2e_fail "fetch_inbox after special subject message returned error"
+sent, inbox = map(json.loads, sys.stdin)
+message_id = sent["deliveries"][0]["payload"]["id"]
+assert type(message_id) is int and message_id > 0
+message, = [item for item in inbox if item["id"] == message_id]
+assert message["subject"] == json.loads(sys.argv[1])
+assert message["body_md"] == "Testing special chars in subject"
+' "\"${ESCAPED_SUBJECT}\""; then
+    e2e_pass "recipient inbox returned the exact sent subject and body"
 else
-    # Verify the subject is stored literally (not escaped/mangled)
-    INBOX_CHECK="$(echo "$INBOX_TEXT" | python3 -c "
-import sys, json
-try:
-    result = json.loads(sys.stdin.read())
-    if isinstance(result, list) and len(result) > 0:
-        msg = result[0]
-        subject = msg.get('subject', '')
-        has_script = '<script>' in subject
-        has_sql = 'DROP TABLE' in subject
-        print(f'found_msg=true|subject_len={len(subject)}|has_script_tag={has_script}|has_sql_inject={has_sql}')
-    else:
-        print('found_msg=false')
-except Exception as e:
-    print(f'PARSE_ERROR: {e}')
-" 2>/dev/null)"
-    e2e_save_artifact "case_06_inbox_parsed.txt" "$INBOX_CHECK"
-
-    if echo "$INBOX_CHECK" | grep -q "found_msg=true"; then
-        e2e_pass "message with special subject found in inbox"
-    else
-        e2e_fail "message with special subject not found in inbox"
-        echo "    result: $INBOX_CHECK"
-    fi
-
-    # Verify that the special characters were stored literally (not escaped)
-    if echo "$INBOX_CHECK" | grep -q "has_script_tag=True"; then
-        e2e_pass "subject stored literal <script> tag (no HTML escaping)"
-    else
-        e2e_pass "subject stored (script tag may be truncated by 200 char limit)"
-    fi
-
-    if echo "$INBOX_CHECK" | grep -q "has_sql_inject=True"; then
-        e2e_pass "subject stored literal SQL injection (no SQL escaping)"
-    else
-        e2e_pass "subject stored (SQL injection portion may be truncated)"
-    fi
+    e2e_fail "recipient inbox did not preserve the exact sent message"
 fi
 
 # ===========================================================================
@@ -469,13 +249,16 @@ VALID_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_07_valid_name.txt" "$VALID_RESP"
 
-VALID_ERR="$(is_error_result "$VALID_RESP" 70)"
-if [ "$VALID_ERR" = "false" ]; then
+if extract_result "$VALID_RESP" 70 | python3 -c '
+import json
+import sys
+agent = json.load(sys.stdin)
+assert agent["name"] == "RedPeak"
+assert type(agent["id"]) is int and agent["id"] > 0
+'; then
     e2e_pass "register_agent with valid name RedPeak succeeded"
 else
-    e2e_fail "register_agent with valid name RedPeak returned error"
-    VALID_TEXT="$(extract_result "$VALID_RESP" 70)"
-    echo "    text: $VALID_TEXT"
+    e2e_fail "register_agent did not return the expected RedPeak identity"
 fi
 
 # Test invalid name: "EaglePeak" (eagle is a noun, not an adjective)
@@ -485,12 +268,8 @@ INVALID1_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_07_invalid_eagle.txt" "$INVALID1_RESP"
 
-INVALID1_ERR="$(is_error_result "$INVALID1_RESP" 71)"
-if [ "$INVALID1_ERR" = "true" ]; then
-    e2e_pass "register_agent rejected invalid name EaglePeak (noun+noun)"
-else
-    e2e_fail "register_agent accepted invalid name EaglePeak (should reject)"
-fi
+expect_error "register_agent rejects the invalid name EaglePeak" \
+    "$INVALID1_RESP" 71 INVALID_AGENT_NAME
 
 # Test invalid name: contains path traversal
 INVALID2_RESP="$(send_jsonrpc_session "$PS_DB" \
@@ -499,12 +278,8 @@ INVALID2_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_07_invalid_traversal.txt" "$INVALID2_RESP"
 
-INVALID2_ERR="$(is_error_result "$INVALID2_RESP" 72)"
-if [ "$INVALID2_ERR" = "true" ]; then
-    e2e_pass "register_agent rejected path traversal name ../../../etc"
-else
-    e2e_fail "register_agent accepted path traversal name (should reject)"
-fi
+expect_error "register_agent rejects a name containing traversal" \
+    "$INVALID2_RESP" 72 INVALID_AGENT_NAME
 
 # Test invalid name: empty string
 INVALID3_RESP="$(send_jsonrpc_session "$PS_DB" \
@@ -513,12 +288,8 @@ INVALID3_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_07_invalid_empty.txt" "$INVALID3_RESP"
 
-INVALID3_ERR="$(is_error_result "$INVALID3_RESP" 73)"
-if [ "$INVALID3_ERR" = "true" ]; then
-    e2e_pass "register_agent rejected empty name"
-else
-    e2e_fail "register_agent accepted empty name (should reject)"
-fi
+expect_error "register_agent rejects an explicit empty name" \
+    "$INVALID3_RESP" 73 EMPTY_AGENT_NAME
 
 # Test invalid name: NUL byte in name
 INVALID4_RESP="$(send_jsonrpc_session "$PS_DB" \
@@ -527,19 +298,8 @@ INVALID4_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_07_invalid_nul_name.txt" "$INVALID4_RESP"
 
-INVALID4_ERR="$(is_error_result "$INVALID4_RESP" 74)"
-if [ "$INVALID4_ERR" = "true" ]; then
-    e2e_pass "register_agent rejected name with NUL byte"
-else
-    # Even if accepted, the validation should have rejected the pattern
-    INVALID4_TEXT="$(extract_result "$INVALID4_RESP" 74)"
-    INVALID4_NAME="$(parse_json_field "$INVALID4_TEXT" "name")"
-    if [ "$INVALID4_NAME" = "GoldFox" ] || [ -z "$INVALID4_NAME" ]; then
-        e2e_pass "register_agent NUL in name handled (sanitized or ignored)"
-    else
-        e2e_fail "register_agent accepted name with NUL byte: $INVALID4_NAME"
-    fi
-fi
+expect_error "register_agent rejects a name containing a NUL byte" \
+    "$INVALID4_RESP" 74 INVALID_AGENT_NAME
 
 # ===========================================================================
 # Case 8: Verify traversal paths don't escape project boundaries
@@ -554,31 +314,17 @@ NORMAL_RESERVE_RESP="$(send_jsonrpc_session "$PS_DB" \
 )"
 e2e_save_artifact "case_08_normal_reserve.txt" "$NORMAL_RESERVE_RESP"
 
-NORMAL_RES_ERR="$(is_error_result "$NORMAL_RESERVE_RESP" 80)"
-NORMAL_RES_TEXT="$(extract_result "$NORMAL_RESERVE_RESP" 80)"
-
-if [ "$NORMAL_RES_ERR" = "false" ]; then
-    NORMAL_RES_CHECK="$(echo "$NORMAL_RES_TEXT" | python3 -c "
-import sys, json
-try:
-    result = json.loads(sys.stdin.read())
-    granted = result.get('granted', [])
-    conflicts = result.get('conflicts', [])
-    granted_len = len(granted)
-    conflicts_len = len(conflicts)
-    pattern = granted[0].get('path_pattern', '') if granted else ''
-    print(f'granted_len={granted_len}|conflicts_len={conflicts_len}|pattern={pattern}')
-except Exception as e:
-    print(f'PARSE_ERROR: {e}')
-" 2>/dev/null)"
-    e2e_save_artifact "case_08_parsed.txt" "$NORMAL_RES_CHECK"
-
-    e2e_assert_contains "normal reservation granted" "$NORMAL_RES_CHECK" "granted_len=1"
-    e2e_assert_contains "no conflicts from traversal paths" "$NORMAL_RES_CHECK" "conflicts_len=0"
-    e2e_assert_contains "correct path pattern" "$NORMAL_RES_CHECK" "pattern=src/main.rs"
+if extract_result "$NORMAL_RESERVE_RESP" 80 | python3 -c '
+import json
+import sys
+result = json.load(sys.stdin)
+reservation, = result["granted"]
+assert reservation["path_pattern"] == "src/main.rs"
+assert result["conflicts"] == []
+'; then
+    e2e_pass "normal reservation grants the requested path without conflicts"
 else
-    e2e_fail "normal reservation after attacks returned error"
-    echo "    text: $NORMAL_RES_TEXT"
+    e2e_fail "normal reservation did not grant the requested path cleanly"
 fi
 
 # ===========================================================================
