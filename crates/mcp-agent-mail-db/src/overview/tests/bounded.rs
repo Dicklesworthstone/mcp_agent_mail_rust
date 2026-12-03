@@ -208,7 +208,7 @@ fn empty_pending_set_never_fetches_message_metadata_or_release_history() {
         &conn,
         "INSERT INTO messages VALUES (99999, 888, 'normal', 0, 0)",
     );
-    let (rows, work) = build_at(&conn, mcp_agent_mail_db::now_micros()).expect("completed inbox");
+    let (rows, work) = build_at(&conn, crate::now_micros()).expect("completed inbox");
     assert_eq!(rows.len(), 5);
     assert!(
         rows.iter()
@@ -237,7 +237,7 @@ fn lookup_failure_after_multiple_pages_releases_snapshot_and_can_retry() {
     );
     assert!(build(&conn).is_err());
     assert!(
-        conn.execute_sync("RELEASE robot_overview_read", &[])
+        conn.execute_sync("RELEASE SAVEPOINT am_inbox_read", &[])
             .is_err()
     );
     execute(&conn, "DROP TABLE file_reservation_releases");

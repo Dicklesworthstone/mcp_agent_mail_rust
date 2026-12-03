@@ -126,9 +126,8 @@ fn shared_mailbox_overview_counts_visible_agent_obligations_without_writes() {
             {"slug": "empty", "unread": 0, "urgent": 0, "ack_overdue": 0, "reservations": 0}
         ])
     );
-    let output: serde_json::Value =
-        serde_json::from_str(&render(&counts, true, OutputFormat::Json).expect("counts envelope"))
-            .expect("counts JSON");
+    let output =
+        serde_json::to_value(OverviewCounts::from(counts.as_slice())).expect("counts JSON");
     assert_eq!(output["unread"], 7);
     assert_eq!(output["urgent"], 6);
     assert_eq!(output["ack_overdue"], 4);
@@ -229,7 +228,7 @@ fn shared_mailbox_overview_refuses_a_broken_receipt_schema() {
         "broken shared mail must not report zero unread"
     );
     assert!(
-        build_counts_output(&conn, OutputFormat::Json).is_err(),
+        counts_snapshot_from_conn(&conn).is_err(),
         "counts must report the same schema failure"
     );
 }
@@ -239,7 +238,7 @@ fn linear_overview_matches_current_main_across_release_schemas() {
     for legacy in [false, true] {
         for ledger in [false, true] {
             let (_dir, conn) = fixture(legacy, ledger);
-            let now = mcp_agent_mail_db::now_micros();
+            let now = crate::now_micros();
             let old = now - ACK_OVERDUE_THRESHOLD_US - 60_000_000;
             let future = now + 86_400_000_000;
             execute(
@@ -359,8 +358,8 @@ fn linear_overview_preserves_strict_time_boundaries_and_null_semantics() {
 
 // Frozen live-build query shape from f8ca6f74 (before the linear collector).
 // No cache and no timing assumptions: the benchmark compares the collectors.
-fn reference(conn: &DbConn) -> Result<Vec<OverviewProject>, CliError> {
-    let now = mcp_agent_mail_db::now_micros();
+fn reference(conn: &DbConn) -> Result<Vec<OverviewProject>, DbError> {
+    let now = crate::now_micros();
     let mut projects = HashMap::new();
     let sql = "WITH live_projects AS (
          SELECT p.id AS project_id, p.slug FROM projects p
@@ -466,7 +465,7 @@ fn cold_overview_releases_its_savepoint_after_a_query_failure() {
     execute(&conn, "DROP TABLE message_recipients");
     assert!(build(&conn).is_err());
     assert!(
-        conn.execute_sync("RELEASE robot_overview_read", &[])
+        conn.execute_sync("RELEASE SAVEPOINT am_inbox_read", &[])
             .is_err()
     );
     execute(
@@ -477,6 +476,79 @@ fn cold_overview_releases_its_savepoint_after_a_query_failure() {
         build(&conn)
             .expect("read after failed collection")
             .is_empty()
+    );
+}
+
+#[test]
+fn daemon_counts_cancel_between_queries_without_committing_the_caller() {
+    use std::cell::Cell;
+
+    struct Interrupt<'a> {
+        conn: &'a DbConn,
+        cx: &'a asupersync::Cx,
+        target: &'a str,
+        queries_after_cancel: Cell<usize>,
+        releases_after_cancel: Cell<usize>,
+    }
+    impl SyncQuery for Interrupt<'_> {
+        fn query_sync(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Row>, sqlmodel_core::Error> {
+            if self.cx.is_cancel_requested() {
+                self.queries_after_cancel
+                    .set(self.queries_after_cancel.get() + 1);
+            }
+            let rows = self.conn.query_sync(sql, params)?;
+            if sql.starts_with(self.target) {
+                self.cx.set_cancel_requested(true);
+            }
+            Ok(rows)
+        }
+
+        fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+            if self.cx.is_cancel_requested() && sql == "RELEASE SAVEPOINT am_inbox_read" {
+                self.releases_after_cancel
+                    .set(self.releases_after_cancel.get() + 1);
+            }
+            self.conn.execute_raw(sql)
+        }
+    }
+
+    let (_dir, conn) = fixture(false, false);
+    execute(&conn, "BEGIN");
+    execute(&conn, "INSERT INTO projects VALUES (1, 'caller-pending')");
+    for target in [PROJECTS_SQL, RECIPIENTS_SQL, RESERVATIONS_SQL] {
+        let cx = asupersync::Cx::for_testing();
+        let interrupt = Interrupt {
+            conn: &conn,
+            cx: &cx,
+            target,
+            queries_after_cancel: Cell::new(0),
+            releases_after_cancel: Cell::new(0),
+        };
+        assert!(
+            matches!(
+                counts_snapshot(&cx, &interrupt),
+                asupersync::Outcome::Cancelled(_)
+            ),
+            "{target}"
+        );
+        assert_eq!(interrupt.queries_after_cancel.get(), 0, "{target}");
+        assert_eq!(interrupt.releases_after_cancel.get(), 1, "{target}");
+        assert!(conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err());
+        let snapshot = counts_snapshot_from_conn(&conn).expect("connection remains usable");
+        assert_eq!(snapshot.counts.project_count, 1);
+    }
+    execute(&conn, "ROLLBACK");
+    execute(&conn, "PRAGMA query_only = ON");
+    assert_eq!(
+        counts_snapshot_from_conn(&conn)
+            .unwrap()
+            .counts
+            .project_count,
+        0
     );
 }
 
@@ -523,7 +595,7 @@ fn cold_overview_does_not_hide_mutations_below_a_max_timestamp() {
 }
 
 #[test]
-fn live_overview_renderer_preserves_counts_and_full_envelopes() {
+fn shared_overview_totals_preserve_counts_and_empty_mailboxes() {
     let rows = vec![
         OverviewProject {
             slug: "alpha".into(),
@@ -540,28 +612,14 @@ fn live_overview_renderer_preserves_counts_and_full_envelopes() {
             reservations: 0,
         },
     ];
-    let counts: serde_json::Value =
-        serde_json::from_str(&render(&rows, true, OutputFormat::Json).expect("counts"))
-            .expect("counts JSON");
-    let full: serde_json::Value =
-        serde_json::from_str(&render(&rows, false, OutputFormat::Json).expect("full"))
-            .expect("full JSON");
-    assert_eq!(counts["_meta"]["command"], "robot overview");
+    let counts = serde_json::to_value(OverviewCounts::from(rows.as_slice())).expect("counts JSON");
     assert_eq!(counts["project_count"], 2);
     assert_eq!(counts["unread"], 3);
     assert_eq!(counts["urgent"], 2);
     assert_eq!(counts["ack_overdue"], 1);
     assert!(counts.get("projects").is_none());
-    assert_eq!(full["project_count"], 2);
-    assert_eq!(full["projects"], json(&rows));
-    assert!(
-        !render(&rows, true, OutputFormat::Toon)
-            .expect("TOON counts")
-            .is_empty()
-    );
-    let empty: serde_json::Value =
-        serde_json::from_str(&render(&[], true, OutputFormat::Json).expect("empty"))
-            .expect("empty JSON");
+    assert!(counts.get("reservations").is_none());
+    let empty = serde_json::to_value(OverviewCounts::from([].as_slice())).expect("empty JSON");
     assert_eq!(empty["project_count"], 0);
     assert_eq!(empty["unread"], 0);
     assert_eq!(empty["urgent"], 0);
@@ -569,7 +627,7 @@ fn live_overview_renderer_preserves_counts_and_full_envelopes() {
 }
 
 fn seed_scale(conn: &DbConn, projects: usize, per_project: usize) {
-    let now = mcp_agent_mail_db::now_micros();
+    let now = crate::now_micros();
     let old = now - ACK_OVERDUE_THRESHOLD_US - 60_000_000;
     execute(conn, "BEGIN");
     for p in 1..=projects {
@@ -605,7 +663,7 @@ fn linear_overview_work_is_bounded_by_input_rows_not_project_times_recipients() 
     for projects in [1, 10, 50] {
         let (_dir, conn) = fixture(false, false);
         seed_scale(&conn, projects, 10);
-        let (rows, work) = build_at(&conn, mcp_agent_mail_db::now_micros()).expect("overview");
+        let (rows, work) = build_at(&conn, crate::now_micros()).expect("overview");
         let pages = |count: usize| count / OVERVIEW_PAGE_ROWS + 1;
         let recipient_batches = (projects * 20).div_ceil(OVERVIEW_PAGE_ROWS);
         assert_eq!(

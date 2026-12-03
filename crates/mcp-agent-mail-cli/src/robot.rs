@@ -1,8 +1,8 @@
 //! Agent-facing robot commands and output types.
 //!
 //! The public command surface stays here; the existing implementations live in
-//! `commands`. Overview has a cold-process collector rather than an in-process
-//! cache whose generation check repeats whole-mailbox work on every invocation.
+//! `commands`. Overview counts prefer the serving daemon; cold fallback shares
+//! its bounded collector without an in-process whole-mailbox cache.
 
 #[path = "robot_commands.rs"]
 mod commands;
@@ -23,10 +23,15 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), crate::CliError> {
         return commands::handle_robot(args);
     }
     let format = OutputFormat::resolve(requested, false);
-    let conn = crate::open_db_sync_robot()?;
     let out = if *counts {
-        overview::build_counts_output(&conn, format)?
+        if let Some(counts) = overview::counts_via_server(&mcp_agent_mail_core::Config::get())? {
+            overview::render_counts(&counts, format)?
+        } else {
+            let conn = crate::open_db_sync_robot()?;
+            overview::build_counts_output(&conn, format)?
+        }
     } else {
+        let conn = crate::open_db_sync_robot()?;
         let projects = overview::build(&conn)?;
         overview::render(&projects, false, format)?
     };

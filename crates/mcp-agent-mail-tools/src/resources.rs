@@ -875,6 +875,8 @@ pub struct EnvironmentSnapshot {
     pub search_cursor_scope: String,
     #[serde(default)]
     pub timeline_snapshot: String,
+    #[serde(default)]
+    pub overview_counts: String,
     pub http: HttpSnapshot,
 }
 
@@ -913,6 +915,7 @@ pub fn config_environment(_ctx: &McpContext) -> McpResult<String> {
         search_cursor_scope:
             mcp_agent_mail_db::search_planner::MessageSearchCursorScope::CAPABILITY.to_string(),
         timeline_snapshot: mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY.to_string(),
+        overview_counts: mcp_agent_mail_db::overview::OVERVIEW_COUNTS_CAPABILITY.to_string(),
         http: HttpSnapshot {
             host: config.http_host.clone(),
             port: config.http_port,
@@ -2715,6 +2718,18 @@ pub async fn projects_list(ctx: &McpContext) -> McpResult<String> {
 pub async fn projects_list_query(ctx: &McpContext, query: String) -> McpResult<String> {
     let params = parse_query(&query);
     let query_opts = parse_projects_list_query_options(&params)?;
+    if let Some(overview) = params.get("overview") {
+        if overview != "counts"
+            || params
+                .keys()
+                .any(|key| key != "overview" && key != "format")
+        {
+            return Err(McpError::invalid_params(
+                "overview=counts accepts only format=json; counts always cover the complete mailbox",
+            ));
+        }
+        return overview_counts_resource(ctx).await;
+    }
 
     let pool = get_resource_db_pool(ctx.cx()).await?;
     let rows =
@@ -2733,6 +2748,20 @@ pub async fn projects_list_query(ctx: &McpContext, query: String) -> McpResult<S
 
     serde_json::to_string(&projects)
         .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+}
+
+async fn overview_counts_resource(ctx: &McpContext) -> McpResult<String> {
+    ensure_request_live(ctx)?;
+    let pool = get_resource_db_pool(ctx.cx()).await?;
+    let conn = acquire_resource_conn(ctx.cx(), &pool).await?;
+    let snapshot = db_outcome_to_mcp_result(mcp_agent_mail_db::overview::counts_snapshot(
+        ctx.cx(),
+        &*conn,
+    ))?;
+    drop(conn);
+    ensure_request_live(ctx)?;
+    serde_json::to_string(&snapshot)
+        .map_err(|error| McpError::internal_error(format!("JSON error: {error}")))
 }
 
 /// Agent entry for project detail
@@ -10760,6 +10789,129 @@ mod resource_shape_tests {
             thread_value["messages"][0]["body_md"],
             "Hello from integration test."
         );
+    }
+
+    async fn seed_complete_overview(cx: &Cx, pool: &DbPool) {
+        let conn = acquire_resource_conn(cx, pool)
+            .await
+            .expect("overview fixture writer");
+        conn.execute_sync("PRAGMA foreign_keys = OFF", &[]).unwrap();
+        conn.execute_sync("BEGIN IMMEDIATE", &[]).unwrap();
+        for id in 1..=501 {
+            conn.execute_sync(
+                &format!(
+                    "INSERT INTO projects(id,slug,human_key,created_at) \
+                          VALUES({id},'overview-{id}','/overview-{id}',0)"
+                ),
+                &[],
+            )
+            .unwrap();
+        }
+        for sql in [
+            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES \
+             (1,1,'BlueLake','test','test',0,0),(2,1,'RedPeak','test','test',0,0), \
+             (3,1,'GreenStone','test','test',0,0),(4,702,'OrphanAgent','test','test',0,0)",
+            "INSERT INTO messages(id,project_id,sender_id,subject,body_md,importance,ack_required,created_ts) VALUES \
+             (1,1,1,'Mixed delivery','','urgent',1,1),(2,703,1,'Orphan message','','normal',0,1)",
+            "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,2,'to')",
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,delivered_ts) VALUES(1,1,1)",
+            "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts) VALUES(1,3,1)",
+            "INSERT INTO file_reservations(id,project_id,agent_id,path_pattern,created_ts,expires_ts) VALUES \
+             (1,704,1,'active',0,9223372036854775807),(2,705,1,'released',0,9223372036854775807), \
+             (3,706,1,'expired',0,1)",
+            "INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(2,0)",
+        ] {
+            conn.execute_sync(sql, &[]).expect(sql);
+        }
+        conn.execute_sync("COMMIT", &[]).unwrap();
+        conn.execute_sync("PRAGMA foreign_keys = ON", &[]).unwrap();
+    }
+
+    #[test]
+    fn overview_counts_resource_is_complete_fresh_and_read_only() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                seed_complete_overview(&cx, &pool).await;
+                let before = inbox_read_only_witness(&cx, &pool, 3).await;
+                let state = fastmcp_core::SessionState::new();
+                let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+                let mut router = fastmcp_server::Router::new();
+                router.add_resource(ProjectsListResource);
+                router.add_resource(ProjectsListQueryResource);
+                let snapshot = read_mailbox_resource(
+                    &router,
+                    &ctx,
+                    state.clone(),
+                    "resource://projects?overview=counts".into(),
+                )
+                .await;
+                assert_eq!(snapshot["schema_version"], 1);
+                assert_eq!(snapshot["complete"], true);
+                assert!(snapshot["captured_ts"].as_i64().unwrap() > 0);
+                assert_eq!(
+                    snapshot["counts"],
+                    serde_json::json!({
+                        "project_count":504,"unread":1,"urgent":1,"ack_overdue":2
+                    })
+                );
+                assert_eq!(inbox_read_only_witness(&cx, &pool, 3).await, before);
+                let ordinary = read_mailbox_resource(
+                    &router,
+                    &ctx,
+                    state.clone(),
+                    "resource://projects".into(),
+                )
+                .await;
+                assert_eq!(ordinary.as_array().unwrap().len(), 500);
+                let environment = parse_json(&config_environment(&ctx).unwrap());
+                assert_eq!(
+                    environment["overview_counts"],
+                    mcp_agent_mail_db::overview::OVERVIEW_COUNTS_CAPABILITY
+                );
+
+                let conn = acquire_resource_conn(&cx, &pool).await.unwrap();
+                conn.execute_sync("UPDATE message_recipients SET read_ts=1,ack_ts=1", &[])
+                    .unwrap();
+                drop(conn);
+                let fresh = read_mailbox_resource(
+                    &router,
+                    &ctx,
+                    state,
+                    "resource://projects?overview=counts&format=json".into(),
+                )
+                .await;
+                assert_eq!(
+                    fresh["counts"],
+                    serde_json::json!({
+                        "project_count":504,"unread":0,"urgent":0,"ack_overdue":1
+                    })
+                );
+                assert_eq!(inbox_read_only_witness(&cx, &pool, 3).await, before);
+            });
+        });
+    }
+
+    #[test]
+    fn overview_counts_rejects_partial_scope_and_cancelled_requests() {
+        run_async(|cx| async move {
+            let ctx = McpContext::new(cx.clone(), 1);
+            for query in [
+                "overview=full",
+                "overview=counts&limit=1",
+                "overview=counts&contains=alpha",
+                "overview=counts&project=alpha",
+                "overview=counts&format=xml",
+            ] {
+                let error = projects_list_query(&ctx, query.into()).await.unwrap_err();
+                assert_eq!(error.code, McpErrorCode::InvalidParams, "{query}");
+            }
+            cx.set_cancel_requested(true);
+            let error = projects_list_query(&ctx, "overview=counts".into())
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, McpError::request_cancelled().code);
+        });
     }
 
     #[test]

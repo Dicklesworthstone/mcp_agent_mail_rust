@@ -69,6 +69,7 @@ pub(crate) struct ServerResourceSession {
     search_recipient_kind: bool,
     search_cursor_scope: bool,
     timeline_snapshot: bool,
+    overview_counts: bool,
 }
 
 impl ServerResourceSession {
@@ -105,6 +106,7 @@ impl ServerResourceSession {
             search_recipient_kind: false,
             search_cursor_scope: false,
             timeline_snapshot: false,
+            overview_counts: false,
         })
     }
 
@@ -169,6 +171,7 @@ impl ServerResourceSession {
         session.search_recipient_kind = supports_search_recipient_kind(&payload)?;
         session.search_cursor_scope = supports_search_cursor_scope(&payload)?;
         session.timeline_snapshot = supports_timeline_snapshot(&payload)?;
+        session.overview_counts = supports_overview_counts(&payload)?;
         Ok(Some(session))
     }
 
@@ -192,6 +195,10 @@ impl ServerResourceSession {
         self.timeline_snapshot
     }
 
+    pub(crate) const fn supports_overview_counts(&self) -> bool {
+        self.overview_counts
+    }
+
     pub(crate) async fn verify_local_mailbox(&self, config: &Config) -> CliResult<()> {
         if !is_local_mailbox_endpoint(&self.server_url)? {
             return Err(invalid_response(
@@ -212,6 +219,7 @@ impl ServerResourceSession {
             || (self.search_recipient_kind && !supports_search_recipient_kind(&payload)?)
             || (self.search_cursor_scope && !supports_search_cursor_scope(&payload)?)
             || (self.timeline_snapshot && !supports_timeline_snapshot(&payload)?)
+            || (self.overview_counts && !supports_overview_counts(&payload)?)
         {
             return Err(invalid_response(
                 "mailbox identity changed during server read",
@@ -393,6 +401,16 @@ fn supports_timeline_snapshot(value: &Value) -> CliResult<bool> {
             Ok(capability == mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY)
         }
         Some(_) => Err(invalid_response("invalid timeline snapshot capability")),
+    }
+}
+
+fn supports_overview_counts(value: &Value) -> CliResult<bool> {
+    match value.get("overview_counts") {
+        None => Ok(false),
+        Some(Value::String(capability)) => {
+            Ok(capability == mcp_agent_mail_db::overview::OVERVIEW_COUNTS_CAPABILITY)
+        }
+        Some(_) => Err(invalid_response("invalid overview counts capability")),
     }
 }
 

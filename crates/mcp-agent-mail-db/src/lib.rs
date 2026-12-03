@@ -58,6 +58,7 @@ pub mod message_context;
 pub mod migrate;
 pub mod models;
 pub mod never_written_pages;
+pub mod overview;
 #[path = "pool_registry.rs"]
 pub mod pool;
 #[path = "pool.rs"]

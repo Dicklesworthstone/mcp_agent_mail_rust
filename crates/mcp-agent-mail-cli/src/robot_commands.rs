@@ -1363,14 +1363,7 @@ pub struct TimelineEvent {
 }
 
 /// robot overview — per-project summary.
-#[derive(Debug, Clone, Serialize)]
-pub struct OverviewProject {
-    pub slug: String,
-    pub unread: usize,
-    pub urgent: usize,
-    pub ack_overdue: usize,
-    pub reservations: usize,
-}
+pub use mcp_agent_mail_db::overview::OverviewProject;
 
 /// robot thread — single message in thread rendering.
 #[derive(Debug, Serialize)]
