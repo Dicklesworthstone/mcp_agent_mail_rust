@@ -1,4 +1,4 @@
-//! Preserve committed send retry receipts when a readable database is salvaged.
+//! Preserve committed message retry receipts when a readable database is salvaged.
 //!
 //! Canonical message archives do not contain idempotency claims. Losing a live
 //! claim while retaining its message would make a timeout retry send twice.
@@ -39,7 +39,7 @@ pub fn protect_error(error: DbError) -> DbError {
     if is_refusal(&error) {
         error
     } else {
-        refusal("merge must retain committed send receipts", error)
+        refusal("merge must retain committed message receipts", error)
     }
 }
 
@@ -125,7 +125,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     if !query(
         source,
         "SELECT 1 AS invalid FROM idempotency_keys \
-         WHERE tool = 'send_message' AND typeof(expires_ts) <> 'integer' LIMIT 1",
+         WHERE tool IN ('send_message', 'reply_message') \
+           AND typeof(expires_ts) <> 'integer' LIMIT 1",
         &[],
     )?
     .is_empty()
@@ -135,7 +136,7 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     recovery.has_live_claims = !query(
         source,
         "SELECT 1 AS live FROM idempotency_keys \
-         WHERE tool = 'send_message' AND expires_ts >= ? LIMIT 1",
+         WHERE tool IN ('send_message', 'reply_message') AND expires_ts >= ? LIMIT 1",
         &[Value::BigInt(cutoff)],
     )?
     .is_empty();
@@ -146,7 +147,7 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     if !real_table_exists(source, "messages")? {
         return Err(refusal(
             "message schema",
-            "live send receipts require the missing messages table",
+            "live message receipts require the missing messages table",
         ));
     }
     let columns = query(source, "PRAGMA table_info(messages)", &[])?;
@@ -447,11 +448,143 @@ fn verify_message(
     Ok(())
 }
 
-/// Restore unexpired `send_message` claims inside the caller's merge transaction.
+fn reply_parent(conn: &impl SyncQuery, message_id: i64) -> DbResult<i64> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Lineage {
+        reply_to: i64,
+    }
+
+    // The opaque reply fingerprint includes the caller's numeric parent. It
+    // cannot be recovered from a thread id or guessed from message ordering.
+    // An absent, oversized or ambiguous lineage is not an unkeyed reply.
+    let rows = query(
+        conn,
+        "SELECT archive_metadata_json FROM messages WHERE id = ? \
+         AND length(CAST(archive_metadata_json AS BLOB)) <= 128 \
+         AND thread_id IS NOT NULL AND thread_id != ''",
+        &[Value::BigInt(message_id)],
+    )?;
+    let raw = field!(
+        one(&rows, "reply parent metadata missing or invalid")?,
+        "archive_metadata_json",
+        String
+    );
+    if !raw.trim_start().starts_with('{') {
+        return Err(refusal("reply parent", "expected a lineage object"));
+    }
+    let lineage: Lineage =
+        serde_json::from_str(&raw).map_err(|error| refusal("reply parent", error))?;
+    if lineage.reply_to <= 0 || lineage.reply_to == message_id {
+        return Err(refusal("reply parent", "invalid immediate parent identity"));
+    }
+    Ok(lineage.reply_to)
+}
+
+fn parent_message(
+    source: &impl SyncQuery,
+    message_id: i64,
+    has_topic: bool,
+) -> DbResult<MessageRow> {
+    let topic = if has_topic { "topic" } else { "NULL" };
+    let rows = query(
+        source,
+        &format!(
+            "SELECT project_id, sender_id, {topic} AS topic, subject, body_md, importance, \
+             ack_required, created_ts, recipients_json, attachments FROM messages \
+             WHERE id = ? AND \
+             length(CAST(subject AS BLOB)) + length(CAST(body_md AS BLOB)) + \
+             COALESCE(length(CAST({topic} AS BLOB)), 0) + length(CAST(importance AS BLOB)) + \
+             length(CAST(attachments AS BLOB)) + length(CAST(recipients_json AS BLOB)) <= ?"
+        ),
+        &[
+            Value::BigInt(message_id),
+            Value::BigInt(
+                i64::try_from(crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES).unwrap_or(i64::MAX),
+            ),
+        ],
+    )?;
+    let row = one(&rows, "reply parent missing or beyond archive size limit")?;
+    Ok(MessageRow {
+        id: Some(message_id),
+        project_id: field!(row, "project_id", i64),
+        sender_id: field!(row, "sender_id", i64),
+        // Thread assignment is mutable and is not the parent's identity.
+        thread_id: None,
+        topic: field!(row, "topic", Option<String>),
+        subject: field!(row, "subject", String),
+        body_md: field!(row, "body_md", String),
+        importance: field!(row, "importance", String),
+        ack_required: field!(row, "ack_required", i64),
+        created_ts: field!(row, "created_ts", i64),
+        recipients_json: field!(row, "recipients_json", String),
+        attachments: field!(row, "attachments", String),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_reply_parent(
+    source: &impl SyncQuery,
+    target: &impl SyncQuery,
+    source_message: i64,
+    target_message: i64,
+    project_ids: &HashMap<i64, i64>,
+    agent_ids: &HashMap<i64, i64>,
+    message_ids: &HashMap<i64, i64>,
+    has_topic: bool,
+) -> DbResult<()> {
+    let parent_id = reply_parent(source, source_message)?;
+    if mapped_id(message_ids, parent_id, "reply parent")? != parent_id {
+        return Err(refusal(
+            "reply parent mapping",
+            "numeric request identity changed; the original fingerprint cannot be retargeted",
+        ));
+    }
+    if reply_parent(target, target_message)? != parent_id {
+        return Err(refusal(
+            "reply parent mapping",
+            "candidate lineage differs from the committed reply",
+        ));
+    }
+
+    // The numeric id alone is not authority: reconstruction can retain a row
+    // at that number while the old content belongs elsewhere. Prove the same
+    // bounded immutable parent and its stable project/sender/deliveries too.
+    let mut parent = parent_message(source, parent_id, has_topic)?;
+    let target_project = mapped_id(project_ids, parent.project_id, "reply parent project")?;
+    verify_project(source, target, parent.project_id, target_project)?;
+    let sender_rows = query(
+        source,
+        "SELECT project_id FROM agents WHERE id = ?",
+        &[Value::BigInt(parent.sender_id)],
+    )?;
+    let source_sender_scope = field!(one(&sender_rows, "reply parent sender")?, "project_id", i64);
+    let target_sender_scope = mapped_id(
+        project_ids,
+        source_sender_scope,
+        "reply parent sender project",
+    )?;
+    let target_sender = mapped_id(agent_ids, parent.sender_id, "reply parent sender")?;
+    verify_project(source, target, source_sender_scope, target_sender_scope)?;
+    verify_sender(
+        source,
+        target,
+        parent.sender_id,
+        target_sender,
+        source_sender_scope,
+        target_sender_scope,
+    )?;
+    verify_deliveries(source, target, parent_id, parent_id, project_ids, agent_ids)?;
+    parent.project_id = target_project;
+    parent.sender_id = target_sender;
+    verify_message(target, &parent, true, true)
+}
+
+/// Restore unexpired message-creation claims inside the caller's merge transaction.
 ///
 /// Other tools have different recorded-result and request-identity contracts.
-/// In particular, reply fingerprints contain a numeric parent id; do not
-/// reinterpret those fingerprints as send receipts during an id remap.
+/// A reply additionally requires its exact numeric parent to retain the same
+/// identity. Its opaque fingerprint is never rewritten during an id remap.
 #[allow(clippy::too_many_lines)]
 pub fn salvage_send_claims(
     source: &impl SyncQuery,
@@ -465,21 +598,26 @@ pub fn salvage_send_claims(
         return Ok(());
     }
 
-    let mut after: Option<(i64, String)> = None;
+    let mut after: Option<(i64, String, String)> = None;
     loop {
         let mut params = Vec::new();
-        let continuation = if let Some((project, key)) = &after {
+        let continuation = if let Some((project, tool, key)) = &after {
             params.extend([
                 Value::BigInt(*project),
                 Value::BigInt(*project),
+                Value::Text(tool.clone()),
+                Value::BigInt(*project),
+                Value::Text(tool.clone()),
                 Value::Text(key.clone()),
             ]);
             " AND (idempotency_keys.project_id > ? OR \
-                   (idempotency_keys.project_id = ? AND idempotency_keys.idempotency_key > ?))"
+                   (idempotency_keys.project_id = ? AND idempotency_keys.tool > ?) OR \
+                   (idempotency_keys.project_id = ? AND idempotency_keys.tool = ? \
+                    AND idempotency_keys.idempotency_key > ?))"
         } else {
             ""
         };
-        // inspect_source checked the storage type of every send expiry before
+        // inspect_source checked the storage type of every message expiry before
         // this filter. Expired orphaned claims need no identity mapping.
         // Payloads contain entire messages; page only metadata and fetch one
         // bounded result separately. CASE bounds even corrupt key/fingerprint
@@ -488,7 +626,7 @@ pub fn salvage_send_claims(
         let rows = query(
             source,
             &format!(
-                "SELECT project_id, \
+                "SELECT project_id, tool, \
                  CASE WHEN length(CAST(idempotency_key AS BLOB)) <= {MAX_CLAIM_METADATA_BYTES} \
                       THEN idempotency_key END AS idempotency_key, \
                  CASE WHEN length(CAST(payload_fingerprint AS BLOB)) <= {MAX_CLAIM_METADATA_BYTES} \
@@ -498,8 +636,9 @@ pub fn salvage_send_claims(
                  created_ts, expires_ts, \
                  typeof(expires_ts) AS expires_type, typeof(created_ts) AS created_type, \
                  length(CAST(result_json AS BLOB)) AS result_bytes \
-                 FROM idempotency_keys WHERE tool = 'send_message' AND expires_ts >= ?{continuation} \
-                 ORDER BY idempotency_keys.project_id, idempotency_keys.idempotency_key \
+                 FROM idempotency_keys WHERE tool IN ('send_message', 'reply_message') \
+                   AND expires_ts >= ?{continuation} \
+                 ORDER BY idempotency_keys.project_id, idempotency_keys.tool, idempotency_keys.idempotency_key \
                  LIMIT {METADATA_BATCH_ROWS}"
             ),
             &params,
@@ -517,8 +656,12 @@ pub fn salvage_send_claims(
                 ));
             }
             let source_scope = field!(row, "project_id", i64);
+            let tool = field!(row, "tool", String);
+            if !matches!(tool.as_str(), "send_message" | "reply_message") {
+                return Err(refusal("claim metadata", "unexpected message tool"));
+            }
             let key = field!(row, "idempotency_key", String);
-            after = Some((source_scope, key.clone()));
+            after = Some((source_scope, tool.clone(), key.clone()));
             if field!(row, "expires_type", String) != "integer" {
                 return Err(refusal("retention", "expiry is not an integer timestamp"));
             }
@@ -546,10 +689,11 @@ pub fn salvage_send_claims(
             let original = query(
                 source,
                 "SELECT result_json FROM idempotency_keys \
-                 WHERE project_id = ? AND tool = 'send_message' AND idempotency_key = ? \
+                 WHERE project_id = ? AND tool = ? AND idempotency_key = ? \
                  AND length(CAST(result_json AS BLOB)) <= ?",
                 &[
                     Value::BigInt(source_scope),
+                    Value::Text(tool.clone()),
                     Value::Text(key.clone()),
                     Value::BigInt(
                         i64::try_from(crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES)
@@ -588,6 +732,18 @@ pub fn salvage_send_claims(
                 project_ids,
                 agent_ids,
             )?;
+            if tool == "reply_message" {
+                verify_reply_parent(
+                    source,
+                    target,
+                    receipt.id.unwrap_or(0),
+                    target_message,
+                    project_ids,
+                    agent_ids,
+                    message_ids,
+                    recovery.source_has_topic,
+                )?;
+            }
             receipt.id = Some(target_message);
             receipt.project_id = target_project;
             receipt.sender_id = target_sender;
@@ -612,9 +768,10 @@ pub fn salvage_send_claims(
                 .execute_sync(
                     "INSERT INTO idempotency_keys \
                      (project_id, tool, idempotency_key, payload_fingerprint, result_json, created_ts, expires_ts) \
-                     VALUES (?, 'send_message', ?, ?, ?, ?, ?)",
+                     VALUES (?, ?, ?, ?, ?, ?, ?)",
                     &[
                         Value::BigInt(target_scope),
+                        Value::Text(tool),
                         Value::Text(key),
                         Value::Text(fingerprint),
                         Value::Text(result),
@@ -701,12 +858,23 @@ mod tests {
     }
 
     fn record(conn: &CanonicalDbConn, message: &MessageRow, key: &str, expires: i64) {
+        record_tool(conn, message, "send_message", key, expires);
+    }
+
+    fn record_tool(
+        conn: &CanonicalDbConn,
+        message: &MessageRow,
+        tool: &str,
+        key: &str,
+        expires: i64,
+    ) {
         conn.execute_sync(
             "INSERT INTO idempotency_keys \
              (project_id, tool, idempotency_key, payload_fingerprint, result_json, created_ts, expires_ts) \
-             VALUES (?, 'send_message', ?, 'opaque-fingerprint', ?, 1, ?)",
+             VALUES (?, ?, ?, 'opaque-fingerprint', ?, 1, ?)",
             &[
                 Value::BigInt(message.project_id),
+                Value::Text(tool.to_string()),
                 Value::Text(key.to_string()),
                 Value::Text(serde_json::to_string(message).unwrap()),
                 Value::BigInt(expires),
@@ -723,6 +891,45 @@ mod tests {
             &HashMap::from([(101, 1)]),
             &HashMap::from([(102, 2), (103, 3)]),
             &HashMap::from([(104, 4)]),
+            &recovery,
+        )
+    }
+
+    fn reply_mailboxes() -> (CanonicalDbConn, CanonicalDbConn, MessageRow) {
+        let (source, original) = mailbox(100, true);
+        let (target, _) = mailbox(0, true);
+        for (conn, offset) in [(&source, 100), (&target, 0)] {
+            conn.execute_sync(
+                "INSERT INTO messages \
+                 (id, project_id, sender_id, thread_id, subject, body_md, importance, \
+                  ack_required, created_ts, recipients_json, attachments, archive_metadata_json) \
+                 VALUES (7, ?, ?, 'parent-thread', 'parent subject', 'parent body', 'normal', \
+                         0, 40, '{\"to\":[\"RedFox\"],\"cc\":[],\"bcc\":[]}', '[]', '{}')",
+                &[Value::BigInt(offset + 1), Value::BigInt(offset + 3)],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (7, ?, 'to')",
+                &[Value::BigInt(offset + 2)],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "UPDATE messages SET archive_metadata_json = '{\"reply_to\":7}' WHERE id = ?",
+                &[Value::BigInt(offset + 4)],
+            )
+            .unwrap();
+        }
+        (source, target, original)
+    }
+
+    fn restore_replies(source: &CanonicalDbConn, target: &CanonicalDbConn) -> DbResult<()> {
+        let recovery = inspect_source(source)?;
+        salvage_send_claims(
+            source,
+            target,
+            &HashMap::from([(101, 1)]),
+            &HashMap::from([(102, 2), (103, 3)]),
+            &HashMap::from([(104, 4), (7, 7)]),
             &recovery,
         )
     }
@@ -891,5 +1098,231 @@ mod tests {
             i64::try_from(METADATA_BATCH_ROWS + 2).unwrap()
         );
         assert_eq!(rows[0].get_named::<i64>("expiry").unwrap(), 7);
+    }
+
+    #[test]
+    fn reply_receipts_preserve_parent_identity_and_separate_send_key_namespace() {
+        let (source, target, original) = reply_mailboxes();
+        record_tool(&source, &original, "reply_message", "same-key", i64::MAX);
+        let mut parent = parent_message(&source, 7, true).unwrap();
+        parent.thread_id = Some("parent-thread".to_string());
+        record(&source, &parent, "same-key", i64::MAX);
+
+        restore_replies(&source, &target).unwrap();
+        let rows = target
+            .query_sync(
+                "SELECT tool, idempotency_key, payload_fingerprint, result_json, created_ts, expires_ts \
+                 FROM idempotency_keys ORDER BY tool",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, tool, expected_id) in [
+            (&rows[0], "reply_message", 4),
+            (&rows[1], "send_message", 7),
+        ] {
+            assert_eq!(row.get_named::<String>("tool").unwrap(), tool);
+            assert_eq!(
+                row.get_named::<String>("idempotency_key").unwrap(),
+                "same-key"
+            );
+            assert_eq!(
+                row.get_named::<String>("payload_fingerprint").unwrap(),
+                "opaque-fingerprint"
+            );
+            assert_eq!(row.get_named::<i64>("created_ts").unwrap(), 1);
+            assert_eq!(row.get_named::<i64>("expires_ts").unwrap(), i64::MAX);
+            let receipt: MessageRow =
+                serde_json::from_str(&row.get_named::<String>("result_json").unwrap()).unwrap();
+            assert_eq!(receipt.id, Some(expected_id));
+            assert_eq!(receipt.project_id, 1);
+            if tool == "reply_message" {
+                assert_eq!(receipt.sender_id, 2);
+                assert_eq!(receipt.thread_id, original.thread_id);
+                assert_eq!(receipt.body_md, original.body_md);
+            }
+        }
+        assert_eq!(reply_parent(&target, 4).unwrap(), 7);
+        assert_eq!(
+            target
+                .query_sync("SELECT COUNT(*) AS count FROM messages", &[])
+                .unwrap()[0]
+                .get_named::<i64>("count")
+                .unwrap(),
+            2
+        );
+    }
+
+    #[test]
+    fn reply_parent_remap_refuses_instead_of_retargeting_a_retry() {
+        let (source, target, original) = reply_mailboxes();
+        record_tool(
+            &source,
+            &original,
+            "reply_message",
+            "remapped-parent",
+            i64::MAX,
+        );
+        target
+            .execute_raw(
+                "INSERT INTO messages \
+                 (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, \
+                  created_ts, recipients_json, attachments, archive_metadata_json) \
+                 SELECT 8, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, \
+                        created_ts, recipients_json, attachments, archive_metadata_json \
+                 FROM messages WHERE id = 7; \
+                 INSERT INTO message_recipients (message_id, agent_id, kind) \
+                 SELECT 8, agent_id, kind FROM message_recipients WHERE message_id = 7; \
+                 UPDATE messages SET archive_metadata_json = '{\"reply_to\":8}' WHERE id = 4;",
+            )
+            .unwrap();
+        let recovery = inspect_source(&source).unwrap();
+        assert!(recovery.has_live_claims);
+        let error = salvage_send_claims(
+            &source,
+            &target,
+            &HashMap::from([(101, 1)]),
+            &HashMap::from([(102, 2), (103, 3)]),
+            &HashMap::from([(104, 4), (7, 8)]),
+            &recovery,
+        )
+        .unwrap_err();
+        assert!(is_refusal(&error));
+        assert!(
+            error
+                .to_string()
+                .contains("numeric request identity changed")
+        );
+        assert!(
+            target
+                .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn malformed_or_ambiguous_reply_lineage_refuses_before_claim_restore() {
+        let mut invalid_metadata = vec![
+            "{}".to_string(),
+            "null".to_string(),
+            "[]".to_string(),
+            "{\"reply_to\":null}".to_string(),
+            "{\"reply_to\":\"7\"}".to_string(),
+            "{\"reply_to\":0}".to_string(),
+            "{\"reply_to\":-7}".to_string(),
+            "{\"reply_to\":7,\"reply_to\":8}".to_string(),
+            "{\"reply_to\":7,\"unknown\":1}".to_string(),
+        ];
+        invalid_metadata.push(format!("{}{{\"reply_to\":7}}", " ".repeat(129)));
+        for target_side in [false, true] {
+            for metadata in &invalid_metadata {
+                let (source, target, original) = reply_mailboxes();
+                record_tool(&source, &original, "reply_message", "bad-lineage", i64::MAX);
+                let (conn, message_id) = if target_side {
+                    (&target, 4)
+                } else {
+                    (&source, 104)
+                };
+                conn.execute_sync(
+                    "UPDATE messages SET archive_metadata_json = ? WHERE id = ?",
+                    &[Value::Text(metadata.clone()), Value::BigInt(message_id)],
+                )
+                .unwrap();
+                let error = restore_replies(&source, &target).unwrap_err();
+                assert!(
+                    is_refusal(&error),
+                    "target={target_side}, metadata={metadata}: {error}"
+                );
+                assert!(
+                    target
+                        .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn expired_reply_claims_are_ignored_but_invalid_expiry_refuses() {
+        let (source, target, original) = reply_mailboxes();
+        record_tool(&source, &original, "reply_message", "expired-reply", 1);
+        source
+            .execute_raw("UPDATE messages SET archive_metadata_json = '{}' WHERE id = 104")
+            .unwrap();
+        assert!(!inspect_source(&source).unwrap().has_live_claims);
+        restore_replies(&source, &target).unwrap();
+        assert!(
+            target
+                .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                .unwrap()
+                .is_empty()
+        );
+
+        source
+            .execute_raw(
+                "UPDATE idempotency_keys SET expires_ts = 'unknown' WHERE tool = 'reply_message'",
+            )
+            .unwrap();
+        let error = inspect_source(&source).err().expect("invalid reply expiry");
+        assert!(is_refusal(&error));
+    }
+
+    #[test]
+    fn message_claim_pagination_keeps_both_tool_namespaces() {
+        let (source, target, original) = reply_mailboxes();
+        let mut parent = parent_message(&source, 7, true).unwrap();
+        parent.thread_id = Some("parent-thread".to_string());
+        // More than one scanner page per tool, with keys shared across tools.
+        for index in 0..130 {
+            let key = format!("same-key-{index:03}");
+            record_tool(&source, &original, "reply_message", &key, i64::MAX);
+            record(&source, &parent, &key, i64::MAX);
+        }
+        restore_replies(&source, &target).unwrap();
+        let rows = target
+            .query_sync(
+                "SELECT tool, COUNT(*) AS count FROM idempotency_keys GROUP BY tool ORDER BY tool",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        for (row, tool) in [(&rows[0], "reply_message"), (&rows[1], "send_message")] {
+            assert_eq!(row.get_named::<String>("tool").unwrap(), tool);
+            assert_eq!(row.get_named::<i64>("count").unwrap(), 130);
+        }
+    }
+
+    #[test]
+    fn reply_parent_reused_id_or_changed_lineage_refuses_the_merge() {
+        for mutation in [
+            "UPDATE messages SET body_md = 'unrelated parent at the same id' WHERE id = 7",
+            "UPDATE messages SET archive_metadata_json = '{\"reply_to\":8}' WHERE id = 4",
+            "UPDATE messages SET sender_id = 2 WHERE id = 7",
+            "UPDATE message_recipients SET kind = 'bcc' WHERE message_id = 7",
+            "UPDATE messages SET archive_metadata_json = '{\"reply_to\":4}' WHERE id = 4",
+            "UPDATE messages SET archive_metadata_json = NULL WHERE id = 4",
+            "UPDATE messages SET thread_id = NULL WHERE id = 4",
+        ] {
+            let (source, target, original) = reply_mailboxes();
+            record_tool(
+                &source,
+                &original,
+                "reply_message",
+                "parent-identity",
+                i64::MAX,
+            );
+            target.execute_raw(mutation).unwrap();
+            let error = restore_replies(&source, &target).unwrap_err();
+            assert!(is_refusal(&error), "{mutation}: {error}");
+            assert!(
+                target
+                    .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                    .unwrap()
+                    .is_empty(),
+                "{mutation}"
+            );
+        }
     }
 }

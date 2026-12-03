@@ -450,6 +450,300 @@ fn live_salvage_preserves_cross_project_committed_message_retry() {
     assert_live_salvage_preserves_committed_message_retry(true);
 }
 
+fn reply_idem(
+    pool: &DbPool,
+    project: i64,
+    sender: i64,
+    recipient: i64,
+    parent: i64,
+    key: &str,
+    fingerprint: &str,
+) -> IdempotentOutcome<MessageRow> {
+    let pool = pool.clone();
+    let key = key.to_owned();
+    let fingerprint = fingerprint.to_owned();
+    block_on(move |cx| async move {
+        queries::create_message_with_recipients_idempotent_topic(
+            &cx,
+            &pool,
+            project,
+            sender,
+            "Re: accepted subject",
+            "accepted reply",
+            Some(&parent.to_string()),
+            None,
+            Some(parent),
+            "normal",
+            true,
+            "[]",
+            &[(recipient, "to")],
+            None,
+            IdempotencyClaim {
+                project_id: project,
+                tool: "reply_message",
+                key: &key,
+                fingerprint: &fingerprint,
+            },
+        )
+        .await
+    })
+    .into_result()
+    .expect("production idempotent reply")
+}
+
+fn assert_live_salvage_preserves_reply_retry(archive_reply: bool, remap_parent: bool) {
+    use mcp_agent_mail_db::{CanonicalDbConn, DbConn};
+    use sqlmodel_core::Value;
+
+    const KEY: &str = "shared-send-and-reply-key";
+    let (pool, dir, source_path) = make_pool();
+    let project = setup_project(&pool);
+    let sender = setup_agent(&pool, project, "RedFox");
+    let recipient = setup_agent(&pool, project, "BlueLake");
+    let parent = match send_idem(
+        &pool,
+        project,
+        sender,
+        recipient,
+        "parent body",
+        KEY,
+        "parent-fingerprint",
+    ) {
+        IdempotentOutcome::Fresh(row) => row,
+        other => panic!("first parent send must commit: {other:?}"),
+    };
+    let parent_id = parent.id.unwrap();
+    let fingerprint = format!("opaque-reply-request-with-parent:{parent_id}");
+    let reply = match reply_idem(
+        &pool,
+        project,
+        recipient,
+        sender,
+        parent_id,
+        KEY,
+        &fingerprint,
+    ) {
+        IdempotentOutcome::Fresh(row) => row,
+        other => panic!("first reply must commit: {other:?}"),
+    };
+    let source = DbConn::open_file(source_path.display().to_string()).unwrap();
+    let project_key = source
+        .query_sync(
+            "SELECT human_key FROM projects WHERE id = ?",
+            &[Value::BigInt(project)],
+        )
+        .unwrap()[0]
+        .get_as::<String>(0)
+        .unwrap();
+    let recorded = source
+        .query_sync(
+            "SELECT created_ts, expires_ts FROM idempotency_keys WHERE tool = 'reply_message'",
+            &[],
+        )
+        .unwrap();
+    let recorded_created = recorded[0].get_as::<i64>(0).unwrap();
+    let recorded_expires = recorded[0].get_as::<i64>(1).unwrap();
+    drop(source);
+    drop(pool);
+
+    let storage = dir.path().join("reply-archive");
+    let slug = if remap_parent {
+        "unrelated"
+    } else {
+        "reply-recovery"
+    };
+    let archive_project = storage.join("projects").join(slug);
+    std::fs::create_dir_all(&archive_project).unwrap();
+    std::fs::write(
+        archive_project.join("project.json"),
+        serde_json::json!({
+            "slug": slug,
+            "human_key": if remap_parent { "/unrelated" } else { &project_key },
+            "created_at": 1,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for name in ["RedFox", "BlueLake"] {
+        let profile = archive_project.join("agents").join(name);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            profile.join("profile.json"),
+            serde_json::json!({
+                "name": name, "program": "test", "model": "test-model",
+                "inception_ts": 1, "last_active_ts": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    if archive_reply || remap_parent {
+        let messages = archive_project.join("messages/2026/11");
+        std::fs::create_dir_all(&messages).unwrap();
+        for (row, from, to, reply_to) in [
+            (&parent, "RedFox", "BlueLake", None),
+            (&reply, "BlueLake", "RedFox", Some(parent_id)),
+        ] {
+            if remap_parent && reply_to.is_some() {
+                continue;
+            }
+            let mut metadata = serde_json::json!({
+                "id": row.id, "from": from, "to": [to], "cc": [], "bcc": [],
+                "thread_id": row.thread_id, "created_ts": row.created_ts,
+                "subject": row.subject, "importance": row.importance,
+                "ack_required": row.ack_required != 0, "attachments": [],
+            });
+            if let Some(parent) = reply_to {
+                metadata["reply_to"] = serde_json::json!(parent);
+            }
+            std::fs::write(
+                messages.join(format!(
+                    "2026-11-22T00-00-00Z__reply__{}.md",
+                    row.id.unwrap()
+                )),
+                format!("---json\n{metadata}\n---\n\n{}", row.body_md),
+            )
+            .unwrap();
+        }
+    }
+
+    let candidate = dir.path().join("reconstructed-replies.db");
+    let result = mcp_agent_mail_db::reconstruct::reconstruct_from_archive_with_live_salvage(
+        &candidate,
+        &storage,
+        &source_path,
+    );
+    if remap_parent {
+        let error = result.expect_err("a numeric parent change must refuse the entire merge");
+        assert!(
+            error
+                .to_string()
+                .contains("numeric request identity changed"),
+            "{error}"
+        );
+        let recovered = CanonicalDbConn::open_file(candidate.display().to_string()).unwrap();
+        for (table, expected_count) in [("messages", 1), ("idempotency_keys", 0)] {
+            let rows = recovered
+                .query_sync(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                .unwrap();
+            assert_eq!(rows[0].get_as::<i64>(0).unwrap(), expected_count, "{table}");
+        }
+        assert!(
+            recovered
+                .query_sync(
+                    "SELECT 1 FROM projects WHERE human_key = ?",
+                    &[Value::Text(project_key)]
+                )
+                .unwrap()
+                .is_empty(),
+            "the preceding project/message merge must roll back"
+        );
+        drop(recovered);
+        assert_eq!(count_rows(&source_path, "SELECT COUNT(*) FROM messages"), 2);
+        assert_eq!(
+            count_rows(&source_path, "SELECT COUNT(*) FROM idempotency_keys"),
+            2
+        );
+        return;
+    }
+    result.expect("reply retry protection must survive reconstruction");
+    let recovered = CanonicalDbConn::open_file(candidate.display().to_string()).unwrap();
+    let restored = recovered
+        .query_sync(
+            "SELECT result_json, payload_fingerprint, created_ts, expires_ts \
+             FROM idempotency_keys WHERE tool = 'reply_message' AND idempotency_key = ?",
+            &[Value::Text(KEY.to_owned())],
+        )
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].get_as::<String>(1).unwrap(), fingerprint);
+    assert_eq!(restored[0].get_as::<i64>(2).unwrap(), recorded_created);
+    assert_eq!(restored[0].get_as::<i64>(3).unwrap(), recorded_expires);
+    let expected: MessageRow =
+        serde_json::from_str(&restored[0].get_as::<String>(0).unwrap()).unwrap();
+    assert_eq!(expected.id, reply.id);
+    assert_eq!(expected.thread_id, reply.thread_id);
+    let metadata = recovered
+        .query_sync(
+            "SELECT archive_metadata_json FROM messages WHERE id = ?",
+            &[Value::BigInt(expected.id.unwrap())],
+        )
+        .unwrap();
+    assert_eq!(
+        metadata[0].get_as::<String>(0).unwrap(),
+        format!("{{\"reply_to\":{parent_id}}}")
+    );
+    let mapped_recipient = recovered
+        .query_sync(
+            "SELECT id FROM agents WHERE project_id = ? AND name = 'RedFox'",
+            &[Value::BigInt(expected.project_id)],
+        )
+        .unwrap()[0]
+        .get_as::<i64>(0)
+        .unwrap();
+    drop(recovered);
+    let recovered_pool = DbPool::new(&DbPoolConfig {
+        database_url: format!("sqlite:///{}", candidate.display()),
+        storage_root: Some(storage),
+        run_migrations: false,
+        warmup_connections: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let replay = reply_idem(
+        &recovered_pool,
+        expected.project_id,
+        expected.sender_id,
+        mapped_recipient,
+        parent_id,
+        KEY,
+        &fingerprint,
+    );
+    let IdempotentOutcome::Replayed(replayed) = replay else {
+        panic!("recovered reply must replay: {replay:?}");
+    };
+    assert_eq!(
+        serde_json::to_value(replayed).unwrap(),
+        serde_json::to_value(&expected).unwrap()
+    );
+    let conflict = reply_idem(
+        &recovered_pool,
+        expected.project_id,
+        expected.sender_id,
+        mapped_recipient,
+        parent_id,
+        KEY,
+        "changed-request",
+    );
+    assert!(
+        matches!(conflict, IdempotentOutcome::Conflict(ref claim) if claim.tool == "reply_message")
+    );
+    assert_eq!(count_rows(&candidate, "SELECT COUNT(*) FROM messages"), 2);
+    assert_eq!(
+        count_rows(&candidate, "SELECT COUNT(*) FROM message_recipients"),
+        2
+    );
+    assert_eq!(
+        count_rows(&candidate, "SELECT COUNT(*) FROM idempotency_keys"),
+        2
+    );
+}
+
+#[test]
+fn live_salvage_preserves_unarchived_reply_retry() {
+    assert_live_salvage_preserves_reply_retry(false, false);
+}
+
+#[test]
+fn live_salvage_preserves_archived_reply_retry() {
+    assert_live_salvage_preserves_reply_retry(true, false);
+}
+
+#[test]
+fn live_salvage_refuses_remapped_reply_parent_and_rolls_back() {
+    assert_live_salvage_preserves_reply_retry(false, true);
+}
+
 #[test]
 fn live_salvage_refuses_corrupt_committed_retry_and_rolls_back_merge() {
     use mcp_agent_mail_db::{CanonicalDbConn, DbConn};
