@@ -2955,14 +2955,15 @@ async fn project_timeline_resource(
 ) -> McpResult<String> {
     ensure_request_live(ctx)?;
     let conn = acquire_resource_conn(ctx.cx(), pool).await?;
-    let snapshot = mcp_agent_mail_db::sync::project_timeline_snapshot_from_conn(
+    let snapshot = db_outcome_to_mcp_result(mcp_agent_mail_db::sync::project_timeline_snapshot(
+        ctx.cx(),
         &*conn,
         project,
         since_ts,
         query.get("kind").map(String::as_str),
         query.get("source").map(String::as_str),
-    )
-    .map_err(db_error_to_mcp_error)?;
+        &|| !ctx.is_cancelled(),
+    ))?;
     drop(conn);
     ensure_request_live(ctx)?;
     let json = serde_json::to_string(&snapshot)

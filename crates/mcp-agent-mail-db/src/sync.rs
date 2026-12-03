@@ -173,6 +173,26 @@ fn timeline_rows(
     Ok(rows)
 }
 
+/// Read the serving mailbox with cancellation checkpoints between queries.
+pub fn project_timeline_snapshot(
+    cx: &asupersync::Cx,
+    conn: &impl crate::pool::SyncQuery,
+    expected_project: &crate::models::ProjectRow,
+    since_ts: i64,
+    kind: Option<&str>,
+    source: Option<&str>,
+    request_live: &dyn Fn() -> bool,
+) -> asupersync::Outcome<ProjectTimelineSnapshot, DbError> {
+    let read = inbox::CancellableRead::new(conn, cx).with_request_liveness(request_live);
+    read.finish(project_timeline_snapshot_from_conn(
+        &read,
+        expected_project,
+        since_ts,
+        kind,
+        source,
+    ))
+}
+
 /// Read the same message, reservation and registration events as robot
 /// timeline, without opening another connection to the serving mailbox.
 ///
@@ -2740,6 +2760,88 @@ mod tests {
         let canonical = crate::CanonicalDbConn::open_memory().expect("canonical timeline fixture");
         timeline_test_schema(&canonical, true, true);
         assert_timeline_snapshot_events(canonical);
+    }
+
+    #[test]
+    fn timeline_snapshot_cancellation_stops_queries_and_preserves_the_callers_transaction() {
+        use crate::pool::SyncQuery;
+        use std::cell::Cell;
+
+        struct CancelAfterMessageRead<'a> {
+            conn: &'a DbConn,
+            cx: &'a asupersync::Cx,
+            request_cancelled: &'a Cell<bool>,
+            cancel_context: bool,
+            queries_after_cancel: Cell<usize>,
+        }
+
+        impl SyncQuery for CancelAfterMessageRead<'_> {
+            fn query_sync(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
+                if self.cx.is_cancel_requested() || self.request_cancelled.get() {
+                    self.queries_after_cancel
+                        .set(self.queries_after_cancel.get() + 1);
+                }
+                let rows = self.conn.query_sync(sql, params)?;
+                if sql.starts_with("SELECT m.id,m.created_ts,m.subject") {
+                    assert_eq!(rows.len(), 1);
+                    if self.cancel_context {
+                        self.cx.set_cancel_requested(true);
+                    } else {
+                        self.request_cancelled.set(true);
+                    }
+                }
+                Ok(rows)
+            }
+
+            fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+                self.conn.execute_raw(sql)
+            }
+        }
+
+        let conn = timeline_test_conn(true, true);
+        let project = timeline_test_project();
+        for cancel_context in [true, false] {
+            conn.execute_raw("BEGIN").expect("begin caller transaction");
+            conn.execute_raw("INSERT INTO messages VALUES (10,1,1,'Ready','high',130)")
+                .expect("seed uncommitted message");
+            let cx = asupersync::Cx::for_testing();
+            let request_cancelled = Cell::new(false);
+            let interrupted = CancelAfterMessageRead {
+                conn: &conn,
+                cx: &cx,
+                request_cancelled: &request_cancelled,
+                cancel_context,
+                queries_after_cancel: Cell::new(0),
+            };
+
+            assert!(matches!(
+                project_timeline_snapshot(&cx, &interrupted, &project, 100, None, None, &|| {
+                    !request_cancelled.get()
+                }),
+                asupersync::Outcome::Cancelled(_)
+            ));
+            assert_eq!(cx.is_cancel_requested(), cancel_context);
+            assert_eq!(interrupted.queries_after_cancel.get(), 0);
+            assert!(conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err());
+            assert_eq!(
+                project_timeline_snapshot_from_conn(&conn, &project, 100, Some("message"), None)
+                    .expect("read after cancellation")
+                    .event_count,
+                1
+            );
+            conn.execute_raw("ROLLBACK")
+                .expect("caller may still roll back");
+            assert_eq!(
+                project_timeline_snapshot_from_conn(&conn, &project, 100, Some("message"), None)
+                    .expect("read after caller rollback")
+                    .event_count,
+                0
+            );
+        }
     }
 
     fn assert_timeline_snapshot_events(conn: impl crate::pool::SyncQuery) {

@@ -44,10 +44,11 @@ fn db_error(error: impl std::fmt::Display) -> DbError {
 
 /// Cancellation belongs to each request, not to a process-global read gate.
 /// Keep cleanup executable after cancellation so no read snapshot is left on
-/// a reused connection. Each query is a bounded page or primary-key lookup.
+/// a reused connection. Checkpoints run between synchronous SQL statements.
 pub struct CancellableRead<'a, C> {
     connection: &'a C,
     cx: &'a Cx,
+    request_live: Option<&'a dyn Fn() -> bool>,
     interrupted: Cell<bool>,
 }
 
@@ -56,12 +57,21 @@ impl<'a, C: SyncQuery> CancellableRead<'a, C> {
         Self {
             connection,
             cx,
+            request_live: None,
             interrupted: Cell::new(false),
         }
     }
 
+    pub(crate) const fn with_request_liveness(
+        mut self,
+        request_live: &'a dyn Fn() -> bool,
+    ) -> Self {
+        self.request_live = Some(request_live);
+        self
+    }
+
     fn checkpoint(&self) -> Result<(), SqlError> {
-        if self.cx.checkpoint().is_err() {
+        if self.cx.checkpoint().is_err() || self.request_live.is_some_and(|live| !live()) {
             self.interrupted.set(true);
             Err(SqlError::Cancelled)
         } else {
@@ -75,9 +85,9 @@ impl<'a, C: SyncQuery> CancellableRead<'a, C> {
     pub(crate) fn finish<T, E>(&self, result: Result<T, E>) -> Outcome<T, E> {
         if self.interrupted.get() || self.checkpoint().is_err() {
             return Outcome::Cancelled(
-                self.cx
-                    .cancel_reason()
-                    .unwrap_or_else(|| CancelReason::user("inbox read cancelled")),
+                self.cx.cancel_reason().unwrap_or_else(|| {
+                    CancelReason::user("mailbox read request is no longer live")
+                }),
             );
         }
         match result {
