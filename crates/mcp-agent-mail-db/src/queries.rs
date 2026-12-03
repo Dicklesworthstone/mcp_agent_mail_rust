@@ -241,25 +241,35 @@ struct TrackedConnection<'conn> {
     inner: &'conn crate::DbConn,
     transaction_write_intent: TransactionWriteIntent,
     retire_on_drop: Option<&'conn AtomicBool>,
+    database_scope: Arc<crate::id_floor::MessageIdAllocator>,
 }
 
 impl<'conn> TrackedConnection<'conn> {
-    fn new(inner: &'conn crate::DbConn) -> Self {
+    /// Raw handles require their caller's retained database authority. A
+    /// pathname lookup here could silently bind an old handle to a recovered
+    /// replacement generation's WAL gate.
+    fn new(
+        inner: &'conn crate::DbConn,
+        database_scope: Arc<crate::id_floor::MessageIdAllocator>,
+    ) -> Self {
         Self {
             inner,
             transaction_write_intent: TransactionWriteIntent::default(),
             retire_on_drop: None,
+            database_scope,
         }
     }
 
     fn with_retirement_signal(
         inner: &'conn crate::DbConn,
         retire_on_drop: &'conn AtomicBool,
+        database_scope: Arc<crate::id_floor::MessageIdAllocator>,
     ) -> Self {
         Self {
             inner,
             transaction_write_intent: TransactionWriteIntent::default(),
             retire_on_drop: Some(retire_on_drop),
+            database_scope,
         }
     }
 
@@ -1447,13 +1457,18 @@ fn recent_contact_union_sql(item_count: usize) -> &'static str {
 struct RetirablePooledHandle {
     inner: Option<sqlmodel_pool::PooledConnection<crate::DbConn>>,
     retire_on_drop: AtomicBool,
+    database_scope: Arc<crate::id_floor::MessageIdAllocator>,
 }
 
 impl RetirablePooledHandle {
-    fn new(inner: sqlmodel_pool::PooledConnection<crate::DbConn>) -> Self {
+    fn new(
+        inner: sqlmodel_pool::PooledConnection<crate::DbConn>,
+        database_scope: Arc<crate::id_floor::MessageIdAllocator>,
+    ) -> Self {
         Self {
             inner: Some(inner),
             retire_on_drop: AtomicBool::new(false),
+            database_scope,
         }
     }
 
@@ -1525,7 +1540,10 @@ impl std::ops::DerefMut for AcquiredConnection {
 
 async fn acquire_conn(cx: &Cx, pool: &DbPool) -> Outcome<AcquiredConnection, DbError> {
     map_sql_outcome(pool.acquire(cx).await).map(|inner| AcquiredConnection {
-        handle: RetirablePooledHandle::new(inner),
+        // Initial checkout can adopt a fresh allocator after cold recovery.
+        // After it completes, this pool's authority is fixed; retain that
+        // exact generation through every later transaction and its cleanup.
+        handle: RetirablePooledHandle::new(inner, pool.message_id_allocator()),
     })
 }
 
@@ -1833,20 +1851,20 @@ pub(crate) async fn ensure_file_backed_atc_pool_initialized(
 trait TrackedConnectionSource {
     fn db_conn(&self) -> &crate::DbConn;
 
+    fn database_scope(&self) -> Arc<crate::id_floor::MessageIdAllocator>;
+
     fn retirement_signal(&self) -> Option<&AtomicBool> {
         None
-    }
-}
-
-impl TrackedConnectionSource for crate::DbConn {
-    fn db_conn(&self) -> &crate::DbConn {
-        self
     }
 }
 
 impl TrackedConnectionSource for RetirablePooledHandle {
     fn db_conn(&self) -> &crate::DbConn {
         self
+    }
+
+    fn database_scope(&self) -> Arc<crate::id_floor::MessageIdAllocator> {
+        Arc::clone(&self.database_scope)
     }
 
     fn retirement_signal(&self) -> Option<&AtomicBool> {
@@ -1856,8 +1874,10 @@ impl TrackedConnectionSource for RetirablePooledHandle {
 
 fn tracked<T: TrackedConnectionSource + ?Sized>(conn: &T) -> TrackedConnection<'_> {
     match conn.retirement_signal() {
-        Some(signal) => TrackedConnection::with_retirement_signal(conn.db_conn(), signal),
-        None => TrackedConnection::new(conn.db_conn()),
+        Some(signal) => {
+            TrackedConnection::with_retirement_signal(conn.db_conn(), signal, conn.database_scope())
+        }
+        None => TrackedConnection::new(conn.db_conn(), conn.database_scope()),
     }
 }
 
@@ -1988,7 +2008,7 @@ fn wal_exceeds_journal_size_limit(conn: &crate::DbConn, wal_frames: i64) -> bool
 /// Truncate an over-limit WAL after a commit whose checkpoint was refused
 /// (br-v0ucm). FrankenSQLite refuses every checkpoint while any concurrent
 /// transaction is active, so under continuous load the WAL never resets.
-/// This closes `gate` ([`crate::pool::WAL_RESET_GATE`] outside tests) so new
+/// This closes the connection's database-generation `gate` so new
 /// checkouts wait, retries a zero-wait TRUNCATE until the in-flight
 /// transactions finish, and reopens the gate. Returns whether the WAL was
 /// truncated. A truncate also publishes this commit, so the caller keeps its
@@ -2057,7 +2077,7 @@ async fn commit_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbEr
                             }) && reset_over_limit_wal(
                                 cx,
                                 tracked.inner,
-                                &crate::pool::WAL_RESET_GATE,
+                                tracked.database_scope.wal_reset_gate(),
                             ) =>
                         {
                             // The truncate published this commit too.
@@ -2275,6 +2295,7 @@ async fn durability_probe_queries(
         if let Err(error) = pool.validated_sqlite_path("durability probe") {
             return Outcome::Err(error);
         }
+        let database_scope = pool.message_id_allocator();
         let probe_conn = match crate::DbConn::open_file(pool.sqlite_path()) {
             Ok(conn) => conn,
             Err(e) => return Outcome::Err(DbError::Sqlite(e.to_string())),
@@ -2287,7 +2308,7 @@ async fn durability_probe_queries(
                 "durability probe connection init failed: {e}"
             )));
         }
-        let probe_tracked = tracked(&probe_conn);
+        let probe_tracked = TrackedConnection::new(&probe_conn, database_scope);
         let out = run_probe_statements(cx, &probe_tracked, statements).await;
         crate::close_db_conn(probe_conn, "durability_probe_query connection");
 
@@ -22718,11 +22739,12 @@ async fn transition_atc_experience_inner(
                         "pooled connection missed ATC experience visible from fresh connection; retrying transition on fresh direct handle"
                     );
                     run_with_mvcc_retry(cx, "transition_atc_experience_fresh_handle", || async {
+                        let database_scope = pool.message_id_allocator();
                         let direct = match open_fresh_file_backed_conn(pool) {
                             Ok(conn) => conn,
                             Err(error) => return Outcome::Err(error),
                         };
-                        let tracked = tracked(&direct);
+                        let tracked = TrackedConnection::new(&direct, database_scope);
                         transition_atc_experience_tx(
                             cx,
                             &tracked,
@@ -31468,6 +31490,65 @@ mod tests {
         );
     }
 
+    #[test]
+    fn wal_reset_in_one_database_does_not_block_another_checkout() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (_held_dir, held_pool) = create_file_pool_with_schema_for_test("held-wal-reset");
+        let (_other_dir, other_pool) = create_file_pool_with_schema_for_test("other-wal-reset");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build checkout setup runtime");
+        runtime.block_on(async {
+            let cx = Cx::current().expect("checkout setup context");
+            for pool in [&held_pool, &other_pool] {
+                let conn = acquire_conn(&cx, pool)
+                    .await
+                    .into_result()
+                    .expect("warm the real pool before the isolation schedule");
+                let tracked = tracked(&*conn);
+                assert!(Arc::ptr_eq(
+                    &tracked.database_scope,
+                    &pool.message_id_allocator(),
+                ));
+            }
+        });
+
+        let held_scope = held_pool.message_id_allocator();
+        let reset = held_scope
+            .wal_reset_gate()
+            .try_close()
+            .expect("hold one mailbox's WAL reset gate");
+        let (completed, completion) = mpsc::sync_channel(1);
+        let peer = std::thread::spawn(move || {
+            asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .expect("build independent checkout runtime")
+                .block_on(async {
+                    let cx = Cx::current().expect("independent checkout context");
+                    let conn = acquire_conn(&cx, &other_pool)
+                        .await
+                        .into_result()
+                        .expect("acquire the independent mailbox");
+                    conn.query_sync("SELECT 1", &[])
+                        .expect("read through the independent runtime connection");
+                    completed.send(()).expect("report independent checkout");
+                });
+        });
+        // The production closed-gate bound remains two seconds. A warmed
+        // unrelated checkout must finish before it, with the first gate still
+        // held; always release and join even on the failing global-gate path.
+        let independent_checkout = completion.recv_timeout(Duration::from_secs(1));
+        assert!(held_scope.wal_reset_gate().is_closed());
+        drop(reset);
+        peer.join().expect("independent checkout worker");
+        assert!(
+            independent_checkout.is_ok(),
+            "a WAL reset blocked an unrelated database checkout: {independent_checkout:?}"
+        );
+    }
+
     /// br-v0ucm: while any concurrent transaction is active FrankenSQLite
     /// refuses every checkpoint, so an over-limit WAL is only reset if new
     /// transactions are held off until the in-flight one finishes.
@@ -31541,10 +31622,36 @@ mod tests {
         // A holder that outlives the drain budget: the reset gives up in
         // bounded time, reopens the gate and backs off.
         let cx = asupersync::Cx::for_testing();
-        let gate = crate::pool::WalResetGate::new();
+        let config = |path: &std::path::Path| crate::pool::DbPoolConfig {
+            database_url: format!("sqlite:///{}", path.display()),
+            storage_root: Some(directory.path().join("archive")),
+            min_connections: 0,
+            max_connections: 1,
+            run_migrations: false,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let held_pool = crate::pool::DbPool::new(&config(&db_path)).expect("held WAL scope");
+        let held_scope = held_pool.message_id_allocator();
+        let gate = held_scope.wal_reset_gate();
+        // Prepare the independent database before starting the real cooldown:
+        // schema/open costs must not consume its one-second observation window.
+        let other_path = directory.path().join("other-wal.sqlite3");
+        let other_pool =
+            crate::pool::DbPool::new(&config(&other_path)).expect("independent WAL scope");
+        let other_scope = other_pool.message_id_allocator();
+        let other = crate::DbConn::open_file(other_path.to_string_lossy().into_owned())
+            .expect("open independent WAL writer");
+        other
+            .execute_raw(
+                "PRAGMA journal_mode = WAL; \
+                 CREATE TABLE independent(id INTEGER PRIMARY KEY); \
+                 INSERT INTO independent VALUES (1);",
+            )
+            .expect("prepare independent WAL");
         let started = Instant::now();
         assert!(
-            !reset_over_limit_wal(&cx, &conn, &gate),
+            !reset_over_limit_wal(&cx, &conn, gate),
             "the WAL cannot be truncated under an open transaction"
         );
         assert!(
@@ -31556,6 +31663,17 @@ mod tests {
         assert!(
             gate.try_close().is_none(),
             "a failed reset defers the next attempt"
+        );
+
+        // Exercise the real failed-reset path above, then immediately reset a
+        // second WAL. The first database's cooldown must not suppress it.
+        assert!(
+            reset_over_limit_wal(&cx, &other, other_scope.wal_reset_gate()),
+            "one database's failed reset cannot defer another database's checkpoint"
+        );
+        assert!(
+            gate.try_close().is_none(),
+            "the independent reset must not clear the original database's cooldown"
         );
 
         // The holder finishes while a reset waits: the reset truncates.
@@ -46138,6 +46256,7 @@ mod tests {
         rt.block_on(async {
             let cx = Cx::current().expect("runtime installs project inventory context");
             let conn = crate::DbConn::open_memory().expect("open project inventory fixture");
+            let database_scope = Arc::new(crate::id_floor::MessageIdAllocator::new());
             // Deliberately omit foreign keys to represent a partially restored
             // mailbox. A real empty project must stay visible alongside orphans.
             conn.execute_raw(
@@ -46173,7 +46292,10 @@ mod tests {
                 )
                 .expect("seed repeated healthy and orphan project references");
             }
-            let inventory = list_projects_with_tracked(&cx, &tracked(&conn))
+            let inventory = list_projects_with_tracked(
+                &cx,
+                &TrackedConnection::new(&conn, Arc::clone(&database_scope)),
+            )
                 .await
                 .into_result()
                 .expect("read project inventory");
@@ -46201,7 +46323,10 @@ mod tests {
                  DELETE FROM projects WHERE id = 1;",
             )
             .expect("change recovery state between inventories");
-            let next = list_projects_with_tracked(&cx, &tracked(&conn))
+            let next = list_projects_with_tracked(
+                &cx,
+                &TrackedConnection::new(&conn, database_scope),
+            )
                 .await
                 .into_result()
                 .expect("read current recovery state");

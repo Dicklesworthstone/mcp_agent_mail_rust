@@ -993,8 +993,9 @@ where
 /// File-backed allocators are keyed by normalized SQLite identity (see
 /// [`DbPool::message_id_allocator`](crate::DbPool::message_id_allocator)), so
 /// independent pools for the same live database share one scan and one
-/// cancel-aware message-write admission lock. Unrelated databases must not
-/// queue behind each other's message transactions or stalled writers.
+/// cancel-aware message-write admission lock and WAL reset gate. Unrelated
+/// databases must not queue behind each other's message transactions,
+/// stalled writers, or checkpoint drain attempts.
 /// In-memory databases remain scoped to their underlying pool `Arc`.
 pub struct MessageIdAllocator {
     /// Terminal invalidation published before recovery exposes a replacement
@@ -1017,6 +1018,10 @@ pub struct MessageIdAllocator {
     /// Observe this particular mutex, preserving distinct holders and waiters
     /// when several independent mailboxes write at the same time.
     message_write_activity: ObservedLock,
+    /// Checkout admission and failed-reset cooldown belong to this database
+    /// generation. Retained connections must not coordinate their cleanup
+    /// with a replacement generation after recovery retires this allocator.
+    wal_reset_gate: crate::pool::WalResetGate,
 }
 
 impl std::fmt::Debug for MessageIdAllocator {
@@ -1110,7 +1115,12 @@ impl MessageIdAllocator {
             archive_init_lock: Arc::new(AsyncMutex::new(())),
             message_write_lock: Arc::new(AsyncMutex::new(())),
             message_write_activity: ObservedLock::new(LockLevel::DbMessageWriteSerializer),
+            wal_reset_gate: crate::pool::WalResetGate::new(),
         }
+    }
+
+    pub(crate) const fn wal_reset_gate(&self) -> &crate::pool::WalResetGate {
+        &self.wal_reset_gate
     }
 
     /// Serialize id election and the message insert transaction (br-5e8ew).

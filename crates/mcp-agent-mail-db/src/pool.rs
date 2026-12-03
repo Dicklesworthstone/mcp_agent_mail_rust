@@ -3594,8 +3594,9 @@ fn apply_journal_size_limit(conn: &DbConn, bytes: u64) -> Result<(), SqlError> {
 /// slower. A commit that finds the WAL past `journal_size_limit` closes this
 /// gate. In-flight transactions then finish, and the commit truncates the WAL.
 ///
-/// The gate is process-wide rather than per database: a mailbox process
-/// serves one database, and the hold is bounded either way.
+/// The gate is owned by the shared allocator for one normalized SQLite
+/// identity and recovery generation. Independent pools for the same file
+/// coordinate; another mailbox's reset or cooldown cannot hold this one.
 pub struct WalResetGate {
     closed: AtomicBool,
     /// Microseconds after [`WalResetGate::epoch`] before which a new reset is
@@ -3604,8 +3605,6 @@ pub struct WalResetGate {
     retry_after_us: AtomicU64,
     epoch: OnceLock<Instant>,
 }
-
-pub static WAL_RESET_GATE: WalResetGate = WalResetGate::new();
 
 /// Longest a checkout waits on a closed gate. The holder reopens it well
 /// before this; the bound only guards against a holder that never returns.
@@ -4258,7 +4257,9 @@ impl DbPool {
     /// tool caller. Cancellation and all other errors propagate unchanged.
     pub async fn acquire(&self, cx: &Cx) -> Outcome<PooledConnection<DbConn>, SqlError> {
         const CHECKOUT_VALIDATION_RETRIES: u32 = 6;
-        WAL_RESET_GATE.wait_while_closed(cx);
+        self.message_id_allocator()
+            .wal_reset_gate()
+            .wait_while_closed(cx);
         let mut attempt = 0;
         loop {
             let out = self.acquire_once(cx).await;
@@ -27908,6 +27909,26 @@ mod tests {
             "normalized aliases of one SQLite file must share an allocator"
         );
 
+        let first_scope = first_pool.message_id_allocator();
+        let alias_scope = second_pool.message_id_allocator();
+        let reset = first_scope
+            .wal_reset_gate()
+            .try_close()
+            .expect("close the shared database's reset gate");
+        assert!(alias_scope.wal_reset_gate().is_closed());
+        assert!(
+            alias_scope.wal_reset_gate().try_close().is_none(),
+            "an independent pool for the same file must not start a second reset"
+        );
+        first_scope
+            .wal_reset_gate()
+            .defer_retry(Duration::from_secs(60));
+        drop(reset);
+        assert!(
+            alias_scope.wal_reset_gate().try_close().is_none(),
+            "the failed-reset cooldown must also be shared by same-file aliases"
+        );
+
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .unwrap();
@@ -28115,6 +28136,10 @@ mod tests {
         };
         let old_pool = DbPool::new(&config).expect("create pre-recovery pool");
         let old_allocator = old_pool.message_id_allocator();
+        let old_reset = old_allocator
+            .wal_reset_gate()
+            .try_close()
+            .expect("retain a pre-recovery checkpoint drain");
         let identity = normalize_sqlite_identity_path_buf(&db_path);
         assert!(
             invalidate_file_message_id_allocator(&identity),
@@ -28129,6 +28154,23 @@ mod tests {
         assert_ne!(old_pool.cache_generation, replacement.cache_generation);
 
         let replacement_allocator = replacement.message_id_allocator();
+        assert!(
+            old_pool.message_id_allocator().wal_reset_gate().is_closed(),
+            "old wrappers must keep their original reset gate after retirement"
+        );
+        let replacement_reset = replacement_allocator
+            .wal_reset_gate()
+            .try_close()
+            .expect("a retained old reset must not hold the recovered generation");
+        old_allocator
+            .wal_reset_gate()
+            .defer_retry(Duration::from_secs(60));
+        drop(old_reset);
+        drop(replacement_reset);
+        assert!(
+            replacement_allocator.wal_reset_gate().try_close().is_some(),
+            "a retired connection's failed-reset cooldown cannot taint its replacement"
+        );
         let storage_root = config.resolved_storage_root();
         // Retirement is checked at election entry, so the old and replacement
         // seeds need no ordering: the old handle must fail closed whenever it
