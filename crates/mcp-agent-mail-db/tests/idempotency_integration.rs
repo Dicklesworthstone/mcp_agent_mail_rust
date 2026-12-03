@@ -589,7 +589,8 @@ fn assert_live_salvage_preserves_reply_retry(archive_reply: bool, remap_parent: 
             }
             let mut metadata = serde_json::json!({
                 "id": row.id, "from": from, "to": [to], "cc": [], "bcc": [],
-                "thread_id": row.thread_id, "created_ts": row.created_ts,
+                "thread_id": row.thread_id,
+                "created": mcp_agent_mail_db::micros_to_iso(row.created_ts),
                 "subject": row.subject, "importance": row.importance,
                 "ack_required": row.ack_required != 0, "attachments": [],
             });
@@ -742,6 +743,236 @@ fn live_salvage_preserves_archived_reply_retry() {
 #[test]
 fn live_salvage_refuses_remapped_reply_parent_and_rolls_back() {
     assert_live_salvage_preserves_reply_retry(false, true);
+}
+
+#[test]
+fn live_salvage_preserves_archived_cross_project_reply_retry() {
+    use mcp_agent_mail_db::{CanonicalDbConn, DbConn};
+    use sqlmodel_core::Value;
+
+    const KEY: &str = "cross-project-reply";
+    let (pool, dir, source_path) = make_pool();
+    let home = setup_project(&pool);
+    let delivery = setup_project(&pool);
+    let blue = setup_agent(&pool, home, "BlueLake");
+    let red = setup_agent(&pool, delivery, "RedFox");
+    let parent = block_on(|cx| {
+        let pool = pool.clone();
+        async move {
+            queries::create_message_with_recipients(
+                &cx,
+                &pool,
+                home,
+                red,
+                "cross-project parent",
+                "parent body",
+                None,
+                "normal",
+                true,
+                "[]",
+                &[(blue, "to")],
+            )
+            .await
+        }
+    })
+    .into_result()
+    .expect("commit incoming cross-project parent");
+    let parent_id = parent.id.unwrap();
+    let fingerprint = format!("cross-project-reply-parent:{parent_id}");
+    let retry = |pool: &DbPool, fingerprint: &str| {
+        let pool = pool.clone();
+        let fingerprint = fingerprint.to_owned();
+        block_on(move |cx| async move {
+            queries::create_message_with_recipients_idempotent_topic(
+                &cx,
+                &pool,
+                delivery,
+                blue,
+                "Re: cross-project parent",
+                "reply body",
+                Some(&parent_id.to_string()),
+                None,
+                Some(parent_id),
+                "normal",
+                true,
+                "[]",
+                &[(red, "to")],
+                None,
+                IdempotencyClaim {
+                    project_id: home,
+                    tool: "reply_message",
+                    key: KEY,
+                    fingerprint: &fingerprint,
+                },
+            )
+            .await
+        })
+        .into_result()
+        .expect("admit cross-project reply transaction")
+    };
+    let accepted = match retry(&pool, &fingerprint) {
+        IdempotentOutcome::Fresh(row) => row,
+        other => panic!("first reply must commit: {other:?}"),
+    };
+    assert_eq!(parent.project_id, home);
+    assert_eq!(accepted.project_id, delivery);
+
+    let source = DbConn::open_file(source_path.display().to_string()).unwrap();
+    let identity = |id| {
+        let rows = source
+            .query_sync(
+                "SELECT slug, human_key FROM projects WHERE id = ?",
+                &[Value::BigInt(id)],
+            )
+            .unwrap();
+        (
+            rows[0].get_as::<String>(0).unwrap(),
+            rows[0].get_as::<String>(1).unwrap(),
+        )
+    };
+    let (home_slug, home_key) = identity(home);
+    let (delivery_slug, delivery_key) = identity(delivery);
+    drop(source);
+    drop(pool);
+
+    // Current qualified envelopes preserve the sender's home independently
+    // from the delivery project. Keep original IDs in their archived profiles.
+    let storage = dir.path().join("cross-project-archive");
+    for (id, slug, key, name, agent_id) in [
+        (home, &home_slug, &home_key, "BlueLake", blue),
+        (delivery, &delivery_slug, &delivery_key, "RedFox", red),
+    ] {
+        let project = storage.join("projects").join(slug);
+        let profile = project.join("agents").join(name);
+        std::fs::create_dir_all(&profile).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            serde_json::json!({
+                "id": id, "slug": slug, "human_key": key, "created_at": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            profile.join("profile.json"),
+            serde_json::json!({
+                "id": agent_id, "project_id": id, "name": name, "program": "test",
+                "model": "test-model", "inception_ts": 1, "last_active_ts": 1,
+            })
+            .to_string(),
+        )
+        .unwrap();
+    }
+    for (message, slug, from, to, sender_slug, sender_key, reply_to) in [
+        (
+            &parent,
+            &home_slug,
+            "RedFox",
+            "BlueLake",
+            &delivery_slug,
+            &delivery_key,
+            None,
+        ),
+        (
+            &accepted,
+            &delivery_slug,
+            "BlueLake",
+            "RedFox",
+            &home_slug,
+            &home_key,
+            Some(parent_id),
+        ),
+    ] {
+        let messages = storage.join("projects").join(slug).join("messages/2026/11");
+        std::fs::create_dir_all(&messages).unwrap();
+        let mut envelope = serde_json::json!({
+            "id": message.id, "from": from, "to": [to], "cc": [], "bcc": [],
+            "sender_project": sender_key, "sender_project_slug": sender_slug,
+            "thread_id": message.thread_id, "created": mcp_agent_mail_db::micros_to_iso(message.created_ts),
+            "subject": message.subject, "importance": message.importance,
+            "ack_required": message.ack_required != 0, "attachments": [],
+        });
+        if let Some(parent_id) = reply_to {
+            envelope["reply_to"] = serde_json::json!(parent_id);
+        }
+        std::fs::write(
+            messages.join(format!(
+                "2026-11-22T00-00-00Z__message__{}.md",
+                message.id.unwrap()
+            )),
+            format!("---json\n{envelope}\n---\n\n{}", message.body_md),
+        )
+        .unwrap();
+    }
+    let candidate = dir.path().join("reconstructed-cross-project.db");
+    mcp_agent_mail_db::reconstruct::reconstruct_from_archive_with_live_salvage(
+        &candidate,
+        &storage,
+        &source_path,
+    )
+    .expect("retain cross-project parent authority through reconstruction");
+    let recovered = CanonicalDbConn::open_file(candidate.display().to_string()).unwrap();
+    let rows = recovered
+        .query_sync(
+            "SELECT m.project_id, m.archive_metadata_json, k.project_id AS claim_project, \
+                k.payload_fingerprint, k.result_json FROM messages m \
+         JOIN idempotency_keys k ON k.tool = 'reply_message' AND k.idempotency_key = ? \
+         WHERE m.id = ?",
+            &[
+                Value::Text(KEY.to_owned()),
+                Value::BigInt(accepted.id.unwrap()),
+            ],
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get_named::<i64>("project_id").unwrap(), delivery);
+    assert_eq!(rows[0].get_named::<i64>("claim_project").unwrap(), home);
+    assert_eq!(
+        rows[0]
+            .get_named::<String>("archive_metadata_json")
+            .unwrap(),
+        format!("{{\"reply_to\":{parent_id}}}")
+    );
+    assert_eq!(
+        rows[0].get_named::<String>("payload_fingerprint").unwrap(),
+        fingerprint
+    );
+    let restored: MessageRow =
+        serde_json::from_str(&rows[0].get_named::<String>("result_json").unwrap()).unwrap();
+    assert_eq!(
+        serde_json::to_value(&restored).unwrap(),
+        serde_json::to_value(&accepted).unwrap()
+    );
+    drop(recovered);
+    let recovered_pool = DbPool::new(&DbPoolConfig {
+        database_url: format!("sqlite:///{}", candidate.display()),
+        storage_root: Some(storage),
+        run_migrations: false,
+        warmup_connections: 0,
+        ..Default::default()
+    })
+    .unwrap();
+    let replayed = match retry(&recovered_pool, &fingerprint) {
+        IdempotentOutcome::Replayed(row) => row,
+        other => panic!("cross-project retry must replay: {other:?}"),
+    };
+    assert_eq!(
+        serde_json::to_value(replayed).unwrap(),
+        serde_json::to_value(accepted).unwrap()
+    );
+    assert!(matches!(
+        retry(&recovered_pool, "changed-request"),
+        IdempotentOutcome::Conflict(_)
+    ));
+    assert_eq!(count_rows(&candidate, "SELECT COUNT(*) FROM messages"), 2);
+    assert_eq!(
+        count_rows(&candidate, "SELECT COUNT(*) FROM message_recipients"),
+        2
+    );
+    assert_eq!(
+        count_rows(&candidate, "SELECT COUNT(*) FROM idempotency_keys"),
+        1
+    );
 }
 
 #[test]

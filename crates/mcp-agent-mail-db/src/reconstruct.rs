@@ -3416,8 +3416,8 @@ fn parse_and_insert_message(
 }
 
 /// Remove only the metadata authority of replies whose original parent no
-/// longer has one unambiguous canonical identity in the same project. Message
-/// bodies, archive artifacts and delivery rows are retained unchanged.
+/// longer has one unambiguous canonical identity in the delivery or sender's
+/// home project. Message bodies, archive artifacts and deliveries stay intact.
 fn invalidate_unresolved_archive_reply_parents(
     conn: &DbConn,
     stats: &mut ReconstructStats,
@@ -3433,10 +3433,12 @@ fn invalidate_unresolved_archive_reply_parents(
         let rows = conn
             .query_sync(
                 &format!(
-                    "SELECT id, project_id, thread_id, archive_metadata_json FROM messages \
-                     WHERE id > ? AND archive_metadata_json IS NOT NULL \
-                       AND archive_metadata_json != '{{}}' \
-                     ORDER BY id LIMIT {SALVAGE_MESSAGE_BATCH_ROWS}"
+                    "SELECT m.id, m.project_id, m.thread_id, m.archive_metadata_json, \
+                            sender.project_id AS sender_project_id \
+                     FROM messages m LEFT JOIN agents sender ON sender.id = m.sender_id \
+                     WHERE m.id > ? AND m.archive_metadata_json IS NOT NULL \
+                       AND m.archive_metadata_json != '{{}}' \
+                     ORDER BY m.id LIMIT {SALVAGE_MESSAGE_BATCH_ROWS}"
                 ),
                 &[Value::BigInt(floor)],
             )
@@ -3453,6 +3455,13 @@ fn invalidate_unresolved_archive_reply_parents(
             let project_id = row.get_named::<i64>("project_id").map_err(|error| {
                 DbError::Sqlite(format!("reconstruct: decode reply project: {error}"))
             })?;
+            let sender_project_id =
+                row.get_named::<Option<i64>>("sender_project_id")
+                    .map_err(|error| {
+                        DbError::Sqlite(format!(
+                            "reconstruct: decode reply sender project: {error}"
+                        ))
+                    })?;
             let thread_id = row
                 .get_named::<Option<String>>("thread_id")
                 .map_err(|error| {
@@ -3467,7 +3476,6 @@ fn invalidate_unresolved_archive_reply_parents(
                 .and_then(|metadata| metadata.get("reply_to").and_then(serde_json::Value::as_i64));
             if let Some(parent) = parent
                 && !generated_ids.contains(&parent)
-                && !ambiguous_parents.contains(&(project_id, parent))
             {
                 let parent_rows = conn
                     .query_sync(
@@ -3486,7 +3494,20 @@ fn invalidate_unresolved_archive_reply_parents(
                                 "reconstruct: decode original parent project: {error}"
                             ))
                         })?;
-                    if parent_project == project_id {
+                    // Qualified replies live in the recipient's project, but
+                    // their immediate parent belongs to the replying sender's
+                    // home project. Sender provenance was validated before
+                    // archive metadata was admitted; use that resolved FK.
+                    let parent_is_scoped =
+                        parent_project == project_id || Some(parent_project) == sender_project_id;
+                    // A sender-home parent can lose its numeric ID to a row
+                    // in the delivery project. Neither that unrelated winner
+                    // nor traversal order may retarget the reply to it.
+                    let parent_is_ambiguous = ambiguous_parents.contains(&(parent_project, parent))
+                        || sender_project_id.is_some_and(|sender_project| {
+                            ambiguous_parents.contains(&(sender_project, parent))
+                        });
+                    if parent_is_scoped && !parent_is_ambiguous {
                         continue;
                     }
                 }
@@ -3509,7 +3530,7 @@ fn invalidate_unresolved_archive_reply_parents(
     if invalidated > 0 {
         stats.push_warning(format!(
             "Retained {invalidated} reconstructed reply message(s) with unknown archive metadata \
-             because their original parent identity was missing, remapped, cross-project or ambiguous"
+             because their original parent identity was missing, remapped, outside its project scope or ambiguous"
         ));
     }
     Ok(())
@@ -10080,6 +10101,159 @@ mod tests {
             );
             for (path, bytes) in artifacts {
                 assert_eq!(std::fs::read(path).expect("retained archive"), bytes);
+            }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reconstruct_cross_project_reply_metadata_preserves_only_scoped_canonical_parents() {
+        for sender_first in [true, false] {
+            for collision in ["none", "delivery", "sender"] {
+                let tmp = tempfile::tempdir().unwrap();
+                let storage = tmp.path().join("archive");
+                let (home, delivery) = if sender_first {
+                    ("a-home", "z-delivery")
+                } else {
+                    ("z-home", "a-delivery")
+                };
+                write_recovery_identity_fixture(
+                    &storage,
+                    home,
+                    Some(17),
+                    &[("BlueLake", Some(103))],
+                );
+                write_recovery_identity_fixture(
+                    &storage,
+                    delivery,
+                    Some(29),
+                    &[("RedFox", Some(101))],
+                );
+                write_recovery_identity_fixture(
+                    &storage,
+                    "m-unrelated",
+                    Some(41),
+                    &[("AmberField", Some(107))],
+                );
+                let mut artifacts = Vec::new();
+                let mut write_message =
+                    |slug: &str,
+                     subject: &str,
+                     id: i64,
+                     from: &str,
+                     sender_home: &str,
+                     to: &str,
+                     parent: Option<i64>| {
+                        let messages = storage.join("projects").join(slug).join("messages/2026/11");
+                        std::fs::create_dir_all(&messages).unwrap();
+                        let mut message = serde_json::json!({
+                            "id": id, "from": from, "to": [to], "cc": [], "bcc": [],
+                            "sender_project": format!("/{sender_home}"),
+                            "sender_project_slug": sender_home, "thread_id": "reply-thread",
+                            "subject": subject, "created": "2026-11-22T00:00:00Z",
+                            "importance": "normal", "ack_required": false, "attachments": [],
+                        });
+                        if let Some(parent) = parent {
+                            message["reply_to"] = serde_json::json!(parent);
+                        }
+                        let path =
+                            messages.join(format!("2026-11-22T00-00-00Z__{subject}__{id}.md"));
+                        let bytes =
+                            format!("---json\n{message}\n---\n\nbody for {subject}\n").into_bytes();
+                        std::fs::write(&path, &bytes).unwrap();
+                        artifacts.push((path, bytes));
+                    };
+                write_message(home, "parent", 7, "RedFox", delivery, "BlueLake", None);
+                write_message(delivery, "reply", 8, "BlueLake", home, "RedFox", Some(7));
+                write_message(
+                    "m-unrelated",
+                    "unrelated-parent",
+                    9,
+                    "AmberField",
+                    "m-unrelated",
+                    "AmberField",
+                    None,
+                );
+                write_message(
+                    delivery,
+                    "unrelated-reply",
+                    10,
+                    "BlueLake",
+                    home,
+                    "RedFox",
+                    Some(9),
+                );
+                match collision {
+                    "delivery" => write_message(
+                        delivery,
+                        "zz-colliding-parent",
+                        7,
+                        "RedFox",
+                        delivery,
+                        "RedFox",
+                        None,
+                    ),
+                    "sender" => write_message(
+                        home,
+                        "zz-reused-parent",
+                        7,
+                        "BlueLake",
+                        home,
+                        "BlueLake",
+                        None,
+                    ),
+                    _ => {}
+                }
+
+                let db = tmp.path().join("reconstructed.db");
+                let stats = reconstruct_from_archive(&db, &storage).unwrap();
+                let expected_messages = if collision == "none" { 4 } else { 5 };
+                assert_eq!(stats.messages, expected_messages);
+                assert_eq!(stats.recipients, expected_messages);
+                assert_eq!(stats.parse_errors, 0);
+                assert_eq!(
+                    stats.cross_project_canonical_collisions,
+                    usize::from(collision == "delivery")
+                );
+                assert_eq!(
+                    stats.same_project_canonical_identity_collisions,
+                    usize::from(collision == "sender")
+                );
+                let conn = SqliteDbConn::open_file(db.to_str().unwrap()).unwrap();
+                let rows = conn
+                    .query_sync(
+                        "SELECT id, project_id, sender_id, archive_metadata_json FROM messages \
+                     WHERE id IN (8, 10) ORDER BY id",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 2);
+                let retained = collision == "none" || (collision == "delivery" && sender_first);
+                assert_eq!(rows[0].get_named::<i64>("project_id").unwrap(), 29);
+                assert_eq!(rows[0].get_named::<i64>("sender_id").unwrap(), 103);
+                assert_eq!(
+                    rows[0]
+                        .get_named::<Option<String>>("archive_metadata_json")
+                        .unwrap()
+                        .as_deref(),
+                    retained.then_some(r#"{"reply_to":7}"#),
+                    "sender_first={sender_first}, collision={collision}"
+                );
+                assert_eq!(
+                    rows[1]
+                        .get_named::<Option<String>>("archive_metadata_json")
+                        .unwrap(),
+                    None,
+                    "a parent in an unrelated third project is never reply authority"
+                );
+                assert!(
+                    conn.query_sync("PRAGMA foreign_key_check", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+                for (path, bytes) in artifacts {
+                    assert_eq!(std::fs::read(path).unwrap(), bytes);
+                }
             }
         }
     }
