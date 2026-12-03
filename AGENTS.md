@@ -71,6 +71,13 @@ success** — one line, revert, next lever, no retraction narrative.
 1. Update it to `main`
 2. Ensure `master` is synchronized: `git push origin main:master`
 
+### Use only the primary checkout
+
+Use the primary checkout on `main` for all repository work. Never create or use
+a linked Git worktree for this project, including for reviews, experiments,
+builds, tests, release validation, or recovery. Coordinate concurrent edits
+through file reservations and integrate changes on `main`.
+
 ---
 
 ## Toolchain: Rust & Cargo
