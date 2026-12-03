@@ -79,7 +79,7 @@ fn add_orphans(
     for (id, project_id) in candidates {
         // Ledger membership releases a reservation even with NULL/zero time.
         if !released.contains(&id) {
-            project(projects, project_id);
+            project(projects, project_id, work.bounds)?;
         }
     }
     Ok(())
@@ -559,7 +559,7 @@ mod tests {
             for counts in [iteration % 2 == 0, iteration % 2 != 0] {
                 let mut projects = HashMap::new();
                 for id in 1..=33 {
-                    project(&mut projects, id);
+                    project(&mut projects, id, None).unwrap();
                 }
                 let mut work = ScanWork::default();
                 let start = Instant::now();

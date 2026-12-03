@@ -877,6 +877,8 @@ pub struct EnvironmentSnapshot {
     pub timeline_snapshot: String,
     #[serde(default)]
     pub overview_counts: String,
+    #[serde(default)]
+    pub overview_snapshot: String,
     pub http: HttpSnapshot,
 }
 
@@ -916,6 +918,7 @@ pub fn config_environment(_ctx: &McpContext) -> McpResult<String> {
             mcp_agent_mail_db::search_planner::MessageSearchCursorScope::CAPABILITY.to_string(),
         timeline_snapshot: mcp_agent_mail_db::sync::PROJECT_TIMELINE_CAPABILITY.to_string(),
         overview_counts: mcp_agent_mail_db::overview::OVERVIEW_COUNTS_CAPABILITY.to_string(),
+        overview_snapshot: mcp_agent_mail_db::overview::OVERVIEW_SNAPSHOT_CAPABILITY.to_string(),
         http: HttpSnapshot {
             host: config.http_host.clone(),
             port: config.http_port,
@@ -2719,16 +2722,16 @@ pub async fn projects_list_query(ctx: &McpContext, query: String) -> McpResult<S
     let params = parse_query(&query);
     let query_opts = parse_projects_list_query_options(&params)?;
     if let Some(overview) = params.get("overview") {
-        if overview != "counts"
+        if !matches!(overview.as_str(), "counts" | "full")
             || params
                 .keys()
                 .any(|key| key != "overview" && key != "format")
         {
             return Err(McpError::invalid_params(
-                "overview=counts accepts only format=json; counts always cover the complete mailbox",
+                "overview must be counts or full and accepts only format=json; overview always covers the complete mailbox",
             ));
         }
-        return overview_counts_resource(ctx).await;
+        return overview_resource(ctx, overview == "full").await;
     }
 
     let pool = get_resource_db_pool(ctx.cx()).await?;
@@ -2750,18 +2753,26 @@ pub async fn projects_list_query(ctx: &McpContext, query: String) -> McpResult<S
         .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
 }
 
-async fn overview_counts_resource(ctx: &McpContext) -> McpResult<String> {
+async fn overview_resource(ctx: &McpContext, full: bool) -> McpResult<String> {
     ensure_request_live(ctx)?;
     let pool = get_resource_db_pool(ctx.cx()).await?;
     let conn = acquire_resource_conn(ctx.cx(), &pool).await?;
-    let snapshot = db_outcome_to_mcp_result(mcp_agent_mail_db::overview::counts_snapshot(
-        ctx.cx(),
-        &*conn,
-    ))?;
+    let json = if full {
+        let snapshot =
+            db_outcome_to_mcp_result(mcp_agent_mail_db::overview::full_snapshot(ctx.cx(), &*conn))?;
+        // The shared collector checked escaped JSON size without allocating
+        // it. Serializing this unchanged typed snapshot cannot exceed its cap.
+        serde_json::to_string(&snapshot)
+    } else {
+        let snapshot = db_outcome_to_mcp_result(mcp_agent_mail_db::overview::counts_snapshot(
+            ctx.cx(),
+            &*conn,
+        ))?;
+        serde_json::to_string(&snapshot)
+    };
     drop(conn);
     ensure_request_live(ctx)?;
-    serde_json::to_string(&snapshot)
-        .map_err(|error| McpError::internal_error(format!("JSON error: {error}")))
+    json.map_err(|error| McpError::internal_error(format!("JSON error: {error}")))
 }
 
 /// Agent entry for project detail
@@ -10893,24 +10904,86 @@ mod resource_shape_tests {
     }
 
     #[test]
-    fn overview_counts_rejects_partial_scope_and_cancelled_requests() {
+    fn full_overview_resource_preserves_every_project_and_full_reservation_counts() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                seed_complete_overview(&cx, &pool).await;
+                let before = inbox_read_only_witness(&cx, &pool, 3).await;
+                let state = fastmcp_core::SessionState::new();
+                let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+                let mut router = fastmcp_server::Router::new();
+                router.add_resource(ProjectsListQueryResource);
+                let payload = read_mailbox_resource(
+                    &router,
+                    &ctx,
+                    state,
+                    "resource://projects?overview=full&format=json".into(),
+                )
+                .await;
+                let snapshot: mcp_agent_mail_db::overview::OverviewSnapshot =
+                    serde_json::from_value(payload).unwrap();
+                snapshot.validate().unwrap();
+                assert_eq!(snapshot.project_count, 504);
+                let by_id: HashMap<_, _> = snapshot
+                    .projects
+                    .iter()
+                    .map(|row| (row.project_id, &row.summary))
+                    .collect();
+                assert_eq!(
+                    (by_id[&1].unread, by_id[&1].urgent, by_id[&1].ack_overdue),
+                    (1, 1, 2)
+                );
+                assert_eq!(by_id[&704].reservations, 1);
+                assert!(by_id.contains_key(&501));
+                assert!(by_id.contains_key(&702));
+                assert!(by_id.contains_key(&703));
+                assert!(!by_id.contains_key(&705));
+                assert!(!by_id.contains_key(&706));
+                let conn = acquire_resource_conn(&cx, &pool).await.unwrap();
+                let cold = mcp_agent_mail_db::overview::build(&*conn).unwrap();
+                drop(conn);
+                assert_eq!(
+                    snapshot
+                        .projects
+                        .into_iter()
+                        .map(|row| row.summary)
+                        .collect::<Vec<_>>(),
+                    cold
+                );
+                assert_eq!(inbox_read_only_witness(&cx, &pool, 3).await, before);
+                let environment = parse_json(&config_environment(&ctx).unwrap());
+                assert_eq!(
+                    environment["overview_snapshot"],
+                    mcp_agent_mail_db::overview::OVERVIEW_SNAPSHOT_CAPABILITY
+                );
+            });
+        });
+    }
+
+    #[test]
+    fn overview_rejects_partial_scope_and_cancelled_requests() {
         run_async(|cx| async move {
             let ctx = McpContext::new(cx.clone(), 1);
             for query in [
-                "overview=full",
+                "overview=partial",
                 "overview=counts&limit=1",
                 "overview=counts&contains=alpha",
                 "overview=counts&project=alpha",
                 "overview=counts&format=xml",
+                "overview=full&limit=1",
+                "overview=full&contains=alpha",
+                "overview=full&project=alpha",
+                "overview=full&format=xml",
             ] {
                 let error = projects_list_query(&ctx, query.into()).await.unwrap_err();
                 assert_eq!(error.code, McpErrorCode::InvalidParams, "{query}");
             }
             cx.set_cancel_requested(true);
-            let error = projects_list_query(&ctx, "overview=counts".into())
-                .await
-                .unwrap_err();
-            assert_eq!(error.code, McpError::request_cancelled().code);
+            for query in ["overview=counts", "overview=full"] {
+                let error = projects_list_query(&ctx, query.into()).await.unwrap_err();
+                assert_eq!(error.code, McpError::request_cancelled().code);
+            }
         });
     }
 

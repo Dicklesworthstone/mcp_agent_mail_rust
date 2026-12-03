@@ -70,6 +70,7 @@ pub(crate) struct ServerResourceSession {
     search_cursor_scope: bool,
     timeline_snapshot: bool,
     overview_counts: bool,
+    overview_snapshot: bool,
 }
 
 impl ServerResourceSession {
@@ -107,6 +108,7 @@ impl ServerResourceSession {
             search_cursor_scope: false,
             timeline_snapshot: false,
             overview_counts: false,
+            overview_snapshot: false,
         })
     }
 
@@ -172,6 +174,7 @@ impl ServerResourceSession {
         session.search_cursor_scope = supports_search_cursor_scope(&payload)?;
         session.timeline_snapshot = supports_timeline_snapshot(&payload)?;
         session.overview_counts = supports_overview_counts(&payload)?;
+        session.overview_snapshot = supports_overview_snapshot(&payload)?;
         Ok(Some(session))
     }
 
@@ -199,6 +202,10 @@ impl ServerResourceSession {
         self.overview_counts
     }
 
+    pub(crate) const fn supports_overview_snapshot(&self) -> bool {
+        self.overview_snapshot
+    }
+
     pub(crate) async fn verify_local_mailbox(&self, config: &Config) -> CliResult<()> {
         if !is_local_mailbox_endpoint(&self.server_url)? {
             return Err(invalid_response(
@@ -220,6 +227,7 @@ impl ServerResourceSession {
             || (self.search_cursor_scope && !supports_search_cursor_scope(&payload)?)
             || (self.timeline_snapshot && !supports_timeline_snapshot(&payload)?)
             || (self.overview_counts && !supports_overview_counts(&payload)?)
+            || (self.overview_snapshot && !supports_overview_snapshot(&payload)?)
         {
             return Err(invalid_response(
                 "mailbox identity changed during server read",
@@ -411,6 +419,18 @@ fn supports_overview_counts(value: &Value) -> CliResult<bool> {
             Ok(capability == mcp_agent_mail_db::overview::OVERVIEW_COUNTS_CAPABILITY)
         }
         Some(_) => Err(invalid_response("invalid overview counts capability")),
+    }
+}
+
+fn supports_overview_snapshot(value: &Value) -> CliResult<bool> {
+    match value.get("overview_snapshot") {
+        None => Ok(false),
+        Some(Value::String(capability)) => {
+            Ok(capability == mcp_agent_mail_db::overview::OVERVIEW_SNAPSHOT_CAPABILITY)
+        }
+        Some(_) => Err(invalid_response(
+            "invalid full overview snapshot capability",
+        )),
     }
 }
 

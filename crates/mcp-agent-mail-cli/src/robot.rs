@@ -1,7 +1,7 @@
 //! Agent-facing robot commands and output types.
 //!
 //! The public command surface stays here; the existing implementations live in
-//! `commands`. Overview counts prefer the serving daemon; cold fallback shares
+//! `commands`. Overview reads prefer the serving daemon; cold fallback shares
 //! its bounded collector without an in-process whole-mailbox cache.
 
 #[path = "robot_commands.rs"]
@@ -31,8 +31,14 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), crate::CliError> {
             overview::build_counts_output(&conn, format)?
         }
     } else {
-        let conn = crate::open_db_sync_robot()?;
-        let projects = overview::build(&conn)?;
+        let projects = if let Some(projects) =
+            overview::full_via_server(&mcp_agent_mail_core::Config::get())?
+        {
+            projects
+        } else {
+            let conn = crate::open_db_sync_robot()?;
+            overview::build(&conn)?
+        };
         overview::render(&projects, false, format)?
     };
     ftui_runtime::ftui_println!("{out}");

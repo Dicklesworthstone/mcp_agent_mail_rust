@@ -51,6 +51,276 @@ fn json(projects: &[OverviewProject]) -> serde_json::Value {
     serde_json::to_value(projects).expect("serialize overview")
 }
 
+struct SlugReads<'a> {
+    conn: &'a DbConn,
+    fetched: std::cell::Cell<usize>,
+}
+
+impl SyncQuery for SlugReads<'_> {
+    fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<Row>, sqlmodel_core::Error> {
+        if sql.starts_with(PROJECTS_SQL) {
+            self.fetched.set(self.fetched.get() + 1);
+        }
+        self.conn.query_sync(sql, params)
+    }
+
+    fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+        self.conn.execute_raw(sql)
+    }
+}
+
+#[test]
+fn full_snapshot_preserves_duplicate_labels_and_explicit_orphan_identities() {
+    let (_dir, conn) = fixture(false, false);
+    execute(
+        &conn,
+        "INSERT INTO projects VALUES (1,'[unknown-project-9]'),(2,'same'),(3,'same')",
+    );
+    execute(&conn, "INSERT INTO agents VALUES (1,9)");
+    execute(
+        &conn,
+        "INSERT INTO file_reservations VALUES (1,10,0,9223372036854775807)",
+    );
+    execute(&conn, "PRAGMA query_only = ON");
+    let snapshot = full_snapshot_from_conn(&conn).unwrap();
+    snapshot.validate().unwrap();
+    assert_eq!(snapshot.project_count, 5);
+    for (label, expected) in [("[unknown-project-9]", vec![1, 9]), ("same", vec![2, 3])] {
+        let ids: Vec<_> = snapshot
+            .projects
+            .iter()
+            .filter(|row| row.summary.slug == label)
+            .map(|row| row.project_id)
+            .collect();
+        assert_eq!(ids, expected);
+    }
+    assert_eq!(
+        snapshot
+            .projects
+            .iter()
+            .find(|row| row.project_id == 10)
+            .unwrap()
+            .summary
+            .reservations,
+        1
+    );
+    let summaries: Vec<_> = snapshot
+        .projects
+        .iter()
+        .map(|row| row.summary.clone())
+        .collect();
+    assert_eq!(summaries, build(&conn).unwrap());
+
+    let mut duplicate = snapshot.clone();
+    let first_id = duplicate.projects[0].project_id;
+    duplicate.projects.last_mut().unwrap().project_id = first_id;
+    assert!(
+        duplicate.validate().is_err(),
+        "display-label ordering cannot prove ID uniqueness"
+    );
+    let mut reordered = snapshot;
+    reordered.projects.swap(0, 1);
+    assert!(reordered.validate().is_err());
+}
+
+#[test]
+fn full_snapshot_project_limit_covers_registered_and_every_orphan_inventory() {
+    for lane in ["registered", "agent", "message", "reservation"] {
+        let (_dir, conn) = fixture(false, false);
+        execute(&conn, "INSERT INTO projects VALUES (1,'registered')");
+        let insert = |id| match lane {
+            "registered" => format!("INSERT INTO projects VALUES ({id},'project-{id}')"),
+            "agent" => format!("INSERT INTO agents VALUES ({id},{id})"),
+            "message" => format!("INSERT INTO messages VALUES ({id},{id},'normal',0,1)"),
+            "reservation" => {
+                format!("INSERT INTO file_reservations VALUES ({id},{id},0,9223372036854775807)")
+            }
+            _ => unreachable!(),
+        };
+        execute(&conn, &insert(2));
+        let reads = SlugReads {
+            conn: &conn,
+            fetched: std::cell::Cell::new(0),
+        };
+        let bounds = OverviewBounds {
+            projects: 2,
+            bytes: 4096,
+        };
+        assert_eq!(
+            full_snapshot_with_bounds(&reads, 1, bounds)
+                .unwrap()
+                .project_count,
+            2
+        );
+        execute(&conn, &insert(3));
+        execute(&conn, "PRAGMA query_only = ON");
+        reads.fetched.set(0);
+        let error = full_snapshot_with_bounds(&reads, 1, bounds)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("exceeds 2 projects"), "{lane}: {error}");
+        if lane == "registered" {
+            assert_eq!(
+                reads.fetched.get(),
+                0,
+                "refuse before fetching overflowing registered slugs"
+            );
+        }
+        assert!(conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err());
+        assert_eq!(
+            build(&conn).unwrap().len(),
+            3,
+            "cold overview retains its complete fallback"
+        );
+    }
+}
+
+#[test]
+fn full_snapshot_checks_raw_bytes_before_fetch_and_escaped_bytes_before_returning() {
+    for slug in ["x".repeat(257), "\0".repeat(257), "é".repeat(129)] {
+        let (_dir, conn) = fixture(false, false);
+        conn.execute_sync("INSERT INTO projects VALUES (1,?)", &[Value::Text(slug)])
+            .unwrap();
+        let reads = SlugReads {
+            conn: &conn,
+            fetched: std::cell::Cell::new(0),
+        };
+        let error = full_snapshot_with_bounds(
+            &reads,
+            1,
+            OverviewBounds {
+                projects: 2,
+                bytes: 256,
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("slug bytes"), "{error}");
+        assert_eq!(
+            reads.fetched.get(),
+            0,
+            "SQL byte preflight must precede string allocation"
+        );
+        assert!(conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err());
+    }
+    let (_dir, conn) = fixture(false, false);
+    conn.execute_sync(
+        "INSERT INTO projects VALUES (1,?)",
+        &[Value::Text("\0".repeat(64))],
+    )
+    .unwrap();
+    let reads = SlugReads {
+        conn: &conn,
+        fetched: std::cell::Cell::new(0),
+    };
+    let error = full_snapshot_with_bounds(
+        &reads,
+        1,
+        OverviewBounds {
+            projects: 2,
+            bytes: 256,
+        },
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("JSON bytes"), "{error}");
+    assert_eq!(
+        reads.fetched.get(),
+        1,
+        "raw bytes fit, escaped response does not"
+    );
+
+    let complete = full_snapshot_with_bounds(
+        &conn,
+        1,
+        OverviewBounds {
+            projects: 2,
+            bytes: 4096,
+        },
+    )
+    .unwrap();
+    let exact = serde_json::to_vec(&complete).unwrap().len();
+    assert!(
+        full_snapshot_with_bounds(
+            &conn,
+            1,
+            OverviewBounds {
+                projects: 2,
+                bytes: exact
+            }
+        )
+        .is_ok()
+    );
+    assert!(
+        full_snapshot_with_bounds(
+            &conn,
+            1,
+            OverviewBounds {
+                projects: 2,
+                bytes: exact - 1
+            }
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn full_snapshot_slug_preflight_and_fetch_share_one_wal_snapshot() {
+    struct MutatingRead<'a> {
+        reader: &'a DbConn,
+        writer: &'a DbConn,
+        mutated: std::cell::Cell<bool>,
+    }
+    impl SyncQuery for MutatingRead<'_> {
+        fn query_sync(
+            &self,
+            sql: &str,
+            params: &[Value],
+        ) -> Result<Vec<Row>, sqlmodel_core::Error> {
+            let rows = self.reader.query_sync(sql, params)?;
+            if sql.starts_with(PROJECT_SIZES_SQL) && !self.mutated.replace(true) {
+                self.writer.execute_sync(
+                    "UPDATE projects SET slug=?",
+                    &[Value::Text("x".repeat(1025))],
+                )?;
+            }
+            Ok(rows)
+        }
+        fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+            self.reader.execute_raw(sql)
+        }
+    }
+    let (dir, reader) = fixture(false, false);
+    execute(&reader, "PRAGMA journal_mode=WAL");
+    execute(&reader, "INSERT INTO projects VALUES (1,'before')");
+    let writer = DbConn::open_file(dir.path().join("overview.sqlite3").to_str().unwrap()).unwrap();
+    execute(&writer, "PRAGMA busy_timeout=1000");
+    let read = MutatingRead {
+        reader: &reader,
+        writer: &writer,
+        mutated: std::cell::Cell::new(false),
+    };
+    let bounds = OverviewBounds {
+        projects: 2,
+        bytes: 512,
+    };
+    let snapshot = full_snapshot_with_bounds(&read, 1, bounds).unwrap();
+    assert!(read.mutated.get());
+    assert_eq!(snapshot.projects[0].summary.slug, "before");
+    let error = full_snapshot_with_bounds(&reader, 1, bounds)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("slug bytes"),
+        "next read observes the oversized replacement: {error}"
+    );
+    assert!(
+        reader
+            .execute_raw("RELEASE SAVEPOINT am_inbox_read")
+            .is_err()
+    );
+}
+
 fn shared_mailbox_fixture() -> (tempfile::TempDir, DbConn) {
     let (dir, conn) = fixture(false, false);
     for sql in [
@@ -117,6 +387,16 @@ fn shared_mailbox_overview_counts_visible_agent_obligations_without_writes() {
     execute(&conn, "PRAGMA query_only = ON");
     let (full, _) = build_at(&conn, now).expect("read-only overview with shared mail");
     let (counts, _) = build_at_mode(&conn, now, true).expect("read-only counts with shared mail");
+    let snapshot = full_snapshot_with_bounds(&conn, now, OverviewBounds::SNAPSHOT)
+        .expect("complete bounded shared-mailbox overview");
+    assert_eq!(
+        snapshot
+            .projects
+            .into_iter()
+            .map(|row| row.summary)
+            .collect::<Vec<_>>(),
+        full
+    );
     assert_eq!(json(&full), json(&counts));
     assert_eq!(
         json(&full),
@@ -376,7 +656,7 @@ fn reference(conn: &DbConn) -> Result<Vec<OverviewProject>, DbError> {
      FROM orphan_project_ids";
     for row in conn.query_sync(sql, &[]).expect("reference inventory") {
         let id = integer(&row, "id")?;
-        project(&mut projects, id).slug = row.get_named("slug").expect("reference slug");
+        project(&mut projects, id, None)?.slug = row.get_named("slug").expect("reference slug");
     }
     let ledger = release_ledger_index(conn, has_file_reservation_release_ledger(conn)?)?;
     let predicate =
@@ -392,7 +672,7 @@ fn reference(conn: &DbConn) -> Result<Vec<OverviewProject>, DbError> {
         .expect("reference reservations")
     {
         if !ledger.contains(&integer(&row, "id")?) {
-            project(&mut projects, integer(&row, "project_id")?).reservations += 1;
+            project(&mut projects, integer(&row, "project_id")?, None)?.reservations += 1;
         }
     }
     let sql = "SELECT m.project_id AS project_id,
@@ -410,7 +690,7 @@ fn reference(conn: &DbConn) -> Result<Vec<OverviewProject>, DbError> {
         )
         .expect("reference recipient aggregate")
     {
-        let counts = project(&mut projects, integer(&row, "project_id")?);
+        let counts = project(&mut projects, integer(&row, "project_id")?, None)?;
         counts.unread = usize::try_from(integer(&row, "unread")?).expect("nonnegative unread");
         counts.urgent = usize::try_from(integer(&row, "urgent")?).expect("nonnegative urgent");
         counts.ack_overdue =
@@ -480,7 +760,7 @@ fn cold_overview_releases_its_savepoint_after_a_query_failure() {
 }
 
 #[test]
-fn daemon_counts_cancel_between_queries_without_committing_the_caller() {
+fn daemon_overview_reads_cancel_between_queries_without_committing_the_caller() {
     use std::cell::Cell;
 
     struct Interrupt<'a> {
@@ -519,7 +799,15 @@ fn daemon_counts_cancel_between_queries_without_committing_the_caller() {
     let (_dir, conn) = fixture(false, false);
     execute(&conn, "BEGIN");
     execute(&conn, "INSERT INTO projects VALUES (1, 'caller-pending')");
-    for target in [PROJECTS_SQL, RECIPIENTS_SQL, RESERVATIONS_SQL] {
+    for (full, target) in [
+        (false, PROJECTS_SQL),
+        (false, RECIPIENTS_SQL),
+        (false, RESERVATIONS_SQL),
+        (true, PROJECT_SIZES_SQL),
+        (true, PROJECTS_SQL),
+        (true, RECIPIENTS_SQL),
+        (true, RESERVATIONS_SQL),
+    ] {
         let cx = asupersync::Cx::for_testing();
         let interrupt = Interrupt {
             conn: &conn,
@@ -528,13 +816,18 @@ fn daemon_counts_cancel_between_queries_without_committing_the_caller() {
             queries_after_cancel: Cell::new(0),
             releases_after_cancel: Cell::new(0),
         };
-        assert!(
+        let cancelled = if full {
+            matches!(
+                full_snapshot(&cx, &interrupt),
+                asupersync::Outcome::Cancelled(_)
+            )
+        } else {
             matches!(
                 counts_snapshot(&cx, &interrupt),
                 asupersync::Outcome::Cancelled(_)
-            ),
-            "{target}"
-        );
+            )
+        };
+        assert!(cancelled, "full={full}: {target}");
         assert_eq!(interrupt.queries_after_cancel.get(), 0, "{target}");
         assert_eq!(interrupt.releases_after_cancel.get(), 1, "{target}");
         assert!(conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err());

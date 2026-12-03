@@ -80,9 +80,16 @@ fn active_reservation_candidate_sql(legacy: bool, alias: &str) -> String {
 
 /// Complete overview counts, including shared deliveries and orphan projects.
 pub const OVERVIEW_COUNTS_CAPABILITY: &str = "counts_v1";
+/// Complete per-project summaries with explicit project identities.
+pub const OVERVIEW_SNAPSHOT_CAPABILITY: &str = "overview_v1";
+/// Maximum registered and orphan projects in a complete full snapshot.
+pub const OVERVIEW_SNAPSHOT_MAX_PROJECTS: usize = 10_000;
+/// Maximum materialized registered-slug bytes and serialized snapshot bytes.
+pub const OVERVIEW_SNAPSHOT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// Per-project summary used by the full overview renderer.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OverviewProject {
     pub slug: String,
     pub unread: usize,
@@ -131,7 +138,123 @@ pub struct OverviewCountsSnapshot {
     pub counts: OverviewCounts,
 }
 
+/// A display label is not an identity: an orphan label can equal a stored slug.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewSnapshotProject {
+    pub project_id: i64,
+    pub summary: OverviewProject,
+}
+
+/// A complete, ordered project overview from one read-only mailbox snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewSnapshot {
+    pub schema_version: u32,
+    pub complete: bool,
+    pub captured_ts: i64,
+    pub project_count: usize,
+    pub projects: Vec<OverviewSnapshotProject>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct OverviewBounds {
+    projects: usize,
+    bytes: usize,
+}
+
+impl OverviewBounds {
+    const SNAPSHOT: Self = Self {
+        projects: OVERVIEW_SNAPSHOT_MAX_PROJECTS,
+        bytes: OVERVIEW_SNAPSHOT_MAX_BYTES,
+    };
+}
+
+fn snapshot_limit(message: impl Into<String>) -> DbError {
+    DbError::InvalidArgument {
+        field: "overview_snapshot",
+        message: message.into(),
+    }
+}
+
+/// Count encoded bytes without allocating an escaped copy of every slug.
+struct SnapshotJsonSize {
+    used: usize,
+    limit: usize,
+    overflow: bool,
+}
+
+impl std::io::Write for SnapshotJsonSize {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.used.saturating_add(bytes.len()) > self.limit {
+            self.overflow = true;
+            return Err(std::io::Error::other("overview JSON limit exceeded"));
+        }
+        self.used += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl OverviewSnapshot {
+    /// Validate the complete transport contract, including escaped JSON bytes.
+    pub fn validate(&self) -> Result<(), DbError> {
+        self.validate_with_bounds(OverviewBounds::SNAPSHOT)
+    }
+
+    fn validate_with_bounds(&self, bounds: OverviewBounds) -> Result<(), DbError> {
+        if self.schema_version != 1
+            || !self.complete
+            || self.captured_ts <= 0
+            || self.project_count != self.projects.len()
+        {
+            return Err(snapshot_limit(
+                "invalid or incomplete full overview snapshot",
+            ));
+        }
+        if self.projects.len() > bounds.projects {
+            return Err(snapshot_limit(format!(
+                "complete overview exceeds {} projects; use robot overview --counts",
+                bounds.projects,
+            )));
+        }
+        let mut ids = HashSet::with_capacity(self.projects.len());
+        let mut previous = None;
+        for row in &self.projects {
+            let key = (row.summary.slug.as_str(), row.project_id);
+            if !ids.insert(row.project_id)
+                || previous.is_some_and(|previous| key <= previous)
+                || row.summary.urgent > row.summary.unread
+            {
+                return Err(snapshot_limit(
+                    "invalid full overview project identity, order, or counts",
+                ));
+            }
+            previous = Some(key);
+        }
+        let mut size = SnapshotJsonSize {
+            used: 0,
+            limit: bounds.bytes,
+            overflow: false,
+        };
+        serde_json::to_writer(&mut size, self).map_err(|error| {
+            if size.overflow {
+                snapshot_limit(format!(
+                    "complete overview exceeds {} JSON bytes; use robot overview --counts",
+                    bounds.bytes,
+                ))
+            } else {
+                DbError::Internal(format!("overview serialization failed: {error}"))
+            }
+        })
+    }
+}
+
 const PROJECTS_SQL: &str = "SELECT id, slug FROM projects";
+const PROJECT_SIZES_SQL: &str = "SELECT id, length(CAST(slug AS BLOB)) AS slug_bytes FROM projects";
 const AGENTS_SQL: &str = "SELECT id, project_id FROM agents";
 const MESSAGE_INVENTORY_SQL: &str = "SELECT id, project_id FROM messages";
 const PROJECT_INVENTORY_SQL: &str = "SELECT project_id FROM";
@@ -168,6 +291,7 @@ struct Message {
 /// the latter counts grouped result rows, not the recipients represented by them.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ScanWork {
+    bounds: Option<OverviewBounds>,
     queries: usize,
     rows: [usize; 5],
     message_lookup_rows: usize,
@@ -336,9 +460,9 @@ fn scan_project_inventory(
                 params: &[],
                 slot,
             },
-            |rows, _| {
+            |rows, work| {
                 for row in rows {
-                    project(projects, integer(row, "project_id")?);
+                    project(projects, integer(row, "project_id")?, work.bounds)?;
                 }
                 Ok(())
             },
@@ -374,7 +498,7 @@ fn scan_project_inventory(
                      cursor {after:?}, previous {previous:?}, returned {id}"
                 )));
             }
-            project(projects, id);
+            project(projects, id, work.bounds)?;
             previous = Some(id);
         }
         if rows.len() < OVERVIEW_PAGE_ROWS {
@@ -493,14 +617,27 @@ fn lookup_ids(
     bounded_query(conn, &sql, &params, work)
 }
 
-fn project(projects: &mut HashMap<i64, OverviewProject>, id: i64) -> &mut OverviewProject {
-    projects.entry(id).or_insert_with(|| OverviewProject {
+fn project(
+    projects: &mut HashMap<i64, OverviewProject>,
+    id: i64,
+    bounds: Option<OverviewBounds>,
+) -> Result<&mut OverviewProject, DbError> {
+    if let Some(bounds) = bounds
+        && !projects.contains_key(&id)
+        && projects.len() >= bounds.projects
+    {
+        return Err(snapshot_limit(format!(
+            "complete overview exceeds {} projects; use robot overview --counts",
+            bounds.projects,
+        )));
+    }
+    Ok(projects.entry(id).or_insert_with(|| OverviewProject {
         slug: format!("[unknown-project-{id}]"),
         unread: 0,
         urgent: 0,
         ack_overdue: 0,
         reservations: 0,
-    })
+    }))
 }
 
 pub fn build(conn: &impl SyncQuery) -> Result<Vec<OverviewProject>, DbError> {
@@ -528,6 +665,39 @@ pub fn counts_snapshot(
     read.finish(counts_snapshot_from_conn(&read))
 }
 
+/// Read every full summary within explicit row and JSON byte limits.
+pub fn full_snapshot_from_conn(conn: &impl SyncQuery) -> Result<OverviewSnapshot, DbError> {
+    full_snapshot_with_bounds(conn, crate::now_micros(), OverviewBounds::SNAPSHOT)
+}
+
+/// Use the serving connection and stop between queries when its request ends.
+pub fn full_snapshot(
+    cx: &asupersync::Cx,
+    conn: &impl SyncQuery,
+) -> asupersync::Outcome<OverviewSnapshot, DbError> {
+    let read = crate::sync::inbox::CancellableRead::new(conn, cx);
+    read.finish(full_snapshot_from_conn(&read))
+}
+
+fn full_snapshot_with_bounds(
+    conn: &impl SyncQuery,
+    captured_ts: i64,
+    bounds: OverviewBounds,
+) -> Result<OverviewSnapshot, DbError> {
+    let (projects, _) = crate::sync::with_read_snapshot(conn, || {
+        collect_at(conn, captured_ts, false, Some(bounds))
+    })?;
+    let snapshot = OverviewSnapshot {
+        schema_version: 1,
+        complete: true,
+        captured_ts,
+        project_count: projects.len(),
+        projects,
+    };
+    snapshot.validate_with_bounds(bounds)?;
+    Ok(snapshot)
+}
+
 fn build_at(
     conn: &impl SyncQuery,
     now_us: i64,
@@ -542,37 +712,24 @@ fn build_at_mode(
 ) -> Result<(Vec<OverviewProject>, ScanWork), DbError> {
     // One snapshot covers EVERY page and lookup, not one snapshot per batch.
     // This nests inside a caller's transaction without committing it.
-    crate::sync::with_read_snapshot(conn, || collect_at(conn, now_us, counts_only))
+    crate::sync::with_read_snapshot(conn, || {
+        let (projects, work) = collect_at(conn, now_us, counts_only, None)?;
+        Ok((projects.into_iter().map(|row| row.summary).collect(), work))
+    })
 }
 
 fn collect_at(
     conn: &impl SyncQuery,
     now_us: i64,
     counts_only: bool,
-) -> Result<(Vec<OverviewProject>, ScanWork), DbError> {
-    let mut work = ScanWork::default();
+    bounds: Option<OverviewBounds>,
+) -> Result<(Vec<OverviewSnapshotProject>, ScanWork), DbError> {
+    let mut work = ScanWork {
+        bounds,
+        ..ScanWork::default()
+    };
     let mut projects = HashMap::new();
-    scan_pages(
-        conn,
-        &mut work,
-        Scan {
-            select: PROJECTS_SQL,
-            predicate: "1 = 1",
-            key: "id",
-            params: &[],
-            slot: 0,
-        },
-        |rows, _| {
-            for row in rows {
-                let id = integer(row, "id")?;
-                let slug = row.get_named::<String>("slug").map_err(|error| {
-                    DbError::Internal(format!("overview project slug decode failed: {error}"))
-                })?;
-                project(&mut projects, id).slug = slug;
-            }
-            Ok(())
-        },
-    )?;
+    collect_registered_projects(conn, &mut projects, &mut work)?;
 
     // Inventory must still include agent-only/message-only orphan projects,
     // even if they have no pending recipients. Skip repeated history keys
@@ -596,11 +753,91 @@ fn collect_at(
         collect_reservations(conn, now_us, &mut projects, &mut work)?;
     }
 
-    let mut projects: Vec<_> = projects.into_iter().collect();
-    projects.sort_by(|(left_id, left), (right_id, right)| {
-        left.slug.cmp(&right.slug).then(left_id.cmp(right_id))
+    let mut projects: Vec<_> = projects
+        .into_iter()
+        .map(|(project_id, summary)| OverviewSnapshotProject {
+            project_id,
+            summary,
+        })
+        .collect();
+    projects.sort_by(|left, right| {
+        left.summary
+            .slug
+            .cmp(&right.summary.slug)
+            .then(left.project_id.cmp(&right.project_id))
     });
-    Ok((projects.into_iter().map(|(_, row)| row).collect(), work))
+    Ok((projects, work))
+}
+
+fn collect_registered_projects(
+    conn: &impl SyncQuery,
+    projects: &mut HashMap<i64, OverviewProject>,
+    work: &mut ScanWork,
+) -> Result<(), DbError> {
+    let select = if work.bounds.is_some() {
+        PROJECT_SIZES_SQL
+    } else {
+        PROJECTS_SQL
+    };
+    let mut slug_bytes = 0_usize;
+    scan_pages(
+        conn,
+        work,
+        Scan {
+            select,
+            predicate: "1 = 1",
+            key: "id",
+            params: &[],
+            slot: 0,
+        },
+        |rows, work| {
+            // Preflight bytes before materializing any slug in this page. BLOB
+            // length counts embedded NULs and UTF-8 bytes, not SQL characters.
+            let fetched = if let Some(bounds) = work.bounds {
+                if projects.len().saturating_add(rows.len()) > bounds.projects {
+                    return Err(snapshot_limit(format!(
+                        "complete overview exceeds {} projects; use robot overview --counts",
+                        bounds.projects,
+                    )));
+                }
+                let mut ids = Vec::with_capacity(rows.len());
+                for row in rows {
+                    let bytes = usize::try_from(integer(row, "slug_bytes")?).map_err(|_| {
+                        DbError::Internal("invalid overview slug byte length".into())
+                    })?;
+                    slug_bytes = slug_bytes.saturating_add(bytes);
+                    if slug_bytes > bounds.bytes {
+                        return Err(snapshot_limit(format!(
+                            "complete overview exceeds {} slug bytes; use robot overview --counts",
+                            bounds.bytes,
+                        )));
+                    }
+                    ids.push(integer(row, "id")?);
+                }
+                let fetched = lookup_ids(conn, PROJECTS_SQL, "id", &[], &ids, work)?;
+                let fetched_ids: HashSet<_> = fetched
+                    .iter()
+                    .map(|row| integer(row, "id"))
+                    .collect::<Result<_, _>>()?;
+                if fetched.len() != ids.len() || fetched_ids != ids.into_iter().collect() {
+                    return Err(DbError::Internal(
+                        "overview slug lookup changed project identities".into(),
+                    ));
+                }
+                Some(fetched)
+            } else {
+                None
+            };
+            for row in fetched.as_deref().unwrap_or(rows) {
+                let id = integer(row, "id")?;
+                let slug = row.get_named::<String>("slug").map_err(|error| {
+                    DbError::Internal(format!("overview project slug decode failed: {error}"))
+                })?;
+                project(projects, id, work.bounds)?.slug = slug;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn collect_project_mailboxes(
@@ -663,7 +900,7 @@ fn collect_project_mailboxes(
                     DbError::Internal(format!("overview mailbox lookup failed: {error}"))
                 })?;
             for row in &bounded_query(conn, &sql, &params, work)? {
-                let counts = project(projects, integer(row, "project_id")?);
+                let counts = project(projects, integer(row, "project_id")?, work.bounds)?;
                 for (column, total) in [
                     ("unread", &mut counts.unread),
                     ("urgent", &mut counts.urgent),
@@ -710,7 +947,7 @@ fn collect_reservations(
         for row in rows {
             // Membership releases even with a NULL/zero ledger timestamp.
             if !released.contains(&integer(row, "id")?) {
-                project(projects, integer(row, "project_id")?).reservations += 1;
+                project(projects, integer(row, "project_id")?, work.bounds)?.reservations += 1;
             }
         }
         Ok(())
@@ -773,7 +1010,7 @@ fn collect_recipients_scan(
                 else {
                     continue;
                 };
-                let counts = project(projects, message.project_id);
+                let counts = project(projects, message.project_id, work.bounds)?;
                 if integer(row, "unread")? != 0 {
                     counts.unread += 1;
                     counts.urgent += usize::from(message.urgent);
@@ -863,7 +1100,7 @@ mod inventory_tests {
                 },
                 |rows, _| {
                     for row in rows {
-                        project(&mut projects, integer(row, "project_id")?);
+                        project(&mut projects, integer(row, "project_id")?, None)?;
                     }
                     Ok(())
                 },

@@ -108,7 +108,7 @@ pub(super) fn try_collect(
                 else {
                     continue;
                 };
-                let counts = project(projects, project_id);
+                let counts = project(projects, project_id, work.bounds)?;
                 counts.unread += 1;
                 counts.urgent += usize::from(urgent);
                 if overdue && integer(row, "unacked")? != 0 {
@@ -281,7 +281,7 @@ fn count_read_ack_page(
                 "overview acknowledgement count was negative or overflowed".to_string(),
             )
         })?;
-        let counts = project(projects, project_id);
+        let counts = project(projects, project_id, work.bounds)?;
         counts.ack_overdue = counts.ack_overdue.checked_add(count).ok_or_else(|| {
             DbError::Internal("overview acknowledgement total overflowed".to_string())
         })?;

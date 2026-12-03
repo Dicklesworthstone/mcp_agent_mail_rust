@@ -535,7 +535,7 @@ impl Collector {
             if delta.unread == 0 && overdue == 0 {
                 continue;
             }
-            let counts = project(projects, delta.project_id);
+            let counts = project(projects, delta.project_id, work.bounds)?;
             for (total, add) in [
                 (&mut counts.unread, delta.unread),
                 (&mut counts.urgent, urgent),
@@ -646,7 +646,8 @@ mod tests {
             )
             .unwrap();
             for row in conn.query_sync(&sql, &params).unwrap() {
-                let count = project(&mut projects, integer(&row, "project_id").unwrap());
+                let count =
+                    project(&mut projects, integer(&row, "project_id").unwrap(), None).unwrap();
                 count.unread += usize::try_from(integer(&row, "unread").unwrap()).unwrap();
                 count.urgent += usize::try_from(integer(&row, "urgent").unwrap()).unwrap();
                 count.ack_overdue +=
@@ -1551,7 +1552,8 @@ mod tests {
                 let (sql, params) =
                     crate::project_mailbox::overview_counts_query(&ids, SENT + 1).unwrap();
                 for row in bounded_query(conn, &sql, &params, &mut work).unwrap() {
-                    let count = project(&mut counts, integer(&row, "project_id").unwrap());
+                    let count =
+                        project(&mut counts, integer(&row, "project_id").unwrap(), None).unwrap();
                     count.unread += usize::try_from(integer(&row, "unread").unwrap()).unwrap();
                     count.urgent += usize::try_from(integer(&row, "urgent").unwrap()).unwrap();
                     count.ack_overdue +=
