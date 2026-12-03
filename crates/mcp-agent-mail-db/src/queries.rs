@@ -24124,7 +24124,7 @@ mod tests {
             }
         }
         impl crate::pool::SyncQuery for Interrupt<'_> {
-            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<SqlRow>, SqlError> {
+            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<SqlRow>> {
                 if self.cx.is_cancel_requested() {
                     self.queries_after_cancel
                         .set(self.queries_after_cancel.get() + 1);
@@ -24134,7 +24134,7 @@ mod tests {
                 Ok(rows)
             }
 
-            fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
+            fn execute_raw(&self, sql: &str) -> Result<()> {
                 if self.cx.is_cancel_requested() && sql == "RELEASE SAVEPOINT am_inbox_read" {
                     self.releases_after_cancel
                         .set(self.releases_after_cancel.get() + 1);
@@ -24189,7 +24189,8 @@ mod tests {
         }
         conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
         let limit = usize::try_from(message_count).unwrap();
-        let expected = crate::sync::inbox_delivery_events_from_conn(&*conn, 1, 1, Some(0), limit)
+        let db_conn: &crate::DbConn = &conn;
+        let expected = crate::sync::inbox_delivery_events_from_conn(db_conn, 1, 1, Some(0), limit)
             .expect("complete real database control");
         assert_eq!(expected.events.len(), limit);
         assert!(!expected.has_more);

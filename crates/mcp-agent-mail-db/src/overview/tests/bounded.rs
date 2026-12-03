@@ -138,7 +138,7 @@ fn cursors_include_negative_minimum_and_maximum_keys() {
         ),
     );
     execute(&conn, "BEGIN");
-    for index in 0..OVERVIEW_PAGE_ROWS + 1 {
+    for index in 0..=OVERVIEW_PAGE_ROWS {
         let index = i64::try_from(index).expect("small fixture index");
         let rowid = if index == 0 {
             i64::MIN

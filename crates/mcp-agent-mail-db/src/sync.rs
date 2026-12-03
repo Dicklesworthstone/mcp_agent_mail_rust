@@ -175,6 +175,7 @@ fn timeline_rows(
 
 /// Read the same message, reservation and registration events as robot
 /// timeline, without opening another connection to the serving mailbox.
+///
 /// Historical agents remain visible, and the release ledger takes precedence
 /// over the legacy release column. No read/ack receipts or identities change.
 #[allow(clippy::too_many_lines)]
@@ -2844,7 +2845,7 @@ mod tests {
             event.detail,
             ProjectTimelineEventDetail::Reservation { released: true, .. }
         )));
-        assert!(
+        assert_eq!(
             project_timeline_snapshot_from_conn(
                 &conn,
                 &project,
@@ -2853,8 +2854,8 @@ mod tests {
                 None
             )
             .unwrap()
-            .events
-            .is_empty()
+            .events,
+            []
         );
 
         for (legacy, ledger) in [(false, false), (true, false), (false, true)] {
@@ -2889,7 +2890,7 @@ mod tests {
             project_timeline_snapshot_from_conn(&conn, &project, 100, Some("message"), None)
                 .unwrap_err();
         assert!(error.to_string().contains("4 MiB"));
-        assert!(
+        assert_eq!(
             project_timeline_snapshot_from_conn(
                 &conn,
                 &project,
@@ -2898,8 +2899,8 @@ mod tests {
                 Some("RedFox")
             )
             .unwrap()
-            .events
-            .is_empty()
+            .events,
+            []
         );
 
         let conn = timeline_test_conn(false, false);
@@ -4058,7 +4059,7 @@ mod tests {
                     10,
                 )
                 .unwrap();
-                assert!(page.events.is_empty());
+                assert_eq!(page.events, []);
                 assert!(!page.has_more);
                 assert_eq!(page.next_cursor, baseline.tail_cursor);
                 assert_eq!(page.tail_cursor, baseline.tail_cursor);

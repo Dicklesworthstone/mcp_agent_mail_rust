@@ -7,7 +7,17 @@
 //! mailbox-wide recipient/message join. Older read-only schemas keep the
 //! original bounded scanner instead of creating indexes during an observation.
 
-use super::*;
+use std::collections::HashMap;
+
+use sqlmodel_core::{Row, Value};
+
+use super::{
+    ACK_OVERDUE_THRESHOLD_US, MESSAGES_SQL, OVERVIEW_PAGE_ROWS, OverviewProject, RECIPIENT_FILTER,
+    RECIPIENTS_SQL, Scan, ScanWork, bounded_query, full_index_with_prefix, integer, lookup_ids,
+    micros_ago, project, quoted_identifier, scan_pages,
+};
+use crate::error::DbError;
+use crate::pool::SyncQuery;
 
 const UNREAD_FILTER: &str = "read_ts IS NULL";
 const ACK_MESSAGES_SQL: &str = "SELECT id, project_id FROM messages";
@@ -291,8 +301,11 @@ fn count_read_ack_page(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Instant;
+
+    use super::super::{build_at, collect_recipients_scan};
+    use super::*;
+    use crate::DbConn;
 
     const NOW: i64 = 18_000_000_000;
 

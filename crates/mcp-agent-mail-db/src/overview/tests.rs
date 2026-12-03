@@ -736,7 +736,10 @@ fn cold_overview_works_read_only_and_preserves_the_callers_transaction() {
     assert_eq!(build(&conn).expect("nested read").len(), 1);
     execute(&conn, "ROLLBACK");
     execute(&conn, "PRAGMA query_only = ON");
-    assert!(build(&conn).expect("query-only read").is_empty());
+    assert_eq!(
+        build(&conn).expect("query-only read"),
+        Vec::<OverviewProject>::new()
+    );
 }
 
 #[test]
@@ -752,10 +755,9 @@ fn cold_overview_releases_its_savepoint_after_a_query_failure() {
         &conn,
         "CREATE TABLE message_recipients (message_id INTEGER, read_ts INTEGER, ack_ts INTEGER)",
     );
-    assert!(
-        build(&conn)
-            .expect("read after failed collection")
-            .is_empty()
+    assert_eq!(
+        build(&conn).expect("read after failed collection"),
+        Vec::<OverviewProject>::new()
     );
 }
 

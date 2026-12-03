@@ -4163,6 +4163,36 @@ impl DbPool {
         }
     }
 
+    /// Invalidate retained inbox counters after a direct mailbox write.
+    ///
+    /// Query-only and ordinary pools have distinct cache generations, but
+    /// their allocator identifies the same live mailbox generation.
+    pub fn invalidate_mailbox_inbox_stats(&self, agent_id: i64) {
+        let allocator = self.message_id_allocator();
+        let Some(registry) = MESSAGE_ID_ALLOCATORS.get() else {
+            return;
+        };
+        let generations = {
+            let entries = registry.lock().unwrap_or_else(PoisonError::into_inner);
+            entries
+                .values()
+                .filter_map(|entry| {
+                    let owner = entry
+                        .state
+                        .allocator
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    Arc::ptr_eq(&allocator, &owner).then_some(entry.cache_generation)
+                })
+                .collect::<Vec<_>>()
+        };
+        let namespace = self.cache_identity_namespace();
+        for generation in generations {
+            crate::cache::read_cache()
+                .invalidate_inbox_stats_scoped(&format!("{namespace}@{generation}"), agent_id);
+        }
+    }
+
     #[must_use]
     pub fn sqlite_identity_key(&self) -> String {
         // A recovery may replace the database file at this same path while

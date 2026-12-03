@@ -1396,11 +1396,7 @@ mod tests {
                 rows.iter()
                     .all(|row| row.released_ts.is_some_and(|ts| ts > 0))
             );
-            assert!(
-                journal::read_queued_release_intents(config)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert_eq!(journal::read_queued_release_intents(config).unwrap(), []);
         });
     }
 
@@ -1446,11 +1442,7 @@ mod tests {
                     row.path_pattern
                 );
             }
-            assert!(
-                journal::read_queued_release_intents(config)
-                    .unwrap()
-                    .is_empty()
-            );
+            assert_eq!(journal::read_queued_release_intents(config).unwrap(), []);
         });
     }
 

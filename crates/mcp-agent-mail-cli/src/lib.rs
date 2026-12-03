@@ -88,6 +88,7 @@ pub enum CliError {
 
 pub type CliResult<T> = Result<T, CliError>;
 
+#[cfg(test)]
 const UNKNOWN_SENDER_DISPLAY: &str = "[unknown sender]";
 pub const LEGACY_AM_SERVE_EXIT_CODE: i32 = 64;
 const LEGACY_AM_SERVE_CLASSIFICATION: &str = "legacy-subcommand-migration";
@@ -18036,9 +18037,11 @@ fn require_inbox_events_read_schema(
             .query_sync(&format!("PRAGMA index_info({index})"), &[])
             .map_err(|error| unavailable(format!("inspect {index}: {error}")))?
             .iter()
-            .map(|row| row.get_named::<String>("name"))
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| unavailable(format!("decode {index}: {error}")))?;
+            .map(|row| {
+                row.get_named::<String>("name")
+                    .map_err(|error| unavailable(format!("decode {index}: {error}")))
+            })
+            .collect::<CliResult<Vec<_>>>()?;
         if !columns
             .iter()
             .map(String::as_str)
@@ -28393,9 +28396,11 @@ fn preflight_project_adoption_state(
         .query_sync("SELECT name FROM sqlite_master WHERE type = 'table'", &[])
         .map_err(|error| CliError::Other(format!("adoption schema inventory failed: {error}")))?
         .iter()
-        .map(|row| row.get_named::<String>("name"))
-        .collect::<Result<std::collections::BTreeSet<_>, _>>()
-        .map_err(|error| CliError::Other(format!("adoption schema name failed: {error}")))?;
+        .map(|row| {
+            row.get_named::<String>("name")
+                .map_err(|error| CliError::Other(format!("adoption schema name failed: {error}")))
+        })
+        .collect::<CliResult<std::collections::BTreeSet<_>>>()?;
     let source_id = [Value::BigInt(source.id)];
     let source_target = [Value::BigInt(source.id), Value::BigInt(target.id)];
     let refuse = |reason: &str| {
@@ -28749,10 +28754,13 @@ fn rekey_project_adoption_state(
 }
 
 #[cfg(test)]
+type ProjectAdoptionTestHook = Box<dyn FnOnce() -> CliResult<()>>;
+
+#[cfg(test)]
 thread_local! {
-    static PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce() -> CliResult<()>>>> =
+    static PROJECT_ADOPTION_AFTER_MOVE_TEST_HOOK: std::cell::RefCell<Option<ProjectAdoptionTestHook>> =
         const { std::cell::RefCell::new(None) };
-    static PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce() -> CliResult<()>>>> =
+    static PROJECT_ADOPTION_BEFORE_COMMIT_TEST_HOOK: std::cell::RefCell<Option<ProjectAdoptionTestHook>> =
         const { std::cell::RefCell::new(None) };
 }
 

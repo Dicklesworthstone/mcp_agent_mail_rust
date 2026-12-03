@@ -6,7 +6,16 @@
 //! The canonical DB-layer query remains the oracle and the dense/schema fallback.
 //! No virtual recipient or receipt is ever written by this observation.
 
-use super::*;
+use std::collections::{HashMap, HashSet};
+
+use sqlmodel_core::{Row, Value};
+
+use super::{
+    OVERVIEW_PAGE_ROWS, OverviewProject, ScanWork, bounded_query, full_index_with_prefix, integer,
+    lookup_ids, project, quoted_identifier,
+};
+use crate::error::DbError;
+use crate::pool::SyncQuery;
 
 // Strategy limits, never result limits. Abandon the strategy BEFORE adding a
 // page's counters when either bound is exceeded, then use the canonical query.
@@ -215,9 +224,10 @@ impl Population {
     }
 
     fn eligible(&self, agent_id: i64, delta: &Delta) -> bool {
+        let sent_at = delta.created_ts;
         agent_id != delta.sender_id
             && self.viewers.get(&agent_id).is_some_and(|viewer| {
-                viewer.project_id == delta.project_id && viewer.inception_ts <= delta.created_ts
+                viewer.project_id == delta.project_id && viewer.inception_ts <= sent_at
             })
     }
 
@@ -552,8 +562,14 @@ impl Collector {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Instant;
+
+    use super::super::{
+        ACK_OVERDUE_THRESHOLD_US, build_at, collect_project_mailboxes, counts_snapshot_from_conn,
+        micros_ago,
+    };
+    use super::*;
+    use crate::DbConn;
 
     const NOW: i64 = 18_000_000_000;
     const SENT: i64 = NOW - ACK_OVERDUE_THRESHOLD_US - 1;
@@ -1073,7 +1089,9 @@ mod tests {
                 times[usize::from(optimized_first)].push(elapsed);
             }
         }
-        times.iter_mut().for_each(|values| values.sort_unstable());
+        for values in &mut times {
+            values.sort_unstable();
+        }
         eprintln!(
             "native shared phase, 1024 deliveries, 200 agents: canonical={:?}, population={:?}",
             times[0][3], times[1][3]
@@ -1605,7 +1623,9 @@ mod tests {
                     times[usize::from(recover)].push(elapsed);
                 }
             }
-            times.iter_mut().for_each(|values| values.sort_unstable());
+            for values in &mut times {
+                values.sort_unstable();
+            }
             eprintln!(
                 "native shared phase {name}: incumbent={:?}, scoped={:?}",
                 times[0][3], times[1][3]

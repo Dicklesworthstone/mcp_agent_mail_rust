@@ -937,9 +937,10 @@ fn collect_reservations(
             .collect::<Result<_, _>>()?;
         let mut released = HashSet::new();
         if has_ledger {
-            let releases = lookup_ids(conn, RELEASE_LOOKUP_SQL, "reservation_id", &[], &ids, work)?;
-            work.release_lookup_rows += releases.len();
-            for row in releases {
+            let ledger_rows =
+                lookup_ids(conn, RELEASE_LOOKUP_SQL, "reservation_id", &[], &ids, work)?;
+            work.release_lookup_rows += ledger_rows.len();
+            for row in ledger_rows {
                 released.insert(integer(&row, "reservation_id")?);
             }
         }
@@ -1273,7 +1274,7 @@ mod inventory_tests {
         let (_dir, conn) = fixture();
         execute(&conn, "CREATE INDEX by_project ON messages(project_id)");
         let (ids, work) = inventory(&conn, true);
-        assert!(ids.is_empty());
+        assert_eq!(ids, Vec::<i64>::new());
         assert_eq!(work.queries, 1);
         assert_eq!(work.rows[2], 0);
     }

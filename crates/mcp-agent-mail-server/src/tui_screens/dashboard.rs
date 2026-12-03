@@ -14,7 +14,7 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 use ftui::Style;
 use ftui::layout::Rect;
-use ftui::text::{Line, Span, Text};
+use ftui::text::{Line, Span, Text, display_width};
 use ftui::widgets::Widget;
 use ftui::widgets::block::Block;
 use ftui::widgets::borders::{BorderType, Borders};
@@ -47,6 +47,8 @@ use ftui_widgets::sparkline::Sparkline;
 
 /// Max event log entries kept in scroll-back.
 const EVENT_LOG_CAPACITY: usize = 2000;
+/// Budget for the strings owned by scrollback, independent of the source ring.
+const EVENT_LOG_MAX_TEXT_BYTES: usize = crate::tui_events::EVENT_RING_MAX_BYTES;
 const EVENT_INGEST_BATCH_LIMIT: usize = 1024;
 const SHIMMER_WINDOW_MICROS: i64 = 500_000;
 const SHIMMER_MAX_ROWS: usize = 5;
@@ -317,6 +319,7 @@ pub struct DashboardScreen {
     event_log: VecDeque<EventEntry>,
     /// Lower-cased searchable keys parallel to `event_log` for cheap query matching.
     event_log_search_keys: VecDeque<String>,
+    event_log_text_bytes: usize,
     /// Last sequence number consumed from the ring buffer.
     last_seq: u64,
     /// Scroll offset from the bottom (0 = auto-follow).
@@ -527,6 +530,7 @@ impl DashboardScreen {
         Self {
             event_log: VecDeque::with_capacity(EVENT_LOG_CAPACITY),
             event_log_search_keys: VecDeque::with_capacity(EVENT_LOG_CAPACITY),
+            event_log_text_bytes: 0,
             last_seq: 0,
             scroll_offset: 0,
             auto_follow: true,
@@ -644,7 +648,6 @@ impl DashboardScreen {
             }
             self.push_event_entry(format_event(event));
         }
-        self.trim_event_log();
         true
     }
 
@@ -707,7 +710,6 @@ impl DashboardScreen {
                     self.push_event_entry(format_event(&synthetic));
                     changed = true;
                 }
-                self.trim_event_log();
             }
             return changed;
         }
@@ -777,20 +779,27 @@ impl DashboardScreen {
         self.last_db_messages = snapshot.messages;
         self.last_db_reservations = snapshot.file_reservations;
         self.last_db_stats_gen = db_stats_gen;
-        self.trim_event_log();
         changed
     }
 
-    fn trim_event_log(&mut self) {
-        while self.event_log.len() > EVENT_LOG_CAPACITY {
-            self.event_log.pop_front();
-            self.event_log_search_keys.pop_front();
-        }
-    }
-
     fn push_event_entry(&mut self, entry: EventEntry) {
-        self.event_log_search_keys
-            .push_back(event_entry_search_key(&entry));
+        let search_key = event_entry_search_key(&entry);
+        let entry_bytes = event_entry_text_bytes(&entry, search_key.capacity());
+        if entry_bytes > EVENT_LOG_MAX_TEXT_BYTES {
+            return;
+        }
+        while self.event_log.len() >= EVENT_LOG_CAPACITY
+            || self.event_log_text_bytes > EVENT_LOG_MAX_TEXT_BYTES - entry_bytes
+        {
+            let oldest = self.event_log.pop_front().expect("scrollback has an entry");
+            let key = self
+                .event_log_search_keys
+                .pop_front()
+                .expect("scrollback entries and search keys stay in sync");
+            self.event_log_text_bytes -= event_entry_text_bytes(&oldest, key.capacity());
+        }
+        self.event_log_text_bytes += entry_bytes;
+        self.event_log_search_keys.push_back(search_key);
         self.event_log.push_back(entry);
     }
 
@@ -1330,10 +1339,11 @@ impl DashboardScreen {
     fn clamp_scroll_offset(&mut self) {
         if self.auto_follow {
             self.scroll_offset = 0;
-            return;
+        } else if self.scroll_offset > 0 {
+            self.refresh_visible_cache();
+            let max_scroll = self.cached_visible_indices.borrow().len().saturating_sub(1);
+            self.scroll_offset = self.scroll_offset.min(max_scroll);
         }
-        let max_scroll = self.visible_entries().len().saturating_sub(1);
-        self.scroll_offset = self.scroll_offset.min(max_scroll);
     }
 }
 
@@ -1533,21 +1543,25 @@ impl MailScreen for DashboardScreen {
         let mut current_gen = state.data_generation();
         let dirty = super::dirty_since(&self.last_data_gen, &current_gen);
 
-        if dirty.events && self.ingest_events(state) {
+        let events_changed = dirty.events && self.ingest_events(state);
+        if events_changed {
             self.invalidate_visible_cache();
             // The shared tick batch can end before the ring's tail. Each
             // admitted push consumes one sequence, so keep the unseen suffix
             // dirty until a later tick reaches it or finds no retained events.
             current_gen.event_total_pushed = current_gen.event_total_pushed.min(self.last_seq);
         }
-        if dirty.db_stats || !self.db_delta_baseline_ready {
+        let db_stats_changed = dirty.db_stats || !self.db_delta_baseline_ready;
+        if db_stats_changed {
             // Synthesize dashboard-friendly deltas from polled DB counters so
             // message/reservation movement remains visible even when no matching
             // domain events were emitted into the ring buffer.
             if self.ingest_db_delta_events(state, current_gen.db_stats_gen) {
                 self.invalidate_visible_cache();
             }
-            // Keep scroll offset in-bounds.
+        }
+        if events_changed || db_stats_changed {
+            // Byte-based event eviction can shrink the visible window on its own.
             self.clamp_scroll_offset();
         }
 
@@ -2081,6 +2095,10 @@ fn event_entry_search_key(entry: &EventEntry) -> String {
         entry.icon
     )
     .to_lowercase()
+}
+
+fn event_entry_text_bytes(entry: &EventEntry, search_key_capacity: usize) -> usize {
+    entry.timestamp.capacity() + entry.summary.capacity() + search_key_capacity
 }
 
 fn parse_tool_end_duration(summary: &str) -> Option<(String, u64)> {
@@ -6108,6 +6126,24 @@ fn pulsing_severity_badge(
     )
 }
 
+fn event_log_line(entry: &EventEntry, width: usize) -> String {
+    let mut line = format!(
+        "{:>6} {} {:<3} {} {:<10} ",
+        entry.seq,
+        entry.timestamp,
+        entry.severity.badge(),
+        entry.icon,
+        entry.kind.compact_label(),
+    );
+    let prefix_width = display_width(&line);
+    if prefix_width > width {
+        line.truncate(truncate(&line, width).len());
+    } else {
+        line.push_str(&truncate(&entry.summary, width - prefix_width));
+    }
+    line
+}
+
 /// Render the scrollable event log.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_event_log(
@@ -6232,16 +6268,7 @@ fn render_event_log(
         .iter()
         .enumerate()
         .map(|(idx, entry)| {
-            let raw_line = format!(
-                "{:>6} {} {:<3} {} {:<10} {}",
-                entry.seq,
-                entry.timestamp,
-                entry.severity.badge(),
-                entry.icon,
-                entry.kind.compact_label(),
-                entry.summary
-            );
-            let line = truncate(&raw_line, line_width_budget).into_owned();
+            let line = event_log_line(entry, line_width_budget);
             if let Some(progress) = shimmer_progresses.get(idx).and_then(|p| *p) {
                 shimmerize_plain_text(&line, progress, SHIMMER_HIGHLIGHT_WIDTH)
             } else {
@@ -7902,6 +7929,86 @@ mod tests {
 
         assert!(screen.ingest_events(&state));
         assert_eq!(screen.event_log.len(), 2);
+    }
+
+    #[test]
+    fn dashboard_scrollback_bounds_rendered_events_and_search_keys() {
+        let state = TuiSharedState::new(&Config::default());
+        let mut screen = DashboardScreen::new();
+        let long_path = "a".repeat(128 * 1024);
+        let mut seq = 0;
+        // The events fit in the source ring. Their formatted summaries and
+        // lowercased search keys together exceed that ring's byte budget.
+        for tick in 1..=8 {
+            for _ in 0..40 {
+                seq += 1;
+                let prefix = if seq <= 2 { "early/" } else { "" };
+                assert!(state.push_event(MailEvent::reservation_granted(
+                    "BlueFox",
+                    vec![format!("{prefix}event-{seq:04}/{long_path}")],
+                    false,
+                    300,
+                    "project",
+                )));
+            }
+            screen.tick(tick, &state);
+            assert_eq!(screen.last_seq, seq);
+            if tick == 1 {
+                screen.set_query_interaction("early/", false);
+                let home = Event::Key(ftui::KeyEvent::new(KeyCode::Home));
+                screen.update(&home, &state);
+                assert_eq!(screen.scroll_offset, 1);
+            }
+        }
+
+        let retained_bytes: usize = screen
+            .event_log
+            .iter()
+            .zip(&screen.event_log_search_keys)
+            .map(|(event, key)| {
+                event.timestamp.capacity() + event.summary.capacity() + key.capacity()
+            })
+            .sum();
+        assert!(
+            retained_bytes <= crate::tui_events::EVENT_RING_MAX_BYTES,
+            "dashboard retained {retained_bytes} bytes of formatted event text"
+        );
+        assert_eq!(screen.event_log.len(), screen.event_log_search_keys.len());
+        assert!(screen.event_log.front().unwrap().seq > 1);
+        assert_eq!(screen.event_log.back().unwrap().seq, seq);
+        assert_eq!(screen.scroll_offset, 0);
+        assert_eq!(screen.visible_entries(), [] as [&EventEntry; 0]);
+
+        screen.set_query_interaction("event-0320", false);
+        let visible = screen.visible_entries();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].seq, seq);
+        assert!(visible[0].summary.ends_with(&long_path));
+    }
+
+    #[test]
+    fn event_log_line_preserves_clipping_with_a_long_summary() {
+        let entry = format_event(&MailEvent::reservation_granted(
+            "BlueFox",
+            vec![format!("界{}", "a".repeat(128 * 1024))],
+            false,
+            300,
+            "project",
+        ));
+        let full_line = format!(
+            "{:>6} {} {:<3} {} {:<10} {}",
+            entry.seq,
+            entry.timestamp,
+            entry.severity.badge(),
+            entry.icon,
+            entry.kind.compact_label(),
+            entry.summary,
+        );
+        for width in [1, 16, 48, 120] {
+            let line = event_log_line(&entry, width);
+            assert_eq!(line.as_str(), truncate(&full_line, width).as_ref());
+            assert!(line.capacity() < entry.summary.len());
+        }
     }
 
     #[test]

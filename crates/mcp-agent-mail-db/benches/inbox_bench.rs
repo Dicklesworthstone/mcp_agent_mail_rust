@@ -419,7 +419,7 @@ fn bench_inbox_delivery_cursor(c: &mut Criterion) {
                 let page = read();
                 assert_eq!(page.tail_cursor, *tail);
                 if mode == "empty_tail" {
-                    assert!(page.events.is_empty());
+                    assert_eq!(page.events, []);
                     assert!(!page.has_more);
                     assert_eq!(page.next_cursor, *tail);
                 } else {

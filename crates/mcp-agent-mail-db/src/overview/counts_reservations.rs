@@ -5,7 +5,18 @@
 //! unknown project with at least one active, unreleased reservation can do so.
 //! All reads use the caller's overview snapshot; no schema or data is written.
 
-use super::*;
+use std::collections::{HashMap, HashSet};
+
+use sqlmodel_core::{Row, Value};
+
+use super::{
+    OverviewProject, RELEASE_LOOKUP_SQL, ScanWork, active_reservation_candidate_sql, bounded_query,
+    has_file_reservation_release_ledger, has_file_reservations_released_ts_column, integer,
+    lookup_ids, project, project_inventory_index, quoted_identifier, scan_reservation_pages,
+    scan_reservation_pages_while,
+};
+use crate::error::DbError;
+use crate::pool::SyncQuery;
 
 const RESERVATION_PROJECTS_SQL: &str = "SELECT project_id FROM file_reservations";
 const INITIAL_PAGES: usize = 4;
@@ -187,8 +198,14 @@ fn seek_unknown_projects(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::time::Instant;
+
+    use super::super::{
+        OVERVIEW_PAGE_ROWS, OverviewCounts, build_at, build_at_mode, collect_reservations,
+        counts_snapshot_from_conn,
+    };
+    use super::*;
+    use crate::DbConn;
 
     const NOW: i64 = 18_000_000_000;
 
@@ -397,7 +414,10 @@ mod tests {
             "INSERT INTO file_reservation_releases VALUES (99999, NULL)",
         );
         compare(&conn, NOW);
-        assert!(build_at_mode(&conn, NOW, true).unwrap().0.is_empty());
+        assert_eq!(
+            build_at_mode(&conn, NOW, true).unwrap().0,
+            Vec::<OverviewProject>::new()
+        );
     }
 
     #[test]
@@ -506,7 +526,10 @@ mod tests {
         assert_eq!(build_at_mode(&conn, NOW, true).unwrap().0.len(), 1);
         execute(&conn, "ROLLBACK");
         execute(&conn, "PRAGMA query_only = ON");
-        assert!(build_at_mode(&conn, NOW, true).unwrap().0.is_empty());
+        assert_eq!(
+            build_at_mode(&conn, NOW, true).unwrap().0,
+            Vec::<OverviewProject>::new()
+        );
         execute(&conn, "PRAGMA query_only = OFF");
         execute(&conn, "DROP TABLE file_reservation_releases");
         execute(

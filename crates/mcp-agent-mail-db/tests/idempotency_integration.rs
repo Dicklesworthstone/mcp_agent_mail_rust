@@ -691,7 +691,7 @@ fn assert_live_salvage_preserves_reply_retry(archive_reply: bool, remap_parent: 
         ..Default::default()
     })
     .unwrap();
-    let replay = reply_idem(
+    let recovered_outcome = reply_idem(
         &recovered_pool,
         expected.project_id,
         expected.sender_id,
@@ -700,8 +700,8 @@ fn assert_live_salvage_preserves_reply_retry(archive_reply: bool, remap_parent: 
         KEY,
         &fingerprint,
     );
-    let IdempotentOutcome::Replayed(replayed) = replay else {
-        panic!("recovered reply must replay: {replay:?}");
+    let IdempotentOutcome::Replayed(replayed) = recovered_outcome else {
+        panic!("recovered reply must replay: {recovered_outcome:?}");
     };
     assert_eq!(
         serde_json::to_value(replayed).unwrap(),

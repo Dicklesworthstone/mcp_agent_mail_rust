@@ -562,9 +562,10 @@ fn timeout_diagnostics_response(
 }
 
 fn coalescer_latency_health_level(
-    coalescer_p99_us: u64,
+    storage: &mcp_agent_mail_core::metrics::StorageMetricsSnapshot,
     configured_bound_ms: u64,
 ) -> mcp_agent_mail_core::HealthLevel {
+    let coalescer_p99_us = storage.commit_queue_latency_recent_us.p99;
     let client_deadline_us =
         mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS.saturating_mul(1_000);
     let degraded_bound_us = configured_bound_ms
@@ -2360,12 +2361,13 @@ pub struct CommitCoalescerHealthResponse {
     #[serde(default)]
     pub retired_requests_total: u64,
     pub sync_fallbacks_total: u64,
+    /// Process-lifetime queue latency summary.
     pub latency_p50_ms: u64,
     pub latency_p95_ms: u64,
     pub latency_p99_ms: u64,
     /// Configured p99 bound below the 30-second client deadline.
     pub degraded_p99_bound_ms: u64,
-    /// True when p99 has reached the configured functional-degradation bound.
+    /// True when recent p99 has reached the configured functional-degradation bound.
     pub functionally_degraded: bool,
     pub over_80_for_s: u64,
     pub warning: bool,
@@ -2732,9 +2734,10 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS.saturating_mul(1_000),
     );
     let coalescer_latency_level = coalescer_latency_health_level(
-        metrics.storage.commit_queue_latency_us.p99,
+        &metrics.storage,
         config.health_commit_coalescer_p99_degraded_ms,
     );
+    let recent_coalescer_latency = &metrics.storage.commit_queue_latency_recent_us;
     let coalescer_retirement_level = if metrics.storage.commit_retired_requests_total > 0 {
         mcp_agent_mail_core::HealthLevel::Yellow
     } else {
@@ -2903,11 +2906,17 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         HealthLevelContributor {
             name: "coalescer_latency".to_string(),
             level: coalescer_latency_level.to_string(),
-            detail: format!(
-                "commit coalescer p99 {} ms (degraded at {} ms)",
-                metrics.storage.commit_queue_latency_us.p99 / 1_000,
-                config.health_commit_coalescer_p99_degraded_ms
-            ),
+            detail: if recent_coalescer_latency.count == 0 {
+                "no recent commit coalescer latency samples".to_string()
+            } else {
+                format!(
+                    "recent commit coalescer p99 {} ms (degraded at {} ms, red at {} ms, {} samples)",
+                    recent_coalescer_latency.p99 / 1_000,
+                    config.health_commit_coalescer_p99_degraded_ms,
+                    mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS,
+                    recent_coalescer_latency.count,
+                )
+            },
         },
         HealthLevelContributor {
             name: "coalescer_retirements".to_string(),
@@ -7599,18 +7608,49 @@ mod tests {
     #[test]
     fn coalescer_tail_latency_never_leaves_health_green_past_its_bound() {
         use mcp_agent_mail_core::HealthLevel;
+        use mcp_agent_mail_core::metrics::StorageMetricsSnapshot;
 
+        let mut storage = StorageMetricsSnapshot::default();
+        storage.commit_queue_latency_recent_us.count = 1;
+        storage.commit_queue_latency_recent_us.p99 = 14_999_999;
         assert_eq!(
-            coalescer_latency_health_level(14_999_000, 15_000),
+            coalescer_latency_health_level(&storage, 15_000),
             HealthLevel::Green
         );
+        storage.commit_queue_latency_recent_us.p99 = 15_000_000;
         assert_eq!(
-            coalescer_latency_health_level(15_000_000, 15_000),
+            coalescer_latency_health_level(&storage, 15_000),
             HealthLevel::Yellow
         );
+        storage.commit_queue_latency_recent_us.p99 = 30_000_000;
         assert_eq!(
-            coalescer_latency_health_level(30_000_000, 15_000),
+            coalescer_latency_health_level(&storage, 15_000),
             HealthLevel::Red
+        );
+    }
+
+    #[test]
+    fn coalescer_lifetime_tail_does_not_keep_idle_health_red() {
+        use mcp_agent_mail_core::HealthLevel;
+        use mcp_agent_mail_core::metrics::{GlobalMetrics, RecentHistogramSnapshot};
+
+        let metrics = GlobalMetrics::default();
+        metrics.storage.commit_queue_latency_us.record(33_000_000);
+        let mut storage = metrics.snapshot().storage;
+        assert_eq!(storage.commit_pending_requests, 0);
+        assert_eq!(
+            coalescer_latency_health_level(&storage, 15_000),
+            HealthLevel::Red
+        );
+
+        storage.commit_queue_latency_recent_us = RecentHistogramSnapshot {
+            window_secs: storage.commit_queue_latency_recent_us.window_secs,
+            ..RecentHistogramSnapshot::default()
+        };
+        assert!(storage.commit_queue_latency_us.p99 >= 30_000_000);
+        assert_eq!(
+            coalescer_latency_health_level(&storage, 15_000),
+            HealthLevel::Green
         );
     }
 

@@ -2765,10 +2765,29 @@ fn next_pending_state(
             record: Err(state_error("outbox", "record exceeds bounded size limit")),
         }));
     }
+    // Inspect only versions while refusing ambiguity. A second damaged row
+    // has not passed the payload-size check and must not be materialized.
+    let rows = query(
+        conn,
+        &format!(
+            "SELECT version FROM {} WHERE version = ? LIMIT 2",
+            kind.table(),
+        ),
+        &[Value::BigInt(version)],
+    )?;
+    if rows.len() != 1 {
+        return Err(state_error(
+            "outbox snapshot",
+            "selected version disappeared or is ambiguous",
+        ));
+    }
     let columns = pending_state_payload_columns(kind);
     let rows = query(
         conn,
-        &format!("SELECT {columns} FROM {} WHERE version = ?", kind.table()),
+        &format!(
+            "SELECT {columns} FROM {} WHERE version = ? LIMIT 1",
+            kind.table()
+        ),
         &[Value::BigInt(version)],
     )?;
     let row = rows
@@ -3680,6 +3699,48 @@ mod tests {
         assert_eq!(received, 2);
         assert!(pending_state_exists(&conn).unwrap());
         conn.execute_raw("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn pending_state_duplicate_version_cannot_select_one_snapshot() {
+        fn check(conn: &impl SyncQuery) {
+            populate_database(conn);
+            install_pending_state_schema(conn);
+            conn.execute_raw(
+                "UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41; \
+                 UPDATE project_mailbox_receipts SET ack_ts = 555 WHERE message_id = 52; \
+                 UPDATE agent_links SET status = 'blocked' WHERE id = 93; \
+                 INSERT INTO agent_links VALUES (94,19,29,7,17,'approved','reverse',11,21,NULL)",
+            )
+            .unwrap();
+            for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+                let first = next_pending_state(conn, kind, 0).unwrap().unwrap();
+                first.record.unwrap();
+                // Simulate loss of the unique constraint while retaining two
+                // different, individually valid source snapshots.
+                let table = kind.table();
+                conn.execute_raw(&format!(
+                    "ALTER TABLE {table} RENAME TO retained_{table}; \
+                     CREATE TABLE {table} AS SELECT * FROM retained_{table}; \
+                     UPDATE {table} SET version = 1",
+                ))
+                .unwrap();
+                let error = match next_pending_state(conn, kind, 0) {
+                    Ok(_) => panic!("ambiguous version selected a snapshot"),
+                    Err(error) => error,
+                };
+                assert!(error.to_string().contains("ambiguous"), "{error}");
+                assert_eq!(
+                    query(conn, &format!("SELECT COUNT(*) AS n FROM {table}"), &[]).unwrap()[0]
+                        .get_named::<i64>("n")
+                        .unwrap(),
+                    2,
+                    "refusal must retain both pending snapshots",
+                );
+            }
+        }
+        check(&crate::CanonicalDbConn::open_memory().unwrap());
+        check(&crate::DbConn::open_memory().unwrap());
     }
 
     #[test]

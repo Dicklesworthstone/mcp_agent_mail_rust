@@ -5447,9 +5447,9 @@ pub async fn fetch_inbox(
                 &shared_ids,
                 &|| ctx.ensure_live().is_ok(),
             );
-            // Publication can fail after COMMIT. Invalidate that state too.
-            mcp_agent_mail_db::read_cache()
-                .invalidate_inbox_stats_scoped(live_sqlite_path, agent_id);
+            // The direct receipt write can commit before publication fails.
+            // Refresh ordinary pools that share the mailbox with this read lane.
+            read_pool.invalidate_mailbox_inbox_stats(agent_id);
             match outcome {
                 Outcome::Ok(Some(batch)) => {
                     apply_auto_read_timestamp(&mut messages, &batch.message_ids, batch.read_ts);
@@ -7365,6 +7365,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn fetch_inbox_live_read_receipts_preserve_peek_and_ack_state() {
         let signals = tempfile::tempdir().expect("test signals directory");
         let overrides = [
@@ -7410,7 +7411,31 @@ mod tests {
                     outcome => panic!("seed live message: {outcome:?}"),
                 };
                 let mut first_read_ts = None;
+                let recipient_id = recipient.id.unwrap();
+                let cache_scope = pool.read_cache_scope();
                 for mark_read in [Some(false), None, Some(false), Some(true)] {
+                    // Warm the actual stable-pool cache from SQLite. The live
+                    // query-only fetch uses another pool and bypasses retained
+                    // rows, but its synchronous receipt write changes this
+                    // cached pool's underlying database too.
+                    mcp_agent_mail_db::read_cache()
+                        .invalidate_inbox_stats_scoped(cache_scope, recipient_id);
+                    let cache_warm_started = std::time::Instant::now();
+                    let before_stats = queries::get_inbox_stats(&cx, &pool, recipient_id)
+                        .await
+                        .into_result()
+                        .expect("read inbox stats before fetch")
+                        .expect("received message has materialized stats");
+                    assert_eq!(
+                        before_stats.unread_count,
+                        i64::from(first_read_ts.is_none())
+                    );
+                    assert!(
+                        mcp_agent_mail_db::read_cache()
+                            .get_inbox_stats_scoped(cache_scope, recipient_id)
+                            .is_some(),
+                        "the control must exercise a retained stable-pool cache"
+                    );
                     let config = Config::get();
                     assert_eq!(
                         mcp_agent_mail_storage::emit_notification_signal(
@@ -7468,6 +7493,33 @@ mod tests {
                     );
                     assert!(ack_ts.is_none(), "reading must not acknowledge a message");
                     assert!(messages[0]["ack_ts"].is_null());
+                    let stats_rows = conn
+                        .query_sync("SELECT agent_id, unread_count FROM inbox_stats", &[])
+                        .expect("read the independently stored inbox counters");
+                    assert_eq!(stats_rows.len(), 1);
+                    assert_eq!(
+                        stats_rows[0].get_named::<i64>("agent_id").unwrap(),
+                        recipient_id
+                    );
+                    let stored_unread = stats_rows[0].get_named::<i64>("unread_count").unwrap();
+                    assert_eq!(
+                        stored_unread,
+                        i64::from(read_ts.is_none()),
+                        "the materialized SQLite counter must match the actual receipt"
+                    );
+                    let after_stats = queries::get_inbox_stats(&cx, &pool, recipient_id)
+                        .await
+                        .into_result()
+                        .expect("read inbox stats after fetch")
+                        .expect("receipt updates preserve materialized stats");
+                    assert!(
+                        cache_warm_started.elapsed() < std::time::Duration::from_secs(25),
+                        "cache observation exceeded 25 seconds (30-second TTL); inconclusive"
+                    );
+                    assert_eq!(
+                        after_stats.unread_count, stored_unread,
+                        "fetch read receipts must invalidate the stable pool's cached unread count"
+                    );
                     let pending =
                         mcp_agent_mail_storage::list_pending_signals(&config, Some(&project.slug));
                     assert_eq!(pending.is_empty(), mark_read.unwrap_or(true));
@@ -9584,7 +9636,7 @@ mod tests {
                                     "token" => assert!(hook_ctx.request_cancellation().cancel()),
                                     "scope" => drop(ended_scope.take()),
                                     "deadline" => drop(
-                                        hook_ctx.with_budget_ceiling(
+                                        hook_ctx.clone().with_budget_ceiling(
                                             asupersync::Budget::new()
                                                 .with_deadline(asupersync::Time::ZERO),
                                         ),
