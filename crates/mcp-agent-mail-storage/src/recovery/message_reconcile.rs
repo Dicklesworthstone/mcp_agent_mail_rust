@@ -11,9 +11,10 @@ mod attachments;
 mod cancellable_tests;
 pub mod database;
 mod identity;
+mod publication;
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -769,42 +770,7 @@ fn artifact_missing(
 }
 
 fn publish_missing_file(path: &Path, bytes: &[u8]) -> crate::Result<()> {
-    crate::ensure_parent_dir(path)?;
-    if crate::path_existing_prefix_has_symlink(path)? {
-        return Err(invalid(
-            "archive reconciliation authority changed before publication",
-        ));
-    }
-    let parent = path
-        .parent()
-        .ok_or_else(|| invalid("archive artifact has no parent"))?;
-    let mut staged = tempfile::Builder::new()
-        .prefix(".message-reconcile-")
-        .tempfile_in(parent)?;
-    staged.write_all(bytes)?;
-    staged.as_file().sync_all()?;
-    match staged.persist_noclobber(path) {
-        Ok(file) => {
-            file.sync_all()?;
-            #[cfg(unix)]
-            std::fs::File::open(parent)?.sync_all()?;
-            Ok(())
-        }
-        Err(error) => {
-            // Preserve the candidate too: a raced-in destination is never
-            // replaced, and the error does not erase either piece of evidence.
-            let kept = error.file.keep().map_err(|error| error.error)?;
-            drop(kept.0);
-            Err(crate::recovery::contextual_io_error(
-                format!(
-                    "archive publication refused; candidate retained at {}",
-                    kept.1.display(),
-                ),
-                error.error,
-            )
-            .into())
-        }
-    }
+    publication::publish_missing_file(path, bytes).map_err(StorageError::from)
 }
 
 /// Read a surviving canonical/outbox artifact with a bounded no-follow open.
@@ -853,6 +819,7 @@ fn read_surviving_message_bounded(
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::io::Write as _;
     use std::path::PathBuf;
 
     pub(super) fn fixture() -> (

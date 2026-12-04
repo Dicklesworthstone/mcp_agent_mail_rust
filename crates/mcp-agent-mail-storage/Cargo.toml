@@ -40,6 +40,11 @@ fastmcp-core.workspace = true
 mime_guess = "2.0"
 # Reconciliation publishes private, fsynced candidates without replacing evidence.
 tempfile = "3"
+# Retain directory authorities while publishing recovered message artifacts.
+cap-std.workspace = true
+cap-fs-ext.workspace = true
+same-file.workspace = true
+rustix.workspace = true
 
 [features]
 default = ["mcp-agent-mail-db/default"]

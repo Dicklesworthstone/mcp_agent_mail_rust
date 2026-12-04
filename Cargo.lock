@@ -5443,6 +5443,8 @@ version = "0.3.41"
 dependencies = [
  "asupersync",
  "base64 0.23.1",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "criterion",
  "fastmcp-core",
@@ -5456,6 +5458,8 @@ dependencies = [
  "mime_guess",
  "nix 0.32.0",
  "regex",
+ "rustix 1.1.5",
+ "same-file",
  "serde",
  "serde_json",
  "sha1",
