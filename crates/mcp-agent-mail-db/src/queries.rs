@@ -20937,7 +20937,7 @@ pub async fn ensure_product(
                     return Outcome::Err(error);
                 }
                 let publication = match publication
-                    .map(|publication| publication.before_commit(&*conn))
+                    .map(|publication| publication.before_commit(tracked.inner))
                     .transpose()
                 {
                     Ok(publication) => publication,
@@ -20948,7 +20948,7 @@ pub async fn ensure_product(
                 };
                 try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
                 if let Some(publication) = publication
-                    && let Err(error) = publication.publish(&*conn, fresh.id.unwrap_or(0))
+                    && let Err(error) = publication.publish(tracked.inner, fresh.id.unwrap_or(0))
                 {
                     return Outcome::Err(error);
                 }
@@ -21016,7 +21016,7 @@ pub async fn link_product_to_projects(
         }
 
         let publication = match publication
-            .map(|publication| publication.before_commit(&*conn))
+            .map(|publication| publication.before_commit(tracked.inner))
             .transpose()
         {
             Ok(publication) => publication,
@@ -21028,7 +21028,7 @@ pub async fn link_product_to_projects(
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
 
         if let Some(publication) = publication
-            && let Err(error) = publication.publish(&*conn, product_id)
+            && let Err(error) = publication.publish(tracked.inner, product_id)
         {
             return Outcome::Err(error);
         }
