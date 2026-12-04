@@ -41,8 +41,9 @@ use mcp_agent_mail_core::config::Config;
 use mcp_agent_mail_core::models::{VALID_ADJECTIVES, VALID_NOUNS};
 use mcp_agent_mail_db::{DbPool, DbPoolConfig, micros_to_iso, queries};
 use mcp_agent_mail_storage::{
-    WbqEnqueueResult, WriteOp, enqueue_async_commit, ensure_archive, ensure_archive_root,
-    flush_async_commits, get_commit_coalescer, wbq_enqueue, wbq_flush, wbq_start, wbq_stats,
+    AsyncCommitFlushStatus, WbqEnqueueResult, WbqFlushOutcome, WriteOp, enqueue_async_commit,
+    ensure_archive, ensure_archive_root, flush_async_commits, flush_async_commits_with_timeout,
+    get_commit_coalescer, wbq_enqueue, wbq_flush, wbq_flush_status, wbq_start, wbq_stats,
     write_agent_profile_with_config, write_message_bundle,
 };
 use tempfile::TempDir;
@@ -2191,13 +2192,13 @@ fn stress_150_agent_message_storm() {
 #[test]
 fn stress_100_agent_full_lifecycle() {
     let tmp = TempDir::new().unwrap();
-    let config = test_config(tmp.path());
+    let config = test_config(&tmp.path().join("storage"));
     let db_path = tmp
         .path()
         .join(format!("stress_lifecycle_{}.db", unique_suffix()));
     let pool_config = DbPoolConfig {
         database_url: format!("sqlite:///{}", db_path.display()),
-        storage_root: Some(db_path.parent().unwrap().join("storage")),
+        storage_root: Some(config.storage_root.clone()),
         max_connections: 100,
         min_connections: 25,
         acquire_timeout_ms: 120_000,
@@ -2465,8 +2466,10 @@ fn stress_100_agent_full_lifecycle() {
                                 Outcome::Ok(_) => {
                                     counters[10].fetch_add(1, Ordering::Relaxed);
                                 }
-                                _ => {
-                                    counters[11].fetch_add(1, Ordering::Relaxed);
+                                other => {
+                                    if counters[11].fetch_add(1, Ordering::Relaxed) < 5 {
+                                        eprintln!("lifecycle ACK failed: {other:?}");
+                                    }
                                 }
                             }
                             thread_latencies.push(op_start.elapsed().as_micros() as u64);
@@ -3109,13 +3112,13 @@ fn stress_sustained_100_agents_60s() {
         .unwrap_or(200);
 
     let tmp = TempDir::new().unwrap();
-    let config = test_config(tmp.path());
+    let config = test_config(&tmp.path().join("storage"));
     let db_path = tmp
         .path()
         .join(format!("stress_endurance_{}.db", unique_suffix()));
     let pool_config = DbPoolConfig {
         database_url: format!("sqlite:///{}", db_path.display()),
-        storage_root: Some(db_path.parent().unwrap().join("storage")),
+        storage_root: Some(config.storage_root.clone()),
         max_connections: 100,
         min_connections: 25,
         acquire_timeout_ms: 120_000,
@@ -3287,17 +3290,15 @@ fn stress_sustained_100_agents_60s() {
                                     "thread_id": tid,
                                     "created_ts": micros_to_iso(msg_result.created_ts),
                                 });
-                                write_message_bundle(
-                                    &archive,
-                                    &config,
-                                    &msg_json,
-                                    &format!("Body {w}-{op_counter}"),
-                                    agent_name_str,
-                                    std::slice::from_ref(rname),
-                                    &[],
-                                    None,
-                                )
-                                .is_ok()
+                                wbq_enqueue(WriteOp::MessageBundle {
+                                    project_slug: archive.slug.clone(),
+                                    config: config.clone(),
+                                    message_json: msg_json,
+                                    body_md: format!("Body {w}-{op_counter}"),
+                                    sender: agent_name_str.clone(),
+                                    recipients: vec![rname.clone()],
+                                    extra_paths: Vec::new(),
+                                }) == WbqEnqueueResult::Enqueued
                             }
                             7..=12 => {
                                 // 30% inbox fetch
@@ -3429,11 +3430,12 @@ fn stress_sustained_100_agents_60s() {
         let ops_done = Arc::clone(&ops_done);
         let errors = Arc::clone(&errors);
         std::thread::spawn(move || {
+            let storage = &mcp_agent_mail_core::global_metrics().storage;
             while !stop.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_secs(5));
                 let wbq = wbq_stats();
                 eprintln!(
-                    "[endurance-progress] t={:>4}s phase={} ops_ok={} errors={} wbq_enqueued={} wbq_drained={} wbq_errors={}",
+                    "[endurance-progress] t={:>4}s phase={} ops_ok={} errors={} wbq_enqueued={} wbq_drained={} wbq_errors={} commit_enqueued={} commit_drained={} commit_retired={}",
                     start.elapsed().as_secs(),
                     if phase.load(Ordering::Relaxed) == 0 {
                         "workers"
@@ -3445,6 +3447,9 @@ fn stress_sustained_100_agents_60s() {
                     wbq.enqueued,
                     wbq.drained,
                     wbq.errors,
+                    storage.commit_enqueued_total.load(),
+                    storage.commit_drained_total.load(),
+                    storage.commit_retired_requests_total.load(),
                 );
             }
         })
@@ -3456,10 +3461,13 @@ fn stress_sustained_100_agents_60s() {
     }
 
     progress_phase.store(1, Ordering::Relaxed);
-    flush_async_commits();
-    wbq_flush();
+    // Bundle materialization can enqueue commits, so wait for WBQ first.
+    let write_behind = wbq_flush_status();
+    let commits = flush_async_commits_with_timeout(Duration::from_secs(30));
     progress_stop.store(true, Ordering::Relaxed);
     progress.join().expect("progress reporter panicked");
+    assert_eq!(write_behind, WbqFlushOutcome::Drained);
+    assert_eq!(commits, AsyncCommitFlushStatus::Drained);
 
     let elapsed = start.elapsed();
     let rss_after = rss_kb();
@@ -3505,6 +3513,8 @@ fn stress_sustained_100_agents_60s() {
     }
 
     let wbq = wbq_stats();
+    assert!(wbq.enqueued > 0, "endurance must exercise write-behind");
+    assert_eq!(wbq.enqueued, wbq.drained, "write-behind must drain");
     let coalescer_stats = get_commit_coalescer().stats();
     eprintln!(
         "  WBQ: enqueued={}, drained={}, errors={}, fallbacks={}",

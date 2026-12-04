@@ -10288,12 +10288,22 @@ fn wait_for_commit_flush(
     }
 }
 
+static RECOVERY_ARCHIVE_PUBLISHER: Mutex<()> = Mutex::new(());
+
 /// Commit each recovery publication as one consistent generation. Holding the
 /// DB-owned publication lock binds the current witness to durable per-key debt
 /// from every producer; temporary files, the outbox and locks stay out of Git.
 /// Returns true if background publication should back off before retrying.
 fn publish_pending_recovery_state() -> bool {
     use mcp_agent_mail_db::recovery_state;
+
+    // Let one worker take the bounded fence wait. Other coalescer workers
+    // can check their ordinary queues instead of waiting on the same debt.
+    let _publisher = match RECOVERY_ARCHIVE_PUBLISHER.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return true,
+    };
 
     let mut busy = false;
     for root in recovery_state::pending_archive_roots(false) {
@@ -45950,6 +45960,18 @@ mod tests {
         );
         assert_eq!(retained, initial);
         assert_eq!(epoch_after, epoch, "deferral opened a mutation window");
+
+        // Model a second coalescer worker while the publisher is between
+        // admission and its first fence attempt. The fence itself is now free.
+        let publisher = RECOVERY_ARCHIVE_PUBLISHER.lock().unwrap();
+        let epoch = archive_mutation_epoch();
+        let deferred = publish_pending_recovery_state();
+        let epoch_after = archive_mutation_epoch();
+        let retained = fs::read(&pending).unwrap();
+        drop(publisher);
+        assert!(deferred, "a second worker entered recovery publication");
+        assert_eq!(epoch_after, epoch, "a second worker opened the fence");
+        assert_eq!(retained, initial);
 
         assert!(!publish_pending_recovery_state());
         assert!(fs::read(&pending).unwrap().is_empty());
