@@ -414,6 +414,23 @@ pub(crate) enum ReceiptWriteError {
 }
 
 impl ReceiptWriteError {
+    pub(crate) fn for_publication(self) -> Self {
+        match self {
+            Self::Database(error) => {
+                Self::Database(crate::recovery_state::receipt_publication_error(error))
+            }
+            error => error,
+        }
+    }
+
+    fn is_publication_failure(&self) -> bool {
+        match self {
+            Self::ArchiveBusy => true,
+            Self::Database(error) => crate::recovery_state::is_publication_error(error),
+            Self::Cancelled(_) => false,
+        }
+    }
+
     pub(crate) fn into_database_error(self) -> DbError {
         match self {
             Self::Database(error) => error,
@@ -2269,17 +2286,27 @@ impl<'a> SyncWriteTransaction<'a> {
         let conn = self.conn;
         let result = result.and_then(|value| {
             let commit = || {
-                checkpoint()?;
                 self.commit()?;
                 Ok(value)
             };
             if let Some(publication) = publication {
-                publication.commit(conn, commit)
+                publication.commit(conn, checkpoint, commit)
             } else {
+                checkpoint()?;
                 commit()
             }
         });
-        self.finish_result(result)
+        let publication_failed = result
+            .as_ref()
+            .is_err_and(ReceiptWriteError::is_publication_failure);
+        let result = self.finish_result(result);
+        if publication_failed {
+            // Rollback can add SQL diagnostics. Keep recovery failure visible
+            // to the inbox caller that otherwise treats SQL errors as best effort.
+            result.map_err(ReceiptWriteError::for_publication)
+        } else {
+            result
+        }
     }
 
     fn commit(&mut self) -> Result<(), DbError> {
@@ -6159,6 +6186,94 @@ mod tests {
                 assert_eq!(committed.message_ids, vec![first, second]);
             });
         }
+    }
+
+    #[test]
+    fn final_receipt_cancellation_preserves_the_completed_archive_witness() {
+        write_failure_fixture(|conn, _, recipient, first, second| {
+            let root = tempfile::tempdir().unwrap();
+            crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
+            let witness = || crate::recovery_state::read_revision_witness(root.path()).unwrap();
+            let before = witness().expect("completed checkpoint");
+            let ids = [first, second];
+            let publication =
+                ReceiptPublication::prepare(conn, root.path(), recipient, &ids).unwrap();
+            let cx = asupersync::Cx::for_testing();
+            let result = mark_messages_read_batch_sync_conn_with_checkpoint(
+                conn,
+                recipient,
+                &ids,
+                Some(&publication),
+                &|| receipt_write_checkpoint(&cx, &|| witness().is_some()),
+            );
+            assert!(matches!(result, Err(ReceiptWriteError::Cancelled(_))));
+            assert_no_fixture_reads(conn, recipient);
+            assert_eq!(witness(), Some(before));
+
+            let committed = mark_messages_read_batch_sync_conn_with_checkpoint(
+                conn,
+                recipient,
+                &ids,
+                Some(&publication),
+                &|| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(committed.message_ids, ids);
+            let mut restored = Vec::new();
+            crate::recovery_state::visit_records(root.path(), |record| {
+                if let crate::recovery_state::RecoveryRecord::Receipt(receipt) = record {
+                    assert_eq!(receipt.read_ts, Some(committed.read_ts));
+                    assert_eq!(receipt.ack_ts, None);
+                    restored.push(receipt.message_id);
+                }
+                Ok(())
+            })
+            .unwrap();
+            restored.sort_unstable();
+            assert_eq!(restored, ids);
+        });
+    }
+
+    #[test]
+    fn receipt_publication_failure_keeps_its_class_after_rollback_error() {
+        write_failure_fixture(|conn, _, recipient, first, second| {
+            let root = tempfile::tempdir().unwrap();
+            crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
+            let ids = [first, second];
+            let publication =
+                ReceiptPublication::prepare(conn, root.path(), recipient, &ids).unwrap();
+            let witness = || crate::recovery_state::read_revision_witness(root.path()).unwrap();
+            let before = witness().expect("completed checkpoint");
+            let transaction = SyncWriteTransaction::begin(conn).unwrap();
+            conn.execute_raw(&format!(
+                "UPDATE message_recipients SET read_ts=999 WHERE agent_id={recipient}"
+            ))
+            .unwrap();
+            // The engine has already rolled back. The guard still owns cleanup
+            // because the first rollback reply was lost.
+            conn.execute_raw("ROLLBACK").unwrap();
+            let result: Result<(), ReceiptWriteError> = transaction.finish_receipts(
+                Err(ReceiptWriteError::ArchiveBusy),
+                Some(&publication),
+                &|| Ok(()),
+            );
+            let Err(ReceiptWriteError::Database(error)) = result else {
+                panic!("expected both the publication and rollback diagnostics");
+            };
+            let detail = error.to_string();
+            assert!(
+                detail.contains("archive recovery state lock is busy"),
+                "{detail}"
+            );
+            assert!(detail.contains("rollback failed"), "{detail}");
+            assert_no_fixture_reads(conn, recipient);
+            assert_eq!(witness(), Some(before));
+            assert!(
+                crate::recovery_state::is_publication_error(&error),
+                "{detail}"
+            );
+        });
     }
 
     #[test]

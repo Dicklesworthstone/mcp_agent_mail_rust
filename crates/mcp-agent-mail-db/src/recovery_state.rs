@@ -810,39 +810,15 @@ fn with_read_revision<T>(
     generation: &str,
     publish: impl FnOnce(&mut ReadRevision) -> DbResult<T>,
 ) -> DbResult<T> {
-    with_read_revision_after(
-        state,
-        conn,
-        root,
-        generation,
-        || Ok(()),
-        |revision, ()| publish(revision),
-    )
-}
-
-fn with_read_revision_after<T, U, E>(
-    state: &LockedState,
-    conn: &impl SyncQuery,
-    root: &Path,
-    generation: &str,
-    commit: impl FnOnce() -> Result<U, E>,
-    publish: impl FnOnce(&mut ReadRevision, U) -> DbResult<T>,
-) -> Result<T, E>
-where
-    E: From<DbError>,
-{
     let publication = begin_read_revision(state, generation)?;
-    let committed = commit()?;
-    finish_read_revision(state, conn, root, generation, publication, |revision| {
-        publish(revision, committed)
-    })
-    .map_err(E::from)
+    finish_read_revision(state, conn, root, generation, publication, publish)
 }
 
 struct PendingReadRevision {
     active: Option<Manifest>,
     reconcile_pending: bool,
     revision: ReadRevision,
+    previous_completed: Option<ReadRevision>,
 }
 
 /// The invalidation is durable before the database can commit. Keep its lock
@@ -873,6 +849,13 @@ fn begin_read_revision(state: &LockedState, generation: &str) -> DbResult<Pendin
         generation,
         previous_revision.as_ref(),
     )?;
+    // read_revision checked that completed inventory and manifest agree with
+    // the revision generation, and the active manifest matched above.
+    let previous_completed = previous_revision.filter(|revision| {
+        revision.generation == generation
+            && revision.manifest.is_some()
+            && revision.inventory.is_some()
+    });
     let revision = ReadRevision {
         schema_version: READ_REVISION_VERSION,
         generation: generation.to_string(),
@@ -888,6 +871,7 @@ fn begin_read_revision(state: &LockedState, generation: &str) -> DbResult<Pendin
         active,
         reconcile_pending,
         revision,
+        previous_completed,
     })
 }
 
@@ -903,6 +887,7 @@ fn finish_read_revision<T>(
         active,
         reconcile_pending,
         mut revision,
+        ..
     } = publication;
     let manifest = checkpoint_locked(state, conn, root, generation)?;
     let activated_checkpoint = active
@@ -1645,18 +1630,7 @@ fn git_artifact_parts(path: &str) -> DbResult<(&str, Option<&str>)> {
     }
     let generation = first.strip_prefix('g').ok_or_else(invalid)?;
     generation_directory(generation)?;
-    let record_digest = name
-        .strip_prefix("receipt-")
-        .or_else(|| name.strip_prefix("contact-"))
-        .or_else(|| name.strip_prefix("thread-"))
-        .and_then(|name| name.strip_suffix(".json"));
-    if !matches!(name, BASELINE_FILE | SUPERSEDED_FILE)
-        && !record_digest.is_some_and(|digest| {
-            digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        })
+    if !matches!(name, BASELINE_FILE | SUPERSEDED_FILE) && validate_incremental_name(name).is_err()
     {
         return Err(invalid());
     }
@@ -3313,6 +3287,14 @@ pub(crate) fn receipt_publication_busy() -> DbError {
     ))
 }
 
+pub(crate) fn receipt_publication_error(error: DbError) -> DbError {
+    if is_publication_error(&error) {
+        error
+    } else {
+        state_error("receipt transaction outcome", error)
+    }
+}
+
 /// Resolve the database generation before opening the receipt transaction.
 /// The archive lock is acquired only at commit, after SQLite writer admission.
 pub(crate) struct ReceiptPublication<'a> {
@@ -3347,9 +3329,12 @@ impl<'a> ReceiptPublication<'a> {
         Ok(())
     }
 
+    /// The caller owns the SQLite writer during both callbacks. The checkpoint
+    /// only checks liveness, so a refusal there leaves the prior seal valid.
     pub(crate) fn commit<T>(
         &self,
         conn: &impl SyncQuery,
+        checkpoint: impl FnOnce() -> Result<(), crate::sync::ReceiptWriteError>,
         commit: impl FnOnce() -> Result<T, crate::sync::ReceiptWriteError>,
     ) -> Result<T, crate::sync::ReceiptWriteError> {
         if ensure_generation(conn)? != self.generation {
@@ -3359,13 +3344,25 @@ impl<'a> ReceiptPublication<'a> {
         let Some(state) = LockedState::acquire(self.root, true, Duration::ZERO)? else {
             return Err(crate::sync::ReceiptWriteError::ArchiveBusy);
         };
-        with_read_revision_after(
+        let publication = begin_read_revision(&state, &self.generation)?;
+        if let Err(error) = checkpoint() {
+            // Restore authority while both locks are held. An earlier
+            // interrupted publication had no complete revision to restore.
+            if let Some(previous) = &publication.previous_completed {
+                write_revision(&state, previous)?;
+            }
+            return Err(error);
+        }
+        // An attempted COMMIT may have made the receipt durable even if the
+        // reply was lost. Leave the invalidation for reconciliation on error.
+        let value = commit().map_err(crate::sync::ReceiptWriteError::for_publication)?;
+        finish_read_revision(
             &state,
             conn,
             self.root,
             &self.generation,
-            commit,
-            |revision, value| {
+            publication,
+            |revision| {
                 write_receipts(
                     &state,
                     conn,
@@ -3378,6 +3375,7 @@ impl<'a> ReceiptPublication<'a> {
                 Ok(value)
             },
         )
+        .map_err(crate::sync::ReceiptWriteError::from)
     }
 }
 
@@ -5507,14 +5505,18 @@ mod tests {
                  UPDATE project_mailbox_receipts SET read_ts = 555 WHERE message_id = 52;",
             )
             .unwrap();
-            let _: Result<(), _> = publication.commit(&conn, || {
-                assert!(read_revision_witness(&archive).unwrap().is_none());
-                conn.execute_raw("COMMIT").unwrap();
-                std::fs::write(root.join("committed"), b"committed").unwrap();
-                loop {
-                    std::thread::park();
-                }
-            });
+            let _: Result<(), _> = publication.commit(
+                &conn,
+                || Ok(()),
+                || {
+                    assert!(read_revision_witness(&archive).unwrap().is_none());
+                    conn.execute_raw("COMMIT").unwrap();
+                    std::fs::write(root.join("committed"), b"committed").unwrap();
+                    loop {
+                        std::thread::park();
+                    }
+                },
+            );
             panic!("child returned before committing the receipt");
         }
 
@@ -5575,6 +5577,23 @@ mod tests {
                 .unwrap(),
             2
         );
+        let cancelled_retry = ReceiptPublication::prepare(&conn, &archive, 29, &[41, 52]).unwrap();
+        conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+        let result: Result<(), _> = cancelled_retry.commit(
+            &conn,
+            || {
+                Err(crate::sync::ReceiptWriteError::Cancelled(
+                    asupersync::CancelReason::user("cancelled recovery retry"),
+                ))
+            },
+            || panic!("a cancelled retry must not attempt COMMIT"),
+        );
+        conn.execute_raw("ROLLBACK").unwrap();
+        assert!(matches!(
+            result,
+            Err(crate::sync::ReceiptWriteError::Cancelled(_))
+        ));
+        assert!(read_revision_witness(&archive).unwrap().is_none());
         assert_eq!(ensure_checkpoint(&conn, &archive).unwrap().receipts, 0);
         assert_sealed_inventory(&archive);
         let (_, records) = records(&archive);

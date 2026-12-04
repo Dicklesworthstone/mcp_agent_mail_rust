@@ -22298,7 +22298,8 @@ mod tests {
         assert!(COMMIT_COALESCER.get().is_none());
 
         // Use the actual canonical schema and durable publication APIs. The
-        // baseline intentionally precedes the read/ACK and contact decision.
+        // baseline intentionally precedes the read/ACK, contact decision,
+        // and product bus so their recovery depends on incremental records.
         let conn = mcp_agent_mail_db::CanonicalDbConn::open_memory().unwrap();
         conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
             .unwrap();
@@ -22320,11 +22321,16 @@ mod tests {
         assert_eq!(early[0].0, config.storage_root);
         conn.execute_raw(
             "UPDATE message_recipients SET read_ts=111,ack_ts=222 WHERE message_id=41; \
-             UPDATE agent_links SET status='blocked',updated_ts=30 WHERE id=93;",
+             UPDATE agent_links SET status='blocked',updated_ts=30 WHERE id=93; \
+             INSERT INTO products(id,product_uid,name,created_at) \
+             VALUES (31,'delivery-bus','Delivery Bus',50); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) \
+             VALUES (31,7,60),(31,19,70);",
         )
         .unwrap();
         recovery_state::persist_receipts(&conn, &config.storage_root, 29, &[41]).unwrap();
         recovery_state::persist_contact(&conn, &config.storage_root, 17, 29).unwrap();
+        recovery_state::persist_product(&conn, &config.storage_root, 31).unwrap();
         mcp_agent_mail_db::reconstruct_state::record_issued_cursor(&config.storage_root, 321)
             .unwrap();
         drop(conn);
@@ -22348,11 +22354,14 @@ mod tests {
         ];
         for entry in fs::read_dir(&generation_path).unwrap() {
             let name = entry.unwrap().file_name().into_string().unwrap();
-            if name.starts_with("receipt-") || name.starts_with("contact-") {
+            if name.starts_with("receipt-")
+                || name.starts_with("contact-")
+                || name.starts_with("product-")
+            {
                 expected.push(format!("{generation}/{name}"));
             }
         }
-        assert_eq!(expected.len(), 5, "baseline plus both incremental records");
+        assert_eq!(expected.len(), 8, "checkpoint, cursor and five records");
         let untracked = [
             "recovery-state/.state.lock".to_string(),
             "recovery-state/delivery-cursor.lock".to_string(),
@@ -22443,6 +22452,20 @@ mod tests {
                 Some(RecoveryRecord::Contact(contact)) if contact.status == "blocked"
             )
         );
+        assert!(records.iter().any(|record| matches!(record,
+            RecoveryRecord::Product(product) if product.id == 31
+                && product.product_uid == "delivery-bus" && product.name == "Delivery Bus"
+        )));
+        let links: std::collections::BTreeSet<_> = records
+            .iter()
+            .filter_map(|record| match record {
+                RecoveryRecord::ProductLink(link) if link.product.id == 31 => {
+                    Some((link.project.id, link.created_at))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(links, std::collections::BTreeSet::from([(7, 60), (19, 70)]));
         let cursor: serde_json::Value = serde_json::from_slice(
             &fs::read(recovered_root.join("recovery-state/delivery-cursor.json")).unwrap(),
         )
