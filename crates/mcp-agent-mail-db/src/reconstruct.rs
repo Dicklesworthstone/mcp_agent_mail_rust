@@ -15,7 +15,8 @@
 //! A durable issued-cursor ceiling makes an archive-only ledger reset explicit
 //! to watchers instead of reusing their old delivery sequence numbers (GH#404).
 //! Legacy archives without that state report the loss prominently. Products
-//! and product-project links still require a readable salvage database.
+//! and product-project links are preserved by product-aware checkpoints; older
+//! checkpoints still need a readable salvage database for product-bus state.
 //!
 //! Recovery flows that have a readable salvage database merge those DB-only rows
 //! back into the reconstructed mailbox so contact and product-bus state is
@@ -622,6 +623,12 @@ pub struct ReconstructStats {
     pub archived_receipts: usize,
     /// Contact records restored from the durable recovery archive.
     pub archived_contacts: usize,
+    /// Products restored from the durable recovery archive.
+    pub archived_products: usize,
+    /// Product-project associations restored from the durable recovery archive.
+    pub archived_product_project_links: usize,
+    /// Whether completed archive publication includes product-bus state.
+    pub recovery_product_state_complete: bool,
     /// Whether a complete coordination-state baseline was validated.
     pub recovery_checkpoint_present: bool,
     /// Whether the baseline and incremental records were replayed under one
@@ -871,8 +878,11 @@ impl ReconstructStats {
         if !matches!(self.salvage, ReconstructionSalvage::Merged)
             && self.recovery_checkpoint_present
         {
+            if self.recovery_product_state_complete {
+                return &["archive checkpoints do not cover other unarchived database-only state"];
+            }
             return &[
-                "archive checkpoints do not cover product/project associations or other unarchived database-only state",
+                "this archive checkpoint does not establish complete product/project associations or other unarchived database-only state",
             ];
         }
         &[]
@@ -1044,9 +1054,11 @@ impl std::fmt::Display for ReconstructStats {
         if self.recovery_checkpoint_present {
             write!(
                 f,
-                "; restored {} archived receipt records and {} contact records (publication {})",
+                "; restored {} archived receipt records, {} contact records, {} products and {} product/project associations (publication {})",
                 self.archived_receipts,
                 self.archived_contacts,
+                self.archived_products,
+                self.archived_product_project_links,
                 if self.recovery_checkpoint_complete {
                     "complete"
                 } else {
@@ -2269,6 +2281,9 @@ fn restore_archived_coordination_state(
     .map_err(|error| DbError::Sqlite(format!("reconstruct recovery inbox counts: {error}")))?;
     stats.archived_receipts = recovered_state.receipts;
     stats.archived_contacts = recovered_state.contacts;
+    stats.archived_products = recovered_state.products;
+    stats.archived_product_project_links = recovered_state.product_links;
+    stats.recovery_product_state_complete = recovered_state.product_state_complete;
     stats.recovery_checkpoint_present = recovered_state.checkpoint_present;
     stats.recovery_checkpoint_complete = recovered_state.checkpoint_complete;
     stats.delivery_cursor_reset_floor = recovered_state.cursor_reset_floor;
@@ -7752,6 +7767,9 @@ struct ArchivedIdentityIds {
     agents: HashMap<(i64, String), i64>,
     project_owners: HashMap<i64, String>,
     agent_owners: HashMap<i64, (i64, String)>,
+    products: HashMap<i64, crate::recovery_state::ProductRecord>,
+    product_uids: HashMap<String, i64>,
+    product_names: HashMap<String, i64>,
 }
 
 impl ArchivedIdentityIds {
@@ -7773,6 +7791,11 @@ impl ArchivedIdentityIds {
                 RecoveryRecord::ThreadAssignment(assignment) => {
                     ids.project(assignment.message_project)?;
                     ids.agent(assignment.sender)?;
+                }
+                RecoveryRecord::Product(product) => ids.product(product)?,
+                RecoveryRecord::ProductLink(link) => {
+                    ids.product(link.product)?;
+                    ids.project(link.project)?;
                 }
             }
             Ok(())
@@ -7820,6 +7843,34 @@ impl ArchivedIdentityIds {
         }
         self.agent_owners.insert(agent.id, key.clone());
         self.agents.insert(key, agent.id);
+        Ok(())
+    }
+
+    fn product(&mut self, product: crate::recovery_state::ProductRecord) -> DbResult<()> {
+        if product.id <= 0
+            || product.product_uid.trim().is_empty()
+            || product.name.trim().is_empty()
+            || self
+                .products
+                .get(&product.id)
+                .is_some_and(|old| *old != product)
+            || self
+                .product_uids
+                .get(&product.product_uid)
+                .is_some_and(|id| *id != product.id)
+            || self
+                .product_names
+                .get(&product.name)
+                .is_some_and(|id| *id != product.id)
+        {
+            return Err(DbError::Sqlite(
+                "reconstruct: invalid or conflicting recovery product identity".to_string(),
+            ));
+        }
+        self.product_uids
+            .insert(product.product_uid.clone(), product.id);
+        self.product_names.insert(product.name.clone(), product.id);
+        self.products.insert(product.id, product);
         Ok(())
     }
 }
@@ -11316,6 +11367,9 @@ mod tests {
             salvaged_project_mailbox_receipts: 0,
             archived_receipts: 0,
             archived_contacts: 0,
+            archived_products: 0,
+            archived_product_project_links: 0,
+            recovery_product_state_complete: false,
             recovery_checkpoint_present: false,
             recovery_checkpoint_complete: false,
             recovery_state_from_salvage: false,
@@ -16875,6 +16929,189 @@ archive body
             rows[0].get_named::<i64>("ledger_released_ts").is_err(),
             "conflicting salvage ledger must not overwrite the archive candidate"
         );
+    }
+
+    #[test]
+    fn archive_only_reconstruction_preserves_product_bus_baseline_and_later_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "product-a", Some(41), &[]);
+        write_recovery_identity_fixture(&storage, "product-b", Some(77), &[]);
+        let source_path = directory.path().join("source.sqlite3");
+        reconstruct_from_archive(&source_path, &storage).unwrap();
+        let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        source
+            .execute_raw(
+                "INSERT INTO products(id,product_uid,name,created_at) \
+             VALUES(700,'uid-linked','Linked product',20),(900,'uid-empty','Unlinked product',21); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(700,41,30)",
+            )
+            .unwrap();
+        let manifest = crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+        assert!(manifest.product_state_complete);
+        assert_eq!((manifest.products, manifest.product_links), (2, 1));
+        source.execute_raw(
+            "INSERT INTO products(id,product_uid,name,created_at) VALUES(1200,'uid-later','Later product',22); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) \
+             VALUES(700,77,31),(1200,41,32),(1200,77,33)",
+        ).unwrap();
+        for id in [700, 1200] {
+            crate::recovery_state::persist_product(&source, &storage, id).unwrap();
+        }
+        drop(source);
+
+        // No salvage path is provided: only the durable archive can preserve
+        // either the product identities or the later cross-project grouping.
+        let candidate_path = directory.path().join("candidate.sqlite3");
+        let stats = reconstruct_from_archive(&candidate_path, &storage).unwrap();
+        assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
+        assert!(stats.recovery_product_state_complete);
+        assert_eq!(
+            (
+                stats.archived_products,
+                stats.archived_product_project_links
+            ),
+            (3, 4)
+        );
+        stats.require_recovery_state().unwrap();
+        assert!(
+            stats
+                .recovery_state_limitations()
+                .iter()
+                .all(|limit| !limit.contains("product/project"))
+        );
+        let candidate = SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+        let products = candidate
+            .query_sync(
+                "SELECT id,product_uid,name,created_at FROM products ORDER BY id",
+                &[],
+            )
+            .unwrap();
+        for (row, (id, uid, name, created_at)) in products.iter().zip([
+            (700, "uid-linked", "Linked product", 20),
+            (900, "uid-empty", "Unlinked product", 21),
+            (1200, "uid-later", "Later product", 22),
+        ]) {
+            assert_eq!(row.get_named::<i64>("id").unwrap(), id);
+            assert_eq!(row.get_named::<String>("product_uid").unwrap(), uid);
+            assert_eq!(row.get_named::<String>("name").unwrap(), name);
+            assert_eq!(row.get_named::<i64>("created_at").unwrap(), created_at);
+        }
+        assert_eq!(products.len(), 3);
+        let links = candidate.query_sync(
+            "SELECT product_id,project_id,created_at FROM product_project_links ORDER BY product_id,project_id", &[],
+        ).unwrap();
+        let recovered = links
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named::<i64>("product_id").unwrap(),
+                    row.get_named::<i64>("project_id").unwrap(),
+                    row.get_named::<i64>("created_at").unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            recovered,
+            [(700, 41, 30), (700, 77, 31), (1200, 41, 32), (1200, 77, 33)]
+        );
+        assert!(
+            candidate
+                .query_sync("PRAGMA foreign_key_check", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn archive_product_identity_rebinding_refuses_reconstruction() {
+        for mutation in [
+            "UPDATE products SET name='Rebound product' WHERE id=700",
+            "UPDATE products SET product_uid='rebound-uid' WHERE id=700",
+            "UPDATE products SET created_at=99 WHERE id=700",
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage = directory.path().join("archive");
+            write_recovery_identity_fixture(&storage, "product", Some(41), &[]);
+            let source_path = directory.path().join("source.sqlite3");
+            reconstruct_from_archive(&source_path, &storage).unwrap();
+            let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+            source.execute_raw(
+                "INSERT INTO products(id,product_uid,name,created_at) VALUES(700,'uid-product','Product',20)",
+            ).unwrap();
+            crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+            source.execute_raw(mutation).unwrap();
+            crate::recovery_state::persist_product(&source, &storage, 700).unwrap();
+            let error =
+                reconstruct_from_archive(&directory.path().join("refused.sqlite3"), &storage)
+                    .expect_err(
+                        "inconsistent product lifetimes cannot silently regroup project inboxes",
+                    );
+            assert!(
+                error
+                    .to_string()
+                    .contains("conflicting recovery product identity"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn reconstruction_salvages_unpublished_product_snapshots_after_source_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let storage = directory.path().join("archive");
+        write_recovery_identity_fixture(&storage, "product", Some(41), &[]);
+        let source_path = directory.path().join("source.sqlite3");
+        reconstruct_from_archive(&source_path, &storage).unwrap();
+        let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        for migration in crate::schema::schema_migrations_base() {
+            if migration.id.starts_with("v41_trg_recovery_product") {
+                source.execute_raw(&migration.up).unwrap();
+            }
+        }
+        crate::recovery_state::ensure_checkpoint(&source, &storage).unwrap();
+        source.execute_raw(
+            "BEGIN IMMEDIATE; \
+             INSERT INTO products(id,product_uid,name,created_at) VALUES(700,'uid-pending','Pending product',20); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(700,41,30); \
+             DELETE FROM product_project_links; DELETE FROM products; COMMIT",
+        ).unwrap();
+        drop(source);
+        let source_before = std::fs::read(&source_path).unwrap();
+        let witness_before = crate::recovery_state::read_revision_witness(&storage).unwrap();
+        let candidate_path = directory.path().join("candidate.sqlite3");
+        let stats =
+            reconstruct_from_archive_with_private_salvage(&candidate_path, &storage, &source_path)
+                .unwrap();
+        assert_eq!(stats.salvage, ReconstructionSalvage::Merged);
+        stats.require_recovery_state().unwrap();
+        assert_eq!(std::fs::read(&source_path).unwrap(), source_before);
+        assert_eq!(
+            crate::recovery_state::read_revision_witness(&storage).unwrap(),
+            witness_before
+        );
+        let candidate = SqliteDbConn::open_file(candidate_path.to_str().unwrap()).unwrap();
+        let links = candidate.query_sync(
+            "SELECT p.product_uid,p.name,p.created_at AS product_created_at,l.project_id,l.created_at \
+             FROM products p JOIN product_project_links l ON l.product_id=p.id", &[],
+        ).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].get_named::<String>("product_uid").unwrap(),
+            "uid-pending"
+        );
+        assert_eq!(
+            links[0].get_named::<String>("name").unwrap(),
+            "Pending product"
+        );
+        assert_eq!(links[0].get_named::<i64>("product_created_at").unwrap(), 20);
+        assert_eq!(links[0].get_named::<i64>("project_id").unwrap(), 41);
+        assert_eq!(links[0].get_named::<i64>("created_at").unwrap(), 30);
+        let source = SqliteDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        let queued = source
+            .query_sync("SELECT COUNT(*) AS n FROM recovery_product_outbox", &[])
+            .unwrap();
+        assert_eq!(queued[0].get_named::<i64>("n").unwrap(), 2);
     }
 
     fn pending_state_salvage_fixture(

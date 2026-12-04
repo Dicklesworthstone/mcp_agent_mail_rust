@@ -28538,6 +28538,50 @@ fn preflight_project_adoption_state(
             "source and target contain conflicting contact identities",
         ));
     }
+    if tables.contains("recovery_product_outbox") {
+        let product_params = [
+            Value::BigInt(source.id),
+            Value::BigInt(target.id),
+            Value::Text(source.slug.clone()),
+            Value::Text(source.human_key.clone()),
+            Value::Text(target.slug.clone()),
+            Value::Text(target.human_key.clone()),
+        ];
+        if project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM recovery_product_outbox r WHERE r.project_id IN (?1,?2) AND (\
+             r.product_id <= 0 OR length(trim(r.product_uid)) = 0 OR length(trim(r.product_name)) = 0 \
+             OR r.project_slug IS NOT CASE WHEN r.project_id = ?1 THEN ?3 ELSE ?5 END \
+             OR r.project_human_key IS NOT CASE WHEN r.project_id = ?1 THEN ?4 ELSE ?6 END \
+             OR EXISTS(SELECT 1 FROM products p WHERE \
+                 (p.id = r.product_id OR p.product_uid = r.product_uid OR p.name = r.product_name) AND \
+                 (p.id IS NOT r.product_id OR p.product_uid IS NOT r.product_uid OR p.name IS NOT r.product_name \
+                  OR p.created_at IS NOT r.product_created_at)) \
+             OR EXISTS(SELECT 1 FROM product_project_links l \
+                 WHERE l.product_id = r.product_id AND l.project_id = r.project_id \
+                   AND l.created_at IS NOT r.link_created_at)) LIMIT 1",
+            &product_params,
+        )? {
+            return Err(refuse(
+                "pending product recovery identity conflicts with live state",
+            ));
+        }
+        if project_adoption_has_rows(
+            conn,
+            "SELECT 1 FROM recovery_product_outbox s JOIN recovery_product_outbox t \
+             ON s.product_id = t.product_id WHERE s.project_id = ?1 AND t.project_id = ?2 AND (\
+             s.product_uid IS NOT t.product_uid OR s.product_name IS NOT t.product_name \
+             OR s.product_created_at IS NOT t.product_created_at \
+             OR (s.link_created_at IS NOT t.link_created_at AND NOT EXISTS(\
+                 SELECT 1 FROM product_project_links l WHERE l.product_id = t.product_id \
+                 AND l.project_id = t.project_id))) LIMIT 1",
+            &source_target,
+        )? {
+            return Err(refuse(
+                "source and target contain conflicting pending product associations",
+            ));
+        }
+    }
     if tables.contains("project_sibling_suggestions") {
         let params = [Value::BigInt(source.id), Value::BigInt(target.id)];
         if project_adoption_has_rows(
@@ -28573,6 +28617,8 @@ fn preflight_project_adoption_state(
         affected_history |= match record {
             // The source project itself remains registered after adoption.
             RecoveryRecord::Project(_) => false,
+            RecoveryRecord::Product(_) => false,
+            RecoveryRecord::ProductLink(link) => affected(&link.project),
             RecoveryRecord::Agent(agent) => affected(&agent.project),
             RecoveryRecord::Receipt(receipt) => {
                 affected(&receipt.message_project) || affected(&receipt.agent.project)
@@ -28724,6 +28770,34 @@ fn rekey_project_adoption_state(
         "DELETE FROM product_project_links WHERE project_id = ?",
         &[Value::BigInt(source.id)],
     )?;
+    if tables.contains("recovery_product_outbox") {
+        // The link insertion trigger has already captured surviving live links.
+        // Move retained debt too, including snapshots whose product/link source
+        // rows were removed. Existing target links keep their creation identity.
+        // Insert under a new version before deleting the old key: a delayed
+        // acknowledgement of source debt must not erase its adopted snapshot.
+        execute(
+            "INSERT INTO recovery_product_outbox \
+             (product_id,product_uid,product_name,product_created_at, \
+              project_id,project_slug,project_human_key,link_created_at) \
+             SELECT s.product_id,s.product_uid,s.product_name,s.product_created_at,?2,?3,?4, \
+                    COALESCE((SELECT l.created_at FROM product_project_links l \
+                              WHERE l.product_id=s.product_id AND l.project_id=?2),s.link_created_at) \
+             FROM recovery_product_outbox s WHERE s.project_id=?1 AND NOT EXISTS(\
+                 SELECT 1 FROM recovery_product_outbox t \
+                 WHERE t.product_id=s.product_id AND t.project_id=?2)",
+            &[
+                Value::BigInt(source.id),
+                Value::BigInt(target.id),
+                Value::Text(target.slug.clone()),
+                Value::Text(target.human_key.clone()),
+            ],
+        )?;
+        execute(
+            "DELETE FROM recovery_product_outbox WHERE project_id=?",
+            &[Value::BigInt(source.id)],
+        )?;
+    }
     for table in ["search_recipes", "query_history"] {
         if tables.contains(table) {
             execute(
@@ -83125,6 +83199,9 @@ startup_timeout_sec = 42
                  VALUES(1,1,1,1,3,'blocked','retain decision',10,20); \
              INSERT INTO products(id,product_uid,name,created_at) VALUES(1,'product','Product',1); \
              INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(1,1,1),(1,10,2); \
+             INSERT INTO products(id,product_uid,name,created_at) VALUES(2,'retained-product','Retained product',2); \
+             INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(2,1,3); \
+             DELETE FROM product_project_links WHERE product_id=2; DELETE FROM products WHERE id=2; \
              INSERT INTO project_sibling_suggestions(project_a_id,project_b_id,score,status,rationale,created_ts,evaluated_ts) \
                  VALUES(1,2,0.9,'suggested','same repository',1,1); \
              INSERT INTO search_recipes(name,scope_mode,scope_id,created_ts,updated_ts) \
@@ -83185,6 +83262,10 @@ startup_timeout_sec = 42
         let rewrite_before = adoption_scalar(
             &conn,
             "SELECT rewrite_revision AS n FROM lexical_change_clock WHERE id=1",
+        );
+        let retained_product_version = adoption_scalar(
+            &conn,
+            "SELECT version AS n FROM recovery_product_outbox WHERE product_id=2 AND project_id=1",
         );
         handle_projects_adopt_with_conn(&conn, &config, "src-proj", "later-proj", true, true)
             .unwrap();
@@ -83306,6 +83387,45 @@ startup_timeout_sec = 42
                 "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id=1 AND project_id=10"
             ),
             1
+        );
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM recovery_product_outbox WHERE project_id=1"
+            ),
+            0,
+        );
+        for (product_id, created_at) in [(1, 2), (2, 3)] {
+            assert_eq!(
+                adoption_scalar(
+                    &conn,
+                    &format!(
+                        "SELECT COUNT(*) AS n FROM recovery_product_outbox r JOIN projects p ON p.id=r.project_id \
+                     WHERE r.product_id={product_id} AND r.project_id=10 AND r.project_slug='later-proj' \
+                     AND r.project_human_key=p.human_key AND r.link_created_at={created_at}"
+                    )
+                ),
+                1,
+            );
+        }
+        assert!(
+            adoption_scalar(
+                &conn,
+                "SELECT version AS n FROM recovery_product_outbox WHERE product_id=2 AND project_id=10"
+            ) > retained_product_version
+        );
+        conn.execute_sync(
+            "DELETE FROM recovery_product_outbox WHERE version=?",
+            &[sqlmodel_core::Value::BigInt(retained_product_version)],
+        )
+        .unwrap();
+        assert_eq!(
+            adoption_scalar(
+                &conn,
+                "SELECT COUNT(*) AS n FROM recovery_product_outbox WHERE product_id=2 AND project_id=10 AND product_uid='retained-product'"
+            ),
+            1,
+            "late acknowledgement must not erase the remapped retained snapshot"
         );
         for table in ["search_recipes", "query_history"] {
             assert_eq!(
@@ -83450,8 +83570,14 @@ startup_timeout_sec = 42
             "project_identity",
             "target_project_identity",
             "target_profile",
+            "product_recovery_identity",
+            "product_recovery_reused_uid",
+            "product_recovery_reused_name",
+            "product_recovery_collision",
+            "product_recovery_archive",
         ] {
-            let (_directory, conn, config) = project_adoption_fixture(false);
+            let (_directory, conn, config) =
+                project_adoption_fixture(case == "product_recovery_archive");
             let source = config.storage_root.join("projects/src-proj");
             let target = config.storage_root.join("projects/dst-proj");
             std::fs::create_dir_all(source.join("messages")).unwrap();
@@ -83496,6 +83622,56 @@ startup_timeout_sec = 42
                     mcp_agent_mail_db::recovery_state::ensure_checkpoint(
                         &conn,
                         &config.storage_root,
+                    )
+                    .unwrap();
+                    "archive recovery history"
+                }
+                "product_recovery_identity" => {
+                    conn.execute_raw(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(5,'product','Product',1); \
+                         INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(5,1,1); \
+                         UPDATE recovery_product_outbox SET product_uid='reused-product' WHERE project_id=1",
+                    ).unwrap();
+                    "pending product recovery identity"
+                }
+                "product_recovery_reused_uid" | "product_recovery_reused_name" => {
+                    conn.execute_raw(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(5,'product','Product',1); \
+                         INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(5,1,1); \
+                         DELETE FROM product_project_links WHERE product_id=5; DELETE FROM products WHERE id=5",
+                    ).unwrap();
+                    let (uid, name) = if case == "product_recovery_reused_uid" {
+                        ("product", "Other product")
+                    } else {
+                        ("other-product", "Product")
+                    };
+                    conn.execute_sync(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(6,?,?,1)",
+                        &[
+                            sqlmodel_core::Value::Text(uid.to_string()),
+                            sqlmodel_core::Value::Text(name.to_string()),
+                        ],
+                    )
+                    .unwrap();
+                    "pending product recovery identity"
+                }
+                "product_recovery_collision" => {
+                    conn.execute_raw(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(5,'product','Product',1); \
+                         INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(5,1,1),(5,2,2); \
+                         DELETE FROM product_project_links WHERE product_id=5 AND project_id=2",
+                    ).unwrap();
+                    "conflicting pending product associations"
+                }
+                "product_recovery_archive" => {
+                    conn.execute_raw(
+                        "INSERT INTO products(id,product_uid,name,created_at) VALUES(5,'product','Product',1); \
+                         INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(5,1,1)",
+                    ).unwrap();
+                    mcp_agent_mail_db::recovery_state::persist_product(
+                        &conn,
+                        &config.storage_root,
+                        5,
                     )
                     .unwrap();
                     "archive recovery history"

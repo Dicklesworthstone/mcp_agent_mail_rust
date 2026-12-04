@@ -733,10 +733,11 @@ fn clear_private_runtime_state(
         // Deleting delivery events can create loss markers. Clear these after
         // the events: they retain recipient activity even without event rows.
         "inbox_delivery_cursor_state",
-        // Receipt/contact mutations can enqueue complete pre-scrub snapshots.
+        // Coordination mutations can enqueue complete pre-scrub snapshots.
         // Clear their durable retry payloads after all source state is scrubbed.
         "recovery_receipt_outbox",
         "recovery_contact_outbox",
+        "recovery_product_outbox",
     ] {
         if table == "project_mailbox_deliveries" && !drop_recipient_metadata {
             continue;
@@ -1654,7 +1655,11 @@ mod tests {
         let conn = Conn::open_file(db.display().to_string()).unwrap();
         conn.execute_raw("CREATE TABLE idempotency_keys (project_id INTEGER NOT NULL, tool TEXT NOT NULL, idempotency_key TEXT NOT NULL, payload_fingerprint TEXT NOT NULL, result_json TEXT NOT NULL, created_ts INTEGER NOT NULL, expires_ts INTEGER NOT NULL, PRIMARY KEY (project_id, tool, idempotency_key))").unwrap();
         conn.execute_raw("CREATE TABLE proof_gate_consumed_nonces (issuer_key TEXT NOT NULL, nonce TEXT NOT NULL, retain_until INTEGER NOT NULL, consumed_at INTEGER NOT NULL, PRIMARY KEY (issuer_key, nonce))").unwrap();
-        for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+        for table in [
+            "recovery_receipt_outbox",
+            "recovery_contact_outbox",
+            "recovery_product_outbox",
+        ] {
             conn.execute_raw(&format!("CREATE TABLE {table}(record_json TEXT)"))
                 .unwrap();
             conn.execute_raw(&format!(
@@ -2172,6 +2177,7 @@ mod tests {
                 ("inbox_delivery_cursor_state", 2),
                 ("recovery_receipt_outbox", 1),
                 ("recovery_contact_outbox", 1),
+                ("recovery_product_outbox", 1),
             ] {
                 assert_eq!(
                     count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}")).unwrap(),
@@ -2236,7 +2242,11 @@ mod tests {
             drop(conn);
             scrub_snapshot(&db, preset).unwrap();
             let conn = Conn::open_file(db.display().to_string()).unwrap();
-            for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+            for table in [
+                "recovery_receipt_outbox",
+                "recovery_contact_outbox",
+                "recovery_product_outbox",
+            ] {
                 assert_eq!(
                     count_scalar(&conn, &format!("SELECT COUNT(*) AS cnt FROM {table}")).unwrap(),
                     i64::from(preset == ScrubPreset::Archive),
@@ -2249,7 +2259,11 @@ mod tests {
     #[test]
     fn recovery_outbox_cleanup_refusal_rolls_back_the_entire_scrub() {
         for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
-            for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+            for table in [
+                "recovery_receipt_outbox",
+                "recovery_contact_outbox",
+                "recovery_product_outbox",
+            ] {
                 for ignored_delete in [false, true] {
                     let dir = tempfile::tempdir().unwrap();
                     let db = create_fixture_db(dir.path());
@@ -2277,6 +2291,7 @@ mod tests {
                         ("project_mailbox_receipts", 2),
                         ("recovery_receipt_outbox", 1),
                         ("recovery_contact_outbox", 1),
+                        ("recovery_product_outbox", 1),
                         ("idempotency_keys", 2),
                     ] {
                         assert_eq!(

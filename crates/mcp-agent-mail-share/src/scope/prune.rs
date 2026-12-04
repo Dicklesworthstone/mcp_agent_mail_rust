@@ -231,6 +231,7 @@ pub(super) fn apply(conn: &Conn, excluded: &[i64]) -> Result<(), ShareError> {
         "proof_gate_consumed_nonces",
         "recovery_receipt_outbox",
         "recovery_contact_outbox",
+        "recovery_product_outbox",
     ] {
         if table_exists(conn, table)? {
             clear_matching(conn, table, "1 = 1")?;
@@ -819,7 +820,11 @@ mod tests {
                 "INSERT INTO proof_gate_consumed_nonces VALUES('issuer', 'private nonce')",
             )
             .unwrap();
-            for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+            for table in [
+                "recovery_receipt_outbox",
+                "recovery_contact_outbox",
+                "recovery_product_outbox",
+            ] {
                 conn.execute_raw(&format!("CREATE TABLE {table}(record_json TEXT)"))
                     .unwrap();
                 conn.execute_raw(&format!(
@@ -833,7 +838,9 @@ mod tests {
                 "CREATE TRIGGER retain_deleted_receipt AFTER DELETE ON message_recipients
                  BEGIN INSERT INTO recovery_receipt_outbox VALUES('excluded recipient'); END;
                  CREATE TRIGGER retain_deleted_contact AFTER DELETE ON agent_links
-                 BEGIN INSERT INTO recovery_contact_outbox VALUES('excluded contact'); END",
+                 BEGIN INSERT INTO recovery_contact_outbox VALUES('excluded contact'); END;
+                 CREATE TRIGGER retain_deleted_product_link AFTER DELETE ON product_project_links
+                 BEGIN INSERT INTO recovery_product_outbox VALUES('excluded product project'); END",
             )
             .unwrap();
             drop(conn);
@@ -850,6 +857,7 @@ mod tests {
                 "proof_gate_consumed_nonces",
                 "recovery_receipt_outbox",
                 "recovery_contact_outbox",
+                "recovery_product_outbox",
             ] {
                 assert_eq!(
                     scalar(&conn, &format!("SELECT COUNT(*) FROM {table}")),
@@ -862,7 +870,11 @@ mod tests {
 
     #[test]
     fn recovery_outbox_refusal_rolls_back_project_pruning() {
-        for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+        for table in [
+            "recovery_receipt_outbox",
+            "recovery_contact_outbox",
+            "recovery_product_outbox",
+        ] {
             for ignored_delete in [false, true] {
                 let dir = tempfile::tempdir().unwrap();
                 let path = fixture(dir.path());

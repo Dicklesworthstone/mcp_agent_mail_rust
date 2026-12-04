@@ -10,8 +10,8 @@ use crate::CanonicalDbConn;
 use crate::error::{DbError, DbResult};
 use crate::pool::SyncQuery;
 use crate::recovery_state::{
-    AgentIdentity, ContactRecord, Manifest, ProjectIdentity, ReceiptRecord, RecoveryRecord,
-    ThreadAssignmentRecord,
+    AgentIdentity, ContactRecord, Manifest, ProductLinkRecord, ProductRecord, ProjectIdentity,
+    ReceiptRecord, RecoveryRecord, ThreadAssignmentRecord,
 };
 use fs2::FileExt as _;
 use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
@@ -233,6 +233,9 @@ fn reset_archive_cursors(conn: &CanonicalDbConn, storage_root: &Path) -> DbResul
 pub(crate) struct RestoredState {
     pub receipts: usize,
     pub contacts: usize,
+    pub products: usize,
+    pub product_links: usize,
+    pub product_state_complete: bool,
     pub checkpoint_present: bool,
     pub checkpoint_complete: bool,
     pub cursor_reset_floor: Option<i64>,
@@ -276,6 +279,127 @@ fn resolve_agent(conn: &CanonicalDbConn, agent: &AgentIdentity) -> DbResult<i64>
         )));
     }
     rows[0].get_named("id").map_err(error)
+}
+
+/// Preserve stable product identity even when readable salvage remapped IDs.
+/// Archive-only replay also retains the original numeric ID. UID/name collisions
+/// cannot turn a product bus into a different set of linked projects.
+fn restore_product(
+    conn: &CanonicalDbConn,
+    product: &ProductRecord,
+    preserve_id: bool,
+) -> DbResult<(i64, bool)> {
+    if product.id <= 0 || product.product_uid.trim().is_empty() || product.name.trim().is_empty() {
+        return Err(error("product record has an invalid identity"));
+    }
+    let rows = conn
+        .query_sync(
+            "SELECT id, product_uid, name, created_at FROM products \
+             WHERE product_uid = ? OR name = ? LIMIT 2",
+            &[
+                Value::Text(product.product_uid.clone()),
+                Value::Text(product.name.clone()),
+            ],
+        )
+        .map_err(error)?;
+    if let Some(row) = rows.first() {
+        let id: i64 = row.get_named("id").map_err(error)?;
+        if rows.len() != 1
+            || row.get_named::<String>("product_uid").map_err(error)? != product.product_uid
+            || row.get_named::<String>("name").map_err(error)? != product.name
+            || row.get_named::<i64>("created_at").map_err(error)? != product.created_at
+            || (preserve_id && id != product.id)
+        {
+            return Err(error(format!(
+                "product identity disagrees for {}",
+                product.product_uid
+            )));
+        }
+        return Ok((id, false));
+    }
+    if preserve_id {
+        let occupied = conn
+            .query_sync(
+                "SELECT 1 FROM products WHERE id = ?",
+                &[Value::BigInt(product.id)],
+            )
+            .map_err(error)?;
+        if !occupied.is_empty() {
+            return Err(error(format!(
+                "product numeric identity {} is already occupied",
+                product.id
+            )));
+        }
+        conn.execute_sync(
+            "INSERT INTO products(id, product_uid, name, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(product.id),
+                Value::Text(product.product_uid.clone()),
+                Value::Text(product.name.clone()),
+                Value::BigInt(product.created_at),
+            ],
+        )
+        .map_err(error)?;
+        Ok((product.id, true))
+    } else {
+        conn.execute_sync(
+            "INSERT INTO products(product_uid, name, created_at) VALUES (?, ?, ?)",
+            &[
+                Value::Text(product.product_uid.clone()),
+                Value::Text(product.name.clone()),
+                Value::BigInt(product.created_at),
+            ],
+        )
+        .map_err(error)?;
+        let rows = conn
+            .query_sync(
+                "SELECT id FROM products WHERE product_uid = ?",
+                &[Value::Text(product.product_uid.clone())],
+            )
+            .map_err(error)?;
+        let id = rows
+            .first()
+            .ok_or_else(|| error("restored product is missing"))?
+            .get_named("id")
+            .map_err(error)?;
+        Ok((id, true))
+    }
+}
+
+fn restore_product_link(
+    conn: &CanonicalDbConn,
+    link: &ProductLinkRecord,
+    preserve_id: bool,
+) -> DbResult<(bool, bool)> {
+    let project_id = resolve_project(conn, &link.project)?;
+    if preserve_id && project_id != link.project.id {
+        return Err(error("product link project numeric identity disagrees"));
+    }
+    let (product_id, new_product) = restore_product(conn, &link.product, preserve_id)?;
+    let previous = conn
+        .query_sync(
+            "SELECT created_at FROM product_project_links WHERE product_id = ? AND project_id = ?",
+            &[Value::BigInt(product_id), Value::BigInt(project_id)],
+        )
+        .map_err(error)?;
+    if let Some(row) = previous.first() {
+        if previous.len() != 1
+            || row.get_named::<i64>("created_at").map_err(error)? != link.created_at
+        {
+            return Err(error("product-project link creation identity disagrees"));
+        }
+        return Ok((new_product, false));
+    }
+    conn.execute_sync(
+        "INSERT INTO product_project_links(product_id, project_id, created_at) VALUES (?, ?, ?)",
+        &[
+            Value::BigInt(product_id),
+            Value::BigInt(project_id),
+            Value::BigInt(link.created_at),
+        ],
+    )
+    .map_err(error)?;
+    Ok((new_product, true))
 }
 
 fn resolve_receipt_message(
@@ -505,10 +629,16 @@ pub(crate) fn restore_pending_state(
                     restore_contact(candidate, contact, false, &mut contact_versions)?;
                 }
             }
+            RecoveryRecord::Product(product) => {
+                restore_product(candidate, &product, false)?;
+            }
+            RecoveryRecord::ProductLink(link) => {
+                restore_product_link(candidate, &link, false)?;
+            }
             RecoveryRecord::Project(_)
             | RecoveryRecord::Agent(_)
             | RecoveryRecord::ThreadAssignment(_) => {
-                return Err(error("unexpected record in receipt/contact outbox"));
+                return Err(error("unexpected record in coordination recovery outbox"));
             }
         }
         Ok(())
@@ -731,6 +861,16 @@ pub(crate) fn restore(
             RecoveryRecord::ThreadAssignment(assignment) => {
                 restore_thread_assignment(conn, assignment)?;
             }
+            RecoveryRecord::Product(product) => {
+                let (_, inserted) = restore_product(conn, &product, reset_cursors)?;
+                restored.products += usize::from(inserted);
+            }
+            RecoveryRecord::ProductLink(link) => {
+                let (product_inserted, link_inserted) =
+                    restore_product_link(conn, &link, reset_cursors)?;
+                restored.products += usize::from(product_inserted);
+                restored.product_links += usize::from(link_inserted);
+            }
         }
         Ok(())
     })?;
@@ -741,6 +881,9 @@ pub(crate) fn restore(
         ));
     }
     restored.checkpoint_present = manifest.is_some();
+    restored.product_state_complete = manifest
+        .as_ref()
+        .is_some_and(|manifest| manifest.product_state_complete);
     let publication_after = crate::recovery_state::read_revision_witness(storage_root)
         .ok()
         .flatten();
@@ -749,6 +892,7 @@ pub(crate) fn restore(
             before.matches_manifest(manifest) && publication_after.as_ref() == Some(before)
         })
     });
+    restored.product_state_complete &= restored.checkpoint_complete;
     if restored.checkpoint_complete
         && !publication_before.as_ref().is_some_and(|before| {
             inventory

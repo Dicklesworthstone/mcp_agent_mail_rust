@@ -114,6 +114,31 @@ fn archive_contact_after_commit(
     crate::recovery_state::persist_contact(conn, root, from_agent_id, to_agent_id)
 }
 
+fn archive_product_after_commit(
+    pool: &DbPool,
+    conn: &crate::DbConn,
+    product_id: i64,
+) -> crate::DbResult<()> {
+    if pool.sqlite_path() == ":memory:" {
+        return Ok(());
+    }
+    pool.verify_sqlite_authority("product recovery publication")?;
+    let root = pool.validated_storage_root("product recovery publication")?;
+    crate::recovery_state::persist_product(conn, root, product_id)
+}
+
+fn prepare_product_publication(
+    pool: &DbPool,
+    conn: &crate::DbConn,
+) -> crate::DbResult<Option<crate::recovery_state::ProductPublication>> {
+    if pool.sqlite_path() == ":memory:" {
+        return Ok(None);
+    }
+    pool.verify_sqlite_authority("product recovery publication")?;
+    let root = pool.validated_storage_root("product recovery publication")?;
+    crate::recovery_state::ProductPublication::prepare(conn, root).map(Some)
+}
+
 fn archive_issued_delivery_cursor(pool: &DbPool, cursor: i64) -> crate::DbResult<()> {
     if pool.sqlite_path() == ":memory:" {
         return Ok(());
@@ -20804,12 +20829,25 @@ pub async fn ensure_product(
     let now = now_micros();
     let uid = product_uid.map_or_else(|| format!("prod_{now}"), String::from);
     let prod_name = name.map_or_else(|| uid.clone(), String::from);
+    for (field, value) in [("product_uid", uid.as_str()), ("name", prod_name.as_str())] {
+        if value.trim().is_empty() {
+            return Outcome::Err(DbError::InvalidArgument {
+                field,
+                message: "product identity must not be empty or whitespace".to_string(),
+            });
+        }
+    }
 
     let conn = match acquire_conn(cx, pool).await {
         Outcome::Ok(c) => c,
         Outcome::Err(e) => return Outcome::Err(e),
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+
+    let _recovery_write = match recovery_state_write_activity(pool, "ensure_product") {
+        Ok(guard) => guard,
+        Err(error) => return Outcome::Err(error),
     };
 
     let tracked = tracked(&*conn);
@@ -20828,6 +20866,13 @@ pub async fn ensure_product(
                         if let Err(error) = validate_product_name(&row, name) {
                             return Outcome::Err(error);
                         }
+                        // Idempotent retries also finish publication after an
+                        // earlier commit whose archive write was interrupted.
+                        if let Err(error) =
+                            archive_product_after_commit(pool, &conn, row.id.unwrap_or(0))
+                        {
+                            return Outcome::Err(error);
+                        }
                         return Outcome::Ok(row);
                     }
                     Err(e) => return Outcome::Err(e),
@@ -20835,6 +20880,7 @@ pub async fn ensure_product(
             }
 
             // Product doesn't exist, create it.
+            drop(_recovery_write);
             drop(conn);
             run_with_mvcc_retry(cx, "ensure_product", || async {
                 let conn = match acquire_conn(cx, pool).await {
@@ -20842,6 +20888,14 @@ pub async fn ensure_product(
                     Outcome::Err(e) => return Outcome::Err(e),
                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                     Outcome::Panicked(p) => return Outcome::Panicked(p),
+                };
+                let _recovery_write = match recovery_state_write_activity(pool, "ensure_product") {
+                    Ok(guard) => guard,
+                    Err(error) => return Outcome::Err(error),
+                };
+                let publication = match prepare_product_publication(pool, &conn) {
+                    Ok(publication) => publication,
+                    Err(error) => return Outcome::Err(error),
                 };
                 let tracked = self::tracked(&*conn);
                 try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
@@ -20882,7 +20936,22 @@ pub async fn ensure_product(
                     rollback_tx(cx, &tracked).await;
                     return Outcome::Err(error);
                 }
+                let publication = match publication
+                    .map(|publication| publication.before_commit(&*conn))
+                    .transpose()
+                {
+                    Ok(publication) => publication,
+                    Err(error) => {
+                        rollback_tx(cx, &tracked).await;
+                        return Outcome::Err(error);
+                    }
+                };
                 try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+                if let Some(publication) = publication
+                    && let Err(error) = publication.publish(&*conn, fresh.id.unwrap_or(0))
+                {
+                    return Outcome::Err(error);
+                }
                 Outcome::Ok(fresh)
             })
             .await
@@ -20906,6 +20975,20 @@ pub async fn link_product_to_projects(
         Outcome::Err(e) => return Outcome::Err(e),
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+
+    let _recovery_write = match recovery_state_write_activity(pool, "link_product_to_projects") {
+        Ok(guard) => guard,
+        Err(error) => return Outcome::Err(error),
+    };
+
+    let publication = if project_ids.is_empty() {
+        None
+    } else {
+        match prepare_product_publication(pool, &conn) {
+            Ok(publication) => publication,
+            Err(error) => return Outcome::Err(error),
+        }
     };
 
     let tracked = tracked(&*conn);
@@ -20932,7 +21015,23 @@ pub async fn link_product_to_projects(
             }
         }
 
+        let publication = match publication
+            .map(|publication| publication.before_commit(&*conn))
+            .transpose()
+        {
+            Ok(publication) => publication,
+            Err(error) => {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
+        };
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+
+        if let Some(publication) = publication
+            && let Err(error) = publication.publish(&*conn, product_id)
+        {
+            return Outcome::Err(error);
+        }
 
         Outcome::Ok(linked)
     })

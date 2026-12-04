@@ -1,4 +1,4 @@
-//! Durable read/ack and contact state for archive-only reconstruction (GH#404).
+//! Durable read/ack, contact and product state for archive-only reconstruction.
 //!
 //! A bounded, streamed baseline is published once per database generation.
 //! Subsequent mutations replace only their affected records. Publication takes
@@ -39,13 +39,15 @@ pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 const ERROR_PREFIX: &str = "archive recovery state ";
 const MAX_PENDING_STATE_RECORDS: usize = 32;
 
-/// Per-worker scan positions. The two lanes alternate within each bounded
+/// Per-worker scan positions. The three lanes alternate within each bounded
 /// batch. Positions advance only after publication and acknowledgement succeed.
 #[derive(Debug, Default, Clone)]
 pub struct PendingStateCursor {
     receipt_after: i64,
     contact_after: i64,
+    product_after: i64,
     contact_first: bool,
+    product_next: bool,
 }
 
 #[derive(Debug, Default)]
@@ -61,13 +63,17 @@ pub struct PendingStateReport {
 enum PendingStateKind {
     Receipt,
     Contact,
+    Product,
 }
 
 impl PendingStateKind {
+    const ALL: [Self; 3] = [Self::Receipt, Self::Contact, Self::Product];
+
     const fn table(self) -> &'static str {
         match self {
             Self::Receipt => "recovery_receipt_outbox",
             Self::Contact => "recovery_contact_outbox",
+            Self::Product => "recovery_product_outbox",
         }
     }
 
@@ -75,25 +81,31 @@ impl PendingStateKind {
         match self {
             Self::Receipt => 0,
             Self::Contact => 1,
+            Self::Product => 2,
         }
     }
 }
 
 impl PendingStateCursor {
     const fn next_kind(&mut self) -> PendingStateKind {
-        let kind = if self.contact_first {
+        if self.product_next {
+            self.product_next = false;
+            PendingStateKind::Product
+        } else if self.contact_first {
+            self.contact_first = false;
+            self.product_next = true;
             PendingStateKind::Contact
         } else {
+            self.contact_first = true;
             PendingStateKind::Receipt
-        };
-        self.contact_first = !self.contact_first;
-        kind
+        }
     }
 
     const fn after_mut(&mut self, kind: PendingStateKind) -> &mut i64 {
         match kind {
             PendingStateKind::Receipt => &mut self.receipt_after,
             PendingStateKind::Contact => &mut self.contact_after,
+            PendingStateKind::Product => &mut self.product_after,
         }
     }
 }
@@ -321,6 +333,25 @@ pub struct ContactRecord {
     pub expires_ts: Option<i64>,
 }
 
+/// Stable product identity, including the original numeric key and creation time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductRecord {
+    pub id: i64,
+    pub product_uid: String,
+    pub name: String,
+    pub created_at: i64,
+}
+
+/// A product association bound to both original identities, never bare row IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProductLinkRecord {
+    pub product: ProductRecord,
+    pub project: ProjectIdentity,
+    pub created_at: i64,
+}
+
 /// Explicit authority for a logical thread change. The original envelope stays
 /// immutable; the identity prevents a reused numeric ID from inheriting a move.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -353,6 +384,8 @@ pub enum RecoveryRecord {
     Agent(AgentIdentity),
     Receipt(ReceiptRecord),
     Contact(ContactRecord),
+    Product(ProductRecord),
+    ProductLink(ProductLinkRecord),
     ThreadAssignment(ThreadAssignmentRecord),
 }
 
@@ -367,6 +400,13 @@ pub struct Manifest {
     pub contacts: u64,
     #[serde(default)]
     pub thread_assignments: u64,
+    #[serde(default)]
+    pub products: u64,
+    #[serde(default)]
+    pub product_links: u64,
+    /// Older checkpoints omit product state; zero counts alone do not prove it.
+    #[serde(default)]
+    pub product_state_complete: bool,
 }
 
 /// Opaque, bounded witness for reusing an archive read snapshot. Equality
@@ -791,6 +831,23 @@ fn with_read_revision_after<T, U, E>(
 where
     E: From<DbError>,
 {
+    let publication = begin_read_revision(state, generation)?;
+    let committed = commit()?;
+    finish_read_revision(state, conn, root, generation, publication, |revision| {
+        publish(revision, committed)
+    })
+    .map_err(E::from)
+}
+
+struct PendingReadRevision {
+    active: Option<Manifest>,
+    reconcile_pending: bool,
+    revision: ReadRevision,
+}
+
+/// The invalidation is durable before the database can commit. Keep its lock
+/// until completion so another publisher cannot accidentally reseal this gap.
+fn begin_read_revision(state: &LockedState, generation: &str) -> DbResult<PendingReadRevision> {
     // Validate existing authority before writing even an invalidation marker.
     // In particular, a malformed manifest must retain its original evidence.
     let active = read_manifest(&state.directory)?;
@@ -804,8 +861,7 @@ where
         return Err(state_error(
             "read revision",
             "active checkpoint differs from the completed publication",
-        )
-        .into());
+        ));
     }
     let reconcile_pending = active.is_some()
         && previous_revision
@@ -817,7 +873,7 @@ where
         generation,
         previous_revision.as_ref(),
     )?;
-    let mut revision = ReadRevision {
+    let revision = ReadRevision {
         schema_version: READ_REVISION_VERSION,
         generation: generation.to_string(),
         revision: mcp_agent_mail_core::setup::generate_token()
@@ -828,9 +884,26 @@ where
     };
     ensure_git_pending_journal(state)?;
     write_revision(state, &revision)?;
-    // A crash after the database commits must leave a witness that tells
-    // startup to reconcile from SQLite, even before any receipt file exists.
-    let committed = commit()?;
+    Ok(PendingReadRevision {
+        active,
+        reconcile_pending,
+        revision,
+    })
+}
+
+fn finish_read_revision<T>(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    generation: &str,
+    publication: PendingReadRevision,
+    publish: impl FnOnce(&mut ReadRevision) -> DbResult<T>,
+) -> DbResult<T> {
+    let PendingReadRevision {
+        active,
+        reconcile_pending,
+        mut revision,
+    } = publication;
     let manifest = checkpoint_locked(state, conn, root, generation)?;
     let activated_checkpoint = active
         .as_ref()
@@ -867,7 +940,10 @@ where
             reconcile_pending,
         )?;
     }
-    let result = publish(&mut revision, committed)?;
+    if !manifest.product_state_complete {
+        upgrade_product_checkpoint(state, conn, root, &manifest, &mut revision)?;
+    }
+    let result = publish(&mut revision)?;
     let manifest = read_manifest(&state.directory)?
         .ok_or_else(|| state_error("read revision", "publication has no active checkpoint"))?;
     if manifest.generation != generation
@@ -880,8 +956,7 @@ where
         return Err(state_error(
             "read revision",
             "publication changed the active database generation or left a pending record",
-        )
-        .into());
+        ));
     }
     revision.manifest = Some(manifest);
     write_revision(state, &revision)?;
@@ -989,6 +1064,63 @@ fn contact(row: &Row) -> DbResult<ContactRecord> {
             .get_named("expires_ts")
             .map_err(|e| state_error("contact", e))?,
     })
+}
+
+const PRODUCT_SELECT: &str = "SELECT id AS product_id, product_uid, name AS product_name, \
+     created_at AS product_created_at FROM products";
+const PRODUCT_LINK_SELECT: &str = "SELECT p.id AS product_id, p.product_uid, p.name AS product_name, \
+     p.created_at AS product_created_at, j.id AS project_id, j.slug AS project_slug, \
+     j.human_key AS project_human_key, l.created_at AS link_created_at \
+     FROM product_project_links l JOIN products p ON p.id = l.product_id \
+     JOIN projects j ON j.id = l.project_id";
+
+fn product(row: &Row) -> DbResult<ProductRecord> {
+    let record = ProductRecord {
+        id: row
+            .get_named("product_id")
+            .map_err(|e| state_error("product", e))?,
+        product_uid: row
+            .get_named("product_uid")
+            .map_err(|e| state_error("product", e))?,
+        name: row
+            .get_named("product_name")
+            .map_err(|e| state_error("product", e))?,
+        created_at: row
+            .get_named("product_created_at")
+            .map_err(|e| state_error("product", e))?,
+    };
+    validate_product(&record)?;
+    Ok(record)
+}
+
+fn product_link(row: &Row) -> DbResult<ProductLinkRecord> {
+    let record = ProductLinkRecord {
+        product: product(row)?,
+        project: project(row, "")?,
+        created_at: row
+            .get_named("link_created_at")
+            .map_err(|e| state_error("product link", e))?,
+    };
+    validate_product_link(&record)?;
+    Ok(record)
+}
+
+fn validate_product(record: &ProductRecord) -> DbResult<()> {
+    if record.id <= 0 || record.product_uid.trim().is_empty() || record.name.trim().is_empty() {
+        return Err(state_error("product", "incomplete product identity"));
+    }
+    Ok(())
+}
+
+fn validate_product_link(record: &ProductLinkRecord) -> DbResult<()> {
+    validate_product(&record.product)?;
+    if record.project.id <= 0
+        || record.project.slug.is_empty()
+        || !Path::new(&record.project.human_key).is_absolute()
+    {
+        return Err(state_error("product link", "incomplete project identity"));
+    }
+    Ok(())
 }
 
 const THREAD_MESSAGE_SELECT: &str = "SELECT m.id, m.project_id, m.sender_id, \
@@ -1252,6 +1384,8 @@ fn record_name(record: &RecoveryRecord) -> DbResult<String> {
             "contact",
             serde_json::to_vec(&(contact.id, &contact.from, &contact.to)),
         ),
+        RecoveryRecord::Product(product) => ("product", serde_json::to_vec(product)),
+        RecoveryRecord::ProductLink(link) => ("product-link", serde_json::to_vec(link)),
         RecoveryRecord::ThreadAssignment(assignment) => (
             "thread",
             serde_json::to_vec(&(
@@ -1297,6 +1431,8 @@ fn validate_document(document: &RecordDocument, generation: &str) -> DbResult<()
                 return Err(state_error("contact", "unknown contact decision"));
             }
         }
+        RecoveryRecord::Product(record) => validate_product(record)?,
+        RecoveryRecord::ProductLink(record) => validate_product_link(record)?,
         RecoveryRecord::ThreadAssignment(record) => validate_thread_assignment(record)?,
     }
     Ok(())
@@ -1325,6 +1461,8 @@ fn validate_incremental_name(name: &str) -> DbResult<()> {
         .strip_prefix("receipt-")
         .or_else(|| name.strip_prefix("contact-"))
         .or_else(|| name.strip_prefix("thread-"))
+        .or_else(|| name.strip_prefix("product-link-"))
+        .or_else(|| name.strip_prefix("product-"))
         .and_then(|suffix| suffix.strip_suffix(".json"));
     if !digest.is_some_and(|digest| {
         digest.len() == 64
@@ -1705,6 +1843,7 @@ fn collect_git_generation_inventory(
             if name.starts_with("receipt-")
                 || name.starts_with("contact-")
                 || name.starts_with("thread-")
+                || name.starts_with("product-")
             {
                 paths.insert(format!(
                     "{DIRECTORY}/{}/{name}",
@@ -1837,6 +1976,8 @@ impl BaselineWriter<'_> {
             RecoveryRecord::Agent(_) => self.manifest.agents += 1,
             RecoveryRecord::Receipt(_) => self.manifest.receipts += 1,
             RecoveryRecord::Contact(_) => self.manifest.contacts += 1,
+            RecoveryRecord::Product(_) => self.manifest.products += 1,
+            RecoveryRecord::ProductLink(_) => self.manifest.product_links += 1,
             RecoveryRecord::ThreadAssignment(_) => self.manifest.thread_assignments += 1,
         }
         let bytes = encode_record(&self.manifest.generation, record)?;
@@ -1952,6 +2093,54 @@ fn visit_current_contacts(
     Ok(())
 }
 
+fn visit_current_products(
+    conn: &impl SyncQuery,
+    visit: &mut impl FnMut(RecoveryRecord) -> DbResult<()>,
+) -> DbResult<()> {
+    let mut after = i64::MIN;
+    loop {
+        let rows = query(
+            conn,
+            &format!("{PRODUCT_SELECT} WHERE id > ? ORDER BY id LIMIT {BATCH_ROWS}"),
+            &[Value::BigInt(after)],
+        )?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in &rows {
+            let record = product(row)?;
+            after = record.id;
+            visit(RecoveryRecord::Product(record))?;
+        }
+    }
+    let (mut after_product, mut after_project) = (i64::MIN, i64::MIN);
+    loop {
+        let rows = query(
+            conn,
+            &format!(
+                "{PRODUCT_LINK_SELECT} WHERE l.product_id > ? \
+                 OR (l.product_id = ? AND l.project_id > ?) \
+                 ORDER BY l.product_id, l.project_id LIMIT {BATCH_ROWS}"
+            ),
+            &[
+                Value::BigInt(after_product),
+                Value::BigInt(after_product),
+                Value::BigInt(after_project),
+            ],
+        )?;
+        if rows.is_empty() {
+            break;
+        }
+        for row in &rows {
+            let record = product_link(row)?;
+            after_product = record.product.id;
+            after_project = record.project.id;
+            visit(RecoveryRecord::ProductLink(record))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn visit_current_thread_assignments(
     conn: &impl SyncQuery,
     visit: &mut impl FnMut(RecoveryRecord) -> DbResult<()>,
@@ -1994,6 +2183,8 @@ fn verify_checkpoint_counts(conn: &impl SyncQuery, manifest: &Manifest) -> DbRes
             ("receipts", manifest.receipts),
             ("contacts", manifest.contacts),
             ("thread_assignments", manifest.thread_assignments),
+            ("products", manifest.products),
+            ("product_links", manifest.product_links),
         ],
     )
 }
@@ -2006,7 +2197,9 @@ fn verify_recovery_counts(conn: &impl SyncQuery, written_counts: &[(&str, u64)])
          (SELECT COUNT(*) FROM message_recipients WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL) \
            + (SELECT COUNT(*) FROM project_mailbox_receipts WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL) AS receipts, \
          (SELECT COUNT(*) FROM agent_links) AS contacts, \
-         (SELECT COUNT(*) FROM message_thread_assignments) AS thread_assignments",
+         (SELECT COUNT(*) FROM message_thread_assignments) AS thread_assignments, \
+         (SELECT COUNT(*) FROM products) AS products, \
+         (SELECT COUNT(*) FROM product_project_links) AS product_links",
         &[],
     )?;
     let counts = counts
@@ -2044,10 +2237,14 @@ fn stream_checkpoint(
             receipts: 0,
             contacts: 0,
             thread_assignments: 0,
+            products: 0,
+            product_links: 0,
+            product_state_complete: true,
         },
         digest: Sha256::new(),
     };
     checkpoint_identities(conn, &mut writer)?;
+    visit_current_products(conn, &mut |record| writer.push(record))?;
     visit_current_receipts(conn, &mut |record| writer.push(record))?;
     visit_current_contacts(conn, &mut |record| writer.push(record))?;
     visit_current_thread_assignments(conn, &mut |record| writer.push(record))?;
@@ -2114,6 +2311,7 @@ fn validate_checkpoint_generation(
         if name.starts_with("receipt-")
             || name.starts_with("contact-")
             || name.starts_with("thread-")
+            || name.starts_with("product-")
         {
             return Err(state_error(
                 "checkpoint",
@@ -2239,6 +2437,15 @@ fn reconcile_checkpoint_state(
             thread_assignments += 1;
             Ok(())
         })?;
+        let (mut products, mut product_links) = (0u64, 0u64);
+        visit_current_products(conn, &mut |record| {
+            match &record {
+                RecoveryRecord::Product(_) => products += 1,
+                RecoveryRecord::ProductLink(_) => product_links += 1,
+                _ => unreachable!("product visitor only emits products and links"),
+            }
+            write_record(state, root, &directory, generation, revision, record)
+        })?;
         // The baseline may predate new projects/agents. Check the two mutable
         // state lanes against their raw table counts so missing identity joins
         // cannot turn a partial refresh into completed publication authority.
@@ -2248,10 +2455,73 @@ fn reconcile_checkpoint_state(
                 ("receipts", receipts),
                 ("contacts", contacts),
                 ("thread_assignments", thread_assignments),
+                ("products", products),
+                ("product_links", product_links),
             ],
         )
     })
     .map_err(|error| state_error("incomplete publication reconciliation", error))?;
+    state.validate()
+}
+
+/// Add product authority to a legacy checkpoint without replacing its baseline.
+/// That baseline can contain receipts whose live messages were already retained
+/// away. Rebuilding it from only current rows would silently discard that state.
+/// The incomplete revision remains visible until every new record, the manifest
+/// capability and the final inventory seal have all been published.
+fn upgrade_product_checkpoint(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    manifest: &Manifest,
+    revision: &mut ReadRevision,
+) -> DbResult<()> {
+    let directory = state.generation(&manifest.generation, false)?;
+    crate::sync::with_read_snapshot(conn, || {
+        let pending = inspect_pending_state_source(conn)?;
+        if pending.tables[PendingStateKind::Product.index()] {
+            let mut after = 0;
+            while let Some(pending) = next_pending_state(conn, PendingStateKind::Product, after)? {
+                write_record(
+                    state,
+                    root,
+                    &directory,
+                    &manifest.generation,
+                    revision,
+                    pending.record?,
+                )?;
+                after = pending.version;
+            }
+        }
+        let (mut products, mut links) = (0u64, 0u64);
+        visit_current_products(conn, &mut |record| {
+            match &record {
+                RecoveryRecord::Product(_) => products += 1,
+                RecoveryRecord::ProductLink(_) => links += 1,
+                _ => unreachable!("product visitor only emits products and links"),
+            }
+            write_record(
+                state,
+                root,
+                &directory,
+                &manifest.generation,
+                revision,
+                record,
+            )
+        })?;
+        verify_recovery_counts(conn, &[("products", products), ("product_links", links)])
+    })?;
+    let mut upgraded = manifest.clone();
+    upgraded.product_state_complete = true;
+    let bytes = serde_json::to_vec(&upgraded)
+        .map_err(|error| state_error("product checkpoint manifest", error))?;
+    let relative = format!("{DIRECTORY}/{MANIFEST_FILE}");
+    append_git_pending_path(state, &relative)?;
+    state
+        .directory
+        .atomic_write(MANIFEST_FILE, |file| file.write_all(&bytes))
+        .map_err(|error| state_error("product checkpoint publication", error))?;
+    note_pending_archive_paths(root, [relative]);
     state.validate()
 }
 
@@ -2313,7 +2583,8 @@ pub fn ensure_checkpoint(conn: &impl SyncQuery, root: &Path) -> DbResult<Manifes
             #[allow(clippy::case_sensitive_file_extension_comparisons)]
             if (name.starts_with("receipt-")
                 || name.starts_with("contact-")
-                || name.starts_with("thread-"))
+                || name.starts_with("thread-")
+                || name.starts_with("product-"))
                 && name.ends_with(".json")
             {
                 note_pending_archive_paths(
@@ -2528,7 +2799,7 @@ const PENDING_STATE_RECOVERY_ERROR_PREFIX: &str = "pending coordination recovery
 /// Debt may outlive its source rows, so a later merge failure cannot authorize
 /// dropping it in favor of an older archive-only candidate.
 pub(crate) struct PendingStateRecovery {
-    tables: [bool; 2],
+    tables: [bool; 3],
     has_pending: bool,
 }
 
@@ -2551,7 +2822,7 @@ fn protect_pending_state_recovery_error(error: DbError) -> DbError {
         error
     } else {
         DbError::Internal(format!(
-            "{PENDING_STATE_RECOVERY_ERROR_PREFIX}committed receipt/contact snapshots must survive salvage: {error}"
+            "{PENDING_STATE_RECOVERY_ERROR_PREFIX}committed receipt/contact/product snapshots must survive salvage: {error}"
         ))
     }
 }
@@ -2588,6 +2859,10 @@ const fn pending_state_payload_columns(kind: PendingStateKind) -> &'static str {
              from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
              to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key"
         }
+        PendingStateKind::Product => {
+            "product_id, product_uid, product_name, product_created_at, \
+             project_id, project_slug, project_human_key, link_created_at"
+        }
     }
 }
 
@@ -2599,10 +2874,10 @@ pub(crate) fn inspect_pending_state_source(
 ) -> DbResult<PendingStateRecovery> {
     let inspect = || {
         let mut recovery = PendingStateRecovery {
-            tables: [false; 2],
+            tables: [false; 3],
             has_pending: false,
         };
-        for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+        for kind in PendingStateKind::ALL {
             let table = kind.table();
             if !pending_state_real_table(conn, table)? {
                 if pending_state_real_table(conn, crate::schema::MIGRATIONS_TABLE_NAME)?
@@ -2645,6 +2920,7 @@ pub(crate) fn inspect_pending_state_source(
             let key = match kind {
                 PendingStateKind::Receipt => "message_id, agent_id, shared",
                 PendingStateKind::Contact => "from_agent_id, to_agent_id",
+                PendingStateKind::Product => "product_id, project_id",
             };
             for columns in ["version", key] {
                 if !query(
@@ -2679,7 +2955,7 @@ pub(crate) fn visit_pending_state(
     mut visit: impl FnMut(RecoveryRecord) -> DbResult<()>,
 ) -> DbResult<()> {
     let mut replay = || {
-        for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+        for kind in PendingStateKind::ALL {
             if !recovery.tables[kind.index()] {
                 continue;
             }
@@ -2702,7 +2978,8 @@ fn pending_state_exists(conn: &impl SyncQuery) -> DbResult<bool> {
     let rows = query(
         conn,
         "SELECT EXISTS(SELECT 1 FROM recovery_receipt_outbox) \
-                OR EXISTS(SELECT 1 FROM recovery_contact_outbox) AS pending",
+                OR EXISTS(SELECT 1 FROM recovery_contact_outbox) \
+                OR EXISTS(SELECT 1 FROM recovery_product_outbox) AS pending",
         &[],
     )?;
     let pending: i64 = rows
@@ -2734,6 +3011,10 @@ fn next_pending_state(
              + length(CAST(from_agent_name AS BLOB)) + length(CAST(from_project_slug AS BLOB)) \
              + length(CAST(from_project_human_key AS BLOB)) + length(CAST(to_agent_name AS BLOB)) \
              + length(CAST(to_project_slug AS BLOB)) + length(CAST(to_project_human_key AS BLOB))"
+        }
+        PendingStateKind::Product => {
+            "length(CAST(product_uid AS BLOB)) + length(CAST(product_name AS BLOB)) \
+             + length(CAST(project_slug AS BLOB)) + length(CAST(project_human_key AS BLOB))"
         }
     };
     // Inspect the size before materializing user-controlled text. Both reads
@@ -2804,6 +3085,31 @@ fn next_pending_state(
                 receipt(row, shared == 1).map(RecoveryRecord::Receipt)
             }),
         PendingStateKind::Contact => contact(row).map(RecoveryRecord::Contact),
+        PendingStateKind::Product => row
+            .get_named::<i64>("project_id")
+            .map_err(|error| state_error("outbox product", error))
+            .and_then(|project_id| {
+                if project_id == 0 {
+                    let slug: String = row
+                        .get_named("project_slug")
+                        .map_err(|error| state_error("outbox product", error))?;
+                    let human_key: String = row
+                        .get_named("project_human_key")
+                        .map_err(|error| state_error("outbox product", error))?;
+                    let created_at: i64 = row
+                        .get_named("link_created_at")
+                        .map_err(|error| state_error("outbox product", error))?;
+                    if !slug.is_empty() || !human_key.is_empty() || created_at != 0 {
+                        return Err(state_error(
+                            "outbox product",
+                            "product-only record carries project state",
+                        ));
+                    }
+                    product(row).map(RecoveryRecord::Product)
+                } else {
+                    product_link(row).map(RecoveryRecord::ProductLink)
+                }
+            }),
     };
     Ok(Some(PendingStateRow { version, record }))
 }
@@ -2812,7 +3118,7 @@ fn retire_pending_state(
     conn: &impl SyncQuery,
     completed: &[(PendingStateKind, i64)],
 ) -> DbResult<()> {
-    for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+    for kind in PendingStateKind::ALL {
         let versions = completed
             .iter()
             .filter(|(completed_kind, _)| *completed_kind == kind)
@@ -2921,7 +3227,7 @@ pub fn try_reconcile_pending_state(
         // lock. Loading an old approval before a newer baseline could otherwise
         // overwrite the latest blocked decision when the old debt is drained.
         crate::sync::with_read_snapshot(conn, || {
-            let mut finished = [false; 2];
+            let mut finished = [false; 3];
             while report.attempted < limit && !finished.iter().all(|done| *done) {
                 if !should_continue() {
                     report.interrupted = true;
@@ -3218,6 +3524,161 @@ pub fn persist_contact(
     })
 }
 
+/// Prepare before opening the SQL transaction, then acquire the archive lock
+/// without waiting after SQL writer admission. The returned guard bridges the
+/// async tracked commit and synchronous durable publication.
+pub(crate) struct ProductPublication {
+    root: PathBuf,
+    generation: String,
+}
+
+pub(crate) struct PendingProductPublication {
+    root: PathBuf,
+    generation: String,
+    state: LockedState,
+    revision: PendingReadRevision,
+}
+
+impl ProductPublication {
+    pub(crate) fn prepare(conn: &impl SyncQuery, root: &Path) -> DbResult<Self> {
+        Ok(Self {
+            root: root.to_path_buf(),
+            generation: ensure_generation(conn)?,
+        })
+    }
+
+    pub(crate) fn before_commit(
+        self,
+        conn: &impl SyncQuery,
+    ) -> DbResult<PendingProductPublication> {
+        if ensure_generation(conn)? != self.generation {
+            return Err(state_error(
+                "product publication",
+                "database generation changed",
+            ));
+        }
+        let Some(state) = LockedState::acquire(&self.root, true, Duration::ZERO)? else {
+            return Err(receipt_publication_busy());
+        };
+        let revision = begin_read_revision(&state, &self.generation)?;
+        Ok(PendingProductPublication {
+            root: self.root,
+            generation: self.generation,
+            state,
+            revision,
+        })
+    }
+}
+
+impl PendingProductPublication {
+    pub(crate) fn publish(self, conn: &impl SyncQuery, product_id: i64) -> DbResult<()> {
+        let Self {
+            root,
+            generation,
+            state,
+            revision,
+        } = self;
+        if ensure_generation(conn)? != generation {
+            return Err(state_error(
+                "product publication",
+                "database generation changed",
+            ));
+        }
+        finish_read_revision(&state, conn, &root, &generation, revision, |revision| {
+            write_product(&state, conn, &root, &generation, revision, product_id)
+        })
+    }
+}
+
+/// Publish one product and its current associations from one locked snapshot.
+/// The schema's transaction-coupled outbox retains these complete identities
+/// if publication fails or the process exits after the database commit.
+pub fn persist_product(conn: &impl SyncQuery, root: &Path, product_id: i64) -> DbResult<()> {
+    let state = LockedState::open(root, true)?;
+    let generation = ensure_generation(conn)?;
+    with_read_revision(&state, conn, root, &generation, |revision| {
+        write_product(&state, conn, root, &generation, revision, product_id)
+    })
+}
+
+fn write_product(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    generation: &str,
+    revision: &mut ReadRevision,
+    product_id: i64,
+) -> DbResult<()> {
+    let directory = state.generation(generation, true)?;
+    crate::sync::with_read_snapshot(conn, || {
+        let products = query(
+            conn,
+            &format!("{PRODUCT_SELECT} WHERE id = ?"),
+            &[Value::BigInt(product_id)],
+        )?;
+        if products.len() != 1 {
+            return Err(state_error(
+                "product publication",
+                "committed product row is absent or ambiguous",
+            ));
+        }
+        write_record(
+            state,
+            root,
+            &directory,
+            generation,
+            revision,
+            RecoveryRecord::Product(product(&products[0])?),
+        )?;
+        let mut after = i64::MIN;
+        let mut written = 0u64;
+        loop {
+            let rows = query(
+                conn,
+                &format!(
+                    "{PRODUCT_LINK_SELECT} WHERE l.product_id = ? AND l.project_id > ? \
+                              ORDER BY l.project_id LIMIT {BATCH_ROWS}"
+                ),
+                &[Value::BigInt(product_id), Value::BigInt(after)],
+            )?;
+            if rows.is_empty() {
+                break;
+            }
+            for row in &rows {
+                let record = product_link(row)?;
+                after = record.project.id;
+                write_record(
+                    state,
+                    root,
+                    &directory,
+                    generation,
+                    revision,
+                    RecoveryRecord::ProductLink(record),
+                )?;
+                written += 1;
+            }
+        }
+        let counts = query(
+            conn,
+            "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = ?",
+            &[Value::BigInt(product_id)],
+        )?;
+        let actual: i64 = counts
+            .first()
+            .ok_or_else(|| state_error("product publication", "missing link count"))?
+            .get_named("n")
+            .map_err(|error| state_error("product publication", error))?;
+        if u64::try_from(actual).ok() != Some(written) {
+            return Err(state_error(
+                "product publication",
+                "incomplete association identity joins",
+            ));
+        }
+        Ok(())
+    })?;
+    state.validate()
+}
+
 /// Publish the latest committed assignment under the journal's inter-process
 /// lock.
 ///
@@ -3289,6 +3750,8 @@ fn visit_baseline(
     let mut projects = 0u64;
     let mut agents = 0u64;
     let mut thread_assignments = 0u64;
+    let mut products = 0u64;
+    let mut product_links = 0u64;
     loop {
         let mut bytes = Vec::new();
         let size = reader
@@ -3313,6 +3776,8 @@ fn visit_baseline(
             RecoveryRecord::Agent(_) => agents += 1,
             RecoveryRecord::Receipt(_) => receipts += 1,
             RecoveryRecord::Contact(_) => contacts += 1,
+            RecoveryRecord::Product(_) => products += 1,
+            RecoveryRecord::ProductLink(_) => product_links += 1,
             RecoveryRecord::ThreadAssignment(_) => thread_assignments += 1,
         }
         visit(document.record)?;
@@ -3322,6 +3787,8 @@ fn visit_baseline(
         || receipts != manifest.receipts
         || contacts != manifest.contacts
         || thread_assignments != manifest.thread_assignments
+        || products != manifest.products
+        || product_links != manifest.product_links
     {
         return Err(state_error(
             "baseline count",
@@ -3354,6 +3821,7 @@ fn visit_incremental_records(
         if !name.starts_with("receipt-")
             && !name.starts_with("contact-")
             && !name.starts_with("thread-")
+            && !name.starts_with("product-")
         {
             continue;
         }
@@ -3452,6 +3920,8 @@ mod tests {
              CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, name TEXT NOT NULL);
              CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, created_ts INTEGER NOT NULL, subject TEXT NOT NULL, sender_id INTEGER NOT NULL DEFAULT 17, body_md TEXT NOT NULL DEFAULT 'body', thread_id TEXT);
              CREATE TABLE message_thread_assignments (message_id INTEGER PRIMARY KEY, assignment_json TEXT NOT NULL);
+             CREATE TABLE products (id INTEGER PRIMARY KEY, product_uid TEXT NOT NULL UNIQUE, name TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL);
+             CREATE TABLE product_project_links (product_id INTEGER NOT NULL, project_id INTEGER NOT NULL, created_at INTEGER NOT NULL, PRIMARY KEY(product_id,project_id));
              CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id));
              CREATE TABLE project_mailbox_receipts (message_id INTEGER, agent_id INTEGER, read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id));
              CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY, project_id INTEGER, kind TEXT, delivered_ts INTEGER);
@@ -3483,7 +3953,9 @@ mod tests {
                 migration.id.as_str(),
                 "v1_create_table_recovery_receipt_outbox"
                     | "v1_create_table_recovery_contact_outbox"
+                    | "v1_create_table_recovery_product_outbox"
             ) || migration.id.starts_with("v38_trg_recovery_")
+                || migration.id.starts_with("v41_trg_recovery_product")
                 || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
             {
                 for sql in crate::schema::migration_sql_statements(&migration) {
@@ -3615,7 +4087,11 @@ mod tests {
         })
         .unwrap();
 
-        for table in ["recovery_receipt_outbox", "recovery_contact_outbox"] {
+        for table in [
+            "recovery_receipt_outbox",
+            "recovery_contact_outbox",
+            "recovery_product_outbox",
+        ] {
             let required = crate::CanonicalDbConn::open_memory().unwrap();
             required
                 .execute_raw(&format!(
@@ -4717,6 +5193,300 @@ mod tests {
         assert!(witness.matches_manifest(&manifest));
         assert!(witness.matches_inventory(&inventory));
         inventory
+    }
+
+    #[test]
+    fn product_outbox_shares_bounded_batches_and_survives_source_row_loss() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        let baseline = ensure_checkpoint(&conn, root.path()).unwrap();
+        assert!(baseline.product_state_complete);
+        assert_eq!((baseline.products, baseline.product_links), (0, 0));
+        conn.execute_raw(
+            "UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41;
+             UPDATE agent_links SET status = 'blocked', updated_ts = 7 WHERE id = 93;
+             INSERT INTO products VALUES (31, 'suite-main', 'Main Suite', 10);
+             INSERT INTO product_project_links VALUES (31, 7, 20);
+             DELETE FROM product_project_links WHERE product_id = 31;
+             DELETE FROM products WHERE id = 31;",
+        )
+        .unwrap();
+        let mut cursor = PendingStateCursor::default();
+        let first =
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 3, &|| true).unwrap();
+        assert_eq!((first.attempted, first.published), (3, 3));
+        assert!(first.more);
+        for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+            assert!(
+                query(&conn, &format!("SELECT version FROM {}", kind.table()), &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        let debt = query(&conn, "SELECT project_id FROM recovery_product_outbox", &[]).unwrap();
+        assert_eq!(debt.len(), 1);
+        assert_eq!(debt[0].get_named::<i64>("project_id").unwrap(), 7);
+        assert_sealed_inventory(root.path());
+
+        let second =
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 1, &|| true).unwrap();
+        assert_eq!((second.attempted, second.published), (1, 1));
+        assert!(!second.more);
+        let recovered = records(root.path()).1;
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::Product(product) if product.id == 31
+                && product.product_uid == "suite-main" && product.name == "Main Suite"
+                && product.created_at == 10)));
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::ProductLink(link) if link.product.id == 31
+                && link.project.id == 7 && link.project.human_key == "/work/sender"
+                && link.created_at == 20)));
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::Receipt(receipt) if receipt.message_id == 41
+                && receipt.ack_ts == Some(444))));
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::Contact(contact) if contact.id == 93 && contact.status == "blocked")));
+        assert_sealed_inventory(root.path());
+    }
+
+    #[test]
+    fn product_commit_exit_before_archive_is_reconciled_from_durable_intent() {
+        const CHILD: &str = "AM_TEST_PRODUCT_COMMIT_WITHOUT_ARCHIVE";
+        if let Some(root) = std::env::var_os(CHILD) {
+            let root = PathBuf::from(root);
+            let conn =
+                crate::CanonicalDbConn::open_file(root.join("mail.sqlite3").to_str().unwrap())
+                    .unwrap();
+            let publication = ProductPublication::prepare(&conn, &root.join("archive")).unwrap();
+            conn.execute_raw(
+                "BEGIN IMMEDIATE;
+                 INSERT INTO products VALUES (31, 'suite-main', 'Main Suite', 10);
+                 INSERT INTO product_project_links VALUES (31, 7, 20);",
+            )
+            .unwrap();
+            let _pending = publication.before_commit(&conn).unwrap();
+            conn.execute_raw("COMMIT").unwrap();
+            // Exit without destructors immediately after the durable SQL
+            // commit. No product record or completed witness was published.
+            std::process::exit(73);
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let root = temporary.path().join("archive");
+        let database_path = temporary.path().join("mail.sqlite3");
+        {
+            let conn = crate::CanonicalDbConn::open_file(database_path.to_str().unwrap()).unwrap();
+            populate_database(&conn);
+            install_pending_state_schema(&conn);
+            ensure_checkpoint(&conn, &root).unwrap();
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "recovery_state::tests::product_commit_exit_before_archive_is_reconciled_from_durable_intent", "--nocapture"])
+            .env(CHILD, temporary.path())
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(73));
+        assert!(read_revision_witness(&root).unwrap().is_none());
+        assert!(!records(&root).1.iter().any(|record| matches!(
+            record,
+            RecoveryRecord::Product(_) | RecoveryRecord::ProductLink(_)
+        )));
+        let conn = crate::CanonicalDbConn::open_file(database_path.to_str().unwrap()).unwrap();
+        assert!(pending_state_exists(&conn).unwrap());
+        let manifest = ensure_checkpoint(&conn, &root).unwrap();
+        assert!(manifest.product_state_complete);
+        let recovered = records(&root).1;
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::Product(product) if product.id == 31
+                && product.product_uid == "suite-main" && product.created_at == 10)));
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::ProductLink(link) if link.product.id == 31
+                && link.project.id == 7 && link.created_at == 20)));
+        assert_sealed_inventory(&root);
+        let drained = try_reconcile_pending_state(
+            &conn,
+            &root,
+            &mut PendingStateCursor::default(),
+            32,
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(drained.published, 2);
+        assert!(!drained.more);
+    }
+
+    #[test]
+    fn product_publication_refuses_archive_contention_before_sql_commit() {
+        fn assert_send<T: Send>() {}
+        assert_send::<ProductPublication>();
+        assert_send::<PendingProductPublication>();
+
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        let witness = read_revision_witness(root.path()).unwrap().unwrap();
+        let publication = ProductPublication::prepare(&conn, root.path()).unwrap();
+        let _held = LockedState::open(root.path(), false).unwrap();
+        conn.execute_raw(
+            "BEGIN IMMEDIATE;
+             INSERT INTO products VALUES (31, 'suite-main', 'Main Suite', 10);",
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert!(matches!(
+            publication.before_commit(&conn),
+            Err(DbError::ResourceBusy(_))
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        conn.execute_raw("ROLLBACK").unwrap();
+        assert!(
+            query(&conn, "SELECT id FROM products", &[])
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!pending_state_exists(&conn).unwrap());
+        assert_eq!(
+            read_revision_witness(root.path()).unwrap().unwrap(),
+            witness
+        );
+    }
+
+    #[test]
+    fn legacy_product_upgrade_preserves_historic_baseline_and_seals_new_inventory() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        install_pending_state_schema(&conn);
+        let baseline = ensure_checkpoint(&conn, root.path()).unwrap();
+        let baseline_path = root
+            .path()
+            .join(DIRECTORY)
+            .join(generation_directory(&baseline.generation).unwrap())
+            .join(BASELINE_FILE);
+        let baseline_bytes = std::fs::read(&baseline_path).unwrap();
+        let directory = JournalDirectory::open(root.path(), DIRECTORY, false).unwrap();
+        // A pre-product checkpoint omitted all three fields. Its publication
+        // seal must still deserialize as the exact same legacy authority.
+        let mut legacy = serde_json::to_value(&baseline).unwrap();
+        for name in ["products", "product_links", "product_state_complete"] {
+            legacy.as_object_mut().unwrap().remove(name);
+        }
+        let mut revision =
+            serde_json::to_value(read_revision(&directory).unwrap().unwrap()).unwrap();
+        revision["manifest"] = legacy.clone();
+        directory
+            .atomic_write(MANIFEST_FILE, |file| {
+                file.write_all(&serde_json::to_vec(&legacy).unwrap())
+            })
+            .unwrap();
+        directory
+            .atomic_write(READ_REVISION_FILE, |file| {
+                file.write_all(&serde_json::to_vec(&revision).unwrap())
+            })
+            .unwrap();
+        assert!(
+            !read_revision_witness(root.path())
+                .unwrap()
+                .unwrap()
+                .manifest
+                .product_state_complete
+        );
+        conn.execute_raw(
+            "DELETE FROM message_recipients WHERE message_id = 41;
+             DELETE FROM messages WHERE id = 41;
+             INSERT INTO products VALUES (31, 'suite-main', 'Main Suite', 10);
+             INSERT INTO product_project_links VALUES (31, 7, 20);",
+        )
+        .unwrap();
+
+        let upgraded = ensure_checkpoint(&conn, root.path()).unwrap();
+        assert!(upgraded.product_state_complete);
+        assert_eq!((upgraded.products, upgraded.product_links), (0, 0));
+        assert_eq!(std::fs::read(&baseline_path).unwrap(), baseline_bytes);
+        let recovered = records(root.path()).1;
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::Receipt(receipt) if receipt.message_id == 41
+                && receipt.read_ts == Some(111))));
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::Product(product) if product.id == 31)));
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::ProductLink(link) if link.product.id == 31 && link.project.id == 7)));
+        assert!(
+            pending_state_exists(&conn).unwrap(),
+            "upgrade cannot acknowledge worker debt"
+        );
+        assert_eq!(assert_sealed_inventory(root.path()).count, 2);
+        assert_eq!(ensure_checkpoint(&conn, root.path()).unwrap(), upgraded);
+        assert_eq!(std::fs::read(&baseline_path).unwrap(), baseline_bytes);
+    }
+
+    #[test]
+    fn invalid_product_outbox_never_seals_or_acknowledges_partial_publication() {
+        for malformed in ["sentinel", "oversized", "identity"] {
+            let root = tempfile::tempdir().unwrap();
+            let conn = database();
+            install_pending_state_schema(&conn);
+            ensure_checkpoint(&conn, root.path()).unwrap();
+            conn.execute_raw(
+                "UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41;
+                 INSERT INTO products VALUES (31, 'suite-main', 'Main Suite', 10);",
+            )
+            .unwrap();
+            match malformed {
+                "sentinel" => conn.execute_raw(
+                    "UPDATE recovery_product_outbox SET project_slug = 'discarded-project' WHERE project_id = 0"
+                ).unwrap(),
+                "oversized" => {
+                    conn.execute_sync(
+                        "UPDATE recovery_product_outbox SET product_name = ?",
+                        &[Value::Text("x".repeat(usize::try_from(MAX_RECORD_BYTES).unwrap() + 1))],
+                    ).unwrap();
+                }
+                "identity" => conn.execute_raw(
+                    "UPDATE recovery_product_outbox SET product_uid = ''"
+                ).unwrap(),
+                _ => unreachable!(),
+            }
+            let mut cursor = PendingStateCursor::default();
+            assert!(
+                try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).is_err()
+            );
+            assert!(read_revision_witness(root.path()).unwrap().is_none());
+            assert_eq!(
+                (
+                    cursor.receipt_after,
+                    cursor.contact_after,
+                    cursor.product_after
+                ),
+                (0, 0, 0)
+            );
+            assert_eq!(
+                query(&conn, "SELECT version FROM recovery_receipt_outbox", &[])
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                query(&conn, "SELECT version FROM recovery_product_outbox", &[])
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let source = inspect_pending_state_source(&conn).unwrap();
+            let failure = visit_pending_state(&conn, &source, |_| Ok(())).unwrap_err();
+            assert!(is_pending_state_recovery_refusal(&failure));
+
+            // A later trigger replaces the invalid debt with a full valid
+            // snapshot; retry must finish both lanes before clearing either.
+            conn.execute_raw("UPDATE products SET name = 'Repaired Suite' WHERE id = 31")
+                .unwrap();
+            let report =
+                try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).unwrap();
+            assert_eq!(report.published, 2);
+            assert!(!report.more);
+            assert_sealed_inventory(root.path());
+        }
     }
 
     #[cfg(unix)]
@@ -5952,7 +6722,7 @@ mod tests {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .unwrap();
-        let (message_id, bulk_message_id, recipient_id, read_ts, ack_ts) = runtime.block_on(async {
+        let (message_id, bulk_message_id, recipient_id, read_ts, ack_ts, product_id) = runtime.block_on(async {
             let cx = asupersync::Cx::current().unwrap();
             let from_project = queries::ensure_project(&cx, &pool, "/work/recovery-sender")
                 .await
@@ -5966,6 +6736,16 @@ mod tests {
                 .unwrap()
                 .id
                 .unwrap();
+            let product = queries::ensure_product(&cx, &pool, Some("recovery-suite"), Some("Recovery Suite"))
+                .await.into_result().unwrap();
+            let product_id = product.id.unwrap();
+            assert_eq!(queries::link_product_to_projects(
+                &cx, &pool, product_id, &[from_project, to_project, from_project],
+            ).await.into_result().unwrap(), 2);
+            assert_eq!(queries::ensure_product(&cx, &pool, Some("recovery-suite"), Some("Recovery Suite"))
+                .await.into_result().unwrap().id, Some(product_id));
+            assert_eq!(queries::link_product_to_projects(&cx, &pool, product_id, &[to_project])
+                .await.into_result().unwrap(), 0);
             let sender = queries::register_agent(
                 &cx,
                 &pool,
@@ -6123,12 +6903,25 @@ mod tests {
             .await
             .into_result()
             .unwrap();
-            (message_id, bulk_message_id, recipient, read_ts, ack_ts)
+            (message_id, bulk_message_id, recipient, read_ts, ack_ts, product_id)
         });
         drop(pool);
         // Consume only filesystem recovery artifacts: no DB connection or
         // salvage path is supplied to the reader after the real runtime writes.
         let (_, recovered) = records(&root);
+        assert!(recovered.iter().any(|record| matches!(record,
+            RecoveryRecord::Product(product) if product.id == product_id
+                && product.product_uid == "recovery-suite" && product.name == "Recovery Suite")));
+        let product_projects = recovered
+            .iter()
+            .filter_map(|record| match record {
+                RecoveryRecord::ProductLink(link) if link.product.id == product_id => {
+                    Some(link.project.id)
+                }
+                _ => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(product_projects.len(), 2);
         assert!(recovered.iter().any(|record| matches!(record,
             RecoveryRecord::Receipt(receipt)
                 if receipt.message_id == message_id && receipt.agent.id == recipient_id

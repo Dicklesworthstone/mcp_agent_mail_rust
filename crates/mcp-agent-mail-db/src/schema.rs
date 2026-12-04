@@ -236,6 +236,22 @@ CREATE TABLE IF NOT EXISTS recovery_contact_outbox (
     UNIQUE(from_agent_id, to_agent_id)
 );
 
+-- A zero project_id snapshots a product, positive IDs snapshot complete links.
+-- These records have no live-row foreign keys so committed recovery debt
+-- survives removed source metadata until the archive acknowledges its version.
+CREATE TABLE IF NOT EXISTS recovery_product_outbox (
+    version INTEGER PRIMARY KEY AUTOINCREMENT,
+    product_id INTEGER NOT NULL,
+    product_uid TEXT NOT NULL,
+    product_name TEXT NOT NULL,
+    product_created_at INTEGER NOT NULL,
+    project_id INTEGER NOT NULL DEFAULT 0,
+    project_slug TEXT NOT NULL DEFAULT '',
+    project_human_key TEXT NOT NULL DEFAULT '',
+    link_created_at INTEGER NOT NULL DEFAULT 0,
+    UNIQUE(product_id, project_id)
+);
+
 -- Project sibling suggestions
 CREATE TABLE IF NOT EXISTS project_sibling_suggestions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1335,6 +1351,71 @@ fn recovery_contact_outbox_trigger(update: bool, source: &str) -> String {
              SELECT NEW.id, NEW.status, NEW.reason, NEW.created_ts, NEW.updated_ts, NEW.expires_ts, \
                     a.id, a.name, ap.id, ap.slug, ap.human_key, \
                     b.id, b.name, bp.id, bp.slug, bp.human_key {source}; \
+         END"
+    )
+}
+
+fn recovery_product_outbox_trigger(update: bool) -> String {
+    let (event, suffix, changed) = if update {
+        (
+            "UPDATE",
+            "update",
+            " WHEN OLD.id IS NOT NEW.id OR OLD.product_uid IS NOT NEW.product_uid \
+             OR OLD.name IS NOT NEW.name OR OLD.created_at IS NOT NEW.created_at",
+        )
+    } else {
+        ("INSERT", "insert", "")
+    };
+    let links = "FROM product_project_links l JOIN projects p ON p.id = l.project_id \
+                 WHERE l.product_id = NEW.id";
+    // Refresh embedded product identities in every current link snapshot too.
+    // Delete only those live keys: unrelated retained snapshots remain debt.
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS trg_recovery_product_{suffix} \
+         AFTER {event} ON products{changed} BEGIN \
+             SELECT RAISE(ABORT, 'recovery product link source identity is missing') \
+             WHERE (SELECT COUNT(*) FROM product_project_links WHERE product_id = NEW.id) \
+                != (SELECT COUNT(*) {links}); \
+             DELETE FROM recovery_product_outbox WHERE product_id = NEW.id AND project_id = 0; \
+             INSERT INTO recovery_product_outbox \
+                 (product_id, product_uid, product_name, product_created_at) \
+             VALUES (NEW.id, NEW.product_uid, NEW.name, NEW.created_at); \
+             DELETE FROM recovery_product_outbox WHERE product_id = NEW.id AND project_id IN \
+                 (SELECT project_id FROM product_project_links WHERE product_id = NEW.id); \
+             INSERT INTO recovery_product_outbox \
+                 (product_id, product_uid, product_name, product_created_at, \
+                  project_id, project_slug, project_human_key, link_created_at) \
+             SELECT NEW.id, NEW.product_uid, NEW.name, NEW.created_at, \
+                    p.id, p.slug, p.human_key, l.created_at {links}; \
+         END"
+    )
+}
+
+fn recovery_product_link_outbox_trigger(update: bool) -> String {
+    let (event, suffix, changed) = if update {
+        (
+            "UPDATE",
+            "update",
+            " WHEN OLD.product_id IS NOT NEW.product_id OR OLD.project_id IS NOT NEW.project_id \
+             OR OLD.created_at IS NOT NEW.created_at",
+        )
+    } else {
+        ("INSERT", "insert", "")
+    };
+    let source = "FROM products pr CROSS JOIN projects p \
+                  WHERE pr.id = NEW.product_id AND p.id = NEW.project_id";
+    format!(
+        "CREATE TRIGGER IF NOT EXISTS trg_recovery_product_link_{suffix} \
+         AFTER {event} ON product_project_links{changed} BEGIN \
+             SELECT RAISE(ABORT, 'recovery product link source identity is missing') \
+             WHERE NOT EXISTS (SELECT 1 {source}); \
+             DELETE FROM recovery_product_outbox \
+             WHERE product_id = NEW.product_id AND project_id = NEW.project_id; \
+             INSERT INTO recovery_product_outbox \
+                 (product_id, product_uid, product_name, product_created_at, \
+                  project_id, project_slug, project_human_key, link_created_at) \
+             SELECT pr.id, pr.product_uid, pr.name, pr.created_at, \
+                    p.id, p.slug, p.human_key, NEW.created_at {source}; \
          END"
     )
 }
@@ -3387,6 +3468,22 @@ pub fn schema_migrations() -> Vec<Migration> {
         INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS.join(";\n"),
         String::new(),
     ));
+
+    for update in [false, true] {
+        let suffix = if update { "update" } else { "insert" };
+        migrations.push(Migration::new(
+            format!("v41_trg_recovery_product_{suffix}"),
+            "retain committed product snapshots until archive publication".to_string(),
+            recovery_product_outbox_trigger(update),
+            String::new(),
+        ));
+        migrations.push(Migration::new(
+            format!("v41_trg_recovery_product_link_{suffix}"),
+            "retain committed product-project links until archive publication".to_string(),
+            recovery_product_link_outbox_trigger(update),
+            String::new(),
+        ));
+    }
 
     // These indexes are also present in the latest static DDL, which gives
     // them generated v1 migration IDs. On an existing pre-v27/v28 database,
@@ -5983,6 +6080,161 @@ mod tests {
         let statements = migration_sql_statements(replacement);
         assert_eq!(statements.len(), 4);
         assert_eq!(statements.join(";\n"), replacement.up);
+    }
+
+    async fn assert_product_recovery_outbox<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+    ) {
+        init_migrations_table(cx, conn).await.into_result().unwrap();
+        let migrations = schema_migrations_base()
+            .into_iter()
+            .filter(|migration| {
+                matches!(
+                    migration.id.as_str(),
+                    "v1_create_table_projects"
+                        | "v1_create_table_products"
+                        | "v1_create_table_product_project_links"
+                        | "v1_create_table_recovery_product_outbox"
+                ) || migration.id.starts_with("v41_trg_recovery_product")
+            })
+            .collect();
+        run_specific_migrations(cx, conn, migrations)
+            .await
+            .into_result()
+            .unwrap();
+        for sql in [
+            "INSERT INTO projects(id,slug,human_key,created_at) VALUES(41,'project','/project',1)",
+            "INSERT INTO products(id,product_uid,name,created_at) VALUES(700,'uid-product','Product',20)",
+            "INSERT INTO product_project_links(product_id,project_id,created_at) VALUES(700,41,30)",
+        ] {
+            conn.execute(cx, sql, &[]).await.into_result().unwrap();
+        }
+        let snapshot = || {
+            conn.query_sync(
+                "SELECT version,product_id,product_uid,product_name,product_created_at, \
+             project_id,project_slug,project_human_key,link_created_at \
+             FROM recovery_product_outbox ORDER BY project_id",
+                &[],
+            )
+            .unwrap()
+        };
+        let inserted = snapshot();
+        assert_eq!(inserted.len(), 2);
+        assert_eq!(inserted[0].get_named::<i64>("project_id").unwrap(), 0);
+        assert_eq!(inserted[1].get_named::<i64>("project_id").unwrap(), 41);
+        assert_eq!(
+            inserted[1].get_named::<String>("project_slug").unwrap(),
+            "project"
+        );
+        assert_eq!(
+            inserted[1]
+                .get_named::<String>("project_human_key")
+                .unwrap(),
+            "/project"
+        );
+        for row in &inserted {
+            assert_eq!(row.get_named::<i64>("product_id").unwrap(), 700);
+            assert_eq!(
+                row.get_named::<String>("product_uid").unwrap(),
+                "uid-product"
+            );
+            assert_eq!(row.get_named::<String>("product_name").unwrap(), "Product");
+        }
+
+        // Outer OR IGNORE cannot retain the older snapshot, and refreshing a
+        // product must update the embedded product in each link snapshot.
+        conn.execute(
+            cx,
+            "UPDATE OR IGNORE products SET created_at=21 WHERE id=700",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let updated = snapshot();
+        for (old, new) in inserted.iter().zip(&updated) {
+            let old_version = old.get_named::<i64>("version").unwrap();
+            assert!(new.get_named::<i64>("version").unwrap() > old_version);
+            assert_eq!(new.get_named::<i64>("product_created_at").unwrap(), 21);
+            conn.execute(
+                cx,
+                "DELETE FROM recovery_product_outbox WHERE version=?",
+                &[Value::BigInt(old_version)],
+            )
+            .await
+            .into_result()
+            .unwrap();
+        }
+        assert_eq!(
+            snapshot().len(),
+            2,
+            "late acknowledgement cannot erase new debt"
+        );
+
+        conn.execute(cx, "BEGIN IMMEDIATE", &[])
+            .await
+            .into_result()
+            .unwrap();
+        conn.execute(
+            cx,
+            "UPDATE product_project_links SET created_at=99 WHERE product_id=700",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        assert_eq!(
+            snapshot()[1].get_named::<i64>("link_created_at").unwrap(),
+            99
+        );
+        conn.execute(cx, "ROLLBACK", &[])
+            .await
+            .into_result()
+            .unwrap();
+        let rolled_back = snapshot();
+        assert_eq!(
+            rolled_back[1].get_named::<i64>("link_created_at").unwrap(),
+            30
+        );
+        assert_eq!(
+            rolled_back[1].get_named::<i64>("version").unwrap(),
+            updated[1].get_named::<i64>("version").unwrap()
+        );
+
+        conn.execute(cx, "PRAGMA foreign_keys=OFF", &[])
+            .await
+            .into_result()
+            .unwrap();
+        let missing = conn.execute(cx,
+            "INSERT OR IGNORE INTO product_project_links(product_id,project_id,created_at) VALUES(700,999,31)", &[],
+        ).await.into_result().expect_err("missing source identity must abort instead of silently losing debt");
+        assert!(
+            missing
+                .to_string()
+                .contains("recovery product link source identity is missing"),
+            "{missing}"
+        );
+        assert_eq!(snapshot().len(), 2);
+        for sql in ["DELETE FROM product_project_links", "DELETE FROM products"] {
+            conn.execute(cx, sql, &[]).await.into_result().unwrap();
+        }
+        assert_eq!(
+            snapshot().len(),
+            2,
+            "committed snapshots survive source cleanup"
+        );
+    }
+
+    #[test]
+    fn product_recovery_outbox_is_transactional_and_versioned_on_both_engines() {
+        block_on(|cx| async move {
+            let canonical = crate::CanonicalDbConn::open_memory().unwrap();
+            assert_product_recovery_outbox(&cx, &canonical).await;
+            let native = DbConn::open_memory().unwrap();
+            assert_product_recovery_outbox(&cx, &native).await;
+            crate::close_db_conn(native, "product recovery outbox regression");
+        });
     }
 
     fn recovery_contact_source_join_snapshot(
