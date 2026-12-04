@@ -601,6 +601,13 @@ pub enum ReconstructionSalvage {
     Incomplete,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+enum ProductRecoveryState {
+    #[default]
+    Unverified,
+    Complete,
+}
+
 /// Statistics returned after a reconstruction attempt.
 #[derive(Debug, Clone, Default)]
 pub struct ReconstructStats {
@@ -628,7 +635,7 @@ pub struct ReconstructStats {
     /// Product-project associations restored from the durable recovery archive.
     pub archived_product_project_links: usize,
     /// Whether completed archive publication includes product-bus state.
-    pub recovery_product_state_complete: bool,
+    product_recovery_state: ProductRecoveryState,
     /// Whether a complete coordination-state baseline was validated.
     pub recovery_checkpoint_present: bool,
     /// Whether the baseline and incremental records were replayed under one
@@ -878,7 +885,7 @@ impl ReconstructStats {
         if !matches!(self.salvage, ReconstructionSalvage::Merged)
             && self.recovery_checkpoint_present
         {
-            if self.recovery_product_state_complete {
+            if matches!(self.product_recovery_state, ProductRecoveryState::Complete) {
                 return &["archive checkpoints do not cover other unarchived database-only state"];
             }
             return &[
@@ -2283,7 +2290,11 @@ fn restore_archived_coordination_state(
     stats.archived_contacts = recovered_state.contacts;
     stats.archived_products = recovered_state.products;
     stats.archived_product_project_links = recovered_state.product_links;
-    stats.recovery_product_state_complete = recovered_state.product_state_complete;
+    stats.product_recovery_state = if recovered_state.product_state_complete {
+        ProductRecoveryState::Complete
+    } else {
+        ProductRecoveryState::Unverified
+    };
     stats.recovery_checkpoint_present = recovered_state.checkpoint_present;
     stats.recovery_checkpoint_complete = recovered_state.checkpoint_complete;
     stats.delivery_cursor_reset_floor = recovered_state.cursor_reset_floor;
@@ -11369,7 +11380,7 @@ mod tests {
             archived_contacts: 0,
             archived_products: 0,
             archived_product_project_links: 0,
-            recovery_product_state_complete: false,
+            product_recovery_state: ProductRecoveryState::Unverified,
             recovery_checkpoint_present: false,
             recovery_checkpoint_complete: false,
             recovery_state_from_salvage: false,
@@ -16958,6 +16969,7 @@ archive body
         for id in [700, 1200] {
             crate::recovery_state::persist_product(&source, &storage, id).unwrap();
         }
+        crate::reconstruct_state::checkpoint_cursor(&source, &storage).unwrap();
         drop(source);
 
         // No salvage path is provided: only the durable archive can preserve
@@ -16965,7 +16977,10 @@ archive body
         let candidate_path = directory.path().join("candidate.sqlite3");
         let stats = reconstruct_from_archive(&candidate_path, &storage).unwrap();
         assert_eq!(stats.salvage, ReconstructionSalvage::ArchiveOnly);
-        assert!(stats.recovery_product_state_complete);
+        assert!(matches!(
+            stats.product_recovery_state,
+            ProductRecoveryState::Complete
+        ));
         assert_eq!(
             (
                 stats.archived_products,
@@ -16973,6 +16988,7 @@ archive body
             ),
             (3, 4)
         );
+        assert_eq!(stats.delivery_cursor_reset_floor, Some(1));
         stats.require_recovery_state().unwrap();
         assert!(
             stats

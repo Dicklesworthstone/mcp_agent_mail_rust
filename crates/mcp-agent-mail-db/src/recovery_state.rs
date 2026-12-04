@@ -3589,6 +3589,7 @@ impl PendingProductPublication {
 }
 
 /// Publish one product and its current associations from one locked snapshot.
+///
 /// The schema's transaction-coupled outbox retains these complete identities
 /// if publication fails or the process exits after the database commit.
 pub fn persist_product(conn: &impl SyncQuery, root: &Path, product_id: i64) -> DbResult<()> {

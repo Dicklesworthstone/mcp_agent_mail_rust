@@ -20845,7 +20845,7 @@ pub async fn ensure_product(
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     };
 
-    let _recovery_write = match recovery_state_write_activity(pool, "ensure_product") {
+    let recovery_write = match recovery_state_write_activity(pool, "ensure_product") {
         Ok(guard) => guard,
         Err(error) => return Outcome::Err(error),
     };
@@ -20880,7 +20880,7 @@ pub async fn ensure_product(
             }
 
             // Product doesn't exist, create it.
-            drop(_recovery_write);
+            drop(recovery_write);
             drop(conn);
             run_with_mvcc_retry(cx, "ensure_product", || async {
                 let conn = match acquire_conn(cx, pool).await {
