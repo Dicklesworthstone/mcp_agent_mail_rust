@@ -22316,6 +22316,11 @@ mod tests {
         )
         .unwrap();
         let manifest = recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap();
+        let receipt_trigger = mcp_agent_mail_db::schema::schema_migrations_base()
+            .into_iter()
+            .find(|migration| migration.id == "v38_trg_recovery_direct_receipt_update")
+            .unwrap();
+        conn.execute_raw(&receipt_trigger.up).unwrap();
         let early = recovery_state::take_pending_archive_paths();
         assert_eq!(early.len(), 1);
         assert_eq!(early[0].0, config.storage_root);
@@ -22333,7 +22338,6 @@ mod tests {
         recovery_state::persist_product(&conn, &config.storage_root, 31).unwrap();
         mcp_agent_mail_db::reconstruct_state::record_issued_cursor(&config.storage_root, 321)
             .unwrap();
-        drop(conn);
 
         // Model a drained old batch plus lost hints from a later publisher.
         // The real storage flush must discover the actual records and cursor,
@@ -22400,6 +22404,36 @@ mod tests {
                 "runtime file {path}"
             );
         }
+
+        // The SQL trigger kept a receipt version for retry even though the
+        // foreground publication and Git flush already made it recoverable.
+        let witness = recovery_state::read_revision_witness(&config.storage_root)
+            .unwrap()
+            .unwrap();
+        let replay = recovery_state::try_reconcile_pending_state(
+            &conn,
+            &config.storage_root,
+            &mut recovery_state::PendingStateCursor::default(),
+            32,
+            &|| true,
+        )
+        .unwrap();
+        assert_eq!(replay.published, 1);
+        assert!(!replay.more);
+        drop(conn);
+        assert_eq!(
+            flush_async_commits_with_timeout(Duration::from_secs(10)),
+            AsyncCommitFlushStatus::Drained
+        );
+        assert_eq!(
+            repo.head().unwrap().target().unwrap(),
+            commit.id(),
+            "retiring a covered receipt must leave Git HEAD stable"
+        );
+        assert_eq!(
+            recovery_state::read_revision_witness(&config.storage_root).unwrap(),
+            Some(witness)
+        );
 
         // The overload fallback snapshots ordinary archive files but cannot
         // bypass the recovery publisher or accidentally commit runtime state.
