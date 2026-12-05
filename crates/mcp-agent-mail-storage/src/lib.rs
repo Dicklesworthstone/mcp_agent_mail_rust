@@ -15076,7 +15076,7 @@ pub fn write_message_bundle(
         recipients,
         extra_paths,
     };
-    with_prepared_message_publication(
+    let (commit_message, rel_paths) = with_prepared_message_publication(
         archive,
         || collect_existing_batch_message_ids(archive, std::slice::from_ref(&entry)),
         |existing_message_ids| {
@@ -15100,11 +15100,14 @@ pub fn write_message_bundle(
                 .map(ToString::to_string)
                 .unwrap_or(commit_meta.auto_commit_message);
 
-            enqueue_async_commit(repo_root, config, &commit_message, &rel_paths);
-
-            Ok(())
+            Ok((commit_message, rel_paths))
         },
-    )
+    )?;
+    // The immutable files are published. Coalescer admission can wait for
+    // worker initialization or the repository queue. As in the batch path,
+    // keep that wait outside the project lock and archive publication fence.
+    enqueue_async_commit(repo_root, config, &commit_message, &rel_paths);
+    Ok(())
 }
 
 fn message_visible_recipients(message: &serde_json::Value) -> Vec<String> {
@@ -25314,6 +25317,48 @@ mod tests {
             return;
         }
         message_project_retry_keeps_other_publication_live(true);
+    }
+
+    #[test]
+    fn singleton_message_releases_publication_locks_before_coalescer_admission() {
+        if !isolated_coalescer_regression(
+            "tests::singleton_message_releases_publication_locks_before_coalescer_admission",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let slug = "blocked-commit-queue";
+        let archive = ensure_archive(&config, slug).unwrap();
+        flush_async_commits();
+        let coalescer = get_commit_coalescer();
+        let queue = coalescer.get_or_create_repo(&normalize_repo_root_key(&archive.repo_root));
+        let baseline = queue.metrics.enqueued_total.load(Ordering::Relaxed);
+        let held = queue.queue.lock().unwrap();
+        let op = backlog_test_message_op(&config, slug, 41);
+        let writer = std::thread::spawn(move || write_op_sync(&op));
+
+        // The counter is incremented immediately before admission to this
+        // real queue. The held mutex keeps the writer there until we release it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while queue.metrics.enqueued_total.load(Ordering::Relaxed) == baseline
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let reached = queue.metrics.enqueued_total.load(Ordering::Relaxed) > baseline;
+        let independent = ArchiveMutationGuard::try_begin_repair(&archive.repo_root, || false)
+            .and_then(|_guard| with_message_project_lock_once(&archive, || Ok(())));
+        drop(held);
+        writer.join().unwrap().unwrap();
+        assert!(reached, "writer must reach the blocked commit queue");
+        independent.expect("commit admission must hold neither publication lock");
+        flush_async_commits();
+        let commits = get_recent_commits(&archive, 3, None).unwrap();
+        assert_eq!(
+            commits[0].summary,
+            "mail: Sender -> Receiver | ack-fast backlog 41"
+        );
     }
 
     #[test]
