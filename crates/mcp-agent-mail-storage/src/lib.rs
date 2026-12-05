@@ -11024,6 +11024,18 @@ where
         // releasing the transaction without set_target leaves HEAD intact.
         return Ok(());
     };
+    let tree = repo.find_tree(tree_oid)?;
+    let parent = resolve_head_commit_oid(repo)?
+        .map(|oid| repo.find_commit(oid))
+        .transpose()?;
+    // Recovery can wake Git to check for debt even if the files already match
+    // this parent. Compare under the reference lock to preserve concurrent work.
+    if parent
+        .as_ref()
+        .is_some_and(|parent| parent.tree_id() == tree_oid)
+    {
+        return Ok(());
+    }
     let mut final_message = append_trailers(message);
     // Subjects, thread IDs and legacy reservation patterns can contain NUL.
     // libgit2's commit and reflog APIs take C strings: render that byte visibly
@@ -11031,10 +11043,6 @@ where
     if final_message.contains('\0') {
         final_message = final_message.replace('\0', "\u{2400}");
     }
-    let tree = repo.find_tree(tree_oid)?;
-    let parent = resolve_head_commit_oid(repo)?
-        .map(|oid| repo.find_commit(oid))
-        .transpose()?;
     let commit_oid = match &parent {
         Some(p) => repo.commit(None, sig, sig, &final_message, &tree, &[p])?,
         None => repo.commit(None, sig, sig, &final_message, &tree, &[])?,
@@ -22422,17 +22430,19 @@ mod tests {
         assert!(!replay.more);
         drop(conn);
         assert_eq!(
+            recovery_state::read_revision_witness(&config.storage_root).unwrap(),
+            Some(witness)
+        );
+        assert_eq!(
             flush_async_commits_with_timeout(Duration::from_secs(10)),
             AsyncCommitFlushStatus::Drained
         );
+        let flushed = repo.head().unwrap().peel_to_commit().unwrap();
         assert_eq!(
-            repo.head().unwrap().target().unwrap(),
+            flushed.id(),
             commit.id(),
-            "retiring a covered receipt must leave Git HEAD stable"
-        );
-        assert_eq!(
-            recovery_state::read_revision_witness(&config.storage_root).unwrap(),
-            Some(witness)
+            "retiring a covered receipt must leave Git HEAD stable (tree changed: {})",
+            flushed.tree_id() != commit.tree_id()
         );
 
         // The overload fallback snapshots ordinary archive files but cannot
