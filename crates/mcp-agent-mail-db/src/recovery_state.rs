@@ -821,7 +821,15 @@ fn with_read_revision<T>(
     publish: impl FnOnce(&mut ReadRevision) -> DbResult<T>,
 ) -> DbResult<T> {
     let publication = begin_read_revision(state, generation)?;
-    finish_read_revision(state, conn, root, generation, publication, publish)
+    finish_read_revision(state, conn, root, generation, publication, |revision| {
+        Ok((publish(revision)?, PublicationChange::MayHaveChanged))
+    })
+}
+
+#[derive(PartialEq, Eq)]
+enum PublicationChange {
+    MayHaveChanged,
+    Unchanged,
 }
 
 struct PendingReadRevision {
@@ -891,13 +899,13 @@ fn finish_read_revision<T>(
     root: &Path,
     generation: &str,
     publication: PendingReadRevision,
-    publish: impl FnOnce(&mut ReadRevision) -> DbResult<T>,
+    publish: impl FnOnce(&mut ReadRevision) -> DbResult<(T, PublicationChange)>,
 ) -> DbResult<T> {
     let PendingReadRevision {
         active,
         reconcile_pending,
         mut revision,
-        ..
+        previous_completed,
     } = publication;
     let manifest = checkpoint_locked(state, conn, root, generation)?;
     let activated_checkpoint = active
@@ -935,10 +943,11 @@ fn finish_read_revision<T>(
             reconcile_pending,
         )?;
     }
-    if !manifest.product_state_complete {
+    let upgrade_products = !manifest.product_state_complete;
+    if upgrade_products {
         upgrade_product_checkpoint(state, conn, root, &manifest, &mut revision)?;
     }
-    let result = publish(&mut revision)?;
+    let (result, change) = publish(&mut revision)?;
     let manifest = read_manifest(&state.directory)?
         .ok_or_else(|| state_error("read revision", "publication has no active checkpoint"))?;
     if manifest.generation != generation
@@ -952,6 +961,20 @@ fn finish_read_revision<T>(
             "read revision",
             "publication changed the active database generation or left a pending record",
         ));
+    }
+    if change == PublicationChange::Unchanged
+        && !activated_checkpoint
+        && !reconcile_pending
+        && !upgrade_products
+        && let Some(previous) = previous_completed
+        && previous.manifest.as_ref() == Some(&manifest)
+        && previous.inventory == revision.inventory
+    {
+        // Replay verified that the selected SQL versions were already on disk.
+        // No recovery artifact changed while readers saw the temporary
+        // invalidation, so the previous completed witness is still authoritative.
+        write_revision(state, &previous)?;
+        return Ok(result);
     }
     revision.manifest = Some(manifest);
     write_revision(state, &revision)?;
@@ -1872,7 +1895,7 @@ fn write_record(
     generation: &str,
     revision: &mut ReadRevision,
     mut record: RecoveryRecord,
-) -> DbResult<()> {
+) -> DbResult<bool> {
     let name = record_name(&record)?;
     let previous = read_incremental_record(directory, &name, generation)?;
     if let Some((previous, _)) = &previous {
@@ -1893,7 +1916,7 @@ fn write_record(
             current.ack_ts = current.ack_ts.into_iter().chain(old.ack_ts).min();
         }
         if record == previous.record {
-            return Ok(());
+            return Ok(false);
         }
     }
     let bytes = encode_record(generation, record)?;
@@ -1944,7 +1967,7 @@ fn write_record(
     revision.inventory = Some(inventory);
     revision.pending_record = None;
     note_pending_archive_paths(root, [relative]);
-    Ok(())
+    Ok(true)
 }
 
 struct BaselineWriter<'a> {
@@ -2401,7 +2424,7 @@ fn reconcile_checkpoint_state(
             return Ok(());
         }
         visit_pending_state(conn, &pending, |record| {
-            write_record(state, root, &directory, generation, revision, record)
+            write_record(state, root, &directory, generation, revision, record).map(|_| ())
         })?;
         let mut receipts = 0u64;
         visit_current_receipts(conn, &mut |record| {
@@ -2428,7 +2451,7 @@ fn reconcile_checkpoint_state(
                 RecoveryRecord::ProductLink(_) => product_links += 1,
                 _ => unreachable!("product visitor only emits products and links"),
             }
-            write_record(state, root, &directory, generation, revision, record)
+            write_record(state, root, &directory, generation, revision, record).map(|_| ())
         })?;
         // The baseline may predate new projects/agents. Check the two mutable
         // state lanes against their raw table counts so missing identity joins
@@ -2492,6 +2515,7 @@ fn upgrade_product_checkpoint(
                 revision,
                 record,
             )
+            .map(|_| ())
         })?;
         verify_recovery_counts(conn, &[("products", products), ("product_links", links)])
     })?;
@@ -2537,7 +2561,7 @@ pub fn ensure_checkpoint(conn: &impl SyncQuery, root: &Path) -> DbResult<Manifes
         // one current snapshot, including retained archive-only messages.
         crate::sync::with_read_snapshot(conn, || {
             visit_current_thread_assignments(conn, &mut |record| {
-                write_record(&state, root, &directory, &generation, revision, record)
+                write_record(&state, root, &directory, &generation, revision, record).map(|_| ())
             })
         })?;
         note_pending_archive_paths(
@@ -3205,12 +3229,14 @@ pub fn try_reconcile_pending_state(
     let limit = max_records.min(MAX_PENDING_STATE_RECORDS);
     let mut completed = Vec::with_capacity(limit);
     let mut next_cursor = cursor.clone();
-    with_read_revision(&state, conn, root, &generation, |revision| {
+    let publication = begin_read_revision(&state, &generation)?;
+    finish_read_revision(&state, conn, root, &generation, publication, |revision| {
         let directory = state.generation(&generation, false)?;
         // Select payloads AFTER checkpoint/reconciliation, under the state
         // lock. Loading an old approval before a newer baseline could otherwise
         // overwrite the latest blocked decision when the old debt is drained.
         crate::sync::with_read_snapshot(conn, || {
+            let mut wrote_record = false;
             let mut finished = [false; 3];
             while report.attempted < limit && !finished.iter().all(|done| *done) {
                 if !should_continue() {
@@ -3237,11 +3263,17 @@ pub fn try_reconcile_pending_state(
                     report.interrupted = true;
                     break;
                 }
-                write_record(&state, root, &directory, &generation, revision, record)?;
+                wrote_record |=
+                    write_record(&state, root, &directory, &generation, revision, record)?;
                 *next_cursor.after_mut(kind) = pending.version;
                 completed.push((kind, pending.version));
             }
-            Ok(())
+            let change = if wrote_record || report.interrupted || completed.is_empty() {
+                PublicationChange::MayHaveChanged
+            } else {
+                PublicationChange::Unchanged
+            };
+            Ok(((), change))
         })
     })?;
     // The read snapshot has ended and the completed revision is durably sealed.
@@ -3383,7 +3415,7 @@ impl<'a> ReceiptPublication<'a> {
                     self.agent_id,
                     self.message_ids,
                 )?;
-                Ok(value)
+                Ok((value, PublicationChange::MayHaveChanged))
             },
         )
         .map_err(crate::sync::ReceiptWriteError::from)
@@ -3594,7 +3626,8 @@ impl PendingProductPublication {
             ));
         }
         finish_read_revision(&state, conn, &root, &generation, revision, |revision| {
-            write_product(&state, conn, &root, &generation, revision, product_id)
+            write_product(&state, conn, &root, &generation, revision, product_id)?;
+            Ok(((), PublicationChange::MayHaveChanged))
         })
     }
 }
@@ -4555,6 +4588,7 @@ mod tests {
         .unwrap();
         assert_eq!(report.published, 1);
         assert!(!report.more);
+        assert_ne!(read_revision_witness(&root).unwrap().unwrap(), previous);
         assert!(records(&root).1.iter().any(|record| matches!(record,
             RecoveryRecord::Receipt(receipt) if receipt.message_id == 41 && receipt.ack_ts == Some(444))));
         assert_sealed_inventory(&root);
