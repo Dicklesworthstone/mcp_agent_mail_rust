@@ -832,6 +832,16 @@ enum PublicationChange {
     Unchanged,
 }
 
+impl PublicationChange {
+    const fn from_record_writes(wrote: bool) -> Self {
+        if wrote {
+            Self::MayHaveChanged
+        } else {
+            Self::Unchanged
+        }
+    }
+}
+
 struct PendingReadRevision {
     active: Option<Manifest>,
     reconcile_pending: bool,
@@ -970,9 +980,8 @@ fn finish_read_revision<T>(
         && previous.manifest.as_ref() == Some(&manifest)
         && previous.inventory == revision.inventory
     {
-        // Replay verified that the selected SQL versions were already on disk.
-        // No recovery artifact changed while readers saw the temporary
-        // invalidation, so the previous completed witness is still authoritative.
+        // The publisher verified its selected records under the state lock.
+        // No recovery artifact changed during the temporary invalidation.
         previous
     } else {
         revision.manifest = Some(manifest);
@@ -3312,8 +3321,9 @@ pub fn persist_receipts(
     }
     let state = LockedState::open(root, true)?;
     let generation = ensure_generation(conn)?;
-    with_read_revision(&state, conn, root, &generation, |revision| {
-        write_receipts(
+    let publication = begin_read_revision(&state, &generation)?;
+    finish_read_revision(&state, conn, root, &generation, publication, |revision| {
+        let change = write_receipts(
             &state,
             conn,
             root,
@@ -3321,7 +3331,8 @@ pub fn persist_receipts(
             revision,
             agent_id,
             message_ids,
-        )
+        )?;
+        Ok(((), change))
     })
 }
 
@@ -3409,7 +3420,7 @@ impl<'a> ReceiptPublication<'a> {
             &self.generation,
             publication,
             |revision| {
-                write_receipts(
+                let change = write_receipts(
                     &state,
                     conn,
                     self.root,
@@ -3418,7 +3429,7 @@ impl<'a> ReceiptPublication<'a> {
                     self.agent_id,
                     self.message_ids,
                 )?;
-                Ok((value, PublicationChange::MayHaveChanged))
+                Ok((value, change))
             },
         )
         .map_err(crate::sync::ReceiptWriteError::from)
@@ -3433,9 +3444,10 @@ fn write_receipts(
     revision: &mut ReadRevision,
     agent_id: i64,
     message_ids: &[i64],
-) -> DbResult<()> {
+) -> DbResult<PublicationChange> {
     let directory = state.generation(generation, true)?;
-    crate::sync::with_read_snapshot(conn, || {
+    let wrote = crate::sync::with_read_snapshot(conn, || {
+        let mut wrote = false;
         for shared in [false, true] {
             for ids in message_ids.chunks(BATCH_ROWS) {
                 let placeholders = std::iter::repeat_n("?", ids.len())
@@ -3449,7 +3461,7 @@ fn write_receipts(
                 let mut params = vec![Value::BigInt(agent_id)];
                 params.extend(ids.iter().copied().map(Value::BigInt));
                 for row in query(conn, &sql, &params)? {
-                    write_record(
+                    wrote |= write_record(
                         state,
                         root,
                         &directory,
@@ -3460,10 +3472,11 @@ fn write_receipts(
                 }
             }
         }
-        Ok(())
+        Ok(wrote)
     })
     .map_err(|error| state_error("receipt snapshot", error))?;
-    state.validate()
+    state.validate()?;
+    Ok(PublicationChange::from_record_writes(wrote))
 }
 
 /// Reconcile all committed receipts for one project's bulk mark-read operation.
@@ -3479,10 +3492,11 @@ pub fn persist_project_receipts(
 ) -> DbResult<()> {
     let state = LockedState::open(root, true)?;
     let generation = ensure_generation(conn)?;
-    with_read_revision(&state, conn, root, &generation, |revision| {
-        checkpoint_locked(&state, conn, root, &generation)?;
+    let publication = begin_read_revision(&state, &generation)?;
+    finish_read_revision(&state, conn, root, &generation, publication, |revision| {
         let directory = state.generation(&generation, true)?;
-        crate::sync::with_read_snapshot(conn, || {
+        let wrote = crate::sync::with_read_snapshot(conn, || {
+            let mut wrote = false;
             for shared in [false, true] {
                 let mut last_message = i64::MIN;
                 loop {
@@ -3507,7 +3521,7 @@ pub fn persist_project_receipts(
                     for row in &rows {
                         let receipt = receipt(row, shared)?;
                         last_message = receipt.message_id;
-                        write_record(
+                        wrote |= write_record(
                             &state,
                             root,
                             &directory,
@@ -3518,10 +3532,11 @@ pub fn persist_project_receipts(
                     }
                 }
             }
-            Ok(())
+            Ok(wrote)
         })
         .map_err(|error| state_error("bulk receipt snapshot", error))?;
-        state.validate()
+        state.validate()?;
+        Ok(((), PublicationChange::from_record_writes(wrote)))
     })
 }
 
@@ -5240,6 +5255,52 @@ mod tests {
         assert!(witness.matches_manifest(&manifest));
         assert!(witness.matches_inventory(&inventory));
         inventory
+    }
+
+    #[test]
+    fn foreground_receipt_retries_keep_the_completed_witness_until_a_receipt_changes() {
+        fn check(conn: &impl SyncQuery) {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            populate_database(conn);
+            ensure_checkpoint(conn, root).unwrap();
+            let receipts = [41, 52];
+            persist_receipts(conn, root, 29, &receipts).unwrap();
+            let before = read_revision_witness(root).unwrap().unwrap();
+            let revision_path = root.join(DIRECTORY).join(READ_REVISION_FILE);
+            let bytes = std::fs::read(&revision_path).unwrap();
+
+            persist_receipts(conn, root, 29, &receipts).unwrap();
+            assert_eq!(std::fs::read(&revision_path).unwrap(), bytes);
+            persist_project_receipts(conn, root, 19, 29).unwrap();
+            assert_eq!(std::fs::read(&revision_path).unwrap(), bytes);
+
+            let publication = ReceiptPublication::prepare(conn, root, 29, &receipts).unwrap();
+            let commit = || {
+                conn.execute_raw("COMMIT")
+                    .map_err(|error| state_error("test receipt commit", error))?;
+                Ok(())
+            };
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            publication.commit(conn, || Ok(()), commit).unwrap();
+            assert_eq!(read_revision_witness(root).unwrap().unwrap(), before);
+
+            conn.execute_raw(
+                "BEGIN IMMEDIATE; UPDATE message_recipients SET ack_ts=444 WHERE message_id=41",
+            )
+            .unwrap();
+            publication.commit(conn, || Ok(()), commit).unwrap();
+            let after = read_revision_witness(root).unwrap().unwrap();
+            assert_ne!(after, before);
+            assert_eq!(assert_sealed_inventory(root).count, 2);
+            assert!(records(root).1.iter().any(|record| matches!(record,
+                RecoveryRecord::Receipt(receipt) if receipt.message_id == 41 && receipt.ack_ts == Some(444))));
+            persist_project_receipts(conn, root, 19, 29).unwrap();
+            assert_eq!(read_revision_witness(root).unwrap().unwrap(), after);
+        }
+
+        check(&crate::CanonicalDbConn::open_memory().unwrap());
+        check(&crate::DbConn::open_memory().unwrap());
     }
 
     #[test]
