@@ -472,6 +472,7 @@ pub(crate) fn receipt_write_outcome<T>(
 
 pub(crate) fn retry_receipt_archive_contention<T>(
     publication: Option<&ReceiptPublication<'_>>,
+    checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
     mut attempt: impl FnMut() -> Result<T, ReceiptWriteError>,
 ) -> Result<T, ReceiptWriteError> {
     let deadline = std::time::Instant::now() + crate::recovery_state::LOCK_TIMEOUT;
@@ -485,9 +486,9 @@ pub(crate) fn retry_receipt_archive_contention<T>(
         if remaining.is_zero() {
             return result;
         }
-        // Wait only after the failed attempt has rolled back and released its
-        // SQLite writer. If another producer wins the next race, try again.
-        publication.wait_for_lock(remaining)?;
+        // The failed attempt has rolled back and released its SQLite writer.
+        // While waiting, stop as soon as the request loses liveness.
+        publication.wait_for_lock(remaining, checkpoint)?;
     }
 }
 
@@ -2080,7 +2081,7 @@ pub fn mark_inbox_read_batch_sync_if_live(
             let publication = (sqlite_path != ":memory:")
                 .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, &all_ids))
                 .transpose()?;
-            retry_receipt_archive_contention(publication.as_ref(), || {
+            retry_receipt_archive_contention(publication.as_ref(), &checkpoint, || {
                 mark_inbox_read_batch_sync_conn(
                     &conn,
                     agent_id,
@@ -2228,7 +2229,7 @@ fn mark_messages_read_batch_sync_with_checkpoint(
         let publication = (sqlite_path != ":memory:")
             .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, message_ids))
             .transpose()?;
-        retry_receipt_archive_contention(publication.as_ref(), || {
+        retry_receipt_archive_contention(publication.as_ref(), checkpoint, || {
             mark_messages_read_batch_sync_conn_with_checkpoint(
                 &conn,
                 agent_id,
@@ -6232,6 +6233,86 @@ mod tests {
             .unwrap();
             restored.sort_unstable();
             assert_eq!(restored, ids);
+        });
+    }
+
+    #[test]
+    fn cancelled_receipt_retry_stops_waiting_for_held_archive_lock() {
+        write_failure_fixture(|conn, _, recipient, first, second| {
+            let root = tempfile::tempdir().unwrap();
+            crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
+            let witness = || crate::recovery_state::read_revision_witness(root.path()).unwrap();
+            let before = witness().expect("completed checkpoint");
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.path().join("recovery-state/.state.lock"))
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+
+            let ids = [first, second];
+            let publication =
+                ReceiptPublication::prepare(conn, root.path(), recipient, &ids).unwrap();
+            let cx = asupersync::Cx::for_testing();
+            let was_staged = std::cell::Cell::new(false);
+            let wait_checks = std::cell::Cell::new(0);
+            let request_live = || {
+                let staged = direct_read_receipts(conn, recipient, &ids)
+                    .unwrap()
+                    .values()
+                    .all(|(read, _)| read.is_some());
+                was_staged.set(was_staged.get() || staged);
+                // Stay live through the first poll after rollback. Disconnect
+                // during the wait, while the archive lock is still held.
+                if !staged && was_staged.get() {
+                    wait_checks.set(wait_checks.get() + 1);
+                    wait_checks.get() < 2
+                } else {
+                    true
+                }
+            };
+            let checkpoint = || receipt_write_checkpoint(&cx, &request_live);
+            let result = retry_receipt_archive_contention(Some(&publication), &checkpoint, || {
+                mark_messages_read_batch_sync_conn_with_checkpoint(
+                    conn,
+                    recipient,
+                    &ids,
+                    Some(&publication),
+                    &checkpoint,
+                )
+            });
+            assert!(was_staged.get(), "the request must reach the receipt write");
+            assert!(
+                matches!(result, Err(ReceiptWriteError::Cancelled(_))),
+                "{result:?}"
+            );
+            assert_eq!(wait_checks.get(), 2);
+            assert_no_fixture_reads(conn, recipient);
+            drop(lock);
+            assert_eq!(witness(), Some(before));
+
+            let committed = mark_messages_read_batch_sync_conn_with_checkpoint(
+                conn,
+                recipient,
+                &ids,
+                Some(&publication),
+                &|| Ok(()),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(committed.message_ids, ids);
+            let mut recovered = Vec::new();
+            crate::recovery_state::visit_records(root.path(), |record| {
+                if let crate::recovery_state::RecoveryRecord::Receipt(receipt) = record {
+                    assert_eq!(receipt.read_ts, Some(committed.read_ts));
+                    assert_eq!(receipt.ack_ts, None);
+                    recovered.push(receipt.message_id);
+                }
+                Ok(())
+            })
+            .unwrap();
+            recovered.sort_unstable();
+            assert_eq!(recovered, ids);
         });
     }
 

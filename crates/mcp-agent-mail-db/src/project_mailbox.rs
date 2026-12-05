@@ -1416,7 +1416,7 @@ fn mark_project_mailbox_read_batch_sync_with_checkpoint(
         let publication = (sqlite_path != ":memory:")
             .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, message_ids))
             .transpose()?;
-        retry_receipt_archive_contention(publication.as_ref(), || {
+        retry_receipt_archive_contention(publication.as_ref(), checkpoint, || {
             mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
                 &conn,
                 agent_id,

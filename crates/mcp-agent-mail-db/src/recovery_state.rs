@@ -587,6 +587,15 @@ impl LockedState {
     }
 
     fn acquire(root: &Path, create: bool, wait: Duration) -> DbResult<Option<Self>> {
+        Self::acquire_while(root, create, wait, &|| Ok(()))
+    }
+
+    fn acquire_while<E: From<DbError>>(
+        root: &Path,
+        create: bool,
+        wait: Duration,
+        checkpoint: &dyn Fn() -> Result<(), E>,
+    ) -> Result<Option<Self>, E> {
         let directory = JournalDirectory::open(root, DIRECTORY, create)
             .map_err(|error| state_error("directory", error))?;
         let lock = directory
@@ -600,13 +609,14 @@ impl LockedState {
                     if error.kind() == io::ErrorKind::WouldBlock
                         || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
                 {
+                    checkpoint()?;
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return Ok(None);
                     }
                     std::thread::sleep(remaining.min(Duration::from_millis(5)));
                 }
-                Err(error) => return Err(state_error("lock acquisition", error)),
+                Err(error) => return Err(state_error("lock acquisition", error).into()),
             }
         }
         directory
@@ -3322,8 +3332,9 @@ impl<'a> ReceiptPublication<'a> {
     pub(crate) fn wait_for_lock(
         &self,
         remaining: Duration,
+        checkpoint: &dyn Fn() -> Result<(), crate::sync::ReceiptWriteError>,
     ) -> Result<(), crate::sync::ReceiptWriteError> {
-        if LockedState::acquire(self.root, true, remaining)?.is_none() {
+        if LockedState::acquire_while(self.root, true, remaining, checkpoint)?.is_none() {
             return Err(crate::sync::ReceiptWriteError::ArchiveBusy);
         }
         Ok(())
