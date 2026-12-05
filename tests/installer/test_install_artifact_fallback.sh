@@ -2383,4 +2383,35 @@ step "GH#394 Rosetta Apple Silicon vs Intel macOS platform detection"
     [ "$TARGET" = "x86_64-apple-darwin" ] || { echo "FAIL: Intel Mac expected TARGET=x86_64-apple-darwin, got $TARGET" >&2; exit 1; }
 )
 
+# GH#352: without minisign the installer stops, so its hint must name a route
+# that works. Ubuntu 22.04 and Debian 10 have no minisign package; the old
+# "Debian/Ubuntu: apt install minisign" sent those users to a failing command.
+step "GH#352 missing minisign hint names a working install route"
+no_minisign_path="$tmp/no-minisign-path"
+mkdir -p "$no_minisign_path"
+# shellcheck disable=SC2016 # the child shell must expand $EXTRACT itself.
+if minisign_hint=$(PATH="$no_minisign_path" EXTRACT="$extract" "$BASH" -c \
+    'source "$EXTRACT"; require_minisign' 2>&1); then
+    echo "FAIL: require_minisign succeeded without minisign on PATH" >&2
+    exit 1
+fi
+for expected in 'minisign is required to verify release authenticity' \
+    'brew install minisign' 'Debian 12+ and Ubuntu 24.04+: apt install minisign' \
+    'Ubuntu 22.04, Debian 10' 'https://github.com/jedisct1/minisign/releases' '--no-verify'; do
+    case "$minisign_hint" in
+        *"$expected"*) ;;
+        *)
+            echo "FAIL: missing-minisign hint lacks '$expected':" >&2
+            printf '%s\n' "$minisign_hint" >&2
+            exit 1
+            ;;
+    esac
+done
+case "$minisign_hint" in
+    *'Debian/Ubuntu: apt install minisign'*)
+        echo "FAIL: missing-minisign hint still offers apt for every Debian/Ubuntu release" >&2
+        exit 1
+        ;;
+esac
+
 step "ALL SCENARIOS PASSED"

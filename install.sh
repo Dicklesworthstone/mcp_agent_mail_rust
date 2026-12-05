@@ -8421,8 +8421,9 @@ require_minisign() {
   MINISIGN_BIN=$(type -P minisign 2>/dev/null || true)
   if [ -z "$MINISIGN_BIN" ] || [ ! -x "$MINISIGN_BIN" ]; then
     err "minisign is required to verify release authenticity but was not found."
-    err "Install it (Debian/Ubuntu: apt install minisign; macOS: brew install minisign;"
-    err "other: https://jedisct1.github.io/minisign/), or use --no-verify only for a trusted local artifact."
+    err "Install it (macOS: brew install minisign; Debian 12+ and Ubuntu 24.04+: apt install minisign;"
+    err "Ubuntu 22.04, Debian 10 and other systems without a package: the static binary from"
+    err "https://github.com/jedisct1/minisign/releases), or use --no-verify only for a trusted local artifact."
     return 1
   fi
   verbose "require_minisign:bin=${MINISIGN_BIN}"
