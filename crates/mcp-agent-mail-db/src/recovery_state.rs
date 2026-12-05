@@ -3229,11 +3229,24 @@ pub fn try_reconcile_pending_state(
         report.more = true;
         return Ok(report);
     }
+    // An idle worker has nothing to publish. In particular it must not hold
+    // the receipt writers' exclusive archive lock while SQLite is reading an
+    // empty outbox, or schedule contention retries merely because Git is busy.
+    if !pending_state_exists(conn)? {
+        return Ok(report);
+    }
+    if !should_continue() {
+        report.interrupted = true;
+        report.more = true;
+        return Ok(report);
+    }
     let Some(state) = LockedState::acquire(root, true, Duration::ZERO)? else {
         report.contended = true;
         report.more = true;
         return Ok(report);
     };
+    // A different worker may have drained the observed versions before we
+    // acquired the lock. Only the under-lock snapshot can authorize changes.
     if !pending_state_exists(conn)? {
         return Ok(report);
     }
@@ -4624,7 +4637,7 @@ mod tests {
         let checkpoints = std::cell::Cell::new(0);
         let report = try_reconcile_pending_state(&conn, root.path(), &mut cursor, 1, &|| {
             checkpoints.set(checkpoints.get() + 1);
-            checkpoints.get() < 3
+            checkpoints.get() < 4
         })
         .unwrap();
         assert!(report.interrupted && report.more);
@@ -5230,10 +5243,27 @@ mod tests {
         assert_eq!(cancelled.attempted, 0);
         assert!(!absent.exists());
 
+        let idle = try_reconcile_pending_state(&conn, &absent, &mut cursor, 32, &|| true).unwrap();
+        assert!(!idle.more && !idle.contended);
+        assert!(!absent.exists(), "idle polling created recovery state");
         ensure_checkpoint(&conn, root.path()).unwrap();
+        let state = LockedState::open(root.path(), false).unwrap();
+        let idle =
+            try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).unwrap();
+        assert!(!idle.more && !idle.contended);
+        assert_eq!((idle.attempted, idle.published), (0, 0));
         conn.execute_raw("UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41")
             .unwrap();
-        let state = LockedState::open(root.path(), false).unwrap();
+        let checkpoints = std::cell::Cell::new(0);
+        let cancelled_after_probe =
+            try_reconcile_pending_state(&conn, &absent, &mut cursor, 32, &|| {
+                checkpoints.set(checkpoints.get() + 1);
+                checkpoints.get() < 2
+            })
+            .unwrap();
+        assert!(cancelled_after_probe.interrupted && cancelled_after_probe.more);
+        assert_eq!(cancelled_after_probe.attempted, 0);
+        assert!(!absent.exists());
         let started = Instant::now();
         let contended =
             try_reconcile_pending_state(&conn, root.path(), &mut cursor, 32, &|| true).unwrap();

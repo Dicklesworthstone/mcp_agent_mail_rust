@@ -81,12 +81,26 @@ fn record_cursor_ceiling(storage_root: &Path, cursor: i64) -> DbResult<()> {
         .open_file(CURSOR_LOCK, JournalFileMode::Lock)
         .map_err(error)?;
     let started = Instant::now();
+    // Most polls repeat a cursor that an earlier call already made durable.
+    // A shared lock admits these readers together, but never exposes a rename
+    // while its writer is still syncing the directory. Do not upgrade in place:
+    // another publisher may advance the ceiling before exclusive admission.
+    match fs2::FileExt::try_lock_shared(&lock) {
+        Ok(()) => {
+            directory.validate_file(CURSOR_LOCK, &lock).map_err(error)?;
+            if read_ceiling(&directory)?.is_some_and(|ceiling| ceiling >= cursor) {
+                return Ok(());
+            }
+            fs2::FileExt::unlock(&lock).map_err(error)?;
+        }
+        Err(cause) if cursor_lock_contended(&cause) => {}
+        Err(cause) => return Err(error(cause)),
+    }
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => break,
             Err(cause)
-                if cause.kind() == std::io::ErrorKind::WouldBlock
-                    && started.elapsed() < Duration::from_secs(2) =>
+                if cursor_lock_contended(&cause) && started.elapsed() < Duration::from_secs(2) =>
             {
                 std::thread::sleep(Duration::from_millis(5));
             }
@@ -113,6 +127,11 @@ fn record_cursor_ceiling(storage_root: &Path, cursor: i64) -> DbResult<()> {
         [format!("{CURSOR_DIRECTORY}/{CURSOR_FILE}")],
     );
     Ok(())
+}
+
+fn cursor_lock_contended(cause: &std::io::Error) -> bool {
+    cause.kind() == std::io::ErrorKind::WouldBlock
+        || cause.raw_os_error() == fs2::lock_contended_error().raw_os_error()
 }
 
 /// Protect cursors issued by an older version before this version first serves
@@ -1197,6 +1216,22 @@ mod tests {
         record_issued_cursor(directory.path(), 2).unwrap();
         assert_eq!(read_ceiling(&state).unwrap(), Some(90_000));
         assert!(record_issued_cursor(directory.path(), -1).is_err());
+    }
+
+    #[test]
+    fn polls_share_an_existing_cursor_ceiling_but_cannot_advance_it_under_a_reader() {
+        let root = tempfile::tempdir().unwrap();
+        record_issued_cursor(root.path(), 500).unwrap();
+        let state = JournalDirectory::open(root.path(), CURSOR_DIRECTORY, false).unwrap();
+        let reader = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+        fs2::FileExt::lock_shared(&reader).unwrap();
+        record_issued_cursor(root.path(), 499).unwrap();
+        record_issued_cursor(root.path(), 500).unwrap();
+        assert!(record_issued_cursor(root.path(), 501).is_err());
+        assert_eq!(read_ceiling(&state).unwrap(), Some(500));
+        drop(reader);
+        record_issued_cursor(root.path(), 501).unwrap();
+        assert_eq!(read_ceiling(&state).unwrap(), Some(501));
     }
 
     #[test]
