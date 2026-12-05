@@ -962,7 +962,7 @@ fn finish_read_revision<T>(
             "publication changed the active database generation or left a pending record",
         ));
     }
-    if change == PublicationChange::Unchanged
+    let completed = if change == PublicationChange::Unchanged
         && !activated_checkpoint
         && !reconcile_pending
         && !upgrade_products
@@ -973,11 +973,14 @@ fn finish_read_revision<T>(
         // Replay verified that the selected SQL versions were already on disk.
         // No recovery artifact changed while readers saw the temporary
         // invalidation, so the previous completed witness is still authoritative.
-        write_revision(state, &previous)?;
-        return Ok(result);
-    }
-    revision.manifest = Some(manifest);
-    write_revision(state, &revision)?;
+        previous
+    } else {
+        revision.manifest = Some(manifest);
+        revision
+    };
+    write_revision(state, &completed)?;
+    // A previous publisher may have left durable Git debt without a wakeup
+    // hint in this process. Wake the publisher even when the witness is reused.
     note_pending_archive_paths(root, [format!("{DIRECTORY}/{READ_REVISION_FILE}")]);
     Ok(result)
 }
