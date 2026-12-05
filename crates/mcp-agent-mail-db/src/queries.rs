@@ -12903,7 +12903,7 @@ pub async fn fetch_inbox_delivery_events(
     pool: &DbPool,
     project_id: i64,
     agent_id: i64,
-    after: Option<i64>,
+    position: impl Into<crate::sync::InboxEventPosition>,
     limit: usize,
 ) -> Outcome<crate::sync::InboxDeliveryEventPage, DbError> {
     let conn = match acquire_conn(cx, pool).await {
@@ -12936,7 +12936,15 @@ pub async fn fetch_inbox_delivery_events(
         Some(guard)
     };
     let db_conn: &crate::DbConn = &conn;
-    read_and_archive_inbox_delivery_events(cx, pool, db_conn, project_id, agent_id, after, limit)
+    read_and_archive_inbox_delivery_events(
+        cx,
+        pool,
+        db_conn,
+        project_id,
+        agent_id,
+        position.into(),
+        limit,
+    )
 }
 
 fn read_and_archive_inbox_delivery_events(
@@ -12945,7 +12953,7 @@ fn read_and_archive_inbox_delivery_events(
     conn: &impl crate::pool::SyncQuery,
     project_id: i64,
     agent_id: i64,
-    after: Option<i64>,
+    position: crate::sync::InboxEventPosition,
     limit: usize,
 ) -> Outcome<crate::sync::InboxDeliveryEventPage, DbError> {
     // Sparse and currently invisible deliveries can require several bounded
@@ -12954,8 +12962,9 @@ fn read_and_archive_inbox_delivery_events(
     // Cleanup releases only the reader's savepoint even after cancellation;
     // a cancelled observation must not publish a cursor or a partial page.
     let checked = crate::sync::inbox::CancellableRead::new(conn, cx);
-    let result =
-        crate::sync::inbox_delivery_events_from_conn(&checked, project_id, agent_id, after, limit);
+    let result = crate::sync::inbox_delivery_events_from_conn(
+        &checked, project_id, agent_id, position, limit,
+    );
     match checked.finish(result) {
         Outcome::Ok(page) => {
             if let Err(error) = archive_issued_delivery_cursor(pool, page.tail_cursor) {
@@ -24329,7 +24338,7 @@ mod tests {
                 &interrupt,
                 1,
                 1,
-                Some(0),
+                Some(0).into(),
                 limit,
             );
             assert!(matches!(outcome, Outcome::Cancelled(_)), "{target}");

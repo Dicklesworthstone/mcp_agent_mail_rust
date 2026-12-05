@@ -518,6 +518,21 @@ pub struct InboxDeliveryEventPage {
     pub tail_cursor: i64,
 }
 
+/// Starting position for a durable recipient monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InboxEventPosition {
+    /// Read events after the last processed cursor, or bootstrap from retained history.
+    After(Option<i64>),
+    /// Observe the current tail without consuming event payloads.
+    Now,
+}
+
+impl From<Option<i64>> for InboxEventPosition {
+    fn from(after: Option<i64>) -> Self {
+        Self::After(after)
+    }
+}
+
 /// One immutable observation that a message-specific recipient signal was
 /// written to a delivery route.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1594,7 +1609,7 @@ pub fn inbox_delivery_events_from_conn(
     conn: &impl crate::pool::SyncQuery,
     project_id: i64,
     agent_id: i64,
-    after: Option<i64>,
+    position: impl Into<InboxEventPosition>,
     limit: usize,
 ) -> Result<InboxDeliveryEventPage, InboxDeliveryEventError> {
     // Range, direct events and shared visibility are one observation. A
@@ -1604,7 +1619,11 @@ pub fn inbox_delivery_events_from_conn(
     // admits/cleans up only our nested read scope, including on error.
     with_read_snapshot(conn, || {
         Ok(inbox_delivery_events_in_snapshot(
-            conn, project_id, agent_id, after, limit,
+            conn,
+            project_id,
+            agent_id,
+            position.into(),
+            limit,
         ))
     })
     .map_err(InboxDeliveryEventError::Database)?
@@ -1614,7 +1633,7 @@ fn inbox_delivery_events_in_snapshot(
     conn: &impl crate::pool::SyncQuery,
     project_id: i64,
     agent_id: i64,
-    after: Option<i64>,
+    position: InboxEventPosition,
     limit: usize,
 ) -> Result<InboxDeliveryEventPage, InboxDeliveryEventError> {
     if limit == 0 {
@@ -1639,8 +1658,9 @@ fn inbox_delivery_events_in_snapshot(
     // Retained bounds are metadata, never proof of loss: gaps in global seq
     // usually belong to other recipients. Probe each indexed scope separately
     // so a tail poll does not aggregate unrelated delivery history.
-    let oldest_available_cursor = inbox::oldest_delivery_cursor(conn, project_id, agent_id)
-        .map_err(InboxDeliveryEventError::Database)?;
+    let oldest_available_cursor =
+        inbox::first_retained_delivery_cursor(conn, project_id, agent_id, None)
+            .map_err(InboxDeliveryEventError::Database)?;
 
     let mut tail_cursor = 0;
     let mut pruned_through_cursor = 0;
@@ -1676,7 +1696,7 @@ fn inbox_delivery_events_in_snapshot(
         }
     }
 
-    if let Some(after) = after {
+    if let InboxEventPosition::After(Some(after)) = position {
         // AFTER is the last processed event, so losing that event is harmless.
         // Only a later lost event expires it. The watermark also catches holes
         // inside retained history, even while another recipient keeps seq 1.
@@ -1699,7 +1719,32 @@ fn inbox_delivery_events_in_snapshot(
         }
     }
 
-    let cursor = after.unwrap_or(0);
+    // Even an empty page must establish that the shared schema is readable.
+    // The ledger bounds and both scoped watermarks belong to this snapshot,
+    // so a monitor already at its tail has no candidate events to inspect.
+    let cursor = match position {
+        InboxEventPosition::After(after) if after != Some(tail_cursor) => after.unwrap_or(0),
+        InboxEventPosition::Now | InboxEventPosition::After(_) => {
+            inbox::delivery_event_shared_schema(conn).map_err(InboxDeliveryEventError::Database)?;
+            // A damaged or missing watermark must not hide a retained event.
+            // Probe the first key beyond the reported tail, without hydration.
+            if let Some(seq) =
+                inbox::first_retained_delivery_cursor(conn, project_id, agent_id, Some(tail_cursor))
+                    .map_err(InboxDeliveryEventError::Database)?
+            {
+                return Err(InboxDeliveryEventError::Database(DbError::Internal(
+                    format!("retained inbox delivery {seq} exceeds durable tail {tail_cursor}"),
+                )));
+            }
+            return Ok(InboxDeliveryEventPage {
+                events: Vec::new(),
+                next_cursor: tail_cursor,
+                has_more: false,
+                oldest_available_cursor,
+                tail_cursor,
+            });
+        }
+    };
     let mut events =
         inbox::fetch_delivery_events(conn, project_id, agent_id, cursor, limit_with_probe)
             .map_err(InboxDeliveryEventError::Database)?;
@@ -3901,6 +3946,9 @@ mod tests {
     #[test]
     fn delivery_event_snapshot_refuses_missing_shared_schema_after_pruning() {
         event_snapshot_fixture(|reader, _, project, viewer| {
+            let tail = inbox_delivery_events_from_conn(reader, project, viewer, None, 10)
+                .unwrap()
+                .tail_cursor;
             reader
                 .execute_raw(
                     "ALTER TABLE project_mailbox_deliveries RENAME TO retained_deliveries; \
@@ -3920,13 +3968,19 @@ mod tests {
                     "DELETE FROM inbox_delivery_events WHERE kind='project'; PRAGMA query_only=ON",
                 )
                 .unwrap();
-            let error = inbox_delivery_events_from_conn(reader, project, viewer, None, 10)
-                .expect_err("pruning cannot authorize a partial direct-only cursor page");
-            assert!(
-                error
-                    .to_string()
-                    .contains("durable inbox delivery cursor state")
-            );
+            for position in [
+                InboxEventPosition::After(None),
+                InboxEventPosition::After(Some(tail)),
+                InboxEventPosition::Now,
+            ] {
+                let error = inbox_delivery_events_from_conn(reader, project, viewer, position, 10)
+                    .expect_err("pruning cannot authorize a partial direct-only cursor page");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("durable inbox delivery cursor state")
+                );
+            }
             reader
                 .execute_raw("PRAGMA query_only=OFF; BEGIN IMMEDIATE; ROLLBACK")
                 .unwrap();
@@ -4169,6 +4223,30 @@ mod tests {
     }
 
     #[test]
+    fn delivery_cursor_tail_poll_refuses_retained_events_beyond_damaged_watermarks() {
+        event_snapshot_fixture(|reader, _, project, viewer| {
+            for (damage, tail) in [
+                ("UPDATE inbox_delivery_cursor_state SET tail_seq=1", 1),
+                ("DELETE FROM inbox_delivery_cursor_state", 0),
+            ] {
+                reader.execute_raw(damage).unwrap();
+                for position in [
+                    InboxEventPosition::After(Some(tail)),
+                    InboxEventPosition::Now,
+                ] {
+                    let error =
+                        inbox_delivery_events_from_conn(reader, project, viewer, position, 10)
+                            .expect_err("a stale tail cannot hide retained delivery events");
+                    assert!(
+                        error.to_string().contains("exceeds durable tail"),
+                        "{error}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
     fn delivery_cursor_tail_poll_does_not_hydrate_unrelated_history() {
         event_snapshot_fixture(|reader, _, project, viewer| {
             let baseline =
@@ -4198,6 +4276,22 @@ mod tests {
                     baseline.oldest_available_cursor
                 );
                 let calls = observed.calls.into_inner();
+                let positioned = ObservedCursorRead {
+                    conn: reader,
+                    calls: std::cell::RefCell::new(Vec::new()),
+                };
+                assert_eq!(
+                    inbox_delivery_events_from_conn(
+                        &positioned,
+                        project,
+                        viewer,
+                        InboxEventPosition::Now,
+                        1000,
+                    )
+                    .unwrap(),
+                    page
+                );
+                assert_eq!(positioned.calls.into_inner(), calls);
                 assert!(
                     calls.iter().all(|(sql, params, rows)| {
                         !sql.contains("FROM messages")
@@ -4217,6 +4311,10 @@ mod tests {
                             sql.contains("e.cursor_seq ")
                                 && sql.contains("ORDER BY e.cursor_seq ASC, e.seq ASC"),
                             "event probes must seek the generated cursor in order: {sql}"
+                        );
+                        assert!(
+                            sql.ends_with("LIMIT 1"),
+                            "position and tail polls should only seek ledger bounds: {sql}"
                         );
                     }
                     // EXPLAIN QUERY PLAN can label a bounded covering seek as

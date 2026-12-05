@@ -787,9 +787,6 @@ pub(super) fn fetch_delivery_events(
             "inbox event window must be nonempty",
         ));
     }
-    // Even an empty tail must establish that shared mail is readable. An
-    // absent event cannot authorize a partial page from an upgraded database
-    // whose delivery or receipt table has disappeared.
     let shared_schema = delivery_event_shared_schema(conn)?;
     let mut selected = delivery_event_window(
         conn,
@@ -842,7 +839,7 @@ pub(super) fn fetch_delivery_events(
         .collect())
 }
 
-fn delivery_event_shared_schema(conn: &impl SyncQuery) -> Result<bool, DbError> {
+pub(super) fn delivery_event_shared_schema(conn: &impl SyncQuery) -> Result<bool, DbError> {
     for sql in [
         "SELECT message_id, project_id FROM project_mailbox_deliveries LIMIT 0",
         "SELECT message_id, agent_id, read_ts, ack_ts FROM project_mailbox_receipts LIMIT 0",
@@ -857,18 +854,19 @@ fn delivery_event_shared_schema(conn: &impl SyncQuery) -> Result<bool, DbError> 
 
 /// Metadata describes the retained ledger, including orphan messages and
 /// shared events currently invisible to the viewer. Seek the first retained
-/// key in each scope, starting inclusively at the i64 minimum.
-pub(super) fn oldest_delivery_cursor(
+/// key after the supplied cursor, or from the i64 minimum at bootstrap.
+pub(super) fn first_retained_delivery_cursor(
     conn: &impl SyncQuery,
     project_id: i64,
     agent_id: i64,
+    after: Option<i64>,
 ) -> Result<Option<i64>, DbError> {
     let mut oldest = None;
     for recipient in [
         DeliveryEventRecipient::Direct(agent_id),
         DeliveryEventRecipient::Shared(agent_id),
     ] {
-        let mut after = None;
+        let mut after = after;
         loop {
             let keys = delivery_event_page(conn, project_id, recipient, after, None, 1)?;
             let Some(key) = keys.into_iter().next() else {
@@ -4299,7 +4297,8 @@ mod tests {
     #[test]
     fn ordered_delivery_event_pages_cover_every_candidate() {
         let conn = seed(600);
-        let oldest = with_snapshot(&conn, || oldest_delivery_cursor(&conn, 1, 2)).unwrap();
+        let oldest =
+            with_snapshot(&conn, || first_retained_delivery_cursor(&conn, 1, 2, None)).unwrap();
         assert_eq!(oldest, Some(1));
         let mut cursor = 0;
         for (first, last) in [(1, 257), (258, 514), (515, 600)] {
@@ -4458,11 +4457,11 @@ mod tests {
             .unwrap();
         }
         assert_eq!(
-            with_snapshot(&conn, || oldest_delivery_cursor(&conn, 2, 2)).unwrap(),
+            with_snapshot(&conn, || first_retained_delivery_cursor(&conn, 2, 2, None)).unwrap(),
             Some(minimum)
         );
         assert_eq!(
-            with_snapshot(&conn, || oldest_delivery_cursor(&conn, 1, 2)).unwrap(),
+            with_snapshot(&conn, || first_retained_delivery_cursor(&conn, 1, 2, None)).unwrap(),
             Some(minimum + 2)
         );
     }

@@ -14,7 +14,7 @@ use mcp_agent_mail_core::{
     Config, TailLatencyPhaseLedger, TailLatencyPhaseRecorder,
     append_tail_latency_evidence_if_configured, resolve_project_path,
 };
-use mcp_agent_mail_db::{DbError, micros_to_iso};
+use mcp_agent_mail_db::{DbError, micros_to_iso, sync::InboxEventPosition};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use smallvec::SmallVec;
@@ -5704,9 +5704,9 @@ pub async fn fetch_inbox_events(
         project_id,
         agent_id,
         if position_now.unwrap_or(false) {
-            None
+            InboxEventPosition::Now
         } else {
-            after
+            InboxEventPosition::After(after)
         },
         limit,
     )
@@ -5742,33 +5742,26 @@ pub async fn fetch_inbox_events(
     };
     crate::tool_util::touch_acting_agent_after_live_read(ctx, &pool, agent.id).await;
 
-    let events = if position_now.unwrap_or(false) {
-        Vec::new()
-    } else {
-        page.events
-            .into_iter()
-            .map(|event| {
-                json!({
-                    "cursor": event.seq,
-                    "message_id": event.message_id,
-                    "kind": event.kind,
-                    "delivered_ts": micros_to_iso(event.delivered_ts),
-                    "subject": event.subject,
-                    "from": event.sender_name,
-                    "importance": event.importance,
-                    "ack_required": event.ack_required,
-                })
+    let events: Vec<_> = page
+        .events
+        .into_iter()
+        .map(|event| {
+            json!({
+                "cursor": event.seq,
+                "message_id": event.message_id,
+                "kind": event.kind,
+                "delivered_ts": micros_to_iso(event.delivered_ts),
+                "subject": event.subject,
+                "from": event.sender_name,
+                "importance": event.importance,
+                "ack_required": event.ack_required,
             })
-            .collect()
-    };
+        })
+        .collect();
     serde_json::to_string(&json!({
         "events": events,
-        "next_cursor": if position_now.unwrap_or(false) {
-            page.tail_cursor
-        } else {
-            page.next_cursor
-        },
-        "has_more": if position_now.unwrap_or(false) { false } else { page.has_more },
+        "next_cursor": page.next_cursor,
+        "has_more": page.has_more,
         "oldest_available_cursor": page.oldest_available_cursor,
         "tail_cursor": page.tail_cursor,
     }))

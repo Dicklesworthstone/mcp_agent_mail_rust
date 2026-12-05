@@ -104039,35 +104039,27 @@ async fn fetch_pinned_inbox_events(
 
 fn inbox_events_page_from_direct(
     page: mcp_agent_mail_db::sync::InboxDeliveryEventPage,
-    position_now: bool,
 ) -> InboxEventsPage {
-    let events = if position_now {
-        Vec::new()
-    } else {
-        page.events
-            .into_iter()
-            .map(|event| {
-                serde_json::json!({
-                    "cursor": event.seq,
-                    "message_id": event.message_id,
-                    "kind": event.kind,
-                    "delivered_ts": format_micros_as_iso(event.delivered_ts),
-                    "subject": event.subject,
-                    "from": event.sender_name,
-                    "importance": event.importance,
-                    "ack_required": event.ack_required,
-                })
+    let events = page
+        .events
+        .into_iter()
+        .map(|event| {
+            serde_json::json!({
+                "cursor": event.seq,
+                "message_id": event.message_id,
+                "kind": event.kind,
+                "delivered_ts": format_micros_as_iso(event.delivered_ts),
+                "subject": event.subject,
+                "from": event.sender_name,
+                "importance": event.importance,
+                "ack_required": event.ack_required,
             })
-            .collect()
-    };
+        })
+        .collect();
     InboxEventsPage {
         events,
-        next_cursor: if position_now {
-            page.tail_cursor
-        } else {
-            page.next_cursor
-        },
-        has_more: !position_now && page.has_more,
+        next_cursor: page.next_cursor,
+        has_more: page.has_more,
         oldest_available_cursor: page.oldest_available_cursor,
         tail_cursor: page.tail_cursor,
     }
@@ -104094,9 +104086,9 @@ fn inbox_events_direct(
         project.id,
         agent_id,
         if config.position_now {
-            None
+            mcp_agent_mail_db::sync::InboxEventPosition::Now
         } else {
-            config.after
+            mcp_agent_mail_db::sync::InboxEventPosition::After(config.after)
         },
         config.limit,
     );
@@ -104113,7 +104105,7 @@ fn inbox_events_direct(
     match page {
         Ok(page) => {
             protect_cursor(page.tail_cursor)?;
-            Ok(inbox_events_page_from_direct(page, config.position_now))
+            Ok(inbox_events_page_from_direct(page))
         }
         Err(mcp_agent_mail_db::sync::InboxDeliveryEventError::CursorExpired {
             after,
