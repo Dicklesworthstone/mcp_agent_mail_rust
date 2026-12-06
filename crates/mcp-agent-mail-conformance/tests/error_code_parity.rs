@@ -310,6 +310,10 @@ fn error_code_catalog_is_stable() {
         "SENDER_TOKEN_MISMATCH",
         "SENDER_TOKEN_REQUIRED",
         "SENDER_TOKEN_UNAVAILABLE",
+        // 8ede5ec7: a session bound to an agent incarnation that has since
+        // changed is refused with a typed code instead of a generic argument
+        // error.
+        "SESSION_IDENTITY_MISMATCH",
         "SNAPSHOT_TIMEOUT",
         "SUSPICIOUS_PATTERN",
         "TOO_MANY_PATHS",
