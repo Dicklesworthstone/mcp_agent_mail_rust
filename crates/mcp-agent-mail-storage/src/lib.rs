@@ -43494,6 +43494,40 @@ mod tests {
         index.write_tree_to(repo).unwrap()
     }
 
+    #[test]
+    fn archive_replay_catches_up_the_index_after_a_lost_wakeup() {
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "index-replay").unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        sync_archive_index_to_head(repo.path()).unwrap();
+        let parent = repo.head().unwrap().peel_to_commit().unwrap();
+        let parent_tree = parent.tree().unwrap();
+
+        let artifact = archive.root.join("replayed.txt");
+        fs::write(&artifact, "durable archive bytes").unwrap();
+        let relative = rel_path_cached(&archive.canonical_repo_root, &artifact).unwrap();
+        let blob = repo.blob_path(&artifact).unwrap();
+        let tree_oid =
+            build_tree_with_updates(&repo, Some(&parent_tree), &[(relative.clone(), Some(blob))])
+                .unwrap();
+        let tree = repo.find_tree(tree_oid).unwrap();
+        let sig = Signature::now(&config.git_author_name, &config.git_author_email).unwrap();
+
+        // Model the durable state after the Git ref advanced and the process
+        // stopped before notifying the in-memory index sync worker.
+        let tip = repo
+            .commit(Some("HEAD"), &sig, &sig, "publish archive bytes", &tree, &[&parent])
+            .unwrap();
+        assert_ne!(tree_oid, parent_tree.id());
+        assert_eq!(shared_index_tree(&repo), parent_tree.id());
+
+        commit_paths_with_retry(&archive.repo_root, &config, "replay archive bytes", &[&relative])
+            .unwrap();
+        assert_eq!(resolve_head_commit_oid(&repo).unwrap(), Some(tip));
+        assert_eq!(shared_index_tree(&repo), tree_oid);
+    }
+
     /// For the rest of a test, commits leave `.git/index` to the background
     /// sync, as in production, instead of the inline sync unit tests get.
     struct BackgroundIndexSync;
