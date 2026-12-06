@@ -1055,6 +1055,51 @@ fn owned_lexical_identity_triggers(
     Ok(owned)
 }
 
+/// The v38 receipt-recovery triggers live on `message_recipients` and
+/// `project_mailbox_receipts` but read `messages`. On a legacy mailbox the
+/// base pass installs them before the deferred canonical v15 rebuild, and
+/// SQLite revalidates them during that rebuild's DROP/RENAME gap. Capture only
+/// the exact authored versions so the rebuild can remove and restore them;
+/// refuse any other definition under those names before any DDL.
+fn owned_recovery_receipt_triggers(
+    rows: &[sqlmodel_core::Row],
+) -> Result<Vec<(String, String)>, SqlError> {
+    let mut owned = Vec::new();
+    for update in [false, true] {
+        let suffix = if update { "update" } else { "insert" };
+        for shared in [false, true] {
+            let (lane, table) = if shared {
+                ("shared", "project_mailbox_receipts")
+            } else {
+                ("direct", "message_recipients")
+            };
+            let name = format!("trg_recovery_{lane}_receipt_{suffix}");
+            let authored = recovery_receipt_outbox_trigger(shared, update);
+            let mut found = false;
+            for row in rows {
+                let actual_name = row.get_named::<String>("name")?;
+                if !actual_name.eq_ignore_ascii_case(&name) {
+                    continue;
+                }
+                let sql = row.get_named::<String>("sql")?;
+                if found
+                    || actual_name != name
+                    || row.get_named::<String>("type")? != "trigger"
+                    || row.get_named::<String>("tbl_name")? != table
+                    || !same_owned_creation_sql(&sql, &authored, "TRIGGER")
+                {
+                    return Err(SqlError::Custom(format!(
+                        "refuses unsupported definition of {name}; preserve or migrate this schema before retrying"
+                    )));
+                }
+                found = true;
+                owned.push((actual_name, sql));
+            }
+        }
+    }
+    Ok(owned)
+}
+
 /// Trigger replacement is allowed only for exact versions owned by Agent
 /// Mail. Preserve customized schemas by rejecting them before any DDL. A
 /// restored schema may already contain v36 without its ledger entry.
@@ -4912,17 +4957,23 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
-    // The base pass can install v36 before this deferred canonical rebuild.
-    // Its agent/project triggers live on other tables but reference messages;
-    // SQLite validates those references during ALTER TABLE ... RENAME.
-    let external_lexical = match conn.query(cx, PROJECT_EVENT_SCHEMA_SQL, &[]).await {
-        Outcome::Ok(rows) => match owned_lexical_identity_triggers(&rows) {
-            Ok(triggers) => triggers,
-            Err(error) => return Outcome::Err(error),
-        },
+    // The base pass can install v36 and v38 before this deferred canonical
+    // rebuild. Their agent/project and receipt triggers live on other tables
+    // but reference messages; SQLite validates those references during
+    // ALTER TABLE ... RENAME.
+    let schema_rows = match conn.query(cx, PROJECT_EVENT_SCHEMA_SQL, &[]).await {
+        Outcome::Ok(rows) => rows,
         Outcome::Err(error) => return Outcome::Err(error),
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let external_lexical = match owned_lexical_identity_triggers(&schema_rows) {
+        Ok(triggers) => triggers,
+        Err(error) => return Outcome::Err(error),
+    };
+    let external_receipts = match owned_recovery_receipt_triggers(&schema_rows) {
+        Ok(triggers) => triggers,
+        Err(error) => return Outcome::Err(error),
     };
     match conn
         .query(
@@ -4950,7 +5001,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         // only its verified authored definition during the DROP/RENAME gap.
         drops.push("DROP TRIGGER trg_inbox_delivery_cursor_delete".to_string());
     }
-    for (name, _) in &external_lexical {
+    for (name, _) in external_lexical.iter().chain(&external_receipts) {
         drops.push(format!("DROP TRIGGER {name}"));
     }
     match execute_statements(cx, conn, &drops).await {
@@ -4977,6 +5028,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         dependents.push(("trg_inbox_delivery_cursor_delete".to_string(), sql));
     }
     dependents.extend(external_lexical);
+    dependents.extend(external_receipts);
 
     let carried = later_columns
         .iter()
@@ -8370,6 +8422,222 @@ mod tests {
             .collect();
         let lost: Vec<&String> = before.difference(&after).collect();
         assert!(lost.is_empty(), "the v15 rebuild dropped {lost:?}");
+    }
+
+    /// Python-era tables and rows: `messages` predates `recipients_json`, so
+    /// only these mailboxes reach the deferred v15 rebuild.
+    const PYTHON_ERA_MAILBOX_SQL: [&str; 10] = [
+        "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL, human_key TEXT NOT NULL, created_at DATETIME NOT NULL)",
+        "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, name TEXT NOT NULL, program TEXT NOT NULL, model TEXT NOT NULL, task_description TEXT NOT NULL, inception_ts DATETIME NOT NULL, last_active_ts DATETIME NOT NULL, attachments_policy TEXT NOT NULL DEFAULT 'auto', contact_policy TEXT NOT NULL DEFAULT 'auto', reaper_exempt INTEGER NOT NULL DEFAULT 0, registration_token TEXT)",
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, sender_id INTEGER NOT NULL, thread_id TEXT, subject TEXT NOT NULL, body_md TEXT NOT NULL, importance TEXT NOT NULL, ack_required INTEGER NOT NULL, created_ts DATETIME NOT NULL, attachments TEXT NOT NULL DEFAULT '[]')",
+        "CREATE TABLE message_recipients (message_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, kind TEXT NOT NULL, read_ts DATETIME, ack_ts DATETIME, PRIMARY KEY (message_id, agent_id, kind))",
+        "CREATE TABLE file_reservations (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, path_pattern TEXT NOT NULL, exclusive INTEGER NOT NULL, reason TEXT, created_ts DATETIME NOT NULL, expires_ts DATETIME NOT NULL, released_ts DATETIME)",
+        "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'python-era', '/tmp/python-era', '2026-02-24 15:30:00.123456')",
+        "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES (1, 1, 'LegacySender', 'python', 'legacy', 'sender', '2026-02-24 15:30:01', '2026-02-24 15:30:02')",
+        "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES (2, 1, 'LegacyReceiver', 'python', 'legacy', 'receiver', '2026-02-24 15:31:01', '2026-02-24 15:31:02')",
+        "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments) VALUES (1, 1, 1, 'python-thread', 'Python-era message', 'from the python mailbox', 'high', 1, '2026-02-24 15:32:00.654321', '[]')",
+        "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) VALUES (1, 2, 'to', NULL, NULL)",
+    ];
+
+    fn migration_version(id: &str) -> u32 {
+        id.trim_start_matches('v')
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect::<String>()
+            .parse()
+            .expect("authored migration ids start with v<number>")
+    }
+
+    /// Seed a Python-era mailbox; with `through`, record the authored
+    /// migrations up to that version on it, as an earlier release did.
+    fn seed_python_era_mailbox(path: &str, through: Option<u32>) -> Result<(), String> {
+        let canonical = crate::CanonicalDbConn::open_file(path.to_string())
+            .map_err(|error| format!("open seed connection: {error:?}"))?;
+        for statement in PYTHON_ERA_MAILBOX_SQL {
+            canonical
+                .execute_raw(statement)
+                .map_err(|error| format!("seed `{statement}`: {error:?}"))?;
+        }
+        if let Some(through) = through {
+            let earlier: Vec<Migration> = schema_migrations()
+                .into_iter()
+                .take_while(|migration| migration_version(&migration.id) <= through)
+                .collect();
+            let canonical = &canonical;
+            block_on(move |cx| async move {
+                init_migrations_table(&cx, canonical)
+                    .await
+                    .into_result()
+                    .map_err(|error| format!("create ledger: {error:?}"))?;
+                run_specific_migrations(&cx, canonical, earlier)
+                    .await
+                    .into_result()
+                    .map_err(|error| format!("earlier release through v{through}: {error:?}"))
+            })?;
+        }
+        drop(canonical);
+        Ok(())
+    }
+
+    /// Startup order from `pool.rs`: the native base pass, then the canonical
+    /// pass, which runs the deferred v15 rebuild.
+    fn upgrade_like_startup(path: &str) -> Result<crate::CanonicalDbConn, String> {
+        let native = DbConn::open_file(path.to_string())
+            .map_err(|error| format!("open native connection: {error:?}"))?;
+        native
+            .execute_raw(PRAGMA_DB_INIT_SQL)
+            .map_err(|error| format!("native pragmas: {error:?}"))?;
+        {
+            let native = &native;
+            block_on(move |cx| async move {
+                migrate_to_latest_base(&cx, native)
+                    .await
+                    .into_result()
+                    .map_err(|error| format!("native base pass: {error:?}"))
+            })?;
+        }
+        native
+            .close_sync()
+            .map_err(|error| format!("close native connection: {error:?}"))?;
+
+        let canonical = crate::CanonicalDbConn::open_file(path.to_string())
+            .map_err(|error| format!("open canonical connection: {error:?}"))?;
+        canonical
+            .execute_raw(PRAGMA_DB_INIT_SQL)
+            .map_err(|error| format!("canonical pragmas: {error:?}"))?;
+        let applied = {
+            let canonical = &canonical;
+            block_on(move |cx| async move {
+                migrate_to_latest(&cx, canonical)
+                    .await
+                    .into_result()
+                    .map_err(|error| format!("canonical pass: {error:?}"))
+            })?
+        };
+        if !applied
+            .iter()
+            .any(|id| id == "v15_add_recipients_json_to_messages")
+        {
+            return Err(format!("the canonical pass did not run v15: {applied:?}"));
+        }
+        Ok(canonical)
+    }
+
+    /// The upgraded mailbox keeps its rows, carries the exact v38
+    /// receipt-recovery triggers across the rebuild, and they still record a
+    /// receipt written after the upgrade.
+    fn check_upgraded_python_era_mailbox(canonical: &crate::CanonicalDbConn) -> Result<(), String> {
+        let text = |row: &sqlmodel_core::Row, column: &str| {
+            row.get_named::<String>(column)
+                .map_err(|error| format!("decode {column}: {error:?}"))
+        };
+        let rows = canonical
+            .query_sync("SELECT subject, body_md FROM messages ORDER BY id", &[])
+            .map_err(|error| format!("read messages: {error:?}"))?;
+        let mut kept = Vec::new();
+        for row in &rows {
+            kept.push((text(row, "subject")?, text(row, "body_md")?));
+        }
+        if kept
+            != [(
+                "Python-era message".to_string(),
+                "from the python mailbox".to_string(),
+            )]
+        {
+            return Err(format!("messages changed: {kept:?}"));
+        }
+        let schema = canonical
+            .query_sync(PROJECT_EVENT_SCHEMA_SQL, &[])
+            .map_err(|error| format!("read schema: {error:?}"))?;
+        let receipts = owned_recovery_receipt_triggers(&schema)
+            .map_err(|error| format!("receipt-recovery triggers: {error:?}"))?;
+        if receipts.len() != 4 {
+            let names: Vec<&String> = receipts.iter().map(|(name, _)| name).collect();
+            return Err(format!(
+                "receipt-recovery triggers after upgrade: {names:?}"
+            ));
+        }
+        canonical
+            .execute_raw(
+                "UPDATE message_recipients SET read_ts = 1771947000000000 \
+                 WHERE message_id = 1 AND agent_id = 2",
+            )
+            .map_err(|error| format!("receipt written after the upgrade: {error:?}"))?;
+        let outbox = canonical
+            .query_sync(
+                "SELECT message_subject, agent_name FROM recovery_receipt_outbox \
+                 WHERE message_id = 1 AND agent_id = 2 AND shared = 0",
+                &[],
+            )
+            .map_err(|error| format!("read recovery outbox: {error:?}"))?;
+        let recorded = outbox
+            .iter()
+            .map(|row| Ok((text(row, "message_subject")?, text(row, "agent_name")?)))
+            .collect::<Result<Vec<_>, String>>()?;
+        if recorded
+            != [(
+                "Python-era message".to_string(),
+                "LegacyReceiver".to_string(),
+            )]
+        {
+            return Err(format!("recovery outbox after the upgrade: {recorded:?}"));
+        }
+        Ok(())
+    }
+
+    /// A Python-era mailbox can reach this release with no migration ledger,
+    /// or with the authored migrations through any pre-v15 version recorded
+    /// by an earlier release. Either way the base pass installs the v38
+    /// receipt-recovery triggers, which read `messages`, before the canonical
+    /// pass rebuilds `messages` for v15. The rebuild must carry them across
+    /// its DROP/RENAME gap instead of failing startup with "error in trigger
+    /// `trg_recovery_direct_receipt_insert`: no such table: main.messages".
+    #[test]
+    fn v15_rebuild_upgrades_python_era_mailboxes_at_every_pre_v15_ledger_version() {
+        let authored = schema_migrations();
+        let v15 = authored
+            .iter()
+            .position(|migration| migration.id == "v15_add_recipients_json_to_messages")
+            .expect("v15 is authored");
+        let mut versions: Vec<u32> = authored[..v15]
+            .iter()
+            .map(|migration| migration_version(&migration.id))
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+        // A ledger "through vN" is the authored prefix before the first later
+        // version (derived v1 triggers follow v2). Through the newest pre-v15
+        // version, that prefix is every migration authored before v15.
+        let newest = *versions.last().expect("migrations precede v15");
+        assert_eq!(
+            authored
+                .iter()
+                .take_while(|migration| migration_version(&migration.id) <= newest)
+                .count(),
+            v15,
+            "pre-v15 versions: {versions:?}"
+        );
+        let mut failures = Vec::new();
+        for through in std::iter::once(None).chain(versions.into_iter().map(Some)) {
+            let label = through.map_or_else(
+                || "no ledger".to_string(),
+                |version| format!("ledger through v{version}"),
+            );
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("python_era.sqlite3").display().to_string();
+            let outcome = seed_python_era_mailbox(&path, through)
+                .and_then(|()| upgrade_like_startup(&path))
+                .and_then(|canonical| check_upgraded_python_era_mailbox(&canonical));
+            match outcome {
+                Ok(()) => eprintln!("pre-v15 upgrade ok: {label}"),
+                Err(error) => failures.push(format!("{label}: {error}")),
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "pre-v15 Python-era mailboxes failed to upgrade:\n{}",
+            failures.join("\n")
+        );
     }
 
     async fn seed_v15_owned_trigger_fixture<C: Connection>(cx: &Cx, conn: &C) {
