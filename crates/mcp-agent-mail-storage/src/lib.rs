@@ -43517,13 +43517,25 @@ mod tests {
         // Model the durable state after the Git ref advanced and the process
         // stopped before notifying the in-memory index sync worker.
         let tip = repo
-            .commit(Some("HEAD"), &sig, &sig, "publish archive bytes", &tree, &[&parent])
+            .commit(
+                Some("HEAD"),
+                &sig,
+                &sig,
+                "publish archive bytes",
+                &tree,
+                &[&parent],
+            )
             .unwrap();
         assert_ne!(tree_oid, parent_tree.id());
         assert_eq!(shared_index_tree(&repo), parent_tree.id());
 
-        commit_paths_with_retry(&archive.repo_root, &config, "replay archive bytes", &[&relative])
-            .unwrap();
+        commit_paths_with_retry(
+            &archive.repo_root,
+            &config,
+            "replay archive bytes",
+            &[&relative],
+        )
+        .unwrap();
         assert_eq!(resolve_head_commit_oid(&repo).unwrap(), Some(tip));
         assert_eq!(shared_index_tree(&repo), tree_oid);
     }
