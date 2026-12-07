@@ -2208,19 +2208,152 @@ fn verify_checkpoint_counts(conn: &impl SyncQuery, manifest: &Manifest) -> DbRes
     )
 }
 
+/// Source counts each checkpoint stream must match.
+///
+/// Two kinds of orphan are left out, because no checkpoint can restore them
+/// (every restore names both identities) and the product deliberately keeps
+/// them: read or acknowledged receipts whose agent row is gone (message history
+/// since v24) and product links whose product or project is gone (shown as
+/// placeholders by `am products status`). [`recovery_orphan_rows`] lists them
+/// for `am doctor`. Any other row a stream cannot represent still refuses
+/// publication. Joins, not correlated `EXISTS`: `FrankenSQLite` runs those row
+/// by row (see `ACTIVE_RESERVATION_PREDICATE`).
+const RECOVERY_SOURCE_COUNTS_SQL: &str = "SELECT (SELECT COUNT(*) FROM projects) AS projects, \
+     (SELECT COUNT(*) FROM agents) AS agents, \
+     (SELECT COUNT(*) FROM message_recipients r JOIN agents a ON a.id = r.agent_id \
+        WHERE r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
+       + (SELECT COUNT(*) FROM project_mailbox_receipts r JOIN agents a ON a.id = r.agent_id \
+        WHERE r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) AS receipts, \
+     (SELECT COUNT(*) FROM agent_links) AS contacts, \
+     (SELECT COUNT(*) FROM message_thread_assignments) AS thread_assignments, \
+     (SELECT COUNT(*) FROM products) AS products, \
+     (SELECT COUNT(*) FROM product_project_links l JOIN products p ON p.id = l.product_id \
+        JOIN projects j ON j.id = l.project_id) AS product_links";
+
+/// A live row the recovery checkpoint leaves out, because an identity it
+/// names is gone.
+///
+/// The row stays in the database, but an archive-only rebuild cannot be relied
+/// on to restore it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecoveryOrphanRow {
+    /// Table holding the row.
+    pub table: &'static str,
+    /// The row's key, for example `product_id=101 project_id=999`.
+    pub key: String,
+    /// The missing identities, for example `project`.
+    pub missing: String,
+}
+
+/// The orphans [`recovery_orphan_rows`] found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RecoveryOrphans {
+    /// Row count per table, for the tables that have any.
+    pub totals: Vec<(&'static str, u64)>,
+    /// Up to the requested number of rows per table, in key order.
+    pub rows: Vec<RecoveryOrphanRow>,
+}
+
+impl RecoveryOrphans {
+    /// Orphan rows across all tables.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.totals.iter().map(|(_, count)| count).sum()
+    }
+}
+
+/// Table, the tables its query reads, its two key columns, and a query
+/// yielding `k1`, `k2` and `missing` (without `ORDER BY`).
+type OrphanLane = (&'static str, [&'static str; 3], [&'static str; 2], String);
+
+fn recovery_orphan_lanes() -> [OrphanLane; 3] {
+    let receipts = |table: &'static str| -> OrphanLane {
+        (
+            table,
+            [table, "agents", table],
+            ["message_id", "agent_id"],
+            format!(
+                "SELECT r.message_id AS k1, r.agent_id AS k2, 'agent' AS missing FROM {table} r \
+                 LEFT JOIN agents a ON a.id = r.agent_id \
+                 WHERE (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) AND a.id IS NULL"
+            ),
+        )
+    };
+    [
+        receipts("message_recipients"),
+        receipts("project_mailbox_receipts"),
+        (
+            "product_project_links",
+            ["product_project_links", "products", "projects"],
+            ["product_id", "project_id"],
+            "SELECT l.product_id AS k1, l.project_id AS k2, \
+             CASE WHEN p.id IS NULL AND j.id IS NULL THEN 'product, project' \
+                  WHEN p.id IS NULL THEN 'product' ELSE 'project' END AS missing \
+             FROM product_project_links l LEFT JOIN products p ON p.id = l.product_id \
+             LEFT JOIN projects j ON j.id = l.project_id WHERE p.id IS NULL OR j.id IS NULL"
+                .to_string(),
+        ),
+    ]
+}
+
+/// List the orphan rows the checkpoint source counts leave out.
+///
+/// Returns up to `rows_per_table` exact rows per table plus each table's
+/// total (see `RECOVERY_SOURCE_COUNTS_SQL`). Read-only: nothing is changed or
+/// deleted. A table the database does not have contributes nothing.
+pub fn recovery_orphan_rows(
+    conn: &impl SyncQuery,
+    rows_per_table: usize,
+) -> DbResult<RecoveryOrphans> {
+    let mut report = RecoveryOrphans::default();
+    for (table, reads, keys, sql) in recovery_orphan_lanes() {
+        let mut present = true;
+        for name in reads {
+            present &= !query(
+                conn,
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                &[Value::Text(name.to_string())],
+            )?
+            .is_empty();
+        }
+        if !present {
+            continue;
+        }
+        let total: i64 = query(conn, &format!("SELECT COUNT(*) AS n FROM ({sql})"), &[])?
+            .first()
+            .ok_or_else(|| state_error("recovery orphans", "missing count row"))?
+            .get_named("n")
+            .map_err(|error| state_error("recovery orphans", error))?;
+        if total == 0 {
+            continue;
+        }
+        report
+            .totals
+            .push((table, u64::try_from(total).unwrap_or_default()));
+        let listed = query(
+            conn,
+            &format!("{sql} ORDER BY k1, k2 LIMIT {rows_per_table}"),
+            &[],
+        )?;
+        for row in &listed {
+            let get = |column: &str| -> DbResult<i64> {
+                row.get_named(column)
+                    .map_err(|error| state_error("recovery orphans", error))
+            };
+            report.rows.push(RecoveryOrphanRow {
+                table,
+                key: format!("{}={} {}={}", keys[0], get("k1")?, keys[1], get("k2")?),
+                missing: row
+                    .get_named("missing")
+                    .map_err(|error| state_error("recovery orphans", error))?,
+            });
+        }
+    }
+    Ok(report)
+}
+
 fn verify_recovery_counts(conn: &impl SyncQuery, written_counts: &[(&str, u64)]) -> DbResult<()> {
-    let counts = query(
-        conn,
-        "SELECT (SELECT COUNT(*) FROM projects) AS projects, \
-         (SELECT COUNT(*) FROM agents) AS agents, \
-         (SELECT COUNT(*) FROM message_recipients WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL) \
-           + (SELECT COUNT(*) FROM project_mailbox_receipts WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL) AS receipts, \
-         (SELECT COUNT(*) FROM agent_links) AS contacts, \
-         (SELECT COUNT(*) FROM message_thread_assignments) AS thread_assignments, \
-         (SELECT COUNT(*) FROM products) AS products, \
-         (SELECT COUNT(*) FROM product_project_links) AS product_links",
-        &[],
-    )?;
+    let counts = query(conn, RECOVERY_SOURCE_COUNTS_SQL, &[])?;
     let counts = counts
         .first()
         .ok_or_else(|| state_error("baseline counts", "missing count row"))?;
@@ -6635,6 +6768,84 @@ mod tests {
             RecoveryRecord::Receipt(receipt)
                 if receipt.message_id == 63 && receipt.ack_ts == Some(700)
         )));
+    }
+
+    #[test]
+    fn checkpoint_leaves_out_unrestorable_orphans_and_lists_them() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        // Legacy orphans no restore can use: read receipts whose agent is gone
+        // and product links whose project, product or both are gone. The
+        // unread row is not a receipt at all.
+        conn.execute_raw(
+            "INSERT INTO message_recipients VALUES (41, 77, 500, NULL), (52, 79, NULL, NULL); \
+             INSERT INTO project_mailbox_receipts VALUES (52, 78, NULL, 600); \
+             INSERT INTO products VALUES (31, 'prod-a', 'Product A', 5); \
+             INSERT INTO product_project_links VALUES \
+                 (31, 19, 6), (31, 999, 7), (32, 19, 8), (33, 998, 9);",
+        )
+        .unwrap();
+
+        let manifest = ensure_checkpoint(&conn, root.path()).unwrap();
+        assert_eq!(
+            (manifest.receipts, manifest.products, manifest.product_links),
+            (2, 1, 1)
+        );
+        let orphans = recovery_orphan_rows(&conn, 10).unwrap();
+        assert_eq!(
+            orphans.totals,
+            vec![
+                ("message_recipients", 1),
+                ("project_mailbox_receipts", 1),
+                ("product_project_links", 3),
+            ]
+        );
+        assert_eq!(
+            orphans
+                .rows
+                .iter()
+                .map(|row| (row.table, row.key.as_str(), row.missing.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("message_recipients", "message_id=41 agent_id=77", "agent"),
+                (
+                    "project_mailbox_receipts",
+                    "message_id=52 agent_id=78",
+                    "agent"
+                ),
+                (
+                    "product_project_links",
+                    "product_id=31 project_id=999",
+                    "project"
+                ),
+                (
+                    "product_project_links",
+                    "product_id=32 project_id=19",
+                    "product"
+                ),
+                (
+                    "product_project_links",
+                    "product_id=33 project_id=998",
+                    "product, project"
+                ),
+            ]
+        );
+        let first = recovery_orphan_rows(&conn, 1).unwrap();
+        assert_eq!((first.total(), first.rows.len()), (5, 3));
+
+        // A receipt whose message is gone is not one of these orphans: the
+        // checkpoint still refuses to drop it.
+        let strict_root = tempfile::tempdir().unwrap();
+        let strict = database();
+        strict
+            .execute_raw("INSERT INTO message_recipients VALUES (63, 29, 700, NULL)")
+            .unwrap();
+        let failure = ensure_checkpoint(&strict, strict_root.path())
+            .expect_err("a receipt with a missing message must not be dropped");
+        assert!(
+            failure.to_string().contains("receipts: wrote 2 of 3"),
+            "{failure}"
+        );
     }
 
     #[test]

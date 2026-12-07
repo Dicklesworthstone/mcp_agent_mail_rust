@@ -31223,6 +31223,53 @@ fn doctor_orphaned_message_recipients(
     Ok(recipients)
 }
 
+/// Exact rows listed per table by the `recovery_orphans` doctor finding.
+const DOCTOR_RECOVERY_ORPHAN_ROWS_PER_TABLE: usize = 20;
+
+fn doctor_recovery_orphans_check(
+    orphans: &mcp_agent_mail_db::recovery_state::RecoveryOrphans,
+) -> serde_json::Value {
+    let totals = orphans
+        .totals
+        .iter()
+        .map(|(table, count)| format!("{table}={count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = orphans
+        .rows
+        .iter()
+        .map(|row| format!("{} {} (missing {})", row.table, row.key, row.missing))
+        .collect::<Vec<_>>()
+        .join("; ");
+    let listed = u64::try_from(orphans.rows.len()).unwrap_or(u64::MAX);
+    let more = orphans.total().saturating_sub(listed);
+    let more = if more == 0 {
+        String::new()
+    } else {
+        format!("; {more} more not listed")
+    };
+    serde_json::json!({
+        "check": "recovery_orphans",
+        "status": "warn",
+        "detail": format!(
+            "{} row(s) name an agent, product or project that no longer exists ({totals}). \
+             They stay in the database and nothing was changed, but the recovery checkpoint \
+             leaves them out, so do not rely on an archive-only rebuild to restore them: \
+             {rows}{more}",
+            orphans.total()
+        ),
+        "rows": orphans
+            .rows
+            .iter()
+            .map(|row| serde_json::json!({
+                "table": row.table,
+                "key": row.key,
+                "missing": row.missing,
+            }))
+            .collect::<Vec<_>>(),
+    })
+}
+
 fn doctor_orphaned_message_recipients_canonical(
     conn: &mcp_agent_mail_db::CanonicalDbConn,
 ) -> CliResult<Vec<DoctorOrphanedMessageRecipient>> {
@@ -38068,6 +38115,27 @@ fn handle_doctor_check_with_target(
                     "detail": format!("Foreign-key integrity probe failed: {err}"),
                 })),
             }
+        }
+    }
+
+    // Recovery orphans: rows the archive recovery checkpoint cannot hold
+    // because an identity they name is gone. Startup keeps them, so name the
+    // exact rows here. Emitted only when there is something to report.
+    if database_probe_blocker.is_none() && !db_file_sanity_failed {
+        match open_db_for_doctor_check_read_only_with_context(database_url).and_then(|opened| {
+            mcp_agent_mail_db::recovery_state::recovery_orphan_rows(
+                &opened.conn,
+                DOCTOR_RECOVERY_ORPHAN_ROWS_PER_TABLE,
+            )
+            .map_err(|e| CliError::Other(format!("recovery orphan query failed: {e}")))
+        }) {
+            Ok(orphans) if orphans.total() == 0 => {}
+            Ok(orphans) => checks.push(doctor_recovery_orphans_check(&orphans)),
+            Err(err) => checks.push(serde_json::json!({
+                "check": "recovery_orphans",
+                "status": "warn",
+                "detail": format!("Could not list recovery orphans: {err}"),
+            })),
         }
     }
 
@@ -64808,6 +64876,19 @@ http_headers = { Authorization = "Bearer secret" }
             ],
         )
         .unwrap();
+        // A link must name a live project when it is written (8b32425d), so
+        // make the orphan the way a legacy mailbox has one: link the project,
+        // then lose it.
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(999),
+                Value::Text("removed-project".to_string()),
+                Value::Text(root.path().join("removed_project").display().to_string()),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
         conn.execute_sync(
             "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
             &[
@@ -64817,6 +64898,8 @@ http_headers = { Authorization = "Bearer secret" }
             ],
         )
         .unwrap();
+        conn.execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(999)])
+            .unwrap();
         drop(conn);
 
         let pool = mcp_agent_mail_db::DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
@@ -64867,6 +64950,184 @@ http_headers = { Authorization = "Bearer secret" }
             partial_failures[0]["remediation_command"].as_str(),
             Some("am doctor reconstruct")
         );
+    }
+
+    #[test]
+    fn startup_keeps_recovery_orphans_and_doctor_lists_them() {
+        use asupersync::runtime::RuntimeBuilder;
+        use mcp_agent_mail_db::recovery_state::visit_records;
+        use mcp_agent_mail_db::sqlmodel::Value;
+
+        let _lock = ARCHIVE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+
+        let root = tempfile::tempdir().unwrap();
+        let (db_path, _proj_alpha_key, _proj_beta_key, created_at_us) = seed_products_cli_db(&root);
+
+        // Two legacy orphans, made the way old mailboxes got them: written
+        // while their identities existed, then the identity went away. A
+        // product link whose project is gone, and a read receipt whose agent is
+        // gone (v24 keeps such recipient rows as message history).
+        let conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).unwrap();
+        conn.execute_raw("PRAGMA foreign_keys = OFF")
+            .expect("disable foreign keys for legacy orphan fixture");
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(999),
+                Value::Text("removed-project".to_string()),
+                Value::Text(root.path().join("removed_project").display().to_string()),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO products (id, product_uid, name, created_at) VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(101),
+                Value::Text("prod-orphaned-project".to_string()),
+                Value::Text("Orphaned Project Product".to_string()),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
+            &[
+                Value::BigInt(101),
+                Value::BigInt(999),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO agents (id, project_id, name, program, model, task_description, \
+             inception_ts, last_active_ts, attachments_policy, contact_policy) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                Value::BigInt(5),
+                Value::BigInt(1),
+                Value::Text("BlueHeron".to_string()),
+                Value::Text("test".to_string()),
+                Value::Text("test".to_string()),
+                Value::Text(String::new()),
+                Value::BigInt(0),
+                Value::BigInt(0),
+                Value::Text("auto".to_string()),
+                Value::Text("auto".to_string()),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts) \
+             VALUES (?, ?, ?, ?)",
+            &[
+                Value::BigInt(10),
+                Value::BigInt(5),
+                Value::Text("to".to_string()),
+                Value::BigInt(created_at_us),
+            ],
+        )
+        .unwrap();
+        conn.execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(999)])
+            .unwrap();
+        conn.execute_sync("DELETE FROM agents WHERE id = ?", &[Value::BigInt(5)])
+            .unwrap();
+        drop(conn);
+
+        // Startup: a migrating pool writes the recovery checkpoint before its
+        // first checkout, and that used to refuse both orphans.
+        let pool = mcp_agent_mail_db::DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(root.path().to_path_buf()),
+            min_connections: 1,
+            max_connections: 1,
+            acquire_timeout_ms: 5_000,
+            max_lifetime_ms: 60_000,
+            run_migrations: true,
+            warmup_connections: 0,
+            cache_budget_kb: mcp_agent_mail_db::schema::DEFAULT_CACHE_BUDGET_KB,
+        })
+        .unwrap();
+        let cx = asupersync::Cx::for_request();
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let (res, out) = run_products_cmd_capture(
+            &runtime,
+            &cx,
+            &pool,
+            ProductsCommand::Status {
+                product_key: "prod-orphaned-project".to_string(),
+                format: None,
+                json: true,
+            },
+        );
+        res.unwrap();
+        let status_json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(
+            status_json["projects"][0]["slug"].as_str(),
+            Some("[unknown-project-999]")
+        );
+        drop(pool);
+
+        // The checkpoint was written, and its baseline holds the product but
+        // neither orphan (the seed has no other products, links or read
+        // receipts).
+        let manifest = visit_records(root.path(), |_| Ok(()))
+            .unwrap()
+            .expect("startup must publish the recovery checkpoint");
+        assert_eq!(
+            (manifest.products, manifest.product_links, manifest.receipts),
+            (1, 0, 0)
+        );
+
+        // Doctor names the exact rows.
+        let parsed = {
+            let _guard = stdio_capture_lock()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let storage_root = root.path().display().to_string();
+            with_isolated_doctor_runtime_for_test(&storage_root, || {
+                run_doctor_check_json(&format!("sqlite:///{}", db_path.display()), root.path())
+            })
+        };
+        let orphans = parsed["checks"]
+            .as_array()
+            .expect("checks array")
+            .iter()
+            .find(|check| check["check"].as_str() == Some("recovery_orphans"))
+            .expect("recovery_orphans finding");
+        assert_eq!(orphans["status"].as_str(), Some("warn"));
+        assert_eq!(
+            orphans["rows"],
+            serde_json::json!([
+                {"table": "message_recipients", "key": "message_id=10 agent_id=5", "missing": "agent"},
+                {"table": "product_project_links", "key": "product_id=101 project_id=999", "missing": "project"},
+            ])
+        );
+        let detail = orphans["detail"].as_str().unwrap_or_default();
+        assert!(
+            detail.starts_with("2 row(s)") && detail.contains("nothing was changed"),
+            "{detail}"
+        );
+
+        // Nothing was deleted.
+        let conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).unwrap();
+        for (sql, what) in [
+            (
+                "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = 101 AND project_id = 999",
+                "orphan product link",
+            ),
+            (
+                "SELECT COUNT(*) AS n FROM message_recipients WHERE message_id = 10 AND agent_id = 5",
+                "orphan receipt",
+            ),
+        ] {
+            let n: i64 = conn.query_sync(sql, &[]).unwrap()[0]
+                .get_named("n")
+                .unwrap();
+            assert_eq!(n, 1, "{what} must stay in the database");
+        }
     }
 
     #[test]
