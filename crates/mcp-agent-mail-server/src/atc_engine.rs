@@ -5134,6 +5134,18 @@ impl AtcEngine {
         }
     }
 
+    /// Starts the global e-process over when it alarms while safe mode is
+    /// already active (br-vhu2j). The alarm has nothing left to trigger then,
+    /// and its evidence never drains on its own (see
+    /// [`EProcessMonitor::restart_global`]), so leaving safe mode must wait on a
+    /// fresh test rather than on one that can no longer recover. Every path that
+    /// feeds the calibration guard calls this right after the guard's update.
+    fn restart_eprocess_alarm_in_safe_mode(&mut self) {
+        if self.calibration.is_safe_mode() && self.eprocess.miscalibrated() {
+            self.eprocess.restart_global();
+        }
+    }
+
     fn apply_liveness_feedback(
         &mut self,
         agent: &str,
@@ -5161,6 +5173,7 @@ impl AtcEngine {
         {
             self.mark_agents_dirty();
         }
+        self.restart_eprocess_alarm_in_safe_mode();
 
         if let Some(conformal_lock) = ATC_CONFORMAL.get()
             && let Ok(mut conformal) = conformal_lock.lock()
@@ -13636,12 +13649,7 @@ pub fn atc_record_outcome(
         let changed = engine
             .calibration
             .update(&ep_snapshot, &cusum_snapshot, correct, now);
-        // In safe mode a global e-process alarm has nothing left to trigger, and
-        // its evidence never drains on its own; restart it so leaving safe mode
-        // waits on a fresh test rather than on one that can no longer recover.
-        if engine.calibration.is_safe_mode() && engine.eprocess.miscalibrated() {
-            engine.eprocess.restart_global();
-        }
+        engine.restart_eprocess_alarm_in_safe_mode();
         if changed {
             let safe_mode_active = engine.calibration.is_safe_mode();
             mcp_agent_mail_core::global_metrics()
@@ -15384,7 +15392,7 @@ mod alien_enhancement_tests {
         assert!(engine.eprocess.per_agent.contains_key("Tracked"));
         assert_eq!(ATC_THRESHOLDS.get().unwrap().lock().unwrap().len(), 1);
         // The global process alarmed on the aggregate errors; in safe mode each
-        // alarm restarts it (br-ntkgx), so count the alarms rather than read the
+        // alarm restarts it (br-vhu2j), so count the alarms rather than read the
         // latest value.
         assert!(
             engine.eprocess.global_restarts() > 0,
@@ -15400,7 +15408,7 @@ mod alien_enhancement_tests {
 
     #[test]
     fn safe_mode_entered_on_an_eprocess_alarm_exits_after_recovery() {
-        // br-ntkgx: an e-value does not fall back below its line once accuracy
+        // br-vhu2j: an e-value does not fall back below its line once accuracy
         // recovers, so before the restart a real alarm kept ATC in safe mode for
         // good. A sustained run of errors must enter safe mode and raise the
         // alarm; a sustained run of correct outcomes must then let ATC out.
@@ -15436,6 +15444,54 @@ mod alien_enhancement_tests {
         assert!(!engine.eprocess.miscalibrated());
         drop(engine);
         reset_global_atc_state_for_test(&config);
+    }
+
+    #[test]
+    fn liveness_feedback_alarm_in_safe_mode_restarts_and_recovers() {
+        // br-vhu2j: resolved liveness decisions reach the calibration guard
+        // through apply_liveness_feedback, not atc_record_outcome. That path must
+        // restart an alarm raised in safe mode too, or ATC never leaves it.
+        let _guard = GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut engine = AtcEngine::new_for_testing();
+        let mut t = 1_000_000_i64;
+        for _ in 0..200 {
+            t += 1_000_000;
+            engine.apply_liveness_feedback(
+                "BlueLake",
+                LivenessAction::DeclareAlive,
+                LivenessState::Dead,
+                1.0,
+                100.0,
+                false,
+                t,
+            );
+        }
+        assert!(engine.calibration.is_safe_mode(), "errors enter safe mode");
+        assert!(
+            engine.eprocess.global_restarts() > 0,
+            "the alarm raised in safe mode restarted the global test"
+        );
+        for _ in 0..400 {
+            t += 1_000_000;
+            engine.apply_liveness_feedback(
+                "BlueLake",
+                LivenessAction::DeclareAlive,
+                LivenessState::Alive,
+                1.0,
+                1.0,
+                true,
+                t,
+            );
+        }
+        assert!(
+            !engine.calibration.is_safe_mode(),
+            "recovered accuracy must let ATC leave safe mode (e={}, cusum degraded={})",
+            engine.eprocess.e_value(),
+            engine.cusum.degradation_detected()
+        );
+        assert!(!engine.eprocess.miscalibrated());
     }
 
     #[test]
