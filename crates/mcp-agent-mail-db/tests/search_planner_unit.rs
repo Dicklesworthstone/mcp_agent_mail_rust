@@ -522,14 +522,34 @@ fn facet_product_id_uses_subquery() {
 }
 
 #[test]
-fn facet_project_id_takes_priority_over_product_id() {
-    // When both are set, project_id should be used (it's checked first)
+fn facet_project_id_narrows_product_membership_without_replacing_it() {
+    // Product membership is enforced in SQL. An explicit project narrows the
+    // product's live member set; it must not replace the membership join, or a
+    // product-scoped search could return a project outside that product.
     let mut q = msg_query("test", 1);
     q.product_id = Some(99);
     let plan = plan_search(&q);
-    assert!(plan.sql.contains("m.project_id = ?"));
-    // product_id clause should NOT appear when project_id is set
-    assert!(!plan.sql.contains("product_project_links"));
+    assert!(plan.sql.contains("m.project_id = ?"), "{}", plan.sql);
+    assert!(
+        plan.sql
+            .contains("JOIN product_project_links ppl ON ppl.project_id = m.project_id"),
+        "{}",
+        plan.sql
+    );
+    assert!(plan.sql.contains("ppl.product_id = ?"), "{}", plan.sql);
+    assert!(plan.facets_applied.contains(&"project_id".to_string()));
+    assert!(plan.facets_applied.contains(&"product_id".to_string()));
+    let position = |wanted: i64| {
+        plan.params
+            .iter()
+            .position(|p| matches!(p, PlanParam::Int(v) if *v == wanted))
+    };
+    let (project, product) = (position(1), position(99));
+    assert!(
+        project.is_some() && product.is_some() && project < product,
+        "both predicates must be bound, project first: {:?}",
+        plan.params
+    );
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1127,13 +1147,22 @@ fn scope_project_set_enforced_in_project_sql() {
 }
 
 #[test]
-fn scope_empty_project_set_not_enforced() {
+fn scope_empty_project_set_is_enforced_as_no_rows() {
+    // An empty allowlist grants nothing. The plan must say so in SQL, before
+    // LIMIT, instead of falling back to an unscoped query (the post-filter in
+    // `visibility_project_set_empty_ids_denies_all` agrees).
     let mut q = msg_query("test", 1);
     q.scope = ScopePolicy::ProjectSet {
         allowed_project_ids: vec![],
     };
     let plan = plan_search(&q);
-    assert!(!plan.scope_enforced);
+    assert!(plan.scope_enforced);
+    assert!(
+        plan.facets_applied
+            .contains(&"scope_project_set".to_string())
+    );
+    assert!(plan.sql.contains(" AND 0 "), "{}", plan.sql);
+    assert!(!plan.sql.contains("m.project_id IN ("), "{}", plan.sql);
 }
 
 #[test]
