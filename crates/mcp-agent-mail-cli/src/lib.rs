@@ -52433,6 +52433,9 @@ http_headers = { Authorization = "Bearer secret" }
             "page",
             "expired",
             "ahead",
+            "tool_expired",
+            "tool_ahead",
+            "tool_wrong_cursor",
             "malformed",
             "changed",
             "wrong_mailbox",
@@ -52461,9 +52464,26 @@ http_headers = { Authorization = "Bearer secret" }
                                 "data":{"error":{"type":if scenario == "expired" {"CURSOR_EXPIRED"} else {"CURSOR_AHEAD"},
                                     "message":"cursor refused", "data":{"after":4, "oldest_available_cursor":7, "tail_cursor":2}}}}
                         })),
+                        "tool_expired" | "tool_ahead" | "tool_wrong_cursor" => {
+                            let expired = scenario == "tool_expired";
+                            let after = if scenario == "tool_wrong_cursor" { 5 } else { 4 };
+                            let error = json!({"error": {
+                                "type": if expired { "CURSOR_EXPIRED" } else { "CURSOR_AHEAD" },
+                                "message": "cursor refused",
+                                "recoverable": !expired,
+                                "data": {"after": after, "oldest_available_cursor": 7, "tail_cursor": 2}
+                            }});
+                            TestReply::Raw(200, json!({"jsonrpc": "2.0", "result": {
+                                "content": [{"type": "text", "text": error.to_string()}],
+                                "isError": true
+                            }}))
+                        }
                         "malformed" => { let mut page = inbox_events_test_page(); page["next_cursor"] = 3.into(); TestReply::Tool(page) }
                         _ => TestReply::Tool(inbox_events_test_page()),
                     });
+                    if scenario == "tool_wrong_cursor" {
+                        return replies;
+                    }
                     replies.push(TestReply::Resource(if scenario == "changed" {
                         wrong
                     } else {
@@ -52485,18 +52505,22 @@ http_headers = { Authorization = "Bearer secret" }
             assert_eq!(requests[0]["method"], "ping");
             assert_eq!(
                 requests.len(),
-                if scenario == "wrong_mailbox" { 2 } else { 4 }
+                match scenario {
+                    "wrong_mailbox" => 2,
+                    "tool_wrong_cursor" => 3,
+                    _ => 4,
+                }
             );
             match scenario {
                 "page" => assert_eq!(result.unwrap().next_cursor, 7),
-                "expired" => assert!(matches!(
+                "expired" | "tool_expired" => assert!(matches!(
                     result,
                     Err(InboxEventsReadError::CursorExpired {
                         after: 4,
                         oldest_available_cursor: 7
                     })
                 )),
-                "ahead" => assert!(matches!(
+                "ahead" | "tool_ahead" => assert!(matches!(
                     result,
                     Err(InboxEventsReadError::CursorAhead {
                         after: 4,
@@ -103746,7 +103770,14 @@ fn parse_inbox_events_page(
 }
 
 fn parse_inbox_events_cursor_error(payload: &serde_json::Value) -> Option<InboxEventsReadError> {
-    let tool_error = payload.pointer("/error/data/error")?;
+    // Native MCP domain rejections arrive as an isError tool result.
+    // Also accept the existing top-level JSON-RPC error form.
+    let tool_result_error =
+        crate::reservation_read::ServerResourceSession::tool_error_payload(payload).ok()?;
+    let tool_error = match &tool_result_error {
+        Some(result) => result.get("error")?,
+        None => payload.pointer("/error/data/error")?,
+    };
     let error_type = tool_error.get("type")?.as_str()?;
     let details = tool_error.get("data").unwrap_or(&serde_json::Value::Null);
     let message = tool_error

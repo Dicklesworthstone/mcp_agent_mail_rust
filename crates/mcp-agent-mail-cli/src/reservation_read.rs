@@ -297,7 +297,7 @@ impl ServerResourceSession {
             {
                 return Err(invalid_response("malformed tool error envelope"));
             }
-        } else {
+        } else if Self::tool_error_payload(&response)?.is_none() {
             Self::tool_payload(&response)?;
         }
         Ok(response)
@@ -336,6 +336,18 @@ impl ServerResourceSession {
         {
             return Err(invalid_response("server rejected the tool read"));
         }
+        Self::tool_result_content(result)
+    }
+
+    pub(crate) fn tool_error_payload(response: &Value) -> CliResult<Option<Value>> {
+        response
+            .get("result")
+            .filter(|result| result.get("isError") == Some(&Value::Bool(true)))
+            .map(Self::tool_result_content)
+            .transpose()
+    }
+
+    fn tool_result_content(result: &Value) -> CliResult<Value> {
         let content = result
             .get("content")
             .and_then(Value::as_array)
