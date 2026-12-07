@@ -18320,6 +18320,45 @@ fn reset_index_to_head(repo: &Repository, index: &mut git2::Index) -> Result<()>
     Ok(())
 }
 
+/// Whether the repository records worktree executable bits (`core.filemode`,
+/// which Git and libgit2 default to true).
+fn repository_trusts_filemode(repo: &Repository) -> Result<bool> {
+    match repo.config()?.get_bool("core.filemode") {
+        Ok(trusted) => Ok(trusted),
+        Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(true),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Stage `path` from the worktree into a private in-memory index.
+///
+/// libgit2 applies `core.filemode = false` only to an index it opened for its
+/// repository. Publication builds trees in private in-memory indexes, which
+/// would otherwise record the worktree's executable bit. Apply Git's rule
+/// here: when the file mode is not trusted, a regular worktree file keeps its
+/// tracked regular-file mode (GH#418).
+fn add_path_retaining_tracked_mode(
+    index: &mut git2::Index,
+    path: &Path,
+    trust_filemode: bool,
+) -> std::result::Result<(), git2::Error> {
+    const REGULAR_MODES: [u32; 2] = [0o100_644, 0o100_755];
+    let tracked = index
+        .get_path(path, 0)
+        .map(|entry| entry.mode)
+        .filter(|mode| !trust_filemode && REGULAR_MODES.contains(mode));
+    index.add_path(path)?;
+    if let Some(tracked) = tracked
+        && let Some(mut entry) = index.get_path(path, 0)
+        && entry.mode != tracked
+        && REGULAR_MODES.contains(&entry.mode)
+    {
+        entry.mode = tracked;
+        index.add(&entry)?;
+    }
+    Ok(())
+}
+
 // ── Shared `.git/index` maintenance (br-0i0g4) ──────────────────────────────
 //
 // Commits build trees from private indexes and never read `.git/index`. It is
@@ -19156,6 +19195,7 @@ fn commit_paths(
 
     let workdir = repo.workdir().ok_or(StorageError::NotInitialized)?;
     let sig = Signature::now(&config.git_author_name, &config.git_author_email)?;
+    let trust_filemode = repository_trusts_filemode(repo)?;
 
     // Build against the locked HEAD in a private index. The shared index may
     // contain the only surviving reply metadata for a different message.
@@ -19179,7 +19219,7 @@ fn commit_paths(
                 any_added |= was_tracked;
                 continue;
             }
-            match index.add_path(p) {
+            match add_path_retaining_tracked_mode(&mut index, p, trust_filemode) {
                 Ok(()) => any_added = true,
                 Err(err) if err.code() == git2::ErrorCode::NotFound => {
                     // File doesn't exist on disk, remove it from the index
@@ -19383,6 +19423,7 @@ fn commit_all_isolating(
     let _mutation = ArchiveMutationGuard::begin_at(repo.path());
     let workdir = repo.workdir().ok_or(StorageError::NotInitialized)?;
     let sig = Signature::now(&config.git_author_name, &config.git_author_email)?;
+    let trust_filemode = repository_trusts_filemode(repo)?;
     let mut outcome = CoalescerFullTreeOutcome {
         committed: false,
         failed_paths: BTreeSet::new(),
@@ -19444,7 +19485,7 @@ fn commit_all_isolating(
                 outcome.incomplete();
                 continue;
             }
-            if let Err(error) = index.add_path(path) {
+            if let Err(error) = add_path_retaining_tracked_mode(&mut index, path, trust_filemode) {
                 if entry.mode == GITLINK_MODE {
                     // A missing submodule HEAD is not deletion of the gitlink,
                     // and ordinary blob-path retries cannot represent it.
@@ -42003,6 +42044,74 @@ mod tests {
         assert_eq!(
             tree.get_path(Path::new("tool.sh")).unwrap().filemode(),
             0o100755
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn full_tree_isolation_keeps_tracked_mode_when_filemode_is_untrusted() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if !isolated_coalescer_regression(
+            "tests::full_tree_isolation_keeps_tracked_mode_when_filemode_is_untrusted",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("repo");
+        let repo = Repository::init(&root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let config = test_config(&root);
+        let head_entry = |path: &str| {
+            let tree = repo.head().unwrap().peel_to_tree().unwrap();
+            let entry = tree.get_path(Path::new(path)).unwrap();
+            let content = repo.find_blob(entry.id()).unwrap().content().to_vec();
+            (entry.filemode(), content)
+        };
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", true)
+            .unwrap();
+        let executable = root.join("tool.sh");
+        fs::write(&executable, b"#!/bin/sh\necho original\n").unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o755)).unwrap();
+        commit_paths(&repo, &config, "seed executable", &["tool.sh"]).unwrap();
+        assert_eq!(
+            head_entry("tool.sh"),
+            (0o100_755, b"#!/bin/sh\necho original\n".to_vec())
+        );
+
+        // Overload publication re-stages every tracked entry from a private
+        // index. An untrusted file mode must not record the worktree's bit.
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", false)
+            .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&executable, b"#!/bin/sh\necho changed\n").unwrap();
+        fs::write(root.join("note.md"), b"untracked sibling\n").unwrap();
+        let outcome = commit_all_isolating(&repo, &config, "full snapshot").unwrap();
+        assert!(outcome.committed && outcome.complete && outcome.failures == 0);
+        assert_eq!(
+            head_entry("tool.sh"),
+            (0o100_755, b"#!/bin/sh\necho changed\n".to_vec())
+        );
+        assert_eq!(
+            head_entry("note.md"),
+            (0o100_644, b"untracked sibling\n".to_vec())
+        );
+
+        // A trusted file mode still publishes a real mode change.
+        repo.config()
+            .unwrap()
+            .set_bool("core.filemode", true)
+            .unwrap();
+        fs::write(&executable, b"#!/bin/sh\necho trusted\n").unwrap();
+        let outcome = commit_all_isolating(&repo, &config, "trusted snapshot").unwrap();
+        assert!(outcome.committed && outcome.complete && outcome.failures == 0);
+        assert_eq!(
+            head_entry("tool.sh"),
+            (0o100_644, b"#!/bin/sh\necho trusted\n".to_vec())
         );
     }
 
