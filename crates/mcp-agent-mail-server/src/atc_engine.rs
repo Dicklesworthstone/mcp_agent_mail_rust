@@ -2739,6 +2739,8 @@ pub struct EProcessMonitor {
     per_subsystem: HashMap<AtcSubsystem, OnsState>,
     /// Per-agent e-processes (each with independent ONS state).
     per_agent: HashMap<String, OnsState>,
+    /// How many times the global process has been restarted after an alarm.
+    global_restarts: u64,
 }
 
 impl EProcessMonitor {
@@ -2751,7 +2753,30 @@ impl EProcessMonitor {
             alert_threshold,
             per_subsystem: HashMap::new(),
             per_agent: HashMap::new(),
+            global_restarts: 0,
         }
+    }
+
+    /// Start the global test over once its alarm has been acted on.
+    ///
+    /// An e-value is evidence accumulated since the test began. When accuracy
+    /// recovers it shrinks only while the bet is still positive and then stops
+    /// moving, so after a real alarm it would stay above the alert line for good
+    /// and the calibration guard, which leaves safe mode only once the e-process
+    /// "has recovered", could never let ATC out. The engine therefore restarts
+    /// the global process when it alarms while safe mode is already active: a
+    /// fresh test then has to reject again to keep ATC in safe mode.
+    /// The per-subsystem and per-agent processes keep their evidence, since they
+    /// only attribute drift and gate nothing.
+    pub fn restart_global(&mut self) {
+        self.global = OnsState::new();
+        self.global_restarts = self.global_restarts.saturating_add(1);
+    }
+
+    /// How many times [`Self::restart_global`] has started the global test over.
+    #[must_use]
+    pub const fn global_restarts(&self) -> u64 {
+        self.global_restarts
     }
 
     /// Update after observing a prediction outcome.
@@ -13611,6 +13636,12 @@ pub fn atc_record_outcome(
         let changed = engine
             .calibration
             .update(&ep_snapshot, &cusum_snapshot, correct, now);
+        // In safe mode a global e-process alarm has nothing left to trigger, and
+        // its evidence never drains on its own; restart it so leaving safe mode
+        // waits on a fresh test rather than on one that can no longer recover.
+        if engine.calibration.is_safe_mode() && engine.eprocess.miscalibrated() {
+            engine.eprocess.restart_global();
+        }
         if changed {
             let safe_mode_active = engine.calibration.is_safe_mode();
             mcp_agent_mail_core::global_metrics()
@@ -15352,11 +15383,57 @@ mod alien_enhancement_tests {
         assert_eq!(engine.eprocess.per_agent.len(), 1);
         assert!(engine.eprocess.per_agent.contains_key("Tracked"));
         assert_eq!(ATC_THRESHOLDS.get().unwrap().lock().unwrap().len(), 1);
-        assert!(engine.eprocess.miscalibrated());
+        // The global process alarmed on the aggregate errors; in safe mode each
+        // alarm restarts it (br-ntkgx), so count the alarms rather than read the
+        // latest value.
+        assert!(
+            engine.eprocess.global_restarts() > 0,
+            "aggregate errors from unknown identities must still raise the alarm"
+        );
         assert!(
             engine.calibration.is_safe_mode(),
             "refused per-agent detail must not discard aggregate safety evidence"
         );
+        drop(engine);
+        reset_global_atc_state_for_test(&config);
+    }
+
+    #[test]
+    fn safe_mode_entered_on_an_eprocess_alarm_exits_after_recovery() {
+        // br-ntkgx: an e-value does not fall back below its line once accuracy
+        // recovers, so before the restart a real alarm kept ATC in safe mode for
+        // good. A sustained run of errors must enter safe mode and raise the
+        // alarm; a sustained run of correct outcomes must then let ATC out.
+        let _guard = GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let config = mcp_agent_mail_core::Config {
+            atc_enabled: true,
+            ..Default::default()
+        };
+        reset_global_atc_state_for_test(&config);
+        for _ in 0..200 {
+            atc_record_outcome(AtcSubsystem::Liveness, None, 1.0, 100.0, false);
+        }
+        {
+            let engine = ATC_ENGINE.get().unwrap().lock().unwrap();
+            assert!(engine.calibration.is_safe_mode(), "errors enter safe mode");
+            assert!(
+                engine.eprocess.global_restarts() > 0,
+                "the e-process alarmed while in safe mode"
+            );
+        }
+        for _ in 0..400 {
+            atc_record_outcome(AtcSubsystem::Liveness, None, 100.0, 1.0, true);
+        }
+        let engine = ATC_ENGINE.get().unwrap().lock().unwrap();
+        assert!(
+            !engine.calibration.is_safe_mode(),
+            "recovered accuracy must let ATC leave safe mode (e={}, cusum degraded={})",
+            engine.eprocess.e_value(),
+            engine.cusum.degradation_detected()
+        );
+        assert!(!engine.eprocess.miscalibrated());
         drop(engine);
         reset_global_atc_state_for_test(&config);
     }
