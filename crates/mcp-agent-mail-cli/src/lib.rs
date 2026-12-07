@@ -30875,6 +30875,15 @@ fn doctor_open_staged_family_copy_canonical(
 ) -> CliResult<DoctorCanonicalDiagnosticOpen> {
     let staged = mcp_agent_mail_db::pool::stage_sqlite_family_for_health_probe(db_path)
         .map_err(|error| match error {
+            // A family that kept changing under a live writer is busy, not
+            // unavailable: report it as an ordinary staging failure so the
+            // selector falls through to the guarded logical snapshot.
+            error if mcp_agent_mail_db::pool::is_health_probe_contention(&error) => {
+                CliError::Other(format!(
+                    "{operation} staged family copy of {} failed: {error}",
+                    db_path.display()
+                ))
+            }
             mcp_agent_mail_db::sqlmodel_core::Error::Io(error) => CliError::Io(error),
             error => CliError::Other(format!(
                 "{operation} staged family copy of {} failed: {error}",

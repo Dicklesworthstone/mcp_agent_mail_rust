@@ -14721,7 +14721,13 @@ struct HealthProbeContention {
     cause: std::io::Error,
 }
 
-fn is_health_probe_contention(error: &SqlError) -> bool {
+/// Whether `error` is the retryable staging-contention refusal.
+///
+/// [`stage_sqlite_family_for_health_probe`] returns it when the family kept
+/// changing while being staged: the mailbox is busy, not unavailable, so
+/// callers with a guarded fallback should take it.
+#[must_use]
+pub fn is_health_probe_contention(error: &SqlError) -> bool {
     matches!(error, SqlError::Io(io) if io.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<HealthProbeContention>))
 }
 
