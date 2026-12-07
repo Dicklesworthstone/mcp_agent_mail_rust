@@ -4,6 +4,7 @@
 
 use std::path::Path;
 
+use mcp_agent_mail_db::pool::rename_noreplace_preserving_source;
 use mcp_agent_mail_db::queries::UNKNOWN_SENDER_DISPLAY;
 use mcp_agent_mail_db::{CanonicalDbConn, DbConn};
 
@@ -1006,18 +1007,7 @@ fn require_private_snapshot_main_inode(snapshot_path: &Path) -> Result<(), Share
 impl SnapshotNamespaceQuarantine {
     fn restore(&self) -> Result<(), ShareError> {
         for (original, retained) in self.moved.iter().rev() {
-            match std::fs::symlink_metadata(original) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Ok(_) => {
-                    return Err(ShareError::Io(std::io::Error::other(format!(
-                        "cannot restore private snapshot namespace at occupied {}; evidence retained in {}",
-                        original.display(),
-                        self.directory.display()
-                    ))));
-                }
-                Err(error) => return Err(ShareError::Io(error)),
-            }
-            std::fs::rename(retained, original).map_err(|error| {
+            rename_noreplace_preserving_source(retained, original).map_err(|error| {
                 ShareError::Io(std::io::Error::other(format!(
                     "cannot restore private snapshot namespace {}: {error}; evidence retained in {}",
                     original.display(),
@@ -1043,7 +1033,7 @@ fn move_snapshot_namespace_companions(
             .join(original.file_name().ok_or_else(|| ShareError::Validation {
                 message: "private snapshot namespace companion has no filename".to_string(),
             })?);
-        if let Err(error) = std::fs::rename(original, &retained) {
+        if let Err(error) = rename_noreplace_preserving_source(original, &retained) {
             let detail = format!(
                 "cannot quarantine private snapshot namespace {}: {error}; evidence directory {}",
                 original.display(),
@@ -1840,8 +1830,7 @@ mod tests {
         let quarantine = dir.path().join("quarantine");
         std::fs::create_dir(&quarantine).unwrap();
         let blocker = quarantine.join(companions[1].file_name().unwrap());
-        std::fs::create_dir(&blocker).unwrap();
-        std::fs::write(blocker.join("preserved"), b"occupied destination").unwrap();
+        std::fs::write(&blocker, b"prior retained witness").unwrap();
 
         let error = move_snapshot_namespace_companions(&companions, quarantine.clone())
             .expect_err("a real filesystem retirement failure must propagate");
@@ -1855,10 +1844,7 @@ mod tests {
             assert_eq!(std::fs::read(path).unwrap(), bytes);
         }
         assert!(!quarantine.join(companions[0].file_name().unwrap()).exists());
-        assert_eq!(
-            std::fs::read(blocker.join("preserved")).unwrap(),
-            b"occupied destination"
-        );
+        assert_eq!(std::fs::read(blocker).unwrap(), b"prior retained witness");
         let conn = mcp_agent_mail_db::pool::open_guarded_read_only_sqlite_file(
             &db,
             "rolled-back namespace quarantine test",
@@ -1868,6 +1854,31 @@ mod tests {
             .query_sync("SELECT COUNT(*) AS count FROM messages", &[])
             .unwrap();
         assert_eq!(rows[0].get_named::<i64>("count").unwrap(), 2);
+    }
+
+    #[test]
+    fn namespace_quarantine_restore_preserves_an_occupied_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("snapshot.sqlite3-fsqlite-ns-use");
+        std::fs::write(&original, b"original namespace witness").unwrap();
+        let quarantine = dir.path().join("quarantine");
+        std::fs::create_dir(&quarantine).unwrap();
+        let moved =
+            move_snapshot_namespace_companions(std::slice::from_ref(&original), quarantine.clone())
+                .unwrap();
+
+        std::fs::write(&original, b"new source witness").unwrap();
+        let error = moved
+            .restore()
+            .expect_err("a new file in the original slot must survive rollback");
+
+        assert!(error.to_string().contains("evidence retained"));
+        assert_eq!(std::fs::read(&original).unwrap(), b"new source witness");
+        let retained = quarantine.join(original.file_name().unwrap());
+        assert_eq!(
+            std::fs::read(retained).unwrap(),
+            b"original namespace witness"
+        );
     }
 
     #[test]
