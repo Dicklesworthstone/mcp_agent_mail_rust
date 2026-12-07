@@ -2685,7 +2685,8 @@ impl OnsState {
         // the calibrated null (85% accuracy gives E[E_1] = 1.0816, not 1).
         let lambda = self.adaptive_bet_size(alpha);
         let factor = lambda.mul_add(centered, 1.0);
-        // factor is guaranteed non-negative by the lambda bounds.
+        // The bet bounds keep factor at or above 1/2 (see adaptive_bet_size),
+        // so no single outcome can reach the absorbing zero.
         // Upper truncation preserves the supermartingale inequality while
         // preventing overflow. A positive lower floor would create evidence
         // after ruin; zero must remain absorbing. Clamp rounding at zero only.
@@ -2695,29 +2696,34 @@ impl OnsState {
         self.sum_sq += centered * centered;
     }
 
-    /// ONS adaptive bet sizing with CORRECT bounds for non-negative factors.
+    /// One-sided ONS bet sizing.
     ///
-    /// Constraint: `1 + λ(z - α) ≥ 0` for all z ∈ {0, 1}
-    ///   z=0 → λ ≤ 1/α       (upper bound)
-    ///   z=1 → λ ≥ -1/(1-α)  (lower bound)
+    /// The null is `P(error | history) <= alpha`: ATC is at least as accurate
+    /// as its target coverage. Under that composite null only a bet on errors
+    /// (`λ >= 0`) is fair, since `E[1 + λ(z - α)] = 1 + λ(p - α) <= 1` for every
+    /// `p <= α`. A negative bet would grow evidence whenever ATC does *better*
+    /// than its target, and a run of correct decisions would read as
+    /// miscalibration and push the calibration guard into safe mode, which
+    /// exists for degraded predictions (br-ntkgx).
+    ///
+    /// A correct outcome (`z = 0`) multiplies the e-value by `1 - λα`, which is
+    /// zero, the absorbing state, at `λ = 1/α`. The bet stops at half that, so
+    /// one outcome can at most halve the e-value and never ends the process.
     fn adaptive_bet_size(&self, alpha: f64) -> f64 {
         let lambda_raw = self.sum_centered / (self.sum_sq + 1.0);
-        let lambda_min = if alpha < 1.0 {
-            -1.0 / (1.0 - alpha)
-        } else {
-            -100.0
-        };
-        let lambda_max = if alpha > 0.0 { 1.0 / alpha } else { 100.0 };
-        lambda_raw.clamp(lambda_min, lambda_max)
+        let lambda_max = if alpha > 0.0 { 0.5 / alpha } else { 100.0 };
+        lambda_raw.clamp(0.0, lambda_max)
     }
 }
 
 /// E-process martingale monitor for anytime-valid miscalibration detection.
 ///
 /// Maintains a non-negative supermartingale `E_t` starting at `1.0` under `H0`
-/// ("predictions are well-calibrated"). If `E_t >= threshold` at any time,
-/// we have statistically valid evidence of miscalibration — no multiple-
-/// testing correction needed.
+/// ("predictions are at least as accurate as the target coverage", i.e. the
+/// error rate given the history is at most `1 - target_coverage`). If
+/// `E_t >= threshold` at any time, we have statistically valid evidence that
+/// ATC is erring more often than its target — no multiple-testing correction
+/// needed. Doing better than the target never counts as evidence.
 ///
 /// Also maintains per-subsystem and per-agent e-processes to PINPOINT
 /// which component is drifting.
@@ -3236,6 +3242,90 @@ mod martingale_tests {
             wrong_prediction_e_value > correct_prediction_e_value,
             "AgentA (all wrong) should have higher e-value than AgentB (all right)"
         );
+    }
+
+    #[test]
+    fn eprocess_survives_an_error_after_a_run_of_correct_outcomes() {
+        // br-ntkgx: ten correct outcomes used to drive the bet onto its exact
+        // lower bound, so the next error zeroed the e-value for good and
+        // sustained miscalibration could never be detected afterwards.
+        let mut monitor = EProcessMonitor::new(0.85, 20.0);
+        for _ in 0..10 {
+            monitor.update(true, AtcSubsystem::Liveness, Some("AgentA"));
+        }
+        monitor.update(false, AtcSubsystem::Liveness, Some("AgentA"));
+        assert!(
+            monitor.e_value() > 0.0,
+            "one error must not end the e-process"
+        );
+        for _ in 0..200 {
+            monitor.update(false, AtcSubsystem::Liveness, Some("AgentA"));
+        }
+        assert!(
+            monitor.miscalibrated(),
+            "sustained errors must still raise the alarm, e={}",
+            monitor.e_value()
+        );
+        assert!(
+            monitor
+                .drift_sources()
+                .iter()
+                .any(|(entity, _)| entity == "agent:AgentA"),
+            "the per-agent process must survive too"
+        );
+    }
+
+    #[test]
+    fn eprocess_never_alarms_on_better_than_target_accuracy() {
+        // br-ntkgx: betting on fewer errors than the target made a run of
+        // correct decisions look like miscalibration (each one multiplied the
+        // e-value by up to 1.18) and sent a well-behaved ATC into safe mode.
+        for error_every in [None, Some(50), Some(20), Some(8)] {
+            let mut monitor = EProcessMonitor::new(0.85, 20.0);
+            for i in 0..2_000_usize {
+                let correct = error_every.is_none_or(|n| i % n != 0);
+                monitor.update(correct, AtcSubsystem::Liveness, Some("Steady"));
+                assert!(
+                    !monitor.miscalibrated(),
+                    "error_every={error_every:?}: alarm at outcome {i}, e={}",
+                    monitor.e_value()
+                );
+            }
+            assert!(
+                monitor.drift_sources().is_empty(),
+                "error_every={error_every:?}: no drift to report"
+            );
+        }
+    }
+
+    #[test]
+    fn eprocess_outcome_can_at_most_halve_the_evidence() {
+        // The bet stays inside half the ruin bound for every target and every
+        // error rate, so a single outcome never reaches the absorbing zero.
+        for alpha in [0.0, 0.01, 0.15, 0.5, 0.9, 0.99, 1.0] {
+            for errors_per_100 in [0_u64, 5, 15, 40, 75, 100] {
+                let mut state = OnsState::new();
+                let mut seed: u64 = 0x9e37_79b9_7f4a_7c15 ^ errors_per_100;
+                for step in 0..5_000 {
+                    seed = seed
+                        .wrapping_mul(6_364_136_223_846_793_005)
+                        .wrapping_add(1_442_695_040_888_963_407);
+                    let error = (seed >> 33) % 100 < errors_per_100;
+                    let before = state.e_value;
+                    state.update(if error { 1.0 - alpha } else { -alpha }, alpha);
+                    assert!(
+                        state.e_value > 0.0 && state.e_value.is_finite(),
+                        "alpha={alpha}, errors={errors_per_100}%, step {step}: e={}",
+                        state.e_value
+                    );
+                    assert!(
+                        state.e_value >= 0.5 * before * (1.0 - 1e-12),
+                        "alpha={alpha}, errors={errors_per_100}%, step {step}: {before} -> {}",
+                        state.e_value
+                    );
+                }
+            }
+        }
     }
 
     #[test]
