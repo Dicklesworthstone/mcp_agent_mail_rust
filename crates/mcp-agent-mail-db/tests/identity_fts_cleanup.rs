@@ -82,6 +82,9 @@ fn pool_startup_produces_clean_fts_state() {
 
     let config = DbPoolConfig {
         database_url: db_url,
+        // Its own storage root: a shared STORAGE_ROOT holding another test's
+        // recovery evidence refuses this fresh database (#404).
+        storage_root: Some(dir.path().join("storage")),
         ..Default::default()
     };
     let pool = DbPool::new(&config).expect("create pool");

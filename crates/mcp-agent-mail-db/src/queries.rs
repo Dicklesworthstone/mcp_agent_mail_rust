@@ -27264,6 +27264,12 @@ mod tests {
 
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            // Each test mailbox gets its own storage root in its tempdir. The
+            // process STORAGE_ROOT (one directory for a whole CI run) would
+            // carry other tests' recovery evidence, which refuses this fresh
+            // database (#404). Other pools a test opens on the same file use
+            // the same `storage` directory.
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -28234,6 +28240,7 @@ mod tests {
                     "sqlite:///{}",
                     dir.path().join("operator-query-only.db").display()
                 ),
+                storage_root: Some(dir.path().join("storage")),
                 min_connections: 1,
                 max_connections: 1,
                 run_migrations: false,
@@ -29886,6 +29893,7 @@ mod tests {
             .join("transition_atc_experience_stale_snapshot.db");
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -30405,6 +30413,7 @@ mod tests {
         let db_path = dir.path().join("storage.sqlite3");
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -31337,6 +31346,7 @@ mod tests {
         let cx = asupersync::Cx::for_testing();
         let init_cfg = crate::pool::DbPoolConfig {
             database_url: database_url.clone(),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -31356,6 +31366,7 @@ mod tests {
 
         let cfg = crate::pool::DbPoolConfig {
             database_url,
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: false,
@@ -31406,6 +31417,7 @@ mod tests {
         let cx = asupersync::Cx::for_testing();
         let cfg = crate::pool::DbPoolConfig {
             database_url,
+            storage_root: Some(dir.path().join("storage")),
             run_migrations: true,
             warmup_connections: 0,
             ..Default::default()
@@ -31484,6 +31496,7 @@ mod tests {
         let cx = asupersync::Cx::for_testing();
         let cfg = crate::pool::DbPoolConfig {
             database_url,
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -31860,6 +31873,7 @@ mod tests {
         let db_path = directory.path().join("external-reader.sqlite3");
         let pool = crate::create_pool(&crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(directory.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -37404,6 +37418,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", dir.path().join("seed.db").display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 2,
             run_migrations: true,
@@ -37484,6 +37499,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", dir.path().join("rereserve.db").display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 2,
             run_migrations: true,
@@ -37561,6 +37577,7 @@ mod tests {
         let db_path = dir.path().join("release_clears_same_process_conflicts.db");
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 2,
             run_migrations: true,
@@ -43293,6 +43310,7 @@ mod tests {
         let db_path = dir.path().join("serializer_scope.db");
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 4,
             run_migrations: true,
@@ -43386,6 +43404,7 @@ mod tests {
             .join("create_message_with_recipients_concurrent_writers.db");
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 4,
             max_connections: 12,
             run_migrations: true,
@@ -43564,6 +43583,7 @@ mod tests {
             let db_path = dir.path().join(format!("autocommit_storm_{writers}.db"));
             let cfg = crate::pool::DbPoolConfig {
                 database_url: format!("sqlite:///{}", db_path.display()),
+                storage_root: Some(dir.path().join("storage")),
                 min_connections: 1,
                 max_connections: writers,
                 run_migrations: true,
@@ -43707,6 +43727,7 @@ mod tests {
             let db_path = dir.path().join(format!("autocommit_ab_{mode_name}.db"));
             let cfg = crate::pool::DbPoolConfig {
                 database_url: format!("sqlite:///{}", db_path.display()),
+                storage_root: Some(dir.path().join("storage")),
                 min_connections: 1,
                 max_connections: writers,
                 run_migrations: true,
@@ -44103,6 +44124,7 @@ mod tests {
         let db_path = dir.path().join("gh213_parity.db");
         let cfg = crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 2,
             max_connections: 4,
             run_migrations: true,
@@ -49701,6 +49723,7 @@ mod tests {
                     "sqlite:///{}",
                     dir.path().join("touch_agent_throttle.db").display()
                 ),
+                storage_root: Some(dir.path().join("storage")),
                 run_migrations: false,
                 warmup_connections: 0,
                 ..Default::default()
