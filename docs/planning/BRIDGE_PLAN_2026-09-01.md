@@ -1,5 +1,211 @@
 # Bridge Plan: MCP Agent Mail (Rust)
 
+## December 6, 2026 project reality check
+
+Agent Mail delivers the ordinary coordination workflow on the published release.
+Two agents can register, reserve a path, send, read, acknowledge, reply, search
+and inspect the same mailbox through MCP, robot output and the web UI.
+The project still falls short of its swarm reliability goal. The recent
+60-agent candidate retained acknowledged messages and converged to Git, but
+took 15.72 seconds at send p99 and returned thousands of tool errors. Share
+export also fails when its temporary and destination directories are on
+different filesystems. Completing the pre-audit backlog as written would leave
+those export conditions and two current workflow qualifications without explicit
+acceptance. The review also identified a smaller startup guidance mismatch.
+
+### Evidence and versions
+
+- **Published.** GitHub reported `v0.3.41` at `6eca1c4d`. The Linux x86-64 GNU
+  archive passed the Minisign manifest and archive digest checks, and both
+  binaries reported `0.3.41`. The running executable used for the HTTP probe
+  matched the extracted `am` inode. Its SHA-256 was
+  `0427aeb52d0982f1d903c97f4cc15493afb8680b80433ab33fa8a9bac9d4c1ed`.
+  The tagged Unix installer also verified and installed the signed static
+  musl pair into a private destination. Both installed version checks passed.
+  No supported MCP client was present in that fixture. The install banner's
+  old automatic-setup wording remains at odds with the current startup contract.
+  GHCR's `v0.3.41` and `latest` tags resolved to the same index digest
+  `sha256:f9e7c2ec118d8fff84974701447f39086f8c8b0fc0deb716fb454a6cc2016980`
+  with Linux amd64 and arm64 entries. The image's contained executables and
+  non-Linux archive execution remain unverified in this assessment.
+- **Current source.** The audited inputs were `39e186f2`, 347 commits after
+  the release. `Cargo.lock` SHA-256 was
+  `fbdd02daa2c43d80932bdebe1567a01a5a839b71eced28f3b497aa36e4dd6837`.
+  Remote `main` and the compatibility mirror subsequently advanced to
+  `d825e90a`, which changes installer guidance and adds its fixture. The
+  source and binary inventory differences are observable. The release
+  advertises 45 tools and the source registers 47, including the newer
+  `rotate_agent_token` and `revoke_agent_token` tools. Both inventories
+  describe their own revisions. The live release listed 25 templates.
+- **Host.** The installed pair reports `0.3.38`. Its read-only health report
+  found one orphaned page classified as space accounting with readable rows,
+  and a 697-hour-old proactive backup despite 793 hours of service uptime.
+  This was a host observation. Diagnosis and repair of that live mailbox
+  require their own evidence and owner. All write-path probes used private
+  fixtures.
+- **Retained load evidence.** Frozen `599b352d` used the original 60-agent,
+  480-second mixed HTTP swarm with a midpoint kill and pinned v0.3.39 control.
+  Candidate p99 send 15.717 s versus 5 s, 278 `RESOURCE_BUSY` sends and
+  3,479 `RECOVERY_STATE_UNAVAILABLE` inbox calls failed acceptance. It kept
+  3,623 acknowledged sends and reached independently verified stable Git in
+  10.250 s after load stopped. All 17,493 SQLite messages and 56,102 committed
+  copies were accounted for. The control also failed and exited with SIGBUS
+  before the scheduled kill. Its truncated lifecycle and connection errors
+  preclude a comparative performance win. The earlier `df6c0469…` build
+  failed at 16.123 s send p99 with 264 busy sends and 3,494 unavailable
+  inbox calls. The quiet-publisher changes `8971c62d` and `983a12fc` came
+  after the later completed runtime arm. The `br-kp1in.33` faulting frame
+  and causal engine path remain unproven.
+- **Fresh checks.** The published pair passed native macros 20/20, robot
+  83/83 and dual-mode 87/87. Its tagged stdio suite passed 14 checks and
+  failed four force-release assertions because that fixture pointed at a
+  missing workspace. Current `0adad4a6` fixture changes exercised an actual
+  quiet project on the same published executable and passed 20/20, including
+  the persisted release and exact holder notice. Loopback HTTP proved
+  registration, send/reply, read/ack, a lexical result, lease conflict, release
+  and regrant, typed idempotency conflict, and a qualified cross-project send
+  present in the recipient project and absent from the sender's local inbox.
+  `/mail/`, `/mail/projects`, the operator snapshot, robot inbox, stopped
+  independent SQLite integrity and doctor reconstruction preview all passed.
+  A terminal launch accepted navigation and exited cleanly. It did not
+  exercise all 16 screens, the traversal soak or the live takeover path.
+  A feature-enabled CLI product fixture linked two projects, found both in
+  status and search, and excluded the identically seeded unlinked project.
+  The archive-only reconstruction path still needs its own user-visible check.
+  Setup status recognized a seeded Codex stdio entry as `legacy_stdio`.
+  This checks drift diagnostics against a private config fixture.
+  In a separate private mailbox, positioning returned an empty page at the
+  durable tail. A poll at that cursor stayed empty, an ahead cursor was
+  refused, and a later delivery appeared exactly once after restart without
+  its body. That establishes the small-fixture cursor behavior on v0.3.41.
+- **Fresh split-volume repro.** The same stopped populated fixture failed
+  `am share export --no-zip` with `EXDEV` while moving a private snapshot
+  namespace companion from device 64512 to `/tmp` on device 47. It published
+  no manifest and retained the failed stage. The same source, export flags
+  and signed executable passed export and `am share verify` with TMPDIR on
+  device 64512, yielding a real scrubbed two-project bundle. The main SQLite
+  file hash stayed stable. `am share update --no-zip` and verification of the
+  updated bundle passed on both device layouts. Update builds the private
+  snapshot under TMPDIR. `snapshot.rs` and `finalize.rs` are byte-identical
+  across the tag and source cut for this path. Archive save passes an explicit
+  retention root, while the share path still reaches the default temp root.
+  The error was run on the signed release. Main's executable needs its own
+  before/after run.
+- **Source qualification.** `cargo fmt --all --check` passed, and locked
+  manifest discovery confirmed 12 workspace members on pinned nightly.
+  The first strict RCH submissions refused a source namespace collision.
+  The production-only retry recovered terminal exit 120 before Cargo under
+  worker disk admission. The conformance retry also exited 120 at admission.
+  The all-targets retry `30097323753229123` reached the workspace crates on
+  `vmi1149989`. Its terminal source receipt is required for a pass. Strict
+  Clippy, full nextest and the current-candidate release scorecard remain open.
+  The scoped UBS invocation found no scanner for Markdown and JSONL.
+
+### Vision checklist
+
+Working denotes the exercised scope. Partial rows have known defects or
+remaining acceptance work. Unproven rows have implementation or prior
+evidence without a decisive current execution. The README and accepted
+contracts govern current behavior. The early zero-prompt setup, automatic
+configuration on every launch, and live browser mirror are historical or
+deferred product directions.
+
+| # | User or operator goal | Assessment and remaining ownership |
+|---|---|---|
+| 1 | Discover tools, initialize stdio and HTTP, and enforce interface mode | **Working on the published sample.** `server/src/lib.rs`, `tools/src/lib.rs`, dual-mode and stdio runs. Current complete conformance and installed parity remain in `br-bx73n` and `br-1w2z0`. |
+| 2 | Read lightweight inbox, thread, project and diagnostic resources | **Working for discovery and inbox.** `tools/src/resources.rs` has concrete handlers. Large reservation history and authoritative daemon reads stay in `br-gh368`. |
+| 3 | Stable project identity, registration, and structured coordination | **Working for seeded identities and ordinary MCP macro workflows.** Session, lifecycle and recently added credential operations need their own current-release qualification. `br-sgaee`, `br-bx73n`. |
+| 4 | Send, read, acknowledge and reply without duplicated side effects | **Working on the small fixture, partial under swarm load.** `tools/src/messaging.rs` and `db/src/sync.rs` implement distinct read and receipt paths. `br-2l1te`, `br-gb2fj`. |
+| 5 | Resume a body-free inbox feed after restart and detect retained-history loss | **Working for small restart and ahead-cursor controls, partial at scale.** Tool, CLI and bounded position code exist. GH#419 reports seconds of latency on a populated mailbox. `br-kp1in.109` owns reporter-scale and retention-hole verification. |
+| 6 | Keep recipients explicit and support cross-project contacts | **Working for the qualified positive and local-isolation control.** The published sample also refuses broadcast. The shared-project delivery and receipt scale path still rides the mixed-workload acceptance in `br-kp1in.2`. |
+| 7 | Conflicting leases, renewal/release, Git hooks and build slots | **Working for the sampled lease and macro flows.** Native stdio proved stale release with the corrected fixture. Full guard publication/platform and swarm gates remain. `br-kp1in.13`, `br-gh368`, `br-bx73n`. |
+| 8 | Aggregate linked projects with product search, inbox and summary | **Working for linked CLI search and status on a populated fixture.** Recovery remains unproven end to end. `tools/src/products.rs`, `db/src/reconstruct.rs`, and transactional outbox/checkpoint code cover real state. `br-kp1in.110` binds restored scope to user-visible product results. |
+| 9 | Commit a recoverable Git audit trail under concurrent work | **Partial.** The last paired candidate converged with no helpful client. It failed the original mixed gate. Publisher lock, drain, and deferred reconciliation work remains under `br-kp1in.13`, `.35`, `br-8j6cb`, `br-5a49v`. |
+| 10 | Preserve acknowledged mail and database integrity through process loss | **Partial.** The paired candidate kept every acknowledged send and passed stopped integrity in the measured run. SIGBUS, wider corruption, restart and history checking stay in `br-kp1in.33`, `.1/.2/.9/.10`, `br-0flbu`, `br-htobc`. |
+| 11 | Keep pool, runtime and engine work bounded | **Partial.** `db/src/pool.rs` owns the FrankenSQLite runtime connection path. Canonical SQLite covers validation/recovery. Long-uptime memory, startup, and worker admission still need `br-kp1in.44`, `.46`, `br-eru3j`, `br-asldx`. |
+| 12 | Start safely, attach to an existing server, and configure clients explicitly | **Implemented.** TTY launch was exercised. Live attach/takeover, service lifecycle, native client precedence and host-specific setup require separate proof. `br-am-health-endpoint-slow-false-fail-45e0e`, `br-3cqr4`, `br-bx73n`. |
+| 13 | Operate the 16-screen TUI without sluggish input or corrupt frames | **Working for bounded terminal startup/navigation, partial for latency.** `server/src/tui_screen_registry.rs` registers all screens. `br-kp1in.106`, `br-drvoq`, `br-bdo5g` track populated first-byte, output and contact-stats costs. |
+| 14 | Inspect mail in HTML and intervene as overseer | **Working for sampled HTML reads.** `server/src/mail_ui.rs` has real project, thread, search, attachment and overseer routes. Exact current parity and write-path verification remain release-gate work. |
+| 15 | Use robot JSON/TOON/Markdown and truthful live diagnostics | **Working for published JSON and sampled actions.** Robot/doctor scale, TOON real-encoder fidelity and installed parity remain `br-kp1in.7/.8/.18`, `br-qpacg`, `br-bx73n`. |
+| 16 | Diagnose, back up and rebuild without harming a live mailbox | **Working for isolated preview, partial for operational recovery.** Driver authority, owner-safe retention and slow verification remain under `br-8asz3`, `br-5nr0m`, `br-kp1in.63`, `br-oyget`. This review did not promote a recovery candidate over the service's database. |
+| 17 | Search portable mail across surfaces and opt into useful hybrid retrieval | **Working for a lexical hit, optional model quality unproven.** `db/src/search_service.rs` and `search_model2vec.rs` provide concrete paths. Real model quality, fallback and scope stay in `br-kp1in.7/.8`, `br-4ka0e`. |
+| 18 | Generate grounded thread summaries | **Working for the summary shape.** Current real-provider output quality and fallback stay unproven. `tools/src/llm.rs`, `tools/src/search.rs`, `br-kp1in.7/.8`. |
+| 19 | Export, verify and deploy a share without changing the source | **Partial.** Same-volume export/verify passed. Cross-volume export is broken in `v0.3.41`. `br-kp1in.108` covers that defect. `br-kp1in.49/.77` and `br-qpacg` retain separate encrypted/native/hosted evidence work. |
+| 20 | Keep ATC quiet by default and bound opt-in autonomous actions and storage | **Implemented, full real-path acceptance open.** The default shadow executor and write-off mode preserve operator choice. `server/src/atc.rs` and `db/src/queries.rs` carry effects and sidecar outcomes. `br-au76r`, `br-hwney`, `br-qo8j5`, `br-reex2`, `br-kp1in.2`. |
+| 21 | Install or update an exact signed release and run supported containers | **Working for Linux signed retrieval and private static installation.** The registry has both image architectures. Full native install/update, image byte parity, downstream ACFS and exact-candidate proof stay `br-bx73n`, `br-nq2kb`, `br-s1ejh`, `br-p9zor`, `br-quq4r`. |
+| 22 | Import legacy Python data and make a deliberate upstream cutover decision | **Partial.** Native `cli/src/legacy.rs` owns import; Kubernetes/PVC reopen, migration authority and Python/clates.io decisions remain `br-lkhxw`, `br-dbt24`, `br-hb3mk`, `br-ajiq8`, `br-95spu`. |
+| 23 | Publish a reproducible, zero-failure release verdict with real dependencies | **Open.** `br-kp1in.3/.4/.28/.75`, `br-qpacg`, `br-bx73n` track candidate identity, genuine assertion execution and installed parity. The earlier compiler/benchmark evidence and today's feature probes do not resolve the failed swarm. |
+| 24 | Keep docs, task tracking and operational budgets aligned with verified behavior | **Partial.** README distinguishes current search packaging and historical speed baselines. `br-kp1in.111` covers conflicting setup wording in Agent Configuration and the installer banner. `br-kp1in.5/.6`, `br-qbhs0`, `br-v0ucm` own budget evidence. `br-sox5q` tracks lint coverage. |
+| 25 | Ship a safe public dashboard replay with production rendering | **Implemented.** The standalone replay and synthetic-fixture boundary are documented. `br-f9avw.10` and `br-mq9q1` retain exact artifact verification. Live browser parity remains deferred. |
+
+### Ordered bridge
+
+1. **Finish the send/read reliability work with the original gate.** Use
+   `br-gb2fj`, `br-2l1te` and `br-kp1in.13` together. First show which stage
+   consumes the deadline, splitting DB writer admission, commit, receipt
+   publication and Git drain. Run the precise receipt-cancellation and
+   lost-wakeup tests on the integrated binary before the original 60-agent
+   run. In the paired run require zero out-of-window tool errors, 5 s send,
+   reserve and release p99, all acknowledged IDs after restart, and committed
+   copy parity without helpful client reads. Preserve the separate tighter
+   convergence requirement on `.13`. A control crash is data for `.33`,
+   with an incomplete matched comparison. Leave that incident open until
+   its named populated probe and fault diagnosis run.
+2. **Repair share handoff across filesystems.** `br-kp1in.108` reuses the
+   explicit private retention-root API so ownership evidence stays on the
+   device where the atomic move is supported and outside public output.
+   Verify the populated export fix and the passing update path on two devices.
+   Check the same-device control, intact source and previous bundle, and a
+   refusal that keeps evidence if retention cannot be established safely.
+3. **Verify the new cursor and product behavior where users see it.**
+   `br-kp1in.109` measures identical populated after-tail, position-now and
+   short-page requests on published and candidate executables. Retain
+   continuity, recipient and retention-error controls. `br-kp1in.110`
+   drives product writes, committed Git publication and archive-only rebuild
+   before rechecking exact linked and excluded results over MCP and CLI.
+4. **Qualify the candidate as a deliverable.** Finish separate production
+   and all-target graphs, strict Clippy, the full test matrix and the native
+   reliability scorecard for one exact source and selected features. Run
+   the existing real-dependency/path lanes for share, optional search,
+   encoder, load, legacy import, TUI and ATC. Use the already tracked
+   portable build, signed package, platform, installed-parity, container
+   parity and ACFS gates in `br-bx73n` and the linked release beads. Record
+   unsupported or refused venues as such. Keep stage-local receipts separate
+   from the aggregate decision.
+5. **Correct the startup guidance.** `br-kp1in.111` covers both installer
+   banner branches and the configuration section. Verify the wording against
+   actual help and keep that documentation work independent of release closure.
+
+### Plan review and graph
+
+The first revision narrowed the primary failure from generic SQLite blame to
+separate send admission/commit, receipt publication and observed Git convergence.
+The second made publication and independent reread part of the acceptance for
+polling and product recovery, which prevents superficial timing and row-count
+successes. The third kept quiet-path and restart evidence in the original gates
+and used existing snapshot retention, release and policy seams for fixes. Each
+new Bead carries the implementation or qualification scope, positive and
+negative acceptance, and required evidence in its own record.
+
+Five refinement passes checked version/command identity, causal controls,
+complete persisted results, ownership/overlap, and dependency/readiness. These
+retained the force-release baseline red, narrowed the split-device failure with
+a same-device matched control, kept cryptographic and hosted share acceptance
+separate, required an actual unread-delivery transition and a product isolation
+control, and found no further graph changes in the closing pass. The report adds
+four open children to `br-kp1in`. Before the audit the tracked graph had 18 open,
+70 in progress, 3 blocked, 2,602 closed and 208 tombstones. After the additions
+it had 22 open, 70 in progress and 3 blocked. `br dep cycles` reported zero and
+`bv --robot-triage` reported 81 actionable and 14 readiness-blocked. Graph rank
+elevated the older Python cutover decision, but the failed runtime gates drive
+release order. No existing acceptance or closure was changed.
+
+Fresh local transcripts are retained in `/data/tmp/am-reality-dec06.WZy6T2Ex/`.
+The strongest paired retained receipt is
+`/data/tmp/am-replay-dec05.P62risj9/http-smoke/release_smoke_receipt.json`,
+SHA-256 `5436cbf5f15f51f7cc4478ae63c614ca786abcd879a6ece0ac143290b2ffdd32`.
+The previous paired receipt is under `/data/tmp/am-mixed-release-dec04.ORuaTczt/`.
+
 ## November 20 coordination and recovery assessment
 
 Two agents on a signed Windows installation exchanged and acknowledged a
