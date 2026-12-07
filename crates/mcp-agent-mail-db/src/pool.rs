@@ -46614,8 +46614,6 @@ mod tests {
             .expect("build runtime");
         let cx = asupersync::Cx::for_testing();
         let tmp = tempfile::TempDir::new_in("/tmp").expect("tempdir");
-        let storage_root = tmp.path().join("storage");
-        std::fs::create_dir_all(&storage_root).expect("storage root");
         let busy = || {
             SqlError::Custom(
                 "sqlite init stage=migrate_to_latest_base failed: Query error: database is busy"
@@ -46624,6 +46622,12 @@ mod tests {
         };
         let init = |name: &str, faults: Vec<SqlError>| {
             let db_path = tmp.path().join(name);
+            // One storage root per mailbox. The first, healthy initialization
+            // leaves recovery evidence in its root, and since #404 a fresh
+            // database is refused under a root holding evidence, before any
+            // injected fault could be observed.
+            let storage_root = tmp.path().join(format!("{name}.storage"));
+            std::fs::create_dir_all(&storage_root).expect("storage root");
             SQLITE_INIT_FAULTS.with(|queue| *queue.borrow_mut() = faults.into());
             SQLITE_INIT_BUSY_RETRIES.with(|retries| retries.set(0));
             let out = rt.block_on(initialize_sqlite_file_once(
