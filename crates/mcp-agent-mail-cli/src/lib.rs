@@ -94605,35 +94605,6 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
         params.signing_key.as_deref(),
         params.signing_public_out.as_deref(),
     )?;
-    struct SnapshotCleanupGuard {
-        path: PathBuf,
-        cleaned: bool,
-    }
-
-    impl SnapshotCleanupGuard {
-        fn new(path: PathBuf) -> Self {
-            Self {
-                path,
-                cleaned: false,
-            }
-        }
-
-        fn try_cleanup(&mut self) -> std::io::Result<()> {
-            if self.cleaned {
-                return Ok(());
-            }
-            cleanup_sqlite_artifact_family(&self.path)?;
-            self.cleaned = true;
-            Ok(())
-        }
-    }
-
-    impl Drop for SnapshotCleanupGuard {
-        fn drop(&mut self) {
-            let _ = self.try_cleanup();
-        }
-    }
-
     validate_share_archive_options(params.zip, &params.age_recipients)?;
 
     let cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
@@ -94717,17 +94688,39 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
 
     // 1. Snapshot + scope + scrub + finalize
     ftui_runtime::ftui_println!("Creating snapshot...");
-    let snapshot_path = output.join("_snapshot.sqlite3");
-    if snapshot_path.exists() {
-        std::fs::remove_file(&snapshot_path)?;
+    let output_path = std::fs::canonicalize(output)?;
+    let staging_parent = output_path.parent().ok_or_else(|| {
+        CliError::Other("share export requires a bundle directory with a parent".to_string())
+    })?;
+    // The finalizer renames private namespace files into its retention root.
+    // Keep both beside the bundle on one filesystem, even if TMPDIR is elsewhere.
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".share-export-private.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let mut snapshot_cleanup = SnapshotCleanupGuard::new(snapshot_path.clone());
-    let snap_ctx = source.create_share_snapshot_context(
+    let snapshot_stage = builder.tempdir_in(staging_parent)?;
+    let snapshot_path = snapshot_stage.path().join("_snapshot.sqlite3");
+    let snap_ctx = match source.create_share_snapshot_context_with_progress(
         &snapshot_path,
         &params.projects,
         params.scrub_preset,
         share::SnapshotPurpose::Publish,
-    )?;
+        staging_parent,
+        &mut |_| Ok(()),
+    ) {
+        Ok(context) => context,
+        Err(error) => {
+            let retained = snapshot_stage.keep();
+            return Err(CliError::Other(format!(
+                "{error}; failed private share snapshot retained at {}",
+                retained.display()
+            )));
+        }
+    };
 
     ftui_runtime::ftui_println!("  Projects: {} kept", snap_ctx.scope.projects.len());
     ftui_runtime::ftui_println!(
@@ -94793,7 +94786,7 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
     }
 
     // 11. Clean up snapshot
-    snapshot_cleanup.try_cleanup()?;
+    snapshot_stage.close()?;
 
     let zip_path = if params.zip {
         ensure_share_zip_target_absent(output, !params.age_recipients.is_empty())?
@@ -110743,6 +110736,15 @@ fn run_share_export_removes_snapshot_when_signing_fails() {
     );
 
     assert!(result.is_err(), "missing signing key should fail export");
+    assert!(
+        std::fs::read_dir(temp.path())
+            .expect("list export staging parent")
+            .all(|entry| !entry.expect("read staging entry")
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".share-export-private.")),
+        "successful snapshot handoff should clean up the private stage after a signing failure"
+    );
     assert!(
         !output.join("_snapshot.sqlite3").exists(),
         "snapshot should be removed after export failure"

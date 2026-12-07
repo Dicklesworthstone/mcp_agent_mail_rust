@@ -11,6 +11,8 @@
 #   bash scripts/e2e_share.sh --crypto-only race-concurrent /absolute/path/to/am
 # Optional local dependency absence only: AM_SHARE_REQUIRE_AGE=0. A present
 # dependency failing is always a failure, never a skip (br-kp1in.48).
+# To exercise a split-volume export, set AM_SHARE_SPLIT_TMP_ROOT to a writable
+# directory on a different filesystem from the main share suite workspace.
 #
 # This suite verifies:
 # - Export creates a bundle with manifest.json, mailbox.sqlite3, viewer/
@@ -1088,6 +1090,47 @@ e2e_assert_file_exists "mailbox.sqlite3 exists" "${BUNDLE1}/mailbox.sqlite3"
 e2e_assert_dir_exists "viewer/ directory exists" "${BUNDLE1}/viewer"
 
 e2e_save_artifact "bundle1_tree.txt" "$(e2e_tree "${BUNDLE1}" 2>&1 || true)"
+
+e2e_case_banner "share export with TMPDIR on a different filesystem"
+if [ -z "${AM_SHARE_SPLIT_TMP_ROOT:-}" ]; then
+    e2e_skip "split-volume share export requires AM_SHARE_SPLIT_TMP_ROOT"
+else
+    SPLIT_TMP="$(mktemp -d "${AM_SHARE_SPLIT_TMP_ROOT%/}/am-share.XXXXXXXX")"
+    python3 - "${WORK}" "${SPLIT_TMP}" <<'PY' | tee "${E2E_ARTIFACT_DIR}/split_volume_devices.txt"
+import os, sys
+
+devices = [os.stat(path).st_dev for path in sys.argv[1:]]
+for path, device in zip(sys.argv[1:], devices):
+    print(f"{path}: st_dev={device}")
+if devices[0] == devices[1]:
+    raise SystemExit("AM_SHARE_SPLIT_TMP_ROOT must use a different filesystem")
+PY
+
+    SPLIT_BUNDLE="${WORK}/bundle_split_volume"
+    SOURCE_SHA="$(e2e_sha256 "${DB_PATH}")"
+    TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share export -o "${SPLIT_BUNDLE}" --no-zip \
+        >"${E2E_ARTIFACT_DIR}/split_volume_export.log" 2>&1 || e2e_fatal "split-volume export failed"
+    TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share verify "${SPLIT_BUNDLE}" \
+        >"${E2E_ARTIFACT_DIR}/split_volume_verify.log" 2>&1 || e2e_fatal "split-volume verification failed"
+    e2e_pass "populated split-volume bundle verifies"
+    SPLIT_TREE="$(e2e_tree "${SPLIT_BUNDLE}")"
+    e2e_save_artifact "split_volume_bundle_tree.txt" "${SPLIT_TREE}"
+    case "${SPLIT_TREE}" in
+        *_snapshot.sqlite3*|*.snapshot-namespace.*|*.share-export-private.*)
+            e2e_fatal "private snapshot files appeared inside the bundle" ;;
+    esac
+
+    MANIFEST_SHA="$(e2e_sha256 "${SPLIT_BUNDLE}/manifest.json")"
+    SPLIT_DB_SHA="$(e2e_sha256 "${SPLIT_BUNDLE}/mailbox.sqlite3")"
+    if TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share export -o "${SPLIT_BUNDLE}" --no-zip \
+        >"${E2E_ARTIFACT_DIR}/split_volume_existing_bundle.log" 2>&1; then
+        e2e_fatal "share export accepted a populated destination"
+    fi
+    e2e_assert_contains "populated destination refused" "$(cat "${E2E_ARTIFACT_DIR}/split_volume_existing_bundle.log")" "is not empty"
+    e2e_assert_eq "prior bundle database preserved" "${SPLIT_DB_SHA}" "$(e2e_sha256 "${SPLIT_BUNDLE}/mailbox.sqlite3")"
+    e2e_assert_eq "prior bundle manifest preserved" "${MANIFEST_SHA}" "$(e2e_sha256 "${SPLIT_BUNDLE}/manifest.json")"
+    e2e_assert_eq "stopped source database preserved" "${SOURCE_SHA}" "$(e2e_sha256 "${DB_PATH}")"
+fi
 
 # ---------------------------------------------------------------------------
 # Case 3: DB integrity + FTS
