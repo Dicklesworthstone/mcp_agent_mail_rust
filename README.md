@@ -475,7 +475,7 @@ macro_contact_handshake(project_key="/abs/path/to/repo", requester="GreenCastle"
 
 ## Agent Configuration
 
-The installer and `am` command auto-detect installed agents and write their configs in HTTP URL mode. The examples below are the manual fallback.
+The installer detects supported coding agents and configures their MCP connections in HTTP URL mode. Run `am setup run` to configure clients explicitly. Bare `am` starts the server and TUI while preserving existing client configuration. Use the examples below for manual setup.
 
 ### Claude Code
 

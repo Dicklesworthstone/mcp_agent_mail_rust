@@ -11057,7 +11057,8 @@ if [ "$QUIET" -eq 0 ]; then
       gum style --foreground 245 "  am              CLI operator tool + TUI"
       echo ""
       gum style --foreground 245 "Quick start:"
-      gum style --foreground 39  "  am                    # Auto-detect agents, start server + TUI"
+      gum style --foreground 39  "  am                    # Start the server and TUI"
+      gum style --foreground 39  "  am setup run          # Configure detected MCP clients"
       gum style --foreground 39  "  am serve-http         # HTTP transport"
       gum style --foreground 39  "  mcp-agent-mail        # stdio transport (MCP client integration)"
       gum style --foreground 39  "  am --help             # Full operator CLI"
@@ -11071,7 +11072,8 @@ if [ "$QUIET" -eq 0 ]; then
       "  am              CLI operator tool + TUI" \
       "" \
       "Quick start:" \
-      "  am                    # Auto-detect agents, start server + TUI" \
+      "  am                    # Start the server and TUI" \
+      "  am setup run          # Configure detected MCP clients" \
       "  am serve-http         # HTTP transport" \
       "  mcp-agent-mail        # stdio transport (MCP client integration)" \
       "  am --help             # Full operator CLI"
