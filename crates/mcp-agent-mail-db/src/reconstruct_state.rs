@@ -18,7 +18,7 @@ use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlmodel_core::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -250,7 +250,9 @@ fn reset_archive_cursors(conn: &CanonicalDbConn, storage_root: &Path) -> DbResul
 
 #[derive(Debug, Default)]
 pub(crate) struct RestoredState {
+    /// Distinct receipt keys (direct or shared, message, agent) replayed.
     pub receipts: usize,
+    /// Distinct directed contact pairs replayed.
     pub contacts: usize,
     pub products: usize,
     pub product_links: usize,
@@ -845,6 +847,11 @@ pub(crate) fn restore(
         .ok()
         .flatten();
     let mut contact_versions = BTreeMap::new();
+    // A baseline row and a later per-key delta (or a republished outbox
+    // snapshot of the same row) describe ONE receipt or contact. Count keys,
+    // not records, so the reported totals match the restored rows.
+    let mut receipt_keys = BTreeSet::new();
+    let mut contact_keys = BTreeSet::new();
     let records = crate::recovery_state::visit_records_with_inventory(storage_root, |record| {
         match record {
             RecoveryRecord::Project(project) => {
@@ -871,11 +878,12 @@ pub(crate) fn restore(
             }
             RecoveryRecord::Receipt(receipt) => {
                 restore_receipt(conn, &receipt)?;
-                restored.receipts += 1;
+                receipt_keys.insert((receipt.shared, receipt.message_id, receipt.agent.id));
             }
             RecoveryRecord::Contact(contact) => {
+                let key = (contact.from.id, contact.to.id);
                 restore_contact(conn, contact, !reset_cursors, &mut contact_versions)?;
-                restored.contacts += 1;
+                contact_keys.insert(key);
             }
             RecoveryRecord::ThreadAssignment(assignment) => {
                 restore_thread_assignment(conn, assignment)?;
@@ -893,6 +901,8 @@ pub(crate) fn restore(
         }
         Ok(())
     })?;
+    restored.receipts = receipt_keys.len();
+    restored.contacts = contact_keys.len();
     let (manifest, inventory) = records.unzip();
     if manifest.as_ref() != expected_manifest {
         return Err(error(
