@@ -42,9 +42,17 @@ fn two_processes_elect_distinct_message_ids_from_a_shared_floor() {
     run_worker(&db_path);
 }
 
+/// Every process of one test opens the same mailbox, so they share its storage
+/// root: a `storage` directory beside the database in the test's tempdir. Left
+/// unset, the root would come from `STORAGE_ROOT`, which CI shares across the
+/// whole test run; another test's recovery evidence there makes the pool refuse
+/// to initialize this fresh database (d89a3773, #404).
 fn pool_config(db_path: &str) -> DbPoolConfig {
     DbPoolConfig {
         database_url: format!("sqlite:///{db_path}"),
+        storage_root: Path::new(db_path)
+            .parent()
+            .map(|directory| directory.join("storage")),
         run_migrations: true,
         min_connections: 1,
         max_connections: 1,

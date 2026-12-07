@@ -29053,6 +29053,7 @@ mod tests {
         {
             let seed_pool = DbPool::new(&DbPoolConfig {
                 database_url: database_url.clone(),
+                storage_root: Some(directory.path().join("storage")),
                 min_connections: 1,
                 max_connections: 1,
                 warmup_connections: 0,
@@ -29093,6 +29094,7 @@ mod tests {
         {
             let tight_pool = DbPool::new(&DbPoolConfig {
                 database_url: database_url.clone(),
+                storage_root: Some(directory.path().join("storage")),
                 min_connections: 1,
                 max_connections: 2,
                 warmup_connections: 0,
@@ -29141,6 +29143,7 @@ mod tests {
         let wal_unbounded_bytes = {
             let generous_pool = DbPool::new(&DbPoolConfig {
                 database_url: database_url.clone(),
+                storage_root: Some(directory.path().join("storage")),
                 min_connections: 1,
                 max_connections: 1,
                 warmup_connections: 0,
@@ -29230,6 +29233,7 @@ mod tests {
         {
             let bounded_pool = DbPool::new(&DbPoolConfig {
                 database_url,
+                storage_root: Some(directory.path().join("storage")),
                 min_connections: 1,
                 max_connections: 1,
                 warmup_connections: 0,
@@ -29390,6 +29394,7 @@ mod tests {
         let db_path = dir.path().join("retained_autocommit_disabled.db");
         let cfg = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
@@ -29453,6 +29458,7 @@ mod tests {
                 "sqlite:///{}",
                 dir.path().join("write_mode_pin.db").display()
             ),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 2,
             run_migrations: true,
@@ -29493,6 +29499,7 @@ mod tests {
         let db_path = dir.path().join("second_acquire_reserved_lock.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 0,
             max_connections: 2,
             run_migrations: false,
@@ -29572,6 +29579,7 @@ mod tests {
         let db_path = dir.path().join("ckpt_test.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -33034,6 +33042,7 @@ mod tests {
         // Create pool - runs migrations + FTS cleanup
         let pool = DbPool::new(&DbPoolConfig {
             database_url: db_url,
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         })
         .expect("create pool");
@@ -33077,6 +33086,7 @@ mod tests {
         let db_path = dir.path().join("healthy_startup.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -33490,6 +33500,7 @@ mod tests {
         let db_path = dir.path().join("healthy_full.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -33991,6 +34002,7 @@ mod tests {
         let db_path = dir.path().join("refs_seeded.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -34048,6 +34060,7 @@ mod tests {
         let db_path = dir.path().join("refs_limited.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -34095,6 +34108,7 @@ mod tests {
         let db_path = dir.path().join("refs_orphaned_sender.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -34907,6 +34921,7 @@ mod tests {
         let db_path = dir.path().join("stats_test.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).expect("create pool");
@@ -35088,6 +35103,7 @@ mod tests {
         let db_url = format!("sqlite:///{}", db_path.display());
         let config = DbPoolConfig {
             database_url: db_url,
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let parsed_path = config
@@ -42371,6 +42387,7 @@ mod tests {
         let db_path = dir.path().join("test_backup.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).unwrap();
@@ -42409,6 +42426,7 @@ mod tests {
             .join("snapshot_admission.db");
         let pool = DbPool::new(&DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         })
         .unwrap();
@@ -42681,6 +42699,7 @@ mod tests {
         let db_path = dir.path().join("test_skip.db");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).unwrap();
@@ -43307,6 +43326,7 @@ mod tests {
         let bak_path = dir.path().join("test_symlink.db.bak");
         let config = DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
             ..Default::default()
         };
         let pool = DbPool::new(&config).unwrap();

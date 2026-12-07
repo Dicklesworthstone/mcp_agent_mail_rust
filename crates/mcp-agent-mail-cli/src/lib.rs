@@ -53094,6 +53094,9 @@ http_headers = { Authorization = "Bearer secret" }
         let db_path = dir.path().join("mark-all-read-agreement.sqlite3");
         let pool_cfg = mcp_agent_mail_db::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
+            // Not the process STORAGE_ROOT: a shared root holding another
+            // test's recovery evidence refuses this fresh database (#404).
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: 1,
             run_migrations: true,
