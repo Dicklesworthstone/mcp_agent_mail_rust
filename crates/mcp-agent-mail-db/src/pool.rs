@@ -32867,7 +32867,34 @@ mod tests {
         // Archive-aware startup must restore durable mail, never turn an
         // unrecoverable mailbox into an empty healthy database. Reuse the
         // real archive fixture, with its seed DB outside the primary family.
-        seed_reconstructed_primary_from_archive(&dir.path().join("seed.db"), &storage_root);
+        let seed = dir.path().join("seed.db");
+        // Since #404, automatic archive-only promotion needs the continuity
+        // evidence that every pool-initialized mailbox already publishes: a
+        // validated recovery checkpoint and a durable cursor ceiling (the
+        // same two calls as `checkpoint_recovery_state_after_init`). The
+        // checkpoint names every agent, and replay refuses one whose archived
+        // profile is missing, so archive the recipient's profile too, as
+        // registration does for every live agent.
+        let bob_dir = storage_root
+            .join("projects")
+            .join("ahead-project")
+            .join("agents")
+            .join("Bob");
+        std::fs::create_dir_all(&bob_dir).expect("create recipient profile dir");
+        std::fs::write(
+            bob_dir.join("profile.json"),
+            r#"{"name":"Bob","program":"coder","model":"test","inception_ts":"2026-03-22T00:00:00Z","last_active_ts":"2026-03-22T00:00:01Z"}"#,
+        )
+        .expect("archive recipient profile");
+        seed_reconstructed_primary_from_archive(&seed, &storage_root);
+        {
+            let source = crate::CanonicalDbConn::open_file(seed.to_str().expect("UTF-8 seed"))
+                .expect("open seed mailbox for its recovery checkpoint");
+            crate::reconstruct_state::checkpoint_cursor(&source, &storage_root)
+                .expect("publish the seed's cursor ceiling");
+            crate::recovery_state::ensure_checkpoint(&source, &storage_root)
+                .expect("publish the seed's recovery checkpoint");
+        }
         std::fs::write(&primary, b"not-a-sqlite-file").expect("write corrupt file");
         let breaker_lock = crate::recovery_breaker::breaker_lock_path(&primary);
         assert!(
