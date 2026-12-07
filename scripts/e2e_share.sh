@@ -1130,6 +1130,7 @@ PY
     e2e_assert_eq "prior bundle database preserved" "${SPLIT_DB_SHA}" "$(e2e_sha256 "${SPLIT_BUNDLE}/mailbox.sqlite3")"
     e2e_assert_eq "prior bundle manifest preserved" "${MANIFEST_SHA}" "$(e2e_sha256 "${SPLIT_BUNDLE}/manifest.json")"
     e2e_assert_eq "stopped source database preserved" "${SOURCE_SHA}" "$(e2e_sha256 "${DB_PATH}")"
+    e2e_save_artifact "split_volume_stopped_source_sha256.txt" "${SOURCE_SHA}"
 fi
 
 # ---------------------------------------------------------------------------
@@ -1499,6 +1500,15 @@ if python3 -c "import json; json.load(open('${BUNDLE_UPDATE}/manifest.json'))" 2
     e2e_pass "manifest is valid JSON after update"
 else
     e2e_fail "manifest is not valid JSON after update"
+fi
+
+if [ -n "${AM_SHARE_SPLIT_TMP_ROOT:-}" ]; then
+    TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share update "${SPLIT_BUNDLE}" \
+        >"${E2E_ARTIFACT_DIR}/split_volume_update.log" 2>&1 || e2e_fatal "split-volume update failed"
+    TMPDIR="${SPLIT_TMP}" am_env "${AM_BIN}" share verify "${SPLIT_BUNDLE}" \
+        >"${E2E_ARTIFACT_DIR}/split_volume_update_verify.log" 2>&1 || e2e_fatal "updated split-volume bundle failed verification"
+    SPLIT_NEW_MESSAGE="$(sqlite3 "${SPLIT_BUNDLE}/mailbox.sqlite3" "SELECT count(*) FROM messages WHERE id = ${NEW_MSG_ID} AND subject = 'Update test msg';")"
+    e2e_assert_eq "split-volume update publishes the new message exactly once" "1" "${SPLIT_NEW_MESSAGE}"
 fi
 
 # ---------------------------------------------------------------------------

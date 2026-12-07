@@ -94,9 +94,11 @@ healthy pre-incident database backup when available. After stopping and
 draining the mailbox owner, an operator can explicitly accept the reported
 loss with `am doctor reconstruct --allow-state-loss --yes`; follow the
 [operator recovery procedure](OPERATOR_COOKBOOK.md#recover-from-an-archive-with-incomplete-mailbox-state-stateful)
-and retain the source and recovery evidence. Product/project links and other
-database-only state still require readable salvage or a suitable database
-backup; a recovery checkpoint does not replace a complete database backup.
+and retain the source and recovery evidence. A validated checkpoint with
+complete product state can restore product identities and project links. If the
+report flags unverified product associations, recover them from readable
+salvage or a suitable database backup. Keep a database backup for other
+database-only state that the archive does not cover.
 
 ## Repeated agent-profile conflicts (GH#375)
 

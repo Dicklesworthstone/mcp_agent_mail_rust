@@ -814,9 +814,10 @@ do not prove those survived. Missing identity evidence can also renumber
 project/agent IDs or leave unknown sender placeholders; conflicting or
 ambiguous identity evidence cannot safely be guessed. These losses can replay
 unread history, require new contact handshakes, and invalidate consumers'
-saved delivery cursors. Even modern checkpoints do not archive product rows
-or product/project associations: that state still requires readable salvage
-or a suitable database backup.
+saved delivery cursors. A validated checkpoint that establishes complete
+product state can restore product identities and project associations. If the
+reconstruction report says it cannot establish those associations, use
+readable salvage or a suitable database backup to recover them.
 
 During degraded reads, `fetch_inbox` rejects `unread_only=true` or
 `ack_overdue_only=true` with `RECOVERY_STATE_UNAVAILABLE` when its archive
