@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Run explorer SQL regressions against canonical SQLite (not the Rust runtime).
 
-Uses the SQL strings from mail_explorer.rs, rather than a second implementation
-of the SELECTs. This supplements, and does not replace, the Rust/RCH test gate.
+Uses the SQL strings from mail_explorer.rs (and the direct-mailbox fragments it
+takes from mail_explorer_shared.rs), rather than a second implementation of the
+SELECTs. This supplements, and does not replace, the Rust/RCH test gate.
 Run: python3 tests/test_mail_explorer_sql.py
-EXPLORER_SOURCE can select a pre-change file for a negative-control run.
+EXPLORER_SOURCE can select a pre-change file for a negative-control run; its
+sibling mail_explorer_shared.rs is read when the file builds its SQL from parts.
 """
 from __future__ import annotations
 
@@ -20,17 +22,78 @@ SOURCE = Path(os.environ.get(
 ))
 
 
+def rust_literal(text: str) -> str:
+    """Apply Rust's `\\<newline><indent>` string continuation."""
+    return re.sub(r"\\\n\s*", "", text)
+
+
+def fn_body(source: str, name: str) -> str:
+    """Text of a top-level Rust function, up to its closing column-0 brace."""
+    start = source.index(f"fn {name}(")
+    return source[start:source.index("\n}\n", start)]
+
+
+def one(pattern: str, text: str, what: str) -> re.Match[str]:
+    match = re.search(pattern, text, re.DOTALL)
+    if match is None:
+        raise AssertionError(f"Could not find {what} in the explorer source")
+    return match
+
+
+def direct_mailbox_templates(source: str) -> list[str]:
+    """Assemble the inbound and outbound direct-mailbox candidate SELECTs.
+
+    Since 00f324bd the explorer builds both lanes from one `candidate_sql`
+    template plus lane fragments. Substitute the fragments a direct (non-shared)
+    mailbox uses, and leave `where_clause`, `order_by`, `limit` and the
+    unknown-sender label as the placeholders the tests fill in.
+    """
+    shared = SOURCE.with_name("mail_explorer_shared.rs").read_text(encoding="utf-8")
+    builder = fn_body(source, "candidate_sql")
+    template = rust_literal(one(r'format!\(\s*"(SELECT m\.id, .*?LIMIT \{limit\})"',
+                                builder, "the candidate_sql template").group(1))
+    receipt_columns = one(r'let receipt_columns = if inbound \{\s*"([^"]*)"',
+                          builder, "the inbound receipt columns").group(1)
+    joins = one(r'let direct_join = if inbound \{\s*"(.*?)"\s*\} else \{\s*"(.*?)"\s*\};',
+                builder, "the direct recipient joins")
+    projection = rust_literal(one(r'let direct = format!\(\s*"(.*?)"\s*\);',
+                                  fn_body(shared, "recipient_projection"),
+                                  "the direct recipient projection").group(1))
+    recipient_join = one(r'\} else \{\s*"([^"]*)"\s*\}',
+                         fn_body(shared, "recipient_join"), "the direct recipient join").group(1)
+    inbound_source = one(r'\} else \{\s*"([^"]*)"\s*\}\s*$',
+                         fn_body(shared, "inbound_source"), "the direct inbound source").group(1)
+    outbound_source = one(r'let source = if inbound \{.*?\} else \{\s*"([^"]*)"\s*\};',
+                          fn_body(source, "lane_query"), "the outbound source").group(1)
+    lanes = [
+        (inbound_source, receipt_columns, "mr2", rust_literal(joins.group(1))),
+        (outbound_source, "", "mr", rust_literal(joins.group(2))),
+    ]
+    return [
+        template.format(
+            source=lane_source, receipt_columns=columns,
+            to_agents=projection.format(recipient=recipient), recipient_join=recipient_join,
+            direct_join=direct_join, conditions="{where_clause}", order_by="{order_by}",
+            limit="{limit}", UNKNOWN_SENDER_DISPLAY="{UNKNOWN_SENDER_DISPLAY}",
+        )
+        for lane_source, columns, recipient, direct_join in lanes
+    ]
+
+
 class ExplorerSQLTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         source = SOURCE.read_text(encoding="utf-8")
+        # Before 00f324bd the inbound and outbound SELECTs were two literals.
         templates = re.findall(
             r'"(SELECT m\.id, m\.project_id, m\.sender_id, m\.thread_id, m\.subject, m\.body_md, '
             r'.*?LIMIT \{limit\})"', source, re.DOTALL,
         )
+        if not templates and "fn candidate_sql(" in source:
+            templates = direct_mailbox_templates(source)
         if len(templates) != 2:
             raise AssertionError(f"Expected exactly two explorer SELECTs, got {len(templates)}")
-        cls.templates = [re.sub(r"\\\n\s*", "", sql) for sql in templates]
+        cls.templates = [rust_literal(sql) for sql in templates]
         if "fn sql_order_by(" in source:
             body = source.split("fn sql_order_by(", 1)[1].split("fn candidate_limit(", 1)[0]
             orders = re.findall(r'"([^"\n]*)"', body)
