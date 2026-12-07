@@ -3025,11 +3025,15 @@ mod tests {
     #[test]
     fn shared_inbox_finishes_large_timestamp_ties_and_skips_invisible_pages() {
         let conn = shared_reader_fixture(600);
+        // Receipts are written while every delivery is still valid: since
+        // 8f8ae34f a shared receipt write RAISEs unless its message has a
+        // delivery in the message's own project. Then 599's delivery and 598's
+        // message move to project 2, leaving two invisible candidates.
         conn.execute_raw(
             "UPDATE messages SET created_ts=1000;
+            UPDATE project_mailbox_receipts SET read_ts=1 WHERE message_id>300;
             UPDATE project_mailbox_deliveries SET project_id=2 WHERE message_id=599;
             UPDATE messages SET project_id=2 WHERE id=598;
-            UPDATE project_mailbox_receipts SET read_ts=1 WHERE message_id>300;
             UPDATE agents SET inception_ts=1000 WHERE id=2",
         )
         .unwrap();

@@ -794,6 +794,16 @@ fn schema_invariants_detect_contact_and_product_link_drift() {
     let project_id = setup_project(&pool, 300, 0);
     let agent_id = setup_agent(&pool, project_id, "RedFox");
     let product_id = ensure_product_link(&pool, "schema-product-drift", project_id);
+    // Since 8f8ae34f the recovery outbox triggers refuse to write a contact or
+    // product link whose endpoints do not exist. Drift therefore arises after
+    // a valid write: each link below is written while its endpoint exists, and
+    // the endpoint then leaves. Deleting an agent would cascade its contact
+    // links away, so the two linked agents move to another project instead.
+    let departing_source = setup_agent(&pool, project_id, "BlueLake");
+    let departing_target = setup_agent(&pool, project_id, "GreenStone");
+    let destination_project = setup_project(&pool, 300, 1);
+    let removed_project = setup_project(&pool, 300, 2);
+    let removed_product = ensure_product_link(&pool, "schema-product-removed", project_id);
 
     let conn = fresh_conn(&pool);
     allow_corruption_fixture(&conn);
@@ -803,12 +813,12 @@ fn schema_invariants_detect_contact_and_product_link_drift() {
          VALUES (?, ?, ?, ?, 'pending', 'missing source', 10, 10, NULL)",
         &[
             Value::BigInt(project_id),
-            Value::BigInt(990_003),
+            Value::BigInt(departing_source),
             Value::BigInt(project_id),
             Value::BigInt(agent_id),
         ],
     )
-    .expect("insert missing-source contact link");
+    .expect("insert contact link whose source will leave");
     conn.execute_sync(
         "INSERT INTO agent_links \
          (a_project_id, a_agent_id, b_project_id, b_agent_id, status, reason, created_ts, updated_ts, expires_ts) \
@@ -817,28 +827,38 @@ fn schema_invariants_detect_contact_and_product_link_drift() {
             Value::BigInt(project_id),
             Value::BigInt(agent_id),
             Value::BigInt(project_id),
-            Value::BigInt(990_004),
+            Value::BigInt(departing_target),
         ],
     )
-    .expect("insert missing-target contact link");
-    conn.execute_sync(
-        "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
-        &[
-            Value::BigInt(990_005),
-            Value::BigInt(project_id),
-            Value::BigInt(1),
-        ],
-    )
-    .expect("insert missing-product link");
+    .expect("insert contact link whose target will leave");
     conn.execute_sync(
         "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
         &[
             Value::BigInt(product_id),
-            Value::BigInt(990_006),
+            Value::BigInt(removed_project),
             Value::BigInt(2),
         ],
     )
-    .expect("insert missing-project link");
+    .expect("insert product link whose project will be removed");
+    conn.execute_sync(
+        "UPDATE agents SET project_id = ? WHERE id IN (?, ?)",
+        &[
+            Value::BigInt(destination_project),
+            Value::BigInt(departing_source),
+            Value::BigInt(departing_target),
+        ],
+    )
+    .expect("move the linked agents out of the link's project");
+    conn.execute_sync(
+        "DELETE FROM products WHERE id = ?",
+        &[Value::BigInt(removed_product)],
+    )
+    .expect("remove a linked product");
+    conn.execute_sync(
+        "DELETE FROM projects WHERE id = ?",
+        &[Value::BigInt(removed_project)],
+    )
+    .expect("remove a linked project");
 
     let report = check_schema_invariants_conn(&conn).expect("check invariants");
     assert_eq!(

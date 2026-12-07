@@ -175,13 +175,18 @@ mod tests {
             .unwrap();
             for sql in [
                 "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'alpha', '/alpha', 1), (2, 'beta', '/beta', 1)",
-                "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES (10, 1, 'AmberFox', 'test', 'test', '', 1, 1), (11, 1, 'BlueLake', 'test', 'test', '', 1, 1), (12, 1, 'HiddenFox', 'test', 'test', '', 1, 1), (13, 1, 'LateFox', 'test', 'test', '', 10000, 10000), (14, 1, 'BlockedFox', 'test', 'test', '', 1, 1), (15, 1, 'RetiredFox', 'test', 'test', '', 1, 1), (20, 2, 'ZebraFox', 'test', 'test', '', 1, 1), (21, 2, 'BlueLake', 'test', 'test', '', 1, 1)",
+                "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES (10, 1, 'AmberFox', 'test', 'test', '', 1, 1), (11, 1, 'BlueLake', 'test', 'test', '', 1, 1), (12, 1, 'HiddenFox', 'test', 'test', '', 1, 1), (13, 1, 'LateFox', 'test', 'test', '', 10000, 10000), (14, 1, 'BlockedFox', 'test', 'test', '', 1, 1), (15, 1, 'RetiredFox', 'test', 'test', '', 1, 1), (20, 2, 'ZebraFox', 'test', 'test', '', 1, 1), (21, 2, 'BlueLake', 'test', 'test', '', 1, 1), (22, 2, 'CoralFox', 'test', 'test', '', 1, 1)",
                 "UPDATE agents SET contact_policy = 'block_all' WHERE id = 14",
                 "UPDATE agents SET retired_at = 10 WHERE id = 15",
                 "INSERT INTO messages (id, project_id, sender_id, subject, body_md, thread_id, importance, ack_required, created_ts, recipients_json, attachments) VALUES (100, 1, 10, 'shared 100%_done', 'shared body', 'alpha-thread', 'high', 1, 100, '{}', '[]'), (101, 1, 10, 'direct', 'direct body', NULL, 'normal', 0, 200, '{}', '[]'), (102, 1, 10, 'both', 'both body', 'alpha-thread', 'low', 1, 300, '{}', '[]'), (200, 2, 20, 'beta shared', 'beta body', 'beta-thread', 'urgent', 1, 150, '{}', '[]'), (201, 2, 20, 'mismatched project', 'must stay hidden', NULL, 'urgent', 1, 400, '{}', '[]')",
                 "INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (100, 12, 'bcc'), (101, 11, 'to'), (102, 11, 'bcc')",
                 "INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts) VALUES (100, 1, 'to', 100), (102, 1, 'cc', 300), (200, 2, 'to', 150), (201, 1, 'to', 400)",
-                "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts) VALUES (100, 11, 7, 8), (102, 11, 99, 99), (200, 11, 88, 88)",
+                // Beta's delivery 200 carries another identity's receipt, which
+                // BlueLake's view must not show. Since 8f8ae34f a shared receipt
+                // must belong to an agent of the message's project (the receipt
+                // recovery triggers RAISE otherwise), so that identity is the
+                // beta colleague CoralFox, not alpha's BlueLake (id 11).
+                "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts) VALUES (100, 11, 7, 8), (102, 11, 99, 99), (200, 22, 88, 88)",
             ] {
                 execute(&runtime, &pool, sql);
             }
@@ -229,7 +234,7 @@ mod tests {
             assert_eq!(all.entries[2].kind.as_deref(), Some("project"));
             assert_eq!(
                 all.entries[2].read_ts, None,
-                "another project identity's receipt is private"
+                "another identity's receipt is private"
             );
             assert_eq!(all.entries[3].ack_ts, Some(8));
             query.project_id = Some(1);

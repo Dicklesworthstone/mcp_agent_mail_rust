@@ -43,11 +43,15 @@ fn fixture(test: impl FnOnce(&Runtime, &DbPool, &Path)) {
         let runtime = RuntimeBuilder::current_thread().build().unwrap();
         for sql in [
             "INSERT INTO projects(id,slug,human_key,created_at) VALUES(1,'alpha','/alpha',1),(2,'beta','/beta',1)",
-            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES(10,1,'AmberFox','test','test',1,1),(11,1,'BlueLake','test','test',1,1),(12,1,'HiddenFox','test','test',1,1),(20,2,'ZebraFox','test','test',1,1),(21,2,'BlueLake','test','test',1,1)",
+            "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES(10,1,'AmberFox','test','test',1,1),(11,1,'BlueLake','test','test',1,1),(12,1,'HiddenFox','test','test',1,1),(20,2,'ZebraFox','test','test',1,1),(21,2,'BlueLake','test','test',1,1),(22,2,'CoralFox','test','test',1,1)",
             "INSERT INTO messages(id,project_id,sender_id,subject,body_md,thread_id,importance,ack_required,created_ts,recipients_json,attachments) VALUES(100,1,10,'shared 100%_done','body-100','alpha-thread','high',1,100,'{}','[]'),(101,1,10,'direct','body-101',NULL,'normal',0,200,'{}','[]'),(102,1,10,'both','body-102','alpha-thread','low',1,300,'{}','[]'),(200,2,20,'beta shared','body-200','beta-thread','urgent',1,150,'{}','[]'),(103,1,11,'self','body-103','self-thread','normal',0,250,'{}','[]')",
             "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(100,12,'bcc'),(101,11,'to'),(102,11,'bcc'),(103,11,'to')",
             "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) VALUES(100,1,'to',100),(102,1,'cc',300),(200,2,'to',150)",
-            "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(100,11,7,8),(102,11,99,99),(200,11,88,88)",
+            // The private receipt on beta's delivery 200 belongs to the beta
+            // colleague CoralFox: since 8f8ae34f a shared receipt must belong to
+            // an agent of the message's project, so alpha's BlueLake (11) cannot
+            // hold one.
+            "INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) VALUES(100,11,7,8),(102,11,99,99),(200,22,88,88)",
         ] {
             execute(&runtime, &pool, sql);
         }
