@@ -110739,7 +110739,8 @@ fn run_share_export_removes_snapshot_when_signing_fails() {
     assert!(
         std::fs::read_dir(temp.path())
             .expect("list export staging parent")
-            .all(|entry| !entry.expect("read staging entry")
+            .all(|entry| !entry
+                .expect("read staging entry")
                 .file_name()
                 .to_string_lossy()
                 .starts_with(".share-export-private.")),
