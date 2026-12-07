@@ -127,6 +127,45 @@ fn archive_product_after_commit(
     crate::recovery_state::persist_product(conn, root, product_id)
 }
 
+/// [`run_with_mvcc_retry`] for product writes, which also rerun the whole
+/// write when an archive flush held the recovery-state lock at commit.
+///
+/// `ProductPublication::before_commit` refuses at once instead of waiting for
+/// that lock while it holds the SQL writer, and the write rolls back. Receipts
+/// meet the same refusal in `retry_receipt_archive_contention`; as there, wait
+/// for the lock outside the transaction, bounded by `LOCK_TIMEOUT` overall,
+/// then run the write again.
+async fn run_product_write_with_retry<T, F, Fut>(
+    cx: &Cx,
+    pool: &DbPool,
+    operation: &'static str,
+    mut op: F,
+) -> Outcome<T, DbError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Outcome<T, DbError>>,
+{
+    let deadline = std::time::Instant::now() + crate::recovery_state::LOCK_TIMEOUT;
+    loop {
+        let outcome = run_with_mvcc_retry(cx, operation, &mut op).await;
+        let busy = matches!(&outcome, Outcome::Err(error)
+            if crate::recovery_state::is_publication_busy(error));
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if !busy || remaining.is_zero() {
+            return outcome;
+        }
+        let Ok(root) = pool.validated_storage_root("product recovery publication") else {
+            return outcome;
+        };
+        let checkpoint = || crate::sync::receipt_write_checkpoint(cx, &|| true);
+        match crate::recovery_state::wait_for_publication_lock(root, remaining, &checkpoint) {
+            Ok(true) => {}
+            Ok(false) => return outcome,
+            Err(error) => return crate::sync::receipt_write_outcome(Err(error)),
+        }
+    }
+}
+
 fn prepare_product_publication(
     pool: &DbPool,
     conn: &crate::DbConn,
@@ -20891,7 +20930,7 @@ pub async fn ensure_product(
             // Product doesn't exist, create it.
             drop(recovery_write);
             drop(conn);
-            run_with_mvcc_retry(cx, "ensure_product", || async {
+            run_product_write_with_retry(cx, pool, "ensure_product", || async {
                 let conn = match acquire_conn(cx, pool).await {
                     Outcome::Ok(c) => c,
                     Outcome::Err(e) => return Outcome::Err(e),
@@ -20978,7 +21017,7 @@ pub async fn link_product_to_projects(
     product_id: i64,
     project_ids: &[i64],
 ) -> Outcome<usize, DbError> {
-    run_with_mvcc_retry(cx, "link_product_to_projects", || async {
+    run_product_write_with_retry(cx, pool, "link_product_to_projects", || async {
     let conn = match acquire_conn(cx, pool).await {
         Outcome::Ok(c) => c,
         Outcome::Err(e) => return Outcome::Err(e),

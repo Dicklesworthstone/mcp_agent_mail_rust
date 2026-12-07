@@ -3124,3 +3124,81 @@ fn diag_pool_acquire_sync_only() {
         .expect("query");
     assert_eq!(rows.len(), 1);
 }
+
+/// Hold the recovery-state lock from another thread the way the background
+/// archive flush does, for `hold`, once the caller has been told it is held.
+fn hold_recovery_lock_like_an_archive_flush(
+    storage_root: std::path::PathBuf,
+    hold: std::time::Duration,
+) -> std::thread::JoinHandle<mcp_agent_mail_db::DbResult<()>> {
+    let (held_tx, held_rx) = std::sync::mpsc::channel();
+    let holder = std::thread::spawn(move || {
+        mcp_agent_mail_db::recovery_state::with_archive_publication(&storage_root, &[], |_| {
+            held_tx.send(()).expect("signal that the lock is held");
+            std::thread::sleep(hold);
+            Ok(())
+        })
+    });
+    held_rx
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("the archive flush must be holding the recovery-state lock");
+    holder
+}
+
+/// A product write that finds an archive flush holding the recovery-state lock
+/// at commit waits for it outside the SQL transaction and then succeeds, as
+/// receipts do, instead of failing with `RESOURCE_BUSY`.
+#[test]
+fn product_writes_wait_out_an_archive_flush_holding_the_recovery_lock() {
+    let (pool, dir) = make_pool();
+    let storage_root = dir.path().join("storage");
+    let project_id = setup_project(&pool);
+    let first = {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::ensure_product(&cx, &pool, Some("prod-flush-a"), Some("Flush A")).await
+        })
+    };
+    let first = match first {
+        Outcome::Ok(row) => row,
+        other => panic!("ensure_product without contention failed: {other:?}"),
+    };
+    let product_id = first.id.expect("product id");
+    // Well inside the 2 s bound the retry waits for, and long enough that the
+    // write reaches its commit while the lock is still held.
+    let hold = std::time::Duration::from_millis(1_000);
+
+    let holder = hold_recovery_lock_like_an_archive_flush(storage_root.clone(), hold);
+    let linked = {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::link_product_to_projects(&cx, &pool, product_id, &[project_id]).await
+        })
+    };
+    holder
+        .join()
+        .expect("lock holder thread")
+        .expect("archive flush");
+    match linked {
+        Outcome::Ok(count) => assert_eq!(count, 1),
+        other => panic!("linking during an archive flush must wait, not fail: {other:?}"),
+    }
+
+    let holder = hold_recovery_lock_like_an_archive_flush(storage_root, hold);
+    let created = {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::ensure_product(&cx, &pool, Some("prod-flush-b"), Some("Flush B")).await
+        })
+    };
+    holder
+        .join()
+        .expect("lock holder thread")
+        .expect("archive flush");
+    match created {
+        Outcome::Ok(row) => assert_eq!(row.product_uid, "prod-flush-b"),
+        other => {
+            panic!("creating a product during an archive flush must wait, not fail: {other:?}")
+        }
+    }
+}

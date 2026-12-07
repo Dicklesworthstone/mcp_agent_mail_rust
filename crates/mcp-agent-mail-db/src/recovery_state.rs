@@ -3489,6 +3489,25 @@ pub(crate) fn receipt_publication_busy() -> DbError {
     ))
 }
 
+/// Whether `error` is [`receipt_publication_busy`]: a write found the
+/// recovery-state lock held (by an archive flush) when it came to publish.
+///
+/// Writers refuse at once instead of waiting while they hold the SQL writer,
+/// so the refused transaction has rolled back and can be rerun whole.
+pub(crate) fn is_publication_busy(error: &DbError) -> bool {
+    matches!(error, DbError::ResourceBusy(message) if message.starts_with(ERROR_PREFIX))
+}
+
+/// Wait, outside any SQL transaction, up to `wait` for the recovery-state lock
+/// under `root` to be free. Returns whether it was; the lock is not kept.
+pub(crate) fn wait_for_publication_lock(
+    root: &Path,
+    wait: Duration,
+    checkpoint: &dyn Fn() -> Result<(), crate::sync::ReceiptWriteError>,
+) -> Result<bool, crate::sync::ReceiptWriteError> {
+    Ok(LockedState::acquire_while(root, true, wait, checkpoint)?.is_some())
+}
+
 pub(crate) fn receipt_publication_error(error: DbError) -> DbError {
     if is_publication_error(&error) {
         error
