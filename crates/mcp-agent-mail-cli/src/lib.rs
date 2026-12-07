@@ -75137,6 +75137,19 @@ startup_timeout_sec = 42
             archive_stats.message_files, 1,
             "fixture should expose one message"
         );
+        // Since #404, automatic archive-only recovery needs the continuity
+        // evidence every live mailbox publishes: a validated recovery
+        // checkpoint and a durable cursor witness. Write both from a
+        // reconstruction kept outside every source the repair can discover.
+        let evidence = tmp.path().join("offline-evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        let source_path = evidence.join("original.sqlite3");
+        mcp_agent_mail_db::reconstruct_from_archive(&source_path, &storage_root).unwrap();
+        let source =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(source_path.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, &storage_root).unwrap();
+        mcp_agent_mail_db::reconstruct_state::record_issued_cursor(&storage_root, 70_000).unwrap();
+        drop(source);
 
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
