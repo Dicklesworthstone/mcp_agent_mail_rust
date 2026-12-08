@@ -272,6 +272,9 @@ thread_local! {
     /// Thread-local so independent database tests cannot consume the schedule.
     static BEFORE_MVCC_RETRY_BACKOFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
+    /// End request authority after its cursor ceiling is durably published.
+    static AFTER_INBOX_CURSOR_PUBLICATION: std::cell::RefCell<Option<fn(&Cx)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 // =============================================================================
@@ -13029,8 +13032,9 @@ fn read_and_archive_inbox_delivery_events(
     // Sparse and currently invisible deliveries can require several bounded
     // SQL pages before a visible window fills. Keep the caller's cancellation
     // active after checkout, including between metadata and hydration reads.
-    // Cleanup releases only the reader's savepoint even after cancellation;
-    // a cancelled observation must not publish a cursor or a partial page.
+    // Cleanup releases only the reader's savepoint even after cancellation.
+    // A cancelled observation returns neither a page nor cursor bounds, even
+    // if publication already made a conservative recovery ceiling durable.
     // Keep an uncertain snapshot out of the pool if its cleanup fails or
     // unwinds. Clear retirement only after the complete read scope closes.
     retire_on_drop.store(true, Ordering::Release);
@@ -13051,40 +13055,43 @@ fn read_and_archive_inbox_delivery_events(
         // Archive publication happens afterward and cannot leave it open.
         retire_on_drop.store(false, Ordering::Release);
     }
-    match outcome {
-        Outcome::Ok(page) => {
-            if let Err(error) = archive_issued_delivery_cursor(pool, page.tail_cursor) {
-                return Outcome::Err(error);
-            }
-            Outcome::Ok(page)
-        }
-        Outcome::Err(crate::sync::InboxDeliveryEventError::Database(error)) => Outcome::Err(error),
+    let (cursor, result) = match outcome {
+        Outcome::Ok(page) => (Some(page.tail_cursor), Ok(page)),
+        Outcome::Err(crate::sync::InboxDeliveryEventError::Database(error)) => (None, Err(error)),
         Outcome::Err(crate::sync::InboxDeliveryEventError::CursorExpired {
             after,
             oldest_available,
         }) => {
             // Both the advertised coordinate and its predecessor (resume
             // after) belong to this ledger. A second rebuild must expire both.
-            if let Err(error) = archive_issued_delivery_cursor(pool, oldest_available) {
-                return Outcome::Err(error);
-            }
-            Outcome::Err(DbError::invalid(
-                "after",
-                format!("cursor_expired after={after} oldest_available_cursor={oldest_available}"),
-            ))
+            (
+                Some(oldest_available),
+                Err(DbError::invalid(
+                    "after",
+                    format!("cursor_expired after={after} oldest_available_cursor={oldest_available}"),
+                )),
+            )
         }
-        Outcome::Err(crate::sync::InboxDeliveryEventError::CursorAhead { after, tail }) => {
-            if let Err(error) = archive_issued_delivery_cursor(pool, tail) {
-                return Outcome::Err(error);
-            }
-            Outcome::Err(DbError::invalid(
+        Outcome::Err(crate::sync::InboxDeliveryEventError::CursorAhead { after, tail }) => (
+            Some(tail),
+            Err(DbError::invalid(
                 "after",
                 format!("cursor_ahead after={after} tail_cursor={tail}"),
-            ))
+            )),
+        ),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    if let Some(cursor) = cursor {
+        if let Err(error) = archive_issued_delivery_cursor(pool, cursor) {
+            return checked.finish(Err(error));
         }
-        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+        #[cfg(test)]
+        if let Some(hook) = AFTER_INBOX_CURSOR_PUBLICATION.with_borrow_mut(Option::take) {
+            hook(cx);
+        }
     }
+    checked.finish(result)
 }
 
 /// Record that an exact message-recipient signal write completed.
@@ -24457,6 +24464,146 @@ mod tests {
                 1,
                 "clean cursor refusals must keep their checkout reusable"
             );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cancelled_inbox_cursor_publication_withholds_pages_and_bounds() {
+        struct ClearHook;
+        impl Drop for ClearHook {
+            fn drop(&mut self) {
+                AFTER_INBOX_CURSOR_PUBLICATION.with_borrow_mut(|hook| *hook = None);
+            }
+        }
+        let _clear_hook = ClearHook;
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        for case in ["page", "now", "ahead", "expired"] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage_root = directory.path().join("archive");
+            let config = crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", directory.path().join("mail.db").display()),
+                storage_root: Some(storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            };
+            let pool = crate::create_pool(&config).expect("create publication cancellation pool");
+            let cx = Cx::for_testing();
+            let conn = runtime
+                .block_on(acquire_conn(&cx, &pool))
+                .into_result()
+                .unwrap();
+            conn.execute_raw(
+                "BEGIN IMMEDIATE; \
+                 INSERT INTO projects(id,slug,human_key,created_at) \
+                 VALUES(1,'cursor-publication','/cursor-publication',1); \
+                 INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(1,1,'BlueLake','test','test',1,1); \
+                 INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(1,1,1,'first event','private body',1), \
+                       (2,1,1,'second event','private body',2); \
+                 INSERT INTO message_recipients(message_id,agent_id,kind) \
+                 VALUES(1,1,'to'),(2,1,'to'); \
+                 COMMIT",
+            )
+            .unwrap();
+            if case == "expired" {
+                conn.execute_raw("DELETE FROM inbox_delivery_events WHERE seq=1")
+                    .unwrap();
+            }
+            let position = match case {
+                "now" => crate::sync::InboxEventPosition::Now,
+                "ahead" => crate::sync::InboxEventPosition::After(Some(3)),
+                _ => crate::sync::InboxEventPosition::After(Some(0)),
+            };
+            let db_conn: &crate::DbConn = &conn;
+            let expected = crate::sync::inbox_delivery_events_from_conn(db_conn, 1, 1, position, 2);
+            let witness_path = storage_root.join("recovery-state/delivery-cursor.json");
+            let witness_before = std::fs::read(&witness_path).unwrap();
+            let initial: serde_json::Value = serde_json::from_slice(&witness_before).unwrap();
+            assert_eq!(initial["issued_through"], 0, "{case}");
+
+            // The one-shot schedule cancels after the real durable write,
+            // beyond the SQL reader's last cancellation checkpoint.
+            AFTER_INBOX_CURSOR_PUBLICATION.with_borrow_mut(|hook| {
+                assert!(hook.is_none());
+                *hook = Some(|cx| cx.set_cancel_requested(true));
+            });
+            let cancelled = Cx::for_testing();
+            let outcome = read_and_archive_inbox_delivery_events(
+                &cancelled,
+                &pool,
+                db_conn,
+                &conn.retire_on_drop,
+                1,
+                1,
+                position,
+                2,
+            );
+            assert!(
+                matches!(&outcome, Outcome::Cancelled(_)),
+                "{case}: {outcome:?}"
+            );
+            assert!(cancelled.is_cancel_requested(), "{case}");
+            assert!(
+                AFTER_INBOX_CURSOR_PUBLICATION.with_borrow(|hook| hook.is_none()),
+                "{case}"
+            );
+            assert!(
+                !conn.retire_on_drop.load(Ordering::Acquire),
+                "{case}: publication cannot leave the completed SQL snapshot open"
+            );
+            conn.execute_raw("BEGIN IMMEDIATE; ROLLBACK").unwrap();
+            let witness_after = std::fs::read(&witness_path).unwrap();
+            let published: serde_json::Value = serde_json::from_slice(&witness_after).unwrap();
+            assert_eq!(
+                published["issued_through"],
+                2,
+                "{case}: cancellation must retain the conservative durable ceiling"
+            );
+            drop(conn);
+
+            // A live request can reuse the clean checkout and receive the
+            // same page or typed restart coordinates without rewriting it.
+            let retry = runtime.block_on(fetch_inbox_delivery_events(
+                &cx, &pool, 1, 1, position, 2,
+            ));
+            match (expected, retry) {
+                (Ok(expected), Outcome::Ok(actual)) => assert_eq!(actual, expected, "{case}"),
+                (
+                    Err(crate::sync::InboxDeliveryEventError::CursorExpired {
+                        after,
+                        oldest_available,
+                    }),
+                    Outcome::Err(DbError::InvalidArgument { field, message }),
+                ) => {
+                    assert_eq!(field, "after");
+                    assert_eq!(
+                        message,
+                        format!(
+                            "cursor_expired after={after} oldest_available_cursor={oldest_available}"
+                        )
+                    );
+                }
+                (
+                    Err(crate::sync::InboxDeliveryEventError::CursorAhead { after, tail }),
+                    Outcome::Err(DbError::InvalidArgument { field, message }),
+                ) => {
+                    assert_eq!(field, "after");
+                    assert_eq!(
+                        message,
+                        format!("cursor_ahead after={after} tail_cursor={tail}")
+                    );
+                }
+                (expected, actual) => {
+                    panic!("{case}: expected {expected:?}, received {actual:?}");
+                }
+            }
+            assert_eq!(std::fs::read(witness_path).unwrap(), witness_after, "{case}");
         }
     }
 

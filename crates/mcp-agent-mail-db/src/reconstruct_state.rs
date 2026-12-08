@@ -28,6 +28,12 @@ const CURSOR_FILE: &str = "delivery-cursor.json";
 const CURSOR_LOCK: &str = "delivery-cursor.lock";
 const MAX_CURSOR_BYTES: u64 = 4096;
 
+#[derive(Clone, Copy)]
+enum CursorLockPolicy {
+    Request,
+    Checkpoint,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CursorCeiling {
@@ -65,14 +71,20 @@ fn read_ceiling(directory: &JournalDirectory) -> DbResult<Option<i64>> {
 ///
 /// The global ceiling is monotonic across database generations and concurrent
 /// readers. A failed write is an error, never an unprotected successful read.
+/// Lock contention returns a retryable error immediately: a polling request
+/// must not occupy its synchronous worker while another publisher finishes.
 pub fn record_issued_cursor(storage_root: &Path, cursor: i64) -> DbResult<()> {
     if cursor == 0 {
         return Ok(());
     }
-    record_cursor_ceiling(storage_root, cursor)
+    record_cursor_ceiling(storage_root, cursor, CursorLockPolicy::Request)
 }
 
-fn record_cursor_ceiling(storage_root: &Path, cursor: i64) -> DbResult<()> {
+fn record_cursor_ceiling(
+    storage_root: &Path,
+    cursor: i64,
+    lock_policy: CursorLockPolicy,
+) -> DbResult<()> {
     if cursor < 0 {
         return Err(error("cannot archive a negative delivery cursor"));
     }
@@ -100,9 +112,17 @@ fn record_cursor_ceiling(storage_root: &Path, cursor: i64) -> DbResult<()> {
         match lock.try_lock_exclusive() {
             Ok(()) => break,
             Err(cause)
-                if cursor_lock_contended(&cause) && started.elapsed() < Duration::from_secs(2) =>
+                if cursor_lock_contended(&cause)
+                    && matches!(lock_policy, CursorLockPolicy::Checkpoint)
+                    && started.elapsed() < Duration::from_secs(2) =>
             {
                 std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(cause) if cursor_lock_contended(&cause) => {
+                return Err(DbError::ResourceBusy(
+                    "delivery cursor publication is busy; retry without advancing the cursor"
+                        .to_string(),
+                ));
             }
             Err(cause) => return Err(error(cause)),
         }
@@ -155,7 +175,7 @@ pub fn checkpoint_cursor(conn: &impl SyncQuery, storage_root: &Path) -> DbResult
         .ok_or_else(|| error("delivery ceiling query returned no row"))?
         .get_named::<i64>("ceiling")
         .map_err(error)?;
-    record_cursor_ceiling(storage_root, ceiling)?;
+    record_cursor_ceiling(storage_root, ceiling, CursorLockPolicy::Checkpoint)?;
     // An earlier process may have synced the witness and exited before its
     // asynchronous Git publication. Requeue the existing file on startup even
     // when this database has no larger cursor to publish.
@@ -1218,7 +1238,22 @@ mod tests {
         std::thread::scope(|scope| {
             for cursor in [100, 90_000, 400, 12_000, 1] {
                 let root = directory.path();
-                scope.spawn(move || record_issued_cursor(root, cursor).unwrap());
+                scope.spawn(move || {
+                    let started = Instant::now();
+                    loop {
+                        match record_issued_cursor(root, cursor) {
+                            Ok(()) => break,
+                            Err(DbError::ResourceBusy(_)) => {
+                                assert!(
+                                    started.elapsed() < Duration::from_secs(5),
+                                    "cursor {cursor} did not publish after contention cleared"
+                                );
+                                std::thread::sleep(Duration::from_millis(1));
+                            }
+                            Err(error) => panic!("cursor {cursor} publication failed: {error}"),
+                        }
+                    }
+                });
             }
         });
         let state = JournalDirectory::open(directory.path(), CURSOR_DIRECTORY, false).unwrap();
@@ -1237,10 +1272,96 @@ mod tests {
         fs2::FileExt::lock_shared(&reader).unwrap();
         record_issued_cursor(root.path(), 499).unwrap();
         record_issued_cursor(root.path(), 500).unwrap();
-        assert!(record_issued_cursor(root.path(), 501).is_err());
+        assert!(matches!(
+            record_issued_cursor(root.path(), 501),
+            Err(DbError::ResourceBusy(_))
+        ));
         assert_eq!(read_ceiling(&state).unwrap(), Some(500));
         drop(reader);
         record_issued_cursor(root.path(), 501).unwrap();
+        assert_eq!(read_ceiling(&state).unwrap(), Some(501));
+    }
+
+    #[test]
+    fn cursor_poll_publication_refuses_contention_without_waiting() {
+        for (exclusive, cursor) in [(false, 501), (true, 500), (true, 501)] {
+            let root = tempfile::tempdir().unwrap();
+            record_issued_cursor(root.path(), 500).unwrap();
+            let state = JournalDirectory::open(root.path(), CURSOR_DIRECTORY, false).unwrap();
+            let before =
+                std::fs::read(root.path().join(CURSOR_DIRECTORY).join(CURSOR_FILE)).unwrap();
+            let owner = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+            if exclusive {
+                owner.lock_exclusive().unwrap();
+            } else {
+                fs2::FileExt::lock_shared(&owner).unwrap();
+            }
+            let (send, receive) = std::sync::mpsc::channel();
+            let result = std::thread::scope(|scope| {
+                let worker = scope.spawn(|| {
+                    send.send(record_issued_cursor(root.path(), cursor))
+                        .unwrap();
+                });
+                // The owner remains locked until a request returns. The old
+                // two-second retry loop cannot complete within this budget.
+                let result = receive.recv_timeout(Duration::from_secs(1));
+                drop(owner);
+                worker.join().unwrap();
+                result.expect("a contended cursor poll must release its worker immediately")
+            });
+            let error = result.expect_err("no cursor can be issued through the occupied lock");
+            assert!(matches!(error, DbError::ResourceBusy(_)));
+            assert_eq!(error.error_code(), "RESOURCE_BUSY");
+            assert!(error.is_recoverable());
+            assert_eq!(
+                std::fs::read(root.path().join(CURSOR_DIRECTORY).join(CURSOR_FILE)).unwrap(),
+                before,
+                "refused publication must leave the durable ceiling unchanged"
+            );
+            record_issued_cursor(root.path(), cursor).unwrap();
+            assert_eq!(read_ceiling(&state).unwrap(), Some(cursor));
+        }
+    }
+
+    #[test]
+    fn startup_cursor_checkpoint_waits_for_publication_admission() {
+        let root = tempfile::tempdir().unwrap();
+        record_issued_cursor(root.path(), 500).unwrap();
+        let state = JournalDirectory::open(root.path(), CURSOR_DIRECTORY, false).unwrap();
+        let owner = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+        owner.lock_exclusive().unwrap();
+        let (started_send, started_receive) = std::sync::mpsc::channel();
+        let (result_send, result_receive) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let source = empty_mailbox();
+                source
+                    .execute_raw(
+                        "INSERT INTO sqlite_sequence(name,seq) VALUES('inbox_delivery_events',501)",
+                    )
+                    .unwrap();
+                started_send.send(()).unwrap();
+                result_send
+                    .send(checkpoint_cursor(&source, root.path()))
+                    .unwrap();
+            });
+            let started = started_receive.recv_timeout(Duration::from_secs(5));
+            let before_release = result_receive.recv_timeout(Duration::from_millis(50));
+            drop(owner);
+            worker.join().unwrap();
+            started.expect("checkpoint worker started");
+            assert!(
+                matches!(
+                    before_release,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                ),
+                "startup checkpoint must retain its bounded wait for the publisher"
+            );
+            result_receive
+                .recv_timeout(Duration::from_secs(1))
+                .expect("checkpoint finished after admission")
+                .expect("checkpoint publication succeeded");
+        });
         assert_eq!(read_ceiling(&state).unwrap(), Some(501));
     }
 
