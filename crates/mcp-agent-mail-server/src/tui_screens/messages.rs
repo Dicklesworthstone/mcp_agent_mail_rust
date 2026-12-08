@@ -55,7 +55,8 @@ use crate::tui_persist::{
 };
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
+    PendingOperatorTask, SearchDebounce, SelectionState, operator_result, operator_task,
+    operator_tool_context,
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -65,9 +66,6 @@ use crate::tui_screens::{
 /// Number of results per page.
 const PAGE_SIZE: usize = 50;
 const MESSAGES_PRESET_SCREEN_ID: &str = "messages";
-
-/// Debounce delay in ticks. Zero means immediate search-as-you-type.
-const DEBOUNCE_TICKS: u8 = 0;
 
 /// Max results to cache.
 const MAX_RESULTS: usize = 1000;
@@ -1247,8 +1245,8 @@ pub struct MessageBrowserScreen {
     last_search: String,
     /// Preset filter the current `results` were fetched under.
     last_filter: MessageFilter,
-    /// Ticks remaining before executing a search after input changes.
-    debounce_remaining: u8,
+    /// Monotonic deadline for coalescing search input.
+    search_debounce: SearchDebounce,
     /// Whether we need to re-query.
     search_dirty: bool,
     /// Lazy-opened DB connection for message queries.
@@ -1353,7 +1351,7 @@ impl MessageBrowserScreen {
             selected_message_ids: SelectionState::new(),
             last_search: String::new(),
             last_filter: MessageFilter::NONE,
-            debounce_remaining: 0,
+            search_debounce: SearchDebounce::default(),
             search_dirty: true, // Initial load
             db_conn: None,
             mailbox_source: None,
@@ -2276,7 +2274,7 @@ impl MessageBrowserScreen {
         if changed {
             // Trigger a re-query with the new mode.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
         }
     }
 
@@ -2319,7 +2317,7 @@ impl MessageBrowserScreen {
         let preset = &QUERY_PRESETS[idx];
         self.search_input.set_value(preset.query);
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
     }
 
     fn preset_names(&self) -> Vec<String> {
@@ -2431,7 +2429,7 @@ impl MessageBrowserScreen {
         }
 
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
     }
 
     fn apply_named_preset(&mut self, name: &str) -> bool {
@@ -3532,7 +3530,7 @@ impl MailScreen for MessageBrowserScreen {
                     KeyCode::Enter => {
                         // Execute search immediately and switch to results
                         self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.search_debounce.clear();
                         self.focus = Focus::ResultList;
                         self.search_input.set_focused(false);
                         return Cmd::None;
@@ -3547,7 +3545,7 @@ impl MailScreen for MessageBrowserScreen {
                         self.search_input.handle_event(event);
                         if self.search_input.value() != before {
                             self.search_dirty = true;
-                            self.debounce_remaining = DEBOUNCE_TICKS;
+                            self.search_debounce.restart();
                         }
                         return Cmd::None;
                     }
@@ -3599,7 +3597,7 @@ impl MailScreen for MessageBrowserScreen {
                         KeyCode::Char('s') if !key.modifiers.contains(Modifiers::CTRL) => {
                             self.show_system_messages = !self.show_system_messages;
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                             return Cmd::None;
                         }
                         // Page navigation
@@ -3701,7 +3699,7 @@ impl MailScreen for MessageBrowserScreen {
                         KeyCode::Char('X') => {
                             self.search_input.clear();
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                             self.preset_index = 0;
                         }
                         _ => {}
@@ -3717,38 +3715,38 @@ impl MailScreen for MessageBrowserScreen {
         self.update_urgent_pulse(tick_count);
         self.promote_pending_message_drag_if_due(state);
         // Debounce search execution
-        if self.search_dirty {
-            if self.debounce_remaining > 0 {
-                self.debounce_remaining -= 1;
-            } else {
-                self.execute_search(state);
-            }
+        if self.search_dirty && self.search_debounce.is_ready() {
+            self.execute_search(state);
         }
 
-        if self.search_method == SearchMethod::Live {
+        if !self.search_dirty && self.search_method == SearchMethod::Live {
             let should_retry_db = self.last_refresh.is_none_or(|t| t.elapsed().as_secs() >= 5);
             if should_retry_db {
                 self.db_conn_attempted = false;
                 self.search_dirty = true;
-                self.debounce_remaining = 0;
+                self.search_debounce.clear();
             }
         }
 
         // Periodic refresh for empty-query mode (every 5 seconds),
         // but only when underlying data has actually changed.
-        if self.search_input.value().is_empty() {
+        if !self.search_dirty && self.search_input.value().is_empty() {
             let should_refresh = self.last_refresh.is_none_or(|t| t.elapsed().as_secs() >= 5);
             if should_refresh {
                 let current_gen = state.data_generation();
                 let dirty = super::dirty_since(&self.last_data_gen, &current_gen);
                 if dirty.any() {
                     self.search_dirty = true;
-                    self.debounce_remaining = 0;
+                    self.search_debounce.clear();
                 }
                 self.last_data_gen = current_gen;
             }
         }
         self.sync_focused_event();
+    }
+
+    fn prefers_fast_tick(&self, _state: &TuiSharedState) -> bool {
+        self.search_dirty && self.search_debounce.prefers_fast_tick()
     }
 
     fn handle_action(&mut self, operation: &str, _context: &str) -> Cmd<MailScreenMsg> {
@@ -3774,7 +3772,7 @@ impl MailScreen for MessageBrowserScreen {
         if operation.starts_with("rethread_message:") {
             // A publication error can follow a committed database move.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
             return;
         }
         if let Some((kind @ ("compose" | "quick_reply"), request_id)) = operation.split_once(':')
@@ -3783,7 +3781,7 @@ impl MailScreen for MessageBrowserScreen {
             // A failed send can still have committed mailbox state. Refresh
             // results on either outcome, even if its original form was closed.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
             if kind == "compose" {
                 let Some(form) = self.compose_form.as_mut().filter(|form| {
                     form.pending
@@ -3826,7 +3824,7 @@ impl MailScreen for MessageBrowserScreen {
             // A failed later recipient does not undo earlier writes. Refresh
             // on either outcome, including when this screen is inactive.
             self.search_dirty = true;
-            self.debounce_remaining = 0;
+            self.search_debounce.clear();
         }
     }
 
@@ -8999,7 +8997,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.focus = Focus::SearchBar;
         screen.search_input.set_focused(true);
-        screen.debounce_remaining = 5;
+        screen.search_debounce.defer_for(Duration::from_secs(5));
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
 
         let enter = Event::Key(ftui::KeyEvent::new(KeyCode::Enter));
@@ -9007,7 +9005,70 @@ first body
 
         assert!(matches!(screen.focus, Focus::ResultList));
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
+    }
+
+    #[test]
+    fn typed_message_search_coalesces_input_and_returns_to_idle_after_results() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        state.push_event(MailEvent::message_received(
+            101,
+            "BlueLake",
+            vec!["RedFox".to_string()],
+            "needle in the inbox",
+            "thread-1",
+            "project",
+            "body",
+        ));
+        let mut screen = MessageBrowserScreen::new();
+        screen.focus = Focus::SearchBar;
+        screen.search_input.set_focused(true);
+        screen.search_dirty = false;
+        // Exercise the actual live-event search, with no database admission.
+        screen.db_conn_attempted = true;
+        assert!(!screen.prefers_fast_tick(&state));
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('n'))), &state);
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now() + Duration::from_secs(60));
+        screen.tick(100_000, &state);
+        assert!(screen.results.is_empty());
+        assert!(screen.last_search.is_empty());
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('e'))), &state);
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now() - Duration::from_millis(1));
+        screen.tick(100_001, &state);
+        assert_eq!(screen.last_search, "ne");
+        assert_eq!(screen.results.len(), 1);
+        assert_eq!(screen.results[0].id, 101);
+        assert!(!screen.search_dirty);
+        assert!(!screen.prefers_fast_tick(&state));
+        let generation = screen.results_generation;
+        screen.tick(100_002, &state);
+        assert_eq!(screen.results_generation, generation);
+    }
+
+    #[test]
+    fn background_message_refresh_preserves_pending_input_deadline() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (query, method) in [("needle", SearchMethod::Live), ("", SearchMethod::None)] {
+            let mut screen = MessageBrowserScreen::new();
+            screen.search_input.set_value(query);
+            screen.search_method = method;
+            screen.search_dirty = true;
+            screen.db_conn_attempted = true;
+            screen.last_refresh = None;
+            let deadline = Instant::now() + Duration::from_secs(60);
+            screen.search_debounce.deadline = Some(deadline);
+
+            screen.tick(1, &state);
+
+            assert!(screen.search_dirty);
+            assert!(screen.db_conn_attempted);
+            assert_eq!(screen.search_debounce.deadline, Some(deadline));
+            assert!(screen.results.is_empty());
+        }
     }
 
     // ── Deep-link routing ───────────────────────────────────────────
@@ -9993,7 +10054,7 @@ first body
         assert_eq!(screen.preset_index, 4);
         assert_eq!(screen.search_input.value(), "error");
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
     }
 
     #[test]
@@ -10167,7 +10228,7 @@ first body
         assert_eq!(screen.search_input.value(), "urgent ack");
         assert_eq!(screen.preset_index, 3);
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
         match &screen.inbox_mode {
             InboxMode::Local(project) => assert_eq!(project, "proj-alpha"),
             InboxMode::Global => panic!("expected local mode from preset"),
@@ -10824,7 +10885,7 @@ first body
         screen.tick(1, &state);
 
         assert!(screen.search_dirty);
-        assert_eq!(screen.debounce_remaining, 0);
+        assert!(screen.search_debounce.is_ready());
         assert!(!screen.db_conn_attempted);
     }
 

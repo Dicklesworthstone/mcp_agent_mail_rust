@@ -29,6 +29,7 @@ use ftui::layout::Rect;
 use ftui_runtime::program::Cmd;
 use std::collections::HashSet;
 use std::hash::Hash;
+use std::time::{Duration, Instant};
 
 use crate::tui_action_menu::ActionEntry;
 use crate::tui_bridge::TuiSharedState;
@@ -36,6 +37,45 @@ pub use crate::tui_screen_registry::*;
 
 // Re-export the Event type that screens use
 pub use ftui::Event;
+
+/// A search deadline independent of the shell's adaptive tick cadence.
+///
+/// User input needs a short, coalescing delay; recovery retries can wait for
+/// seconds without keeping the whole console on its fast tick schedule.
+#[derive(Debug, Default)]
+struct SearchDebounce {
+    deadline: Option<Instant>,
+}
+
+impl SearchDebounce {
+    const INPUT_DELAY: Duration = Duration::from_millis(75);
+
+    fn restart(&mut self) {
+        self.defer_for(Self::INPUT_DELAY);
+    }
+
+    fn defer_for(&mut self, delay: Duration) {
+        self.deadline = Some(Instant::now() + delay);
+    }
+
+    fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    fn remaining_at(&self, now: Instant) -> Duration {
+        self.deadline.map_or(Duration::ZERO, |deadline| {
+            deadline.saturating_duration_since(now)
+        })
+    }
+
+    fn is_ready(&self) -> bool {
+        self.remaining_at(Instant::now()).is_zero()
+    }
+
+    fn prefers_fast_tick(&self) -> bool {
+        self.remaining_at(Instant::now()) <= Self::INPUT_DELAY
+    }
+}
 
 /// Zero-allocation case-insensitive string comparison for sort comparators.
 /// Folds ASCII bytes to lowercase on the fly — no heap allocation per call.
@@ -880,6 +920,43 @@ mod tests {
     use super::*;
     use mcp_agent_mail_core::Config;
     use std::collections::HashSet;
+
+    #[test]
+    fn search_debounce_uses_elapsed_time_instead_of_tick_count() {
+        let start = Instant::now();
+        let mut debounce = SearchDebounce {
+            deadline: Some(start + SearchDebounce::INPUT_DELAY),
+        };
+        for _ in 0..100 {
+            assert_eq!(
+                debounce.remaining_at(start + Duration::from_millis(74)),
+                Duration::from_millis(1),
+            );
+        }
+        assert_eq!(
+            debounce.remaining_at(start + Duration::from_millis(75)),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            debounce.remaining_at(start + Duration::from_secs(1)),
+            Duration::ZERO,
+        );
+        debounce.clear();
+        assert_eq!(debounce.remaining_at(start), Duration::ZERO);
+    }
+
+    #[test]
+    fn search_debounce_does_not_fast_tick_through_recovery_backoff() {
+        let mut debounce = SearchDebounce::default();
+        debounce.defer_for(Duration::from_secs(5));
+        assert!(!debounce.is_ready());
+        assert!(!debounce.prefers_fast_tick());
+
+        debounce.restart();
+        assert!(debounce.prefers_fast_tick());
+        debounce.clear();
+        assert!(debounce.is_ready());
+    }
 
     #[test]
     fn operator_task_defers_work_and_preserves_origin() {

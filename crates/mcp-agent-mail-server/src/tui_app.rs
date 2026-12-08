@@ -1958,7 +1958,7 @@ impl MailAppModel {
 
     fn forward_event_to_active_screen(&mut self, event: &Event) -> Cmd<MailMsg> {
         let current = self.screen_manager.active_screen();
-        if self.screen_panics.borrow().contains_key(&current) {
+        let cmd = if self.screen_panics.borrow().contains_key(&current) {
             // Screen is in error state — 'r' resets it
             if matches!(
                 event,
@@ -1983,6 +1983,15 @@ impl MailAppModel {
             }
         } else {
             Cmd::none()
+        };
+        // Input can create or clear a pending search while the shell is on
+        // its slow idle cadence. Reschedule now, before the next idle tick,
+        // and preserve any command the screen returned.
+        let schedule = self.update_tick_schedule();
+        if matches!(schedule, Cmd::None) {
+            cmd
+        } else {
+            Cmd::batch(vec![cmd, schedule])
         }
     }
 
@@ -3417,9 +3426,14 @@ impl MailAppModel {
     }
 
     fn active_screen_prefers_fast_tick(&self) -> bool {
-        self.screen_manager
-            .active_screen_ref()
-            .is_some_and(|screen| screen.prefers_fast_tick(&self.state))
+        !self
+            .screen_panics
+            .borrow()
+            .contains_key(&self.screen_manager.active_screen())
+            && self
+                .screen_manager
+                .active_screen_ref()
+                .is_some_and(|screen| screen.prefers_fast_tick(&self.state))
     }
 
     fn desired_tick_interval(&self) -> Duration {
@@ -9978,6 +9992,69 @@ mod tests {
             }
             other => panic!("expected batch init command, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn search_input_reschedules_idle_timer_before_the_next_tick() {
+        fn contains_tick(cmd: &Cmd<MailMsg>, interval: Duration) -> bool {
+            match cmd {
+                Cmd::Tick(duration) => *duration == interval,
+                Cmd::Batch(commands) | Cmd::Sequence(commands) => commands
+                    .iter()
+                    .any(|command| contains_tick(command, interval)),
+                _ => false,
+            }
+        }
+
+        let mut model = test_model();
+        // Select the actual search screen without navigation's eager DB read.
+        model.screen_manager.set_active_screen(MailScreenId::Search);
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'X',
+        )))));
+        assert_eq!(model.desired_tick_interval(), IDLE_TICK_INTERVAL);
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            '/',
+        )))));
+        let before_tick = model.tick_count;
+
+        let cmd = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'a',
+        )))));
+        assert!(contains_tick(&cmd, FAST_TICK_INTERVAL));
+        assert_eq!(model.scheduled_tick_interval, FAST_TICK_INTERVAL);
+        assert_eq!(
+            model.tick_count, before_tick,
+            "input must not wait for an idle tick"
+        );
+
+        let cmd = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'b',
+        )))));
+        assert!(
+            !contains_tick(&cmd, FAST_TICK_INTERVAL),
+            "typing must not restart the timer"
+        );
+        model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(
+            KeyCode::Escape,
+        ))));
+        let cleared = model.update(MailMsg::Terminal(Event::Key(KeyEvent::new(KeyCode::Char(
+            'X',
+        )))));
+        assert!(contains_tick(&cleared, IDLE_TICK_INTERVAL));
+        assert_eq!(model.scheduled_tick_interval, IDLE_TICK_INTERVAL);
+    }
+
+    #[test]
+    fn panicked_search_does_not_keep_the_shell_on_fast_ticks() {
+        let mut model = test_model();
+        model.screen_manager.set_active_screen(MailScreenId::Search);
+        assert!(model.active_screen_prefers_fast_tick());
+        model
+            .screen_panics
+            .borrow_mut()
+            .insert(MailScreenId::Search, "failed search".to_string());
+        assert_eq!(model.desired_tick_interval(), IDLE_TICK_INTERVAL);
     }
 
     #[test]

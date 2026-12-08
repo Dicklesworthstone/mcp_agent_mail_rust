@@ -24,7 +24,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use asupersync::Outcome;
 use mcp_agent_mail_core::config::SearchEngine;
@@ -48,7 +48,7 @@ use crate::tui_persist::{
     ScreenFilterPresetStore, configured_console_persist_path,
     load_screen_filter_presets_or_default, save_screen_filter_presets, screen_filter_presets_path,
 };
-use crate::tui_screens::{DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg};
+use crate::tui_screens::{DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg, SearchDebounce};
 
 // ──────────────────────────────────────────────────────────────────────
 // Constants
@@ -69,8 +69,6 @@ fn sanitize_diagnostic_value(value: &str) -> String {
 /// Max results to display.
 const MAX_RESULTS: usize = 200;
 
-/// Debounce delay in ticks for search-as-you-type.
-const DEBOUNCE_TICKS: u8 = 1;
 const SEARCH_DOCK_HIDE_HEIGHT_THRESHOLD: u16 = 8;
 const SEARCH_STACKED_WIDTH_THRESHOLD: u16 = 60;
 const SEARCH_STACKED_MIN_HEIGHT: u16 = 12;
@@ -1467,7 +1465,7 @@ pub struct SearchCockpitScreen {
     last_detail_cache_signature: String,
     /// Counter of markdown renders performed on cache misses.
     preview_markdown_render_count: Cell<u64>,
-    debounce_remaining: u8,
+    search_debounce: SearchDebounce,
     search_dirty: bool,
 
     // Recipes and history
@@ -1575,7 +1573,7 @@ impl SearchCockpitScreen {
             detail_cache_generation: 0,
             last_detail_cache_signature: String::new(),
             preview_markdown_render_count: Cell::new(0),
-            debounce_remaining: 0,
+            search_debounce: SearchDebounce::default(),
             search_dirty: true,
             saved_recipes: Vec::new(),
             query_history: Vec::new(),
@@ -1886,7 +1884,7 @@ impl SearchCockpitScreen {
             .filter(|v| !v.is_empty())
             .map(ToOwned::to_owned);
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
         self.detail_scroll.set(0);
         self.cursor = 0;
     }
@@ -2294,7 +2292,7 @@ impl SearchCockpitScreen {
                     self._db_snapshot_dir = None;
                     self.db_conn_attempted = false;
                     self.search_dirty = true;
-                    self.debounce_remaining = 50; // ~5 s at 100 ms/tick
+                    self.search_debounce.defer_for(Duration::from_secs(5));
                 }
                 return;
             }
@@ -2668,7 +2666,7 @@ impl SearchCockpitScreen {
             FacetSlot::Explain => self.explain_toggle = self.explain_toggle.next(),
         }
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
     }
 
     /// Global → Project → Product → Global. The scope pins to the selected
@@ -2757,7 +2755,7 @@ impl SearchCockpitScreen {
         self.explain_toggle = ExplainToggle::default();
         self.thread_filter = None;
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
     }
 
     fn set_cursor_from_results_click(&mut self, y: u16) {
@@ -3088,7 +3086,7 @@ impl SearchCockpitScreen {
         };
         self.thread_filter.clone_from(&recipe.thread_filter);
         self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.search_debounce.clear();
 
         // Touch the recipe's use count
         if let Some(id) = recipe.id {
@@ -3476,7 +3474,7 @@ impl MailScreen for SearchCockpitScreen {
                         if point_in_rect(self.last_query_area.get(), mouse.x, mouse.y) {
                             self.sort_direction = self.sort_direction.next();
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                             return Cmd::None;
                         }
                         if point_in_rect(self.last_facet_area.get(), mouse.x, mouse.y) {
@@ -3499,7 +3497,7 @@ impl MailScreen for SearchCockpitScreen {
                         if point_in_rect(self.last_query_area.get(), mouse.x, mouse.y) {
                             self.sort_direction = self.sort_direction.prev();
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                             return Cmd::None;
                         }
                         if point_in_rect(self.last_facet_area.get(), mouse.x, mouse.y) {
@@ -3532,7 +3530,7 @@ impl MailScreen for SearchCockpitScreen {
                     }
                     KeyCode::Enter => {
                         self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.search_debounce.clear();
                         self.focus = Focus::ResultList;
                         self.query_input.set_focused(false);
                         self.history_cursor = None;
@@ -3559,7 +3557,7 @@ impl MailScreen for SearchCockpitScreen {
                             self.query_input
                                 .set_value(&self.query_history[next].query_text);
                             self.search_dirty = true;
-                            self.debounce_remaining = DEBOUNCE_TICKS;
+                            self.search_debounce.restart();
                         }
                     }
                     KeyCode::Down => {
@@ -3574,7 +3572,7 @@ impl MailScreen for SearchCockpitScreen {
                                     .set_value(&self.query_history[next].query_text);
                             }
                             self.search_dirty = true;
-                            self.debounce_remaining = DEBOUNCE_TICKS;
+                            self.search_debounce.restart();
                         }
                     }
                     _ => {
@@ -3582,7 +3580,7 @@ impl MailScreen for SearchCockpitScreen {
                         self.query_input.handle_event(event);
                         if self.query_input.value() != before {
                             self.search_dirty = true;
-                            self.debounce_remaining = DEBOUNCE_TICKS;
+                            self.search_debounce.restart();
                             self.history_cursor = None;
                         }
                     }
@@ -3622,7 +3620,7 @@ impl MailScreen for SearchCockpitScreen {
                             FacetSlot::Explain => self.explain_toggle = self.explain_toggle.next(),
                         }
                         self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.search_debounce.clear();
                     }
                     KeyCode::Char('r') => self.reset_facets(),
                     KeyCode::Char('L') => self.query_lab_visible = !self.query_lab_visible,
@@ -3708,12 +3706,12 @@ impl MailScreen for SearchCockpitScreen {
                         KeyCode::Char('t') => {
                             self.doc_kind_filter = self.doc_kind_filter.next();
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                         }
                         KeyCode::Char('i') => {
                             self.importance_filter = self.importance_filter.next();
                             self.search_dirty = true;
-                            self.debounce_remaining = 0;
+                            self.search_debounce.clear();
                         }
                         KeyCode::Char('o') => {
                             if let Some(entry) = self.results.get(self.cursor)
@@ -3776,16 +3774,16 @@ impl MailScreen for SearchCockpitScreen {
         // Search is purely user-driven (debounce-gated), so we track
         // the generation for baseline continuity but do not gate on it.
 
-        if self.search_dirty {
-            if self.debounce_remaining > 0 {
-                self.debounce_remaining -= 1;
-            } else {
-                self.execute_search(state);
-            }
+        if self.search_dirty && self.search_debounce.is_ready() {
+            self.execute_search(state);
         }
         self.sync_focused_event();
 
         self.last_data_gen = current_gen;
+    }
+
+    fn prefers_fast_tick(&self, _state: &TuiSharedState) -> bool {
+        self.search_dirty && self.search_debounce.prefers_fast_tick()
     }
 
     fn focused_event(&self) -> Option<&crate::tui_events::MailEvent> {
@@ -4239,7 +4237,7 @@ impl MailScreen for SearchCockpitScreen {
                 self.thread_filter = Some(tid.clone());
                 self.doc_kind_filter = DocKindFilter::Messages;
                 self.search_dirty = true;
-                self.debounce_remaining = 0;
+                self.search_debounce.clear();
                 true
             }
             DeepLinkTarget::SearchFocused(query) => {
@@ -4248,7 +4246,7 @@ impl MailScreen for SearchCockpitScreen {
                 if !query.is_empty() {
                     self.query_input.set_value(query);
                     self.search_dirty = true;
-                    self.debounce_remaining = 0;
+                    self.search_debounce.clear();
                 }
                 true
             }
@@ -5049,8 +5047,8 @@ fn render_query_bar(
     let in_query = matches!(screen.focus, Focus::QueryBar);
     if content_inner.height >= 3 && (has_active_query || in_query) {
         let state_label = if screen.search_dirty {
-            if screen.debounce_remaining > 0 {
-                format!("pending:{}t", screen.debounce_remaining)
+            if !screen.search_debounce.is_ready() {
+                "pending".to_string()
             } else {
                 "running".to_string()
             }
@@ -6355,6 +6353,69 @@ mod tests {
         assert!(screen.search_dirty);
         assert!(screen.thread_filter.is_none());
         assert!(screen.last_error.is_none());
+    }
+
+    #[test]
+    fn typed_search_requests_fast_ticks_until_its_elapsed_deadline_is_served() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = SearchCockpitScreen::new();
+        screen.search_dirty = false;
+        screen.focus = Focus::QueryBar;
+        screen.query_input.set_focused(true);
+        assert!(!screen.prefers_fast_tick(&state));
+
+        // An incomplete phrase exercises real query validation without
+        // requiring a database just to verify the UI scheduling contract.
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('"'))), &state);
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now() + Duration::from_secs(60));
+        screen.tick(100_000, &state);
+        assert_eq!(
+            screen.search_exec_count, 0,
+            "ticks cannot consume a deadline"
+        );
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('a'))), &state);
+        assert!(
+            screen.prefers_fast_tick(&state),
+            "new input replaces backoff"
+        );
+        screen.search_debounce.deadline = Some(Instant::now() - Duration::from_millis(1));
+        screen.tick(100_001, &state);
+        assert_eq!(screen.search_exec_count, 1);
+        assert_eq!(screen.last_query, "\"a");
+        assert!(
+            screen
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("Unbalanced quotes")
+        );
+        assert!(!screen.prefers_fast_tick(&state));
+
+        for tick in 100_002..100_022 {
+            screen.tick(tick, &state);
+        }
+        assert_eq!(
+            screen.search_exec_count, 1,
+            "idle ticks never repeat the query"
+        );
+    }
+
+    #[test]
+    fn search_recovery_delay_keeps_idle_cadence_and_enter_bypasses_it() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = SearchCockpitScreen::new();
+        screen.search_debounce.defer_for(Duration::from_secs(5));
+        assert!(!screen.prefers_fast_tick(&state));
+        screen.tick(100_000, &state);
+        assert_eq!(screen.search_exec_count, 0);
+
+        screen.focus = Focus::QueryBar;
+        screen.query_input.set_focused(true);
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Enter)), &state);
+        assert!(screen.search_debounce.is_ready());
+        assert!(screen.prefers_fast_tick(&state));
     }
 
     #[test]
