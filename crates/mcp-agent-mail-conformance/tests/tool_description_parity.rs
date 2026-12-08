@@ -4,7 +4,10 @@
 //! tool prose and may revise it freely. The fixture remains useful for proving
 //! that supported tools and their legacy input shapes have not been removed.
 
-use fastmcp::{Cx, ListToolsParams, McpContext, Tool};
+use fastmcp::legacy_2024::LegacyResourceContent;
+use fastmcp::{Cx, ListToolsParams, McpContext, ReadResourceParams, Tool};
+use fastmcp_core::SessionState;
+use mcp_agent_mail_tools::resources::{ToolDirectory, ToolMetricsResponse};
 use serde::Deserialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -89,6 +92,88 @@ fn description_matches_fixture(expected: &str, actual: &str) -> bool {
         || actual
             .strip_prefix(expected)
             .is_some_and(|suffix| suffix.starts_with("\n\n"))
+}
+
+fn tool_contract_errors(tool: &Tool) -> Vec<String> {
+    let mut errors = Vec::new();
+    if tool
+        .description
+        .as_deref()
+        .is_none_or(|description| description.trim().is_empty())
+    {
+        errors.push(format!("[{}] empty description", tool.name));
+    }
+    if tool.input_schema.get("type").and_then(Value::as_str) != Some("object")
+        || !tool
+            .input_schema
+            .get("properties")
+            .is_some_and(Value::is_object)
+    {
+        errors.push(format!("[{}] invalid input schema", tool.name));
+    }
+    errors
+}
+
+fn tool_surface_errors(
+    config: &mcp_agent_mail_core::Config,
+    tools: &[Tool],
+    directory: &ToolDirectory,
+    metrics: &ToolMetricsResponse,
+) -> Vec<String> {
+    let expected: BTreeSet<&str> = mcp_agent_mail_tools::TOOL_SPECS
+        .iter()
+        .filter(|spec| config.should_expose_tool(spec.name, spec.cluster))
+        .map(|spec| spec.name)
+        .collect();
+    let registered: BTreeSet<&str> = tools.iter().map(|tool| tool.name.as_str()).collect();
+    let mut errors = Vec::new();
+    if registered != expected || registered.len() != tools.len() {
+        errors.push("registered tools differ from the canonical filtered inventory".to_string());
+    }
+    for tool in tools {
+        errors.extend(tool_contract_errors(tool));
+    }
+    let metric_names: BTreeSet<&str> = metrics
+        .tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect();
+    if metric_names != registered || metric_names.len() != metrics.tools.len() {
+        errors.push("metric inventory differs from registered tools".to_string());
+    }
+    for metric in &metrics.tools {
+        let Some(spec) = mcp_agent_mail_tools::tool_spec(&metric.name) else {
+            errors.push(format!("[{}] unknown metric tool", metric.name));
+            continue;
+        };
+        if metric.cluster != spec.cluster
+            || metric.complexity != spec.metadata.complexity
+            || !metric.capabilities.iter().map(String::as_str).eq(spec
+                .metadata
+                .capabilities
+                .iter()
+                .copied())
+        {
+            errors.push(format!("[{}] incorrect metric metadata", metric.name));
+        }
+    }
+    let mut directory_names = BTreeSet::new();
+    for cluster in &directory.clusters {
+        for tool in &cluster.tools {
+            if !directory_names.insert(tool.name.as_str()) {
+                errors.push(format!("[{}] duplicated directory entry", tool.name));
+            }
+            if mcp_agent_mail_tools::tool_spec(&tool.name)
+                .is_none_or(|spec| spec.directory_section != cluster.name)
+            {
+                errors.push(format!("[{}] incorrect directory section", tool.name));
+            }
+        }
+    }
+    if directory_names != registered {
+        errors.push("directory inventory differs from registered tools".to_string());
+    }
+    errors
 }
 
 fn normalized_required(schema: &Value) -> BTreeSet<String> {
@@ -343,8 +428,14 @@ fn supported_tools_have_rust_owned_descriptions() {
     for rust_name in rust_by_name.keys() {
         if !fixture_names.contains(rust_name.as_str()) {
             if TOOLS_WITHOUT_SHARED_DESCRIPTION_FIXTURE.contains(&rust_name.as_str()) {
-                eprintln!("RUST-NATIVE: {rust_name} (not in Python fixture)");
-                passed += 1;
+                let errors = tool_contract_errors(rust_by_name[rust_name]);
+                if errors.is_empty() {
+                    eprintln!("RUST-NATIVE: {rust_name} (description and schema verified)");
+                    passed += 1;
+                } else {
+                    failures.extend(errors);
+                    failed += 1;
+                }
                 continue;
             }
             eprintln!("EXTRA: {rust_name} (unexpected Rust-only tool)");
@@ -550,6 +641,140 @@ fn rust_tool_count_matches_expected() {
 // ──────────────────────────────────────────────────────────────────────────────
 // Per-cluster tests for granular reporting
 // ──────────────────────────────────────────────────────────────────────────────
+
+/// Read registered resources and tools/list under the same configuration,
+/// including both sides of custom cluster filtering.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn router_tool_inventory_metrics_and_directory_agree_across_profiles() {
+    let _lock = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let temp = tempfile::tempdir().expect("private tooling resource fixture");
+    let database_url = format!("sqlite://{}", temp.path().join("mail.sqlite3").display());
+    let storage_root = temp.path().join("archive").display().to_string();
+    for (profile, mode, clusters, selected_tools) in [
+        ("full", "include", "", ""),
+        ("core", "include", "", ""),
+        ("minimal", "include", "", ""),
+        ("messaging", "include", "", ""),
+        ("custom", "include", "identity", "search_messages"),
+        ("custom", "include", "contact", ""),
+        ("custom", "exclude", "identity", "mark_all_read"),
+    ] {
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &database_url),
+                ("STORAGE_ROOT", &storage_root),
+                ("WORKTREES_ENABLED", "true"),
+                ("TOOLS_FILTER_ENABLED", "true"),
+                ("TOOLS_FILTER_PROFILE", profile),
+                ("TOOLS_FILTER_MODE", mode),
+                ("TOOLS_FILTER_CLUSTERS", clusters),
+                ("TOOLS_FILTER_TOOLS", selected_tools),
+            ],
+            || {
+                let config = mcp_agent_mail_core::Config::get();
+                let router = mcp_agent_mail_server::build_server(&config).into_router();
+                let context = McpContext::new(Cx::for_testing(), 1);
+                let tools = router
+                    .handle_tools_list(&context, ListToolsParams::default(), None)
+                    .expect("list filtered tools")
+                    .tools;
+                let read_resource = |uri: &str| -> Value {
+                    let result = fastmcp_core::block_on(router.handle_resources_read(
+                        &context,
+                        &ReadResourceParams {
+                            uri: uri.to_string(),
+                            meta: None,
+                        },
+                        SessionState::new(),
+                        None,
+                        None,
+                    ))
+                    .unwrap_or_else(|error| panic!("{uri}: {error}"));
+                    assert_eq!(result.contents.len(), 1, "{uri}");
+                    let LegacyResourceContent::Text { text, .. } = &result.contents[0] else {
+                        panic!("{uri}: expected JSON text");
+                    };
+                    serde_json::from_str(text).expect("tooling resource JSON")
+                };
+                let directory: ToolDirectory =
+                    serde_json::from_value(read_resource("resource://tooling/directory"))
+                        .expect("directory wire shape");
+                let metrics: ToolMetricsResponse =
+                    serde_json::from_value(read_resource("resource://tooling/metrics"))
+                        .expect("metrics wire shape");
+                let errors = tool_surface_errors(&config, &tools, &directory, &metrics);
+                assert!(
+                    errors.is_empty(),
+                    "profile={profile} mode={mode} clusters={clusters}: {errors:?}"
+                );
+                eprintln!(
+                    "tooling profile={profile} mode={mode} clusters={clusters} tools={} verified",
+                    tools.len()
+                );
+
+                if profile == "full" {
+                    assert_eq!(tools.len(), 47);
+                    let mut missing_metadata = metrics.clone();
+                    missing_metadata
+                        .tools
+                        .retain(|tool| tool.name != "rotate_agent_token");
+                    assert!(
+                        tool_surface_errors(&config, &tools, &directory, &missing_metadata)
+                            .iter()
+                            .any(|error| error.contains("metric inventory"))
+                    );
+
+                    let mut misplaced = directory.clone();
+                    let contacts = misplaced
+                        .clusters
+                        .iter_mut()
+                        .find(|cluster| cluster.name == "Contact Governance")
+                        .unwrap();
+                    let policy_index = contacts
+                        .tools
+                        .iter()
+                        .position(|tool| tool.name == "set_contact_policy")
+                        .unwrap();
+                    let policy = contacts.tools.remove(policy_index);
+                    misplaced
+                        .clusters
+                        .iter_mut()
+                        .find(|cluster| cluster.name == "Identity & Directory")
+                        .unwrap()
+                        .tools
+                        .push(policy);
+                    assert!(
+                        tool_surface_errors(&config, &tools, &misplaced, &metrics)
+                            .iter()
+                            .any(|error| error.contains("set_contact_policy] incorrect directory"))
+                    );
+
+                    let mut undocumented = tools.clone();
+                    let credential = undocumented
+                        .iter_mut()
+                        .find(|tool| tool.name == "revoke_agent_token")
+                        .unwrap();
+                    credential.description = Some("  ".to_string());
+                    credential.input_schema = serde_json::json!({"type": "string"});
+                    let errors = tool_surface_errors(&config, &undocumented, &directory, &metrics);
+                    assert!(
+                        errors
+                            .iter()
+                            .any(|error| error.contains("empty description"))
+                    );
+                    assert!(
+                        errors
+                            .iter()
+                            .any(|error| error.contains("invalid input schema"))
+                    );
+                }
+            },
+        );
+    }
+}
 
 /// Infrastructure cluster: `health_check`, `ensure_project`, `install_precommit_guard`, `uninstall_precommit_guard`
 #[test]

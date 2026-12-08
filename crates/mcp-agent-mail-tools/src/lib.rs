@@ -4182,78 +4182,128 @@ pub mod clusters {
     pub const BUILD_SLOTS: &str = "build_slots";
 }
 
-/// Tool name → cluster mapping used for filtering and tooling metadata.
-pub const TOOL_CLUSTER_MAP: &[(&str, &str)] = &[
-    // Infrastructure
-    ("health_check", clusters::INFRASTRUCTURE),
-    ("ensure_project", clusters::INFRASTRUCTURE),
-    ("install_precommit_guard", clusters::INFRASTRUCTURE),
-    ("uninstall_precommit_guard", clusters::INFRASTRUCTURE),
-    // Identity
-    ("register_agent", clusters::IDENTITY),
-    ("create_agent_identity", clusters::IDENTITY),
-    ("rotate_agent_token", clusters::IDENTITY),
-    ("revoke_agent_token", clusters::IDENTITY),
-    ("retire_agent", clusters::IDENTITY),
-    ("unretire_agent", clusters::IDENTITY),
-    ("deregister_agent", clusters::IDENTITY),
-    ("whois", clusters::IDENTITY),
-    ("resolve_pane_identity", clusters::IDENTITY),
-    ("cleanup_pane_identities", clusters::IDENTITY),
-    ("list_agents", clusters::IDENTITY),
-    // Messaging
-    ("send_message", clusters::MESSAGING),
-    ("reply_message", clusters::MESSAGING),
-    ("fetch_inbox", clusters::MESSAGING),
-    ("fetch_topic", clusters::MESSAGING),
-    ("fetch_inbox_events", clusters::MESSAGING),
-    ("mark_message_read", clusters::MESSAGING),
-    ("mark_all_read", clusters::MESSAGING),
-    ("acknowledge_message", clusters::MESSAGING),
-    ("get_message_delivery_receipt", clusters::MESSAGING),
-    // Contact
-    ("request_contact", clusters::CONTACT),
-    ("respond_contact", clusters::CONTACT),
-    ("list_contacts", clusters::CONTACT),
-    ("set_contact_policy", clusters::CONTACT),
-    // File reservations
-    (
-        "check_file_reservation_conflicts",
-        clusters::FILE_RESERVATIONS,
-    ),
-    ("file_reservation_paths", clusters::FILE_RESERVATIONS),
-    ("release_file_reservations", clusters::FILE_RESERVATIONS),
-    ("renew_file_reservations", clusters::FILE_RESERVATIONS),
-    (
-        "force_release_file_reservation",
-        clusters::FILE_RESERVATIONS,
-    ),
-    // Search
-    ("search_messages", clusters::SEARCH),
-    ("summarize_thread", clusters::SEARCH),
-    // Workflow macros
-    ("macro_start_session", clusters::WORKFLOW_MACROS),
-    ("macro_prepare_thread", clusters::WORKFLOW_MACROS),
-    ("macro_file_reservation_cycle", clusters::WORKFLOW_MACROS),
-    ("macro_contact_handshake", clusters::WORKFLOW_MACROS),
-    // Product bus
-    ("ensure_product", clusters::PRODUCT_BUS),
-    ("products_link", clusters::PRODUCT_BUS),
-    ("search_messages_product", clusters::PRODUCT_BUS),
-    ("fetch_inbox_product", clusters::PRODUCT_BUS),
-    ("summarize_thread_product", clusters::PRODUCT_BUS),
-    // Build slots
-    ("acquire_build_slot", clusters::BUILD_SLOTS),
-    ("renew_build_slot", clusters::BUILD_SLOTS),
-    ("release_build_slot", clusters::BUILD_SLOTS),
-];
+/// Canonical classification of an exposed tool.
+///
+/// Filtering, instrumentation and directory placement share this descriptor.
+/// The directory's richer usage guidance remains alongside its resource.
+#[derive(Debug, Clone)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub cluster: &'static str,
+    pub directory_section: &'static str,
+    pub metadata: metrics::ToolMeta,
+}
+
+macro_rules! define_tool_specs {
+    ($($cluster:ident => $section:literal {
+        $($name:literal => ([$($capability:literal),* $(,)?], $complexity:literal)),+ $(,)?
+    })+) => {
+        /// The complete tool inventory and its machine-readable classification.
+        pub const TOOL_SPECS: &[ToolSpec] = &[
+            $($(ToolSpec {
+                name: $name,
+                cluster: clusters::$cluster,
+                directory_section: $section,
+                metadata: metrics::ToolMeta {
+                    capabilities: &[$($capability),*],
+                    complexity: $complexity,
+                },
+            },)+)+
+        ];
+
+        /// Tool name → cluster mapping used for filtering and instrumentation.
+        pub const TOOL_CLUSTER_MAP: &[(&str, &str)] = &[
+            $($(($name, clusters::$cluster),)+)+
+        ];
+
+        pub(crate) const TOOL_METADATA: &[(&str, metrics::ToolMeta)] = &[
+            $($(($name, metrics::ToolMeta {
+                capabilities: &[$($capability),*],
+                complexity: $complexity,
+            }),)+)+
+        ];
+    };
+}
+
+// Keep the established instrumentation order: metric indexes are shared by
+// counters, latency histograms and the instrumented tool handlers.
+define_tool_specs! {
+    INFRASTRUCTURE => "Infrastructure & Workspace Setup" {
+        "health_check" => (["infrastructure"], "low"),
+        "ensure_project" => (["infrastructure", "storage"], "low"),
+        "install_precommit_guard" => (["infrastructure", "repository"], "medium"),
+        "uninstall_precommit_guard" => (["infrastructure", "repository"], "medium"),
+    }
+    IDENTITY => "Identity & Directory" {
+        "register_agent" => (["identity"], "medium"),
+        "create_agent_identity" => (["identity"], "medium"),
+        "rotate_agent_token" => (["identity", "write"], "medium"),
+        "revoke_agent_token" => (["identity", "write"], "medium"),
+        "retire_agent" => (["identity", "write"], "medium"),
+        "unretire_agent" => (["identity", "write"], "medium"),
+        "deregister_agent" => (["identity", "write"], "medium"),
+        "whois" => (["audit", "identity"], "medium"),
+        "resolve_pane_identity" => (["identity"], "low"),
+        "cleanup_pane_identities" => (["identity"], "low"),
+        "list_agents" => (["audit", "identity"], "medium"),
+    }
+    MESSAGING => "Messaging Lifecycle" {
+        "send_message" => (["messaging", "write"], "medium"),
+        "reply_message" => (["messaging", "write"], "medium"),
+        "fetch_inbox" => (["messaging", "read"], "medium"),
+        "fetch_topic" => (["messaging", "read"], "medium"),
+        "fetch_inbox_events" => (["messaging", "read"], "medium"),
+        "mark_message_read" => (["messaging", "read"], "medium"),
+        "mark_all_read" => (["messaging", "write"], "medium"),
+        "acknowledge_message" => (["ack", "messaging"], "medium"),
+        "get_message_delivery_receipt" => (["messaging", "read"], "low"),
+    }
+    CONTACT => "Contact Governance" {
+        "request_contact" => (["contact"], "medium"),
+        "respond_contact" => (["contact"], "medium"),
+        "list_contacts" => (["audit", "contact"], "medium"),
+        "set_contact_policy" => (["configure", "contact"], "medium"),
+    }
+    FILE_RESERVATIONS => "File Reservations & Workspace Guardrails" {
+        "check_file_reservation_conflicts" => (["audit", "file_reservations", "read", "repository"], "medium"),
+        "file_reservation_paths" => (["file_reservations", "repository"], "medium"),
+        "release_file_reservations" => (["file_reservations"], "medium"),
+        "renew_file_reservations" => (["file_reservations"], "medium"),
+        "force_release_file_reservation" => (["file_reservations", "repository"], "medium"),
+    }
+    SEARCH => "Search & Summaries" {
+        "search_messages" => (["search"], "medium"),
+        "summarize_thread" => (["search", "summarization"], "medium"),
+    }
+    WORKFLOW_MACROS => "Workflow Macros" {
+        "macro_start_session" => (["file_reservations", "identity", "messaging", "workflow"], "medium"),
+        "macro_prepare_thread" => (["messaging", "summarization", "workflow"], "medium"),
+        "macro_file_reservation_cycle" => (["file_reservations", "repository", "workflow"], "medium"),
+        "macro_contact_handshake" => (["contact", "messaging", "workflow"], "medium"),
+    }
+    PRODUCT_BUS => "Product Bus" {
+        "ensure_product" => (["product"], "medium"),
+        "products_link" => (["product"], "medium"),
+        "search_messages_product" => (["search"], "medium"),
+        "fetch_inbox_product" => (["messaging", "read"], "medium"),
+        "summarize_thread_product" => (["search", "summarization"], "medium"),
+    }
+    BUILD_SLOTS => "Build Slots" {
+        "acquire_build_slot" => (["build"], "medium"),
+        "renew_build_slot" => (["build"], "medium"),
+        "release_build_slot" => (["build"], "medium"),
+    }
+}
+
+/// Look up the shared descriptor for a registered tool.
+#[must_use]
+pub fn tool_spec(tool_name: &str) -> Option<&'static ToolSpec> {
+    TOOL_SPECS.iter().find(|spec| spec.name == tool_name)
+}
 
 #[must_use]
 pub fn tool_cluster(tool_name: &str) -> Option<&'static str> {
-    TOOL_CLUSTER_MAP
-        .iter()
-        .find(|(name, _)| *name == tool_name)
-        .map(|(_, cluster)| *cluster)
+    tool_spec(tool_name).map(|spec| spec.cluster)
 }
 
 /// Shared harness for unit tests that drive tools against a private mailbox.
@@ -4538,6 +4588,28 @@ mod tests {
                 "tool_cluster({name}) should match TOOL_CLUSTER_MAP"
             );
         }
+    }
+
+    #[test]
+    fn tool_specs_have_unique_complete_classifications() {
+        let mut names = std::collections::BTreeSet::new();
+        let mut sections = std::collections::BTreeMap::new();
+        for spec in TOOL_SPECS {
+            assert!(names.insert(spec.name), "duplicate tool: {}", spec.name);
+            assert!(!spec.metadata.capabilities.is_empty(), "{}", spec.name);
+            assert!(
+                matches!(spec.metadata.complexity, "low" | "medium" | "high"),
+                "{} has invalid complexity",
+                spec.name
+            );
+            if let Some(section) = sections.insert(spec.cluster, spec.directory_section) {
+                assert_eq!(section, spec.directory_section, "{}", spec.cluster);
+            }
+        }
+        assert_eq!(names.len(), 47);
+        assert_eq!(sections.len(), 9);
+        assert_eq!(TOOL_CLUSTER_MAP.len(), names.len());
+        assert_eq!(metrics::TOOL_META_MAP.len(), names.len());
     }
 
     // -- patterns_overlap tests --

@@ -1153,9 +1153,57 @@ pub struct ToolDirectory {
     pub playbooks: Vec<Playbook>,
 }
 
+/// Place descriptive entries using the same classification as tool filtering.
+///
+/// Preserve each section's existing presentation order and append relocated
+/// entries. Refuse incomplete or duplicated documentation instead of silently
+/// advertising a partial tool inventory.
+fn place_directory_tools(clusters: &mut [ToolCluster]) -> McpResult<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut relocated = Vec::new();
+    for cluster in clusters.iter_mut() {
+        for tool in std::mem::take(&mut cluster.tools) {
+            let spec = crate::tool_spec(&tool.name).ok_or_else(|| {
+                McpError::internal_error(format!(
+                    "Tool directory has an unknown tool: {}",
+                    tool.name
+                ))
+            })?;
+            if !seen.insert(spec.name) {
+                return Err(McpError::internal_error(format!(
+                    "Tool directory repeats tool: {}",
+                    spec.name
+                )));
+            }
+            if spec.directory_section == cluster.name {
+                cluster.tools.push(tool);
+            } else {
+                relocated.push((spec.directory_section, tool));
+            }
+        }
+    }
+    for spec in crate::TOOL_SPECS {
+        if !seen.contains(spec.name) {
+            return Err(McpError::internal_error(format!(
+                "Tool directory is missing tool: {}",
+                spec.name
+            )));
+        }
+    }
+    for (section, tool) in relocated {
+        let cluster = clusters
+            .iter_mut()
+            .find(|cluster| cluster.name == section)
+            .ok_or_else(|| {
+                McpError::internal_error(format!("Tool directory is missing section: {section}"))
+            })?;
+        cluster.tools.push(tool);
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines)]
-fn build_tool_directory() -> ToolDirectory {
-    let config = &Config::get();
+fn build_tool_directory(config: &Config) -> McpResult<ToolDirectory> {
     let output_formats = OutputFormats {
         default: "json".to_string(),
         tool_param: "format".to_string(),
@@ -1773,6 +1821,8 @@ fn build_tool_directory() -> ToolDirectory {
         },
     ];
 
+    place_directory_tools(&mut clusters)?;
+
     if config.tool_filter.enabled {
         for cluster in &mut clusters {
             cluster
@@ -1829,13 +1879,13 @@ fn build_tool_directory() -> ToolDirectory {
         },
     ];
 
-    ToolDirectory {
+    Ok(ToolDirectory {
         generated_at: None,
         metrics_uri: "resource://tooling/metrics".to_string(),
         output_formats,
         clusters,
         playbooks,
-    }
+    })
 }
 
 /// Get tool directory with cluster/capability metadata.
@@ -1844,7 +1894,7 @@ fn build_tool_directory() -> ToolDirectory {
     description = "Provide a clustered view of exposed MCP tools to combat option overload.\n\nThe directory groups tools by workflow, outlines primary use cases,\nhighlights nearby alternatives, and shares starter playbooks so agents\ncan focus on the verbs relevant to their immediate task."
 )]
 pub fn tooling_directory(_ctx: &McpContext) -> McpResult<String> {
-    let directory = build_tool_directory();
+    let directory = build_tool_directory(&Config::get())?;
 
     serde_json::to_string(&directory)
         .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
@@ -13778,7 +13828,9 @@ mod resource_shape_tests {
 
     #[test]
     fn tooling_directory_marks_read_receipt_tools_as_write_capability() {
-        let directory = build_tool_directory();
+        let mut config = Config::default();
+        config.tool_filter.enabled = false;
+        let directory = build_tool_directory(&config).expect("complete tool directory");
         let find_tool = |name: &str| {
             directory
                 .clusters
@@ -13804,6 +13856,56 @@ mod resource_shape_tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn tooling_directory_uses_canonical_sections_and_rejects_incomplete_guidance() {
+        let config = Config::default();
+        let directory = build_tool_directory(&config).expect("complete tool directory");
+        let identity = directory
+            .clusters
+            .iter()
+            .find(|cluster| cluster.name == "Identity & Directory")
+            .expect("identity section");
+        let contacts = directory
+            .clusters
+            .iter()
+            .find(|cluster| cluster.name == "Contact Governance")
+            .expect("contact section");
+        assert_eq!(identity.tools.len(), 11);
+        assert_eq!(contacts.tools.len(), 4);
+        assert!(
+            contacts
+                .tools
+                .iter()
+                .any(|tool| tool.name == "set_contact_policy")
+        );
+        for cluster in &directory.clusters {
+            for tool in &cluster.tools {
+                assert_eq!(
+                    crate::tool_spec(&tool.name).unwrap().directory_section,
+                    cluster.name,
+                    "{}",
+                    tool.name
+                );
+            }
+        }
+
+        let mut missing = directory.clusters.clone();
+        for cluster in &mut missing {
+            cluster
+                .tools
+                .retain(|tool| tool.name != "rotate_agent_token");
+        }
+        let error = place_directory_tools(&mut missing).expect_err("missing guidance must fail");
+        assert!(error.message.contains("rotate_agent_token"));
+
+        let mut duplicated = directory.clusters;
+        let duplicate = duplicated[0].tools[0].clone();
+        duplicated[0].tools.push(duplicate);
+        let error =
+            place_directory_tools(&mut duplicated).expect_err("duplicate guidance must fail");
+        assert!(error.message.contains("repeats tool"));
     }
 
     #[test]
