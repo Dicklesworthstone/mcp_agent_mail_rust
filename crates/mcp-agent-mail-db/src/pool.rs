@@ -42366,7 +42366,7 @@ mod tests {
         let outcome = crate::reconstruct::apply_archive_ahead_delta(&primary, &storage_root, 64)
             .expect("apply");
         assert!(
-            matches!(outcome, crate::reconstruct::ArchiveDeltaApplyOutcome::NotApplicable(ref r) if r.contains("failed to parse")),
+            matches!(outcome, crate::reconstruct::ArchiveDeltaApplyOutcome::NotApplicable(ref r) if r.contains("could not be read or parsed")),
             "{outcome:?}"
         );
         assert_eq!(
