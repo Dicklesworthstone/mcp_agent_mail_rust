@@ -13068,7 +13068,9 @@ fn read_and_archive_inbox_delivery_events(
                 Some(oldest_available),
                 Err(DbError::invalid(
                     "after",
-                    format!("cursor_expired after={after} oldest_available_cursor={oldest_available}"),
+                    format!(
+                        "cursor_expired after={after} oldest_available_cursor={oldest_available}"
+                    ),
                 )),
             )
         }
@@ -24561,17 +24563,15 @@ mod tests {
             let witness_after = std::fs::read(&witness_path).unwrap();
             let published: serde_json::Value = serde_json::from_slice(&witness_after).unwrap();
             assert_eq!(
-                published["issued_through"],
-                2,
+                published["issued_through"], 2,
                 "{case}: cancellation must retain the conservative durable ceiling"
             );
             drop(conn);
 
             // A live request can reuse the clean checkout and receive the
             // same page or typed restart coordinates without rewriting it.
-            let retry = runtime.block_on(fetch_inbox_delivery_events(
-                &cx, &pool, 1, 1, position, 2,
-            ));
+            let retry =
+                runtime.block_on(fetch_inbox_delivery_events(&cx, &pool, 1, 1, position, 2));
             match (expected, retry) {
                 (Ok(expected), Outcome::Ok(actual)) => assert_eq!(actual, expected, "{case}"),
                 (
@@ -24603,7 +24603,11 @@ mod tests {
                     panic!("{case}: expected {expected:?}, received {actual:?}");
                 }
             }
-            assert_eq!(std::fs::read(witness_path).unwrap(), witness_after, "{case}");
+            assert_eq!(
+                std::fs::read(witness_path).unwrap(),
+                witness_after,
+                "{case}"
+            );
         }
     }
 
@@ -24615,13 +24619,19 @@ mod tests {
             cx: &'a Cx,
             target: &'a str,
             occurrence: usize,
+            direct_after: Option<i64>,
             seen: std::cell::Cell<usize>,
             queries_after_cancel: std::cell::Cell<usize>,
             releases_after_cancel: std::cell::Cell<usize>,
         }
         impl Interrupt<'_> {
-            fn after(&self, sql: &str) {
-                if sql.starts_with(self.target) {
+            fn after(&self, sql: &str, params: &[Value]) {
+                let matches_direct_page = self.direct_after.is_none_or(|after| {
+                    sql.contains("FROM inbox_delivery_events AS e WHERE e.agent_id = ?1")
+                        && sql.ends_with(&format!("LIMIT {}", crate::sync::inbox::PAGE_SIZE))
+                        && matches!(params.get(1), Some(Value::BigInt(value)) if *value == after)
+                });
+                if sql.starts_with(self.target) && matches_direct_page {
                     self.seen.set(self.seen.get() + 1);
                     if self.seen.get() == self.occurrence {
                         self.cx.set_cancel_requested(true);
@@ -24636,7 +24646,7 @@ mod tests {
                         .set(self.queries_after_cancel.get() + 1);
                 }
                 let rows = self.conn.query_sync(sql, params)?;
-                self.after(sql);
+                self.after(sql, params);
                 Ok(rows)
             }
 
@@ -24646,7 +24656,7 @@ mod tests {
                         .set(self.releases_after_cancel.get() + 1);
                 }
                 self.conn.execute_raw(sql)?;
-                self.after(sql);
+                self.after(sql, &[]);
                 Ok(())
             }
         }
@@ -24707,15 +24717,18 @@ mod tests {
             0
         );
 
-        for (target, occurrence) in [
-            ("SELECT tail_seq AS tail_cursor", 1),
-            // The oldest-key metadata query has LIMIT 1, but shares this
-            // projection. Two metadata probes precede the first direct page;
-            // the fourth match is the second actual event page.
-            ("SELECT e.seq, e.project_id, e.agent_id", 4),
-            ("SELECT id, project_id, sender_id, created_ts, subject", 1),
-            ("SELECT id, name FROM agents", 1),
-            ("RELEASE SAVEPOINT am_inbox_read", 1),
+        for (target, occurrence, direct_after) in [
+            ("SELECT tail_seq AS tail_cursor", 1, None),
+            // Cancel the actual direct continuation after its first fetched
+            // batch, regardless of interleaved shared or metadata probes.
+            ("SELECT e.seq, e.project_id, e.agent_id", 1, Some(page_size)),
+            (
+                "SELECT id, project_id, sender_id, created_ts, subject",
+                1,
+                None,
+            ),
+            ("SELECT id, name FROM agents", 1, None),
+            ("RELEASE SAVEPOINT am_inbox_read", 1, None),
         ] {
             // A nested reader must leave its caller's transaction and
             // query-only policy intact even when cancellation is observed.
@@ -24726,6 +24739,7 @@ mod tests {
                 cx: &cancelled,
                 target,
                 occurrence,
+                direct_after,
                 seen: std::cell::Cell::new(0),
                 queries_after_cancel: std::cell::Cell::new(0),
                 releases_after_cancel: std::cell::Cell::new(0),

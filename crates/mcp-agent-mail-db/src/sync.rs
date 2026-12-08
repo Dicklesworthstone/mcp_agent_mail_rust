@@ -4460,6 +4460,371 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn delivery_cursor_merges_early_shared_mail_before_later_direct_orphans() {
+        let mut controls = Vec::new();
+        let mut work = Vec::new();
+        for orphan_count in [256_i64, 1024] {
+            let conn = test_conn();
+            let project = insert_project(&conn);
+            let sender = insert_agent(&conn, project, "Sender");
+            let viewer = insert_agent(&conn, project, "Viewer");
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            let mut messages = Vec::new();
+            for thread in [
+                "shared-one",
+                "shared-two",
+                "shared-three",
+                "shared-four",
+                "shared-five",
+            ] {
+                let message = insert_message(&conn, project, sender, thread);
+                conn.execute_sync(
+                    "INSERT INTO project_mailbox_deliveries \
+                     (message_id,project_id,kind,delivered_ts) VALUES(?,?,'to',1000000)",
+                    &[Value::BigInt(message), Value::BigInt(project)],
+                )
+                .unwrap();
+                conn.execute_sync(
+                    crate::project_mailbox::INSERT_PROJECT_MAILBOX_EVENT_SQL,
+                    &[
+                        Value::BigInt(project),
+                        Value::BigInt(message),
+                        Value::BigInt(1_000_000),
+                    ],
+                )
+                .unwrap();
+                messages.push(message);
+            }
+            let foreign_project = project + 1;
+            conn.execute_sync(
+                "INSERT INTO projects(id,slug,human_key,created_at) \
+                 VALUES(?,'foreign-cursor','/tmp/foreign-cursor',1000000)",
+                &[Value::BigInt(foreign_project)],
+            )
+            .unwrap();
+            let foreign_agent = insert_agent(&conn, foreign_project, "Foreign");
+            let foreign_message = insert_message(&conn, foreign_project, foreign_agent, "foreign");
+            conn.execute_sync(
+                "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(?,?,'to')",
+                &[Value::BigInt(foreign_message), Value::BigInt(foreign_agent)],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "INSERT INTO project_mailbox_deliveries \
+                 (message_id,project_id,kind,delivered_ts) VALUES(?,?,'to',1000000)",
+                &[
+                    Value::BigInt(foreign_message),
+                    Value::BigInt(foreign_project),
+                ],
+            )
+            .unwrap();
+            conn.execute_sync(
+                crate::project_mailbox::INSERT_PROJECT_MAILBOX_EVENT_SQL,
+                &[
+                    Value::BigInt(foreign_project),
+                    Value::BigInt(foreign_message),
+                    Value::BigInt(1_000_000),
+                ],
+            )
+            .unwrap();
+            // An imported event can match the recipient index while belonging
+            // to another project. Its header must never enter this page.
+            conn.execute_sync(
+                "INSERT INTO inbox_delivery_events \
+                 (project_id,agent_id,message_id,kind,delivered_ts) VALUES(?,?,?,'to',1000000)",
+                &[
+                    Value::BigInt(foreign_project),
+                    Value::BigInt(viewer),
+                    Value::BigInt(foreign_message),
+                ],
+            )
+            .unwrap();
+            conn.execute_raw("COMMIT; PRAGMA foreign_keys=OFF; BEGIN IMMEDIATE")
+                .unwrap();
+            for first in (10_000..10_000 + orphan_count).step_by(128) {
+                let last = (first + 127).min(9_999 + orphan_count);
+                let rows = (first..=last)
+                    .map(|id| format!("({project},{viewer},{id},'to',1000000)"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute_raw(&format!(
+                    "INSERT INTO inbox_delivery_events \
+                     (project_id,agent_id,message_id,kind,delivered_ts) VALUES {rows}"
+                ))
+                .unwrap();
+            }
+            // Direct precedence is independent of the lookahead window: this
+            // receipt suppresses shared 2 even though its direct event lies
+            // beyond more than one page of orphan candidates. Visible order
+            // is shared 1, 3, 4, 5, then this distant direct delivery.
+            conn.execute_sync(
+                "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(?,?,'bcc')",
+                &[Value::BigInt(messages[1]), Value::BigInt(viewer)],
+            )
+            .unwrap();
+            conn.execute_raw("COMMIT; PRAGMA query_only=ON").unwrap();
+
+            let observed = ObservedCursorRead {
+                conn: &conn,
+                calls: std::cell::RefCell::new(Vec::new()),
+            };
+            let first = inbox_delivery_events_from_conn(&observed, project, viewer, Some(0), 3)
+                .expect("early shared mail fills the page before the direct orphan suffix");
+            assert_eq!(
+                first
+                    .events
+                    .iter()
+                    .map(|event| event.message_id)
+                    .collect::<Vec<_>>(),
+                [messages[0], messages[2], messages[3]]
+            );
+            assert!(first.has_more);
+            assert!(
+                first
+                    .events
+                    .windows(2)
+                    .all(|pair| pair[0].seq < pair[1].seq)
+            );
+            assert!(
+                first
+                    .events
+                    .iter()
+                    .all(|event| { event.kind == "project" && event.sender_name == "Sender" })
+            );
+            assert_eq!(first.next_cursor, first.events.last().unwrap().seq);
+            controls.push((
+                first.events.clone(),
+                first.next_cursor,
+                first.oldest_available_cursor,
+            ));
+
+            let calls = observed.calls.into_inner();
+            assert!(calls.iter().all(|(sql, params, rows)| {
+                !sql.contains("body_md")
+                    && params.len() <= inbox::PAGE_SIZE + 1
+                    && *rows <= inbox::PAGE_SIZE
+            }));
+            let event_rows = calls
+                .iter()
+                .filter(|(sql, _, _)| sql.contains("FROM inbox_delivery_events"))
+                .map(|(_, _, rows)| *rows)
+                .sum::<usize>();
+            let header_queries = calls
+                .iter()
+                .filter(|(sql, _, _)| sql.contains("FROM messages"))
+                .collect::<Vec<_>>();
+            let header_ids = header_queries
+                .iter()
+                .map(|(_, params, _)| params.len())
+                .sum::<usize>();
+            assert!(header_ids > 0, "the real message headers must be hydrated");
+            assert!(
+                header_queries.iter().all(|(_, params, _)| {
+                    params
+                        .iter()
+                        .all(|value| !matches!(value, Value::BigInt(id) if *id == foreign_message))
+                }),
+                "foreign-scope headers must not be requested"
+            );
+            work.push((calls.len(), event_rows, header_ids));
+
+            // Exhausting the next page must still traverse the orphan suffix;
+            // that necessary work is separate from the bounded first page.
+            let second =
+                inbox_delivery_events_from_conn(&conn, project, viewer, Some(first.next_cursor), 3)
+                    .unwrap();
+            assert_eq!(second.events.len(), 2);
+            assert_eq!(second.events[0].message_id, messages[4]);
+            assert_eq!(second.events[0].kind, "project");
+            assert_eq!(second.events[1].message_id, messages[1]);
+            assert_eq!(second.events[1].kind, "bcc");
+            assert!(
+                second
+                    .events
+                    .iter()
+                    .all(|event| event.sender_name == "Sender")
+            );
+            assert!(second.events[0].seq > first.next_cursor);
+            assert!(second.events[0].seq < second.events[1].seq);
+            assert!(
+                second.events[1].seq - first.next_cursor > i64::try_from(inbox::PAGE_SIZE).unwrap(),
+                "the direct override must remain beyond the first candidate buffer"
+            );
+            assert!(!second.has_more);
+            assert_eq!(second.tail_cursor, first.tail_cursor);
+            assert_eq!(second.next_cursor, first.tail_cursor);
+            let empty = ObservedCursorRead {
+                conn: &conn,
+                calls: std::cell::RefCell::new(Vec::new()),
+            };
+            let tail = inbox_delivery_events_from_conn(
+                &empty,
+                project,
+                viewer,
+                Some(second.next_cursor),
+                3,
+            )
+            .unwrap();
+            assert!(tail.events.is_empty());
+            assert!(!tail.has_more);
+            assert_eq!(tail.next_cursor, second.next_cursor);
+            assert!(
+                empty.calls.into_inner().iter().all(|(sql, _, _)| {
+                    !sql.contains("FROM messages") && !sql.contains("body_md")
+                })
+            );
+        }
+        assert_eq!(
+            controls[0], controls[1],
+            "history growth must preserve the first page"
+        );
+        assert_eq!(
+            work[0], work[1],
+            "first-page work must not grow with the direct orphan suffix"
+        );
+        for (_, event_rows, header_ids) in work {
+            assert!(
+                event_rows <= 2 * inbox::PAGE_SIZE + 4,
+                "only bounded candidate lookahead is needed"
+            );
+            assert!(
+                header_ids <= 2 * inbox::PAGE_SIZE,
+                "late history must not be eagerly hydrated"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn delivery_cursor_fills_direct_page_without_hydrating_later_shared_history() {
+        let conn = test_conn();
+        let project = insert_project(&conn);
+        let sender = insert_agent(&conn, project, "Sender");
+        let viewer = insert_agent(&conn, project, "Viewer");
+        let mut direct_messages = Vec::new();
+        conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+        for thread in ["direct-one", "direct-two", "direct-three", "direct-four"] {
+            let message = insert_message(&conn, project, sender, thread);
+            conn.execute_sync(
+                "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(?,?,'to')",
+                &[Value::BigInt(message), Value::BigInt(viewer)],
+            )
+            .unwrap();
+            direct_messages.push(message);
+        }
+        conn.execute_raw("COMMIT").unwrap();
+        let mut work = Vec::new();
+        for (first, last) in [(10_000, 10_255), (10_256, 11_023)] {
+            conn.execute_raw("PRAGMA query_only=OFF; BEGIN IMMEDIATE")
+                .unwrap();
+            for start in (first..=last).step_by(128) {
+                let end = (start + 127).min(last);
+                let messages = (start..=end)
+                    .map(|id| {
+                        let (author, created) = if id % 2 == 0 {
+                            (viewer, 1_000_000)
+                        } else {
+                            (sender, 999_999)
+                        };
+                        format!("({id},{project},{author},'late shared candidate','private body',{created})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute_raw(&format!(
+                    "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                     VALUES {messages}"
+                ))
+                .unwrap();
+            }
+            for sql in [
+                "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+                 SELECT id,project_id,'to',created_ts FROM messages WHERE id BETWEEN ? AND ?",
+                "INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+                 SELECT project_id,NULL,id,'project',created_ts FROM messages \
+                 WHERE id BETWEEN ? AND ? ORDER BY id",
+            ] {
+                conn.execute_sync(sql, &[Value::BigInt(first), Value::BigInt(last)])
+                    .unwrap();
+            }
+            conn.execute_raw("COMMIT; PRAGMA query_only=ON").unwrap();
+            let observed = ObservedCursorRead {
+                conn: &conn,
+                calls: std::cell::RefCell::new(Vec::new()),
+            };
+            let first = inbox_delivery_events_from_conn(&observed, project, viewer, Some(0), 3)
+                .expect("direct deliveries fill the page before the shared suffix");
+            assert_eq!(
+                first
+                    .events
+                    .iter()
+                    .map(|event| event.message_id)
+                    .collect::<Vec<_>>(),
+                direct_messages[..3]
+            );
+            assert!(first.has_more);
+            assert!(
+                first
+                    .events
+                    .windows(2)
+                    .all(|pair| pair[0].seq < pair[1].seq)
+            );
+            assert!(first.events.iter().all(|event| event.kind == "to"));
+            assert_eq!(first.next_cursor, first.events[2].seq);
+            assert!(
+                first.tail_cursor > first.next_cursor + 1,
+                "shared history must exist beyond the fourth direct delivery"
+            );
+            let calls = observed.calls.into_inner();
+            assert!(
+                calls.iter().all(|(sql, params, rows)| {
+                    !sql.contains("body_md")
+                        && params.len() <= inbox::PAGE_SIZE + 1
+                        && *rows <= inbox::PAGE_SIZE
+                        && sql != crate::project_mailbox::SHARED_VIEWER_SQL
+                        && !sql.contains("FROM message_recipients")
+                        && (!sql.contains("FROM project_mailbox_deliveries")
+                            || sql.ends_with("LIMIT 0"))
+                        && (!sql.contains("FROM project_mailbox_receipts")
+                            || sql.ends_with("LIMIT 0"))
+                }),
+                "late shared candidates must not trigger viewer, delivery, or receipt hydration"
+            );
+            let header_queries = calls
+                .iter()
+                .filter(|(sql, _, _)| sql.contains("FROM messages"))
+                .collect::<Vec<_>>();
+            let header_ids = header_queries
+                .iter()
+                .map(|(_, params, _)| params.len())
+                .sum::<usize>();
+            assert_eq!(
+                header_ids, 4,
+                "hydrate only the requested direct page and its probe"
+            );
+            assert!(
+                header_queries.iter().all(|(_, params, _)| {
+                    params.iter().all(
+                        |value| matches!(value, Value::BigInt(id) if direct_messages.contains(id)),
+                    )
+                }),
+                "shared headers are beyond the completed visible window"
+            );
+            let event_rows = calls
+                .iter()
+                .filter(|(sql, _, _)| sql.contains("FROM inbox_delivery_events"))
+                .map(|(_, _, rows)| *rows)
+                .sum::<usize>();
+            assert!(event_rows <= 2 * inbox::PAGE_SIZE + 4);
+            work.push((calls.len(), event_rows, header_ids));
+        }
+        assert_eq!(
+            work[0], work[1],
+            "growing shared history must not grow direct-page work"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn delivery_cursor_pages_past_invisible_and_dangling_candidates() {
         let conn = test_conn();
         let project = insert_project(&conn);

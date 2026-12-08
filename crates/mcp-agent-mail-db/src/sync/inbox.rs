@@ -770,9 +770,65 @@ struct DeliveryEventKey {
     delivered_ts: i64,
 }
 
+/// One bounded, ordered buffer from a recipient index. Keep raw keys until
+/// the merge consumes them: searching ahead for an in-scope or visible key
+/// here could walk one lane's whole history before consulting the other.
+struct DeliveryEventStream {
+    recipient: DeliveryEventRecipient,
+    after: i64,
+    pending: std::vec::IntoIter<DeliveryEventKey>,
+    finished: bool,
+}
+
+impl DeliveryEventStream {
+    fn new(recipient: DeliveryEventRecipient, after: i64) -> Self {
+        Self {
+            recipient,
+            after,
+            pending: Vec::new().into_iter(),
+            finished: false,
+        }
+    }
+
+    fn peek_cursor(
+        &mut self,
+        conn: &impl SyncQuery,
+        project_id: i64,
+    ) -> Result<Option<i64>, DbError> {
+        if self.pending.len() == 0 && !self.finished {
+            let keys = delivery_event_page(
+                conn,
+                project_id,
+                self.recipient,
+                Some(self.after),
+                None,
+                PAGE_SIZE,
+            )?;
+            if keys.first().is_some_and(|key| key.seq <= self.after) {
+                return Err(DbError::Internal(
+                    "inbox event cursor left its range".into(),
+                ));
+            }
+            self.finished = keys.len() < PAGE_SIZE;
+            if let Some(last) = keys.last() {
+                self.after = last.seq;
+            }
+            // Even a final partial page must drain before the stream ends.
+            self.pending = keys.into_iter();
+        }
+        Ok(self.pending.as_slice().first().map(|key| key.seq))
+    }
+
+    fn stop(&mut self) {
+        self.pending = Vec::new().into_iter();
+        self.finished = true;
+    }
+}
+
 /// Read an event window without joining unbounded mailbox history. The
 /// caller holds one snapshot across cursor metadata and this reader. Select
-/// indexed event pages first, then load only their body-free message headers.
+/// and merge indexed event keys before loading their body-free headers, so
+/// a sparse lane cannot delay earlier visible events from the other lane.
 /// Missing or invisible candidates never consume the visible page limit.
 pub(super) fn fetch_delivery_events(
     conn: &impl SyncQuery,
@@ -788,33 +844,7 @@ pub(super) fn fetch_delivery_events(
         ));
     }
     let shared_schema = delivery_event_shared_schema(conn)?;
-    let mut selected = delivery_event_window(
-        conn,
-        project_id,
-        DeliveryEventRecipient::Direct(agent_id),
-        cursor,
-        None,
-        limit,
-    )?;
-    // A shared event after the last of a full direct window cannot enter the
-    // merged window. This bounds sparse shared work when direct mail already
-    // supplies the requested page and its has_more probe.
-    let ceiling = selected
-        .last()
-        .filter(|_| selected.len() == limit)
-        .map(|(event, _)| event.seq);
-    if shared_schema {
-        selected.extend(delivery_event_window(
-            conn,
-            project_id,
-            DeliveryEventRecipient::Shared(agent_id),
-            cursor,
-            ceiling,
-            limit,
-        )?);
-    }
-    selected.sort_unstable_by_key(|(event, _)| event.seq);
-    selected.truncate(limit);
+    let selected = delivery_event_window(conn, project_id, agent_id, cursor, limit, shared_schema)?;
 
     let mut senders: Vec<i64> = selected.iter().map(|(_, sender)| *sender).collect();
     senders.sort_unstable();
@@ -1008,59 +1038,86 @@ fn delivery_event_keys(rows: Vec<Row>, page_size: usize) -> Result<Vec<DeliveryE
 fn delivery_event_window(
     conn: &impl SyncQuery,
     project_id: i64,
-    recipient: DeliveryEventRecipient,
-    mut cursor: i64,
-    ceiling: Option<i64>,
+    agent_id: i64,
+    cursor: i64,
     limit: usize,
+    shared_schema: bool,
 ) -> Result<Vec<(super::InboxDeliveryEvent, i64)>, DbError> {
+    let mut direct = DeliveryEventStream::new(DeliveryEventRecipient::Direct(agent_id), cursor);
+    let mut shared = DeliveryEventStream::new(DeliveryEventRecipient::Shared(agent_id), cursor);
+    if !shared_schema {
+        shared.stop();
+    }
     let mut selected = Vec::with_capacity(limit.min(PAGE_SIZE));
     let mut viewer = None;
+    // Dense small pages need only their visible window plus the caller's
+    // has_more probe. Sparse prefixes switch to full batches after this first
+    // attempt, keeping long invisible runs efficient without per-key queries.
+    let mut batch_size = limit.min(PAGE_SIZE);
     loop {
-        let keys = delivery_event_page(
-            conn,
-            project_id,
-            recipient,
-            Some(cursor),
-            ceiling,
-            PAGE_SIZE,
-        )?;
-        let finished = keys.len() < PAGE_SIZE;
-        let Some(last) = keys.last().map(|key| key.seq) else {
-            return Ok(selected);
-        };
-        if keys[0].seq <= cursor || ceiling.is_some_and(|end| last > end) {
-            return Err(DbError::Internal(
-                "inbox event cursor left its range".into(),
-            ));
-        }
-        cursor = last;
-        let keys = keys
-            .into_iter()
-            .filter(|key| delivery_event_in_scope(key, project_id, recipient))
-            .collect::<Vec<_>>();
-        if keys.is_empty() {
-            if finished {
-                return Ok(selected);
+        let mut direct_keys = Vec::new();
+        let mut shared_keys = Vec::new();
+        let mut consumed = 0;
+        for _ in 0..batch_size {
+            let direct_head = direct.peek_cursor(conn, project_id)?;
+            let shared_head = shared.peek_cursor(conn, project_id)?;
+            let stream = match (direct_head, shared_head) {
+                (Some(left), Some(right)) if left <= right => &mut direct,
+                (Some(_), None) => &mut direct,
+                (Some(_), Some(_)) | (None, Some(_)) => &mut shared,
+                (None, None) => break,
+            };
+            let key = stream
+                .pending
+                .next()
+                .ok_or_else(|| DbError::Internal("selected inbox event stream is empty".into()))?;
+            consumed += 1;
+            if !delivery_event_in_scope(&key, project_id, stream.recipient) {
+                continue;
             }
-            continue;
+            match stream.recipient {
+                DeliveryEventRecipient::Direct(_) => direct_keys.push(key),
+                DeliveryEventRecipient::Shared(viewer_id) => {
+                    // The entire shared lane is invisible for an unavailable
+                    // viewer. Resolve it only when a scoped shared key enters
+                    // this candidate prefix, then skip that lane if needed.
+                    if viewer.is_none() {
+                        viewer = shared_viewer(conn, project_id, viewer_id)?;
+                        if viewer.is_none() {
+                            stream.stop();
+                            continue;
+                        }
+                    }
+                    shared_keys.push(key);
+                }
+            }
         }
-        // Resolve the viewer only once actual shared candidates exist. The
-        // common empty-tail poll needs no lifecycle or identity queries.
-        if let DeliveryEventRecipient::Shared(agent_id) = recipient
-            && viewer.is_none()
+        if consumed == 0 {
+            break;
+        }
+        let mut batch = hydrate_delivery_event_page(conn, project_id, None, direct_keys)?;
+        if let Some(viewer) = viewer
+            && !shared_keys.is_empty()
         {
-            viewer = shared_viewer(conn, project_id, agent_id)?;
-            if viewer.is_none() {
-                return Ok(selected);
-            }
+            batch.extend(hydrate_delivery_event_page(
+                conn,
+                project_id,
+                Some(viewer),
+                shared_keys,
+            )?);
         }
-        selected.extend(hydrate_delivery_event_page(conn, project_id, viewer, keys)?);
-        selected.sort_unstable_by_key(|(event, _)| event.seq);
-        if selected.len() >= limit || finished {
-            selected.truncate(limit);
-            return Ok(selected);
+        // Each batch is a prefix of the remaining combined raw sequence.
+        // Sorting its visible subset preserves global order across batches;
+        // later keys cannot displace a completed visible window.
+        batch.sort_unstable_by_key(|(event, _)| event.seq);
+        let remaining = limit - selected.len();
+        selected.extend(batch.into_iter().take(remaining));
+        if selected.len() == limit {
+            break;
         }
+        batch_size = PAGE_SIZE;
     }
+    Ok(selected)
 }
 
 fn hydrate_delivery_event_page(
