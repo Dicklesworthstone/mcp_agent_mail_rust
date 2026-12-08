@@ -882,7 +882,15 @@ am inbox-events --project /abs/path --agent BlueLake --after 42 --limit 100 --fo
 ```
 
 Each page includes `events`, `next_cursor`, `has_more`,
-`oldest_available_cursor`, and `tail_cursor`. Retention records durable loss
+`oldest_available_cursor`, and `tail_cursor`. When `has_more` is false,
+`next_cursor` advances through the observed tail, including deliveries that
+are invisible to the recipient. Save that continuation even on an empty page
+so the next poll does not revisit the same history. Visibility is evaluated
+in the page's snapshot: later eligibility changes do not rewind a saved
+cursor. Omit `--after` to explicitly replay retained history under the current
+visibility rules.
+
+Retention records durable loss
 markers for the affected recipient. Deleting another recipient's mail does
 not expire your cursor, and deleting the newest or every retained event does
 not move your durable tail backwards.

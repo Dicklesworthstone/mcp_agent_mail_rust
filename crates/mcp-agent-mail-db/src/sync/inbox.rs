@@ -887,6 +887,25 @@ pub(super) fn first_retained_delivery_cursor(
     Ok(oldest)
 }
 
+/// Refuse to issue an exhausted cursor when retained history contradicts
+/// its durable watermark. The caller holds the metadata's read snapshot.
+pub(super) fn validate_delivery_cursor_tail(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    tail_cursor: i64,
+) -> Result<(), DbError> {
+    // Keep this a pair of indexed key probes, without message hydration.
+    if let Some(seq) =
+        first_retained_delivery_cursor(conn, project_id, agent_id, Some(tail_cursor))?
+    {
+        return Err(DbError::Internal(format!(
+            "retained inbox delivery {seq} exceeds durable tail {tail_cursor}"
+        )));
+    }
+    Ok(())
+}
+
 fn delivery_event_in_scope(
     key: &DeliveryEventKey,
     project_id: i64,

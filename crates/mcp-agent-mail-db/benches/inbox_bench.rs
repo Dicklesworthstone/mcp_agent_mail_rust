@@ -4,8 +4,10 @@
 //! then measures `fetch_inbox_rows_from_conn` at various limits.
 //! The GH#399 sparse-shared cases hold the delivery population fixed while
 //! increasing unrelated project traffic, including an entirely read inbox.
-//! The GH#286 cursor cases cover an empty tail, a 550-event backlog, and a
-//! first page at two history sizes. They use the runtime database engine.
+//! The GH#286/GH#419 cursor cases cover empty tail polls, positioning, a
+//! 550-event backlog, and first pages up to 36K retained recipient events.
+//! Repeated polls also resume from an exhausted invisible shared history.
+//! All cases use the runtime database engine.
 
 use std::cell::OnceCell;
 use std::hint::black_box;
@@ -14,7 +16,7 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::schema;
 use mcp_agent_mail_db::sync::{
-    fetch_inbox_metadata_rows_from_conn, fetch_inbox_rows_from_conn,
+    InboxEventPosition, fetch_inbox_metadata_rows_from_conn, fetch_inbox_rows_from_conn,
     inbox_delivery_events_from_conn,
 };
 use sqlmodel_core::Value;
@@ -401,24 +403,25 @@ fn seeded_cursor_conn(n_messages: usize) -> (DbConn, i64, i64, i64, i64) {
 fn bench_inbox_delivery_cursor(c: &mut Criterion) {
     let mut group = c.benchmark_group("inbox_delivery_cursor");
     group.sample_size(20);
-    for history in [1_000, 10_000] {
+    for history in [1_000, 10_000, 36_000] {
         let state = OnceCell::new();
-        for mode in ["empty_tail", "backlog_550", "initial_page"] {
+        for mode in ["empty_tail", "position_now", "backlog_550", "initial_page"] {
             group.bench_function(BenchmarkId::new(mode, history), |b| {
                 let (conn, project, recipient, tail, backlog) =
                     state.get_or_init(|| seeded_cursor_conn(history));
-                let after = match mode {
-                    "empty_tail" => Some(*tail),
-                    "backlog_550" => Some(*backlog),
-                    _ => None,
+                let position = match mode {
+                    "empty_tail" => InboxEventPosition::After(Some(*tail)),
+                    "position_now" => InboxEventPosition::Now,
+                    "backlog_550" => InboxEventPosition::After(Some(*backlog)),
+                    _ => InboxEventPosition::After(None),
                 };
                 let read = || {
-                    inbox_delivery_events_from_conn(conn, *project, *recipient, after, 100)
+                    inbox_delivery_events_from_conn(conn, *project, *recipient, position, 100)
                         .expect("read cursor page")
                 };
                 let page = read();
                 assert_eq!(page.tail_cursor, *tail);
-                if mode == "empty_tail" {
+                if matches!(mode, "empty_tail" | "position_now") {
                     assert_eq!(page.events, []);
                     assert!(!page.has_more);
                     assert_eq!(page.next_cursor, *tail);
@@ -434,6 +437,74 @@ fn bench_inbox_delivery_cursor(c: &mut Criterion) {
     group.finish();
 }
 
+fn seeded_invisible_cursor_conn(n_messages: usize) -> (DbConn, i64, i64) {
+    let (conn, project, agents) = seeded_conn(n_messages);
+    let recipient = agents.last().copied().expect("fixture has agents") + 1;
+    let inception = conn
+        .query_sync("SELECT MAX(created_ts) FROM messages", &[])
+        .expect("find the end of retained message history")[0]
+        .get_as::<i64>(0)
+        .unwrap()
+        + 1;
+    conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+    conn.execute_sync(
+        "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+         VALUES(?,?,'LateCursor','bench','bench',?,?)",
+        &[
+            Value::BigInt(recipient),
+            Value::BigInt(project),
+            Value::BigInt(inception),
+            Value::BigInt(inception),
+        ],
+    )
+    .expect("register a monitor after the shared history");
+    conn.execute_raw(
+        "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+         SELECT id,project_id,'to',created_ts FROM messages; \
+         INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+         SELECT project_id,NULL,id,'project',created_ts FROM messages ORDER BY id; \
+         COMMIT; PRAGMA query_only=ON",
+    )
+    .expect("seed shared events invisible to the new monitor");
+    (conn, project, recipient)
+}
+
+fn bench_exhausted_invisible_cursor(c: &mut Criterion) {
+    let mut group = c.benchmark_group("inbox_delivery_cursor_exhausted_shared");
+    group.sample_size(20);
+    for history in [1_000, 10_000, 36_000] {
+        let state = OnceCell::new();
+        group.bench_function(BenchmarkId::new("resume_empty", history), |b| {
+            let (conn, project, recipient, first) = state.get_or_init(|| {
+                let (conn, project, recipient) = seeded_invisible_cursor_conn(history);
+                let first =
+                    inbox_delivery_events_from_conn(&conn, project, recipient, Some(0), 100)
+                        .expect("exhaust invisible shared history");
+                assert!(first.events.is_empty());
+                assert!(!first.has_more);
+                assert!(first.tail_cursor > 0);
+                (conn, project, recipient, first)
+            });
+            let mut cursor = first.next_cursor;
+            // Behave like a monitor: persist the returned continuation, never
+            // substitute tail_cursor. A stalled continuation therefore keeps
+            // its history-dependent cost visible in this benchmark.
+            b.iter(|| {
+                let page =
+                    inbox_delivery_events_from_conn(conn, *project, *recipient, Some(cursor), 100)
+                        .expect("resume the last empty page");
+                assert!(page.events.is_empty());
+                assert!(!page.has_more);
+                assert_eq!(page.tail_cursor, first.tail_cursor);
+                assert!((cursor..=page.tail_cursor).contains(&page.next_cursor));
+                cursor = page.next_cursor;
+                black_box(page)
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_inbox_fetch,
@@ -442,5 +513,6 @@ criterion_group!(
     bench_inbox_stats_query,
     bench_sparse_shared_unread,
     bench_inbox_delivery_cursor,
+    bench_exhausted_invisible_cursor,
 );
 criterion_main!(benches);

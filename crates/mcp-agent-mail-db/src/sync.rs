@@ -512,6 +512,8 @@ pub struct InboxDeliveryEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboxDeliveryEventPage {
     pub events: Vec<InboxDeliveryEvent>,
+    /// Persist after processing this page, even when it contains no events.
+    /// An exhausted page advances through invisible candidates to its tail.
     pub next_cursor: i64,
     pub has_more: bool,
     pub oldest_available_cursor: Option<i64>,
@@ -1726,16 +1728,8 @@ fn inbox_delivery_events_in_snapshot(
         InboxEventPosition::After(after) if after != Some(tail_cursor) => after.unwrap_or(0),
         InboxEventPosition::Now | InboxEventPosition::After(_) => {
             inbox::delivery_event_shared_schema(conn).map_err(InboxDeliveryEventError::Database)?;
-            // A damaged or missing watermark must not hide a retained event.
-            // Probe the first key beyond the reported tail, without hydration.
-            if let Some(seq) =
-                inbox::first_retained_delivery_cursor(conn, project_id, agent_id, Some(tail_cursor))
-                    .map_err(InboxDeliveryEventError::Database)?
-            {
-                return Err(InboxDeliveryEventError::Database(DbError::Internal(
-                    format!("retained inbox delivery {seq} exceeds durable tail {tail_cursor}"),
-                )));
-            }
+            inbox::validate_delivery_cursor_tail(conn, project_id, agent_id, tail_cursor)
+                .map_err(InboxDeliveryEventError::Database)?;
             return Ok(InboxDeliveryEventPage {
                 events: Vec::new(),
                 next_cursor: tail_cursor,
@@ -1776,6 +1770,10 @@ fn inbox_delivery_events_in_snapshot(
         // Visibility is evaluated when the page is read: hidden shared events
         // are already skipped between visible events, and a later policy
         // change does not retroactively insert them behind a consumed cursor.
+        // Invisible and orphaned keys can also expose a damaged watermark;
+        // checking only the hydrated events would miss those contradictions.
+        inbox::validate_delivery_cursor_tail(conn, project_id, agent_id, tail_cursor)
+            .map_err(InboxDeliveryEventError::Database)?;
         tail_cursor
     } else if next_unreturned.is_some_and(|seq| seq <= pruned_through_cursor) {
         last_delivered
@@ -4267,6 +4265,94 @@ mod tests {
     }
 
     #[test]
+    fn exhausted_delivery_cursor_refuses_invisible_events_beyond_damaged_tail() {
+        event_snapshot_fixture(|reader, _, project, _| {
+            // The sender has no direct delivery and cannot see its own shared
+            // message. A visible-event check cannot detect its retained key.
+            let sender = reader
+                .query_sync("SELECT id FROM agents WHERE name='Sender'", &[])
+                .unwrap()[0]
+                .get_named::<i64>("id")
+                .unwrap();
+            for damage in [
+                "UPDATE inbox_delivery_cursor_state SET tail_seq=1",
+                "DELETE FROM inbox_delivery_cursor_state",
+            ] {
+                reader.execute_raw(damage).unwrap();
+                for position in [
+                    InboxEventPosition::After(None),
+                    InboxEventPosition::After(Some(0)),
+                ] {
+                    let error =
+                        inbox_delivery_events_from_conn(reader, project, sender, position, 10)
+                            .expect_err("invisible history must still agree with its durable tail");
+                    assert!(
+                        error.to_string().contains("exceeds durable tail"),
+                        "{error}"
+                    );
+                    reader.execute_raw("BEGIN; ROLLBACK").unwrap();
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn exhausted_delivery_cursor_refuses_orphaned_events_beyond_damaged_tail() {
+        event_snapshot_fixture(|reader, _, project, viewer| {
+            let before =
+                inbox_delivery_events_from_conn(reader, project, viewer, None, 10).unwrap();
+            reader.execute_raw("PRAGMA foreign_keys=OFF").unwrap();
+            reader
+                .execute_sync(
+                    "INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+                     VALUES(?,?,10000,'to',1000000)",
+                    &[Value::BigInt(project), Value::BigInt(viewer)],
+                )
+                .unwrap();
+            let actual_tail = inbox_delivery_events_from_conn(
+                reader,
+                project,
+                viewer,
+                InboxEventPosition::Now,
+                10,
+            )
+            .unwrap()
+            .tail_cursor;
+            let damage = "UPDATE inbox_delivery_cursor_state SET tail_seq=? \
+                          WHERE scope='agent' AND scope_id=?";
+            reader
+                .execute_sync(
+                    damage,
+                    &[Value::BigInt(before.tail_cursor), Value::BigInt(viewer)],
+                )
+                .unwrap();
+            reader.execute_raw("PRAGMA query_only=ON").unwrap();
+            for after in [None, Some(before.events[0].seq)] {
+                let error = inbox_delivery_events_from_conn(reader, project, viewer, after, 10)
+                    .expect_err("an orphan beyond the watermark cannot produce a successful page");
+                assert!(
+                    error.to_string().contains("exceeds durable tail"),
+                    "{error}"
+                );
+                reader.execute_raw("BEGIN; ROLLBACK").unwrap();
+            }
+
+            // A refused read issues no continuation and remains retryable
+            // after the cursor state is repaired, including in query-only mode.
+            reader.execute_raw("PRAGMA query_only=OFF").unwrap();
+            reader
+                .execute_sync(damage, &[Value::BigInt(actual_tail), Value::BigInt(viewer)])
+                .unwrap();
+            reader.execute_raw("PRAGMA query_only=ON").unwrap();
+            let repaired =
+                inbox_delivery_events_from_conn(reader, project, viewer, None, 10).unwrap();
+            assert_eq!(repaired.events, before.events);
+            assert!(!repaired.has_more);
+            assert_eq!(repaired.next_cursor, actual_tail);
+        });
+    }
+
+    #[test]
     fn delivery_cursor_tail_poll_does_not_hydrate_unrelated_history() {
         event_snapshot_fixture(|reader, _, project, viewer| {
             let baseline =
@@ -4458,6 +4544,14 @@ mod tests {
                 expected.push((id, kind.to_string()));
             }
         }
+        // Exhaustion must consume dangling direct keys after visible mail,
+        // just as it consumes the preceding invisible shared candidates.
+        conn.execute_sync(
+            "INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+             VALUES(?,?,10002,'to',1000000)",
+            &[Value::BigInt(project), Value::BigInt(viewer)],
+        )
+        .unwrap();
         conn.execute_raw("COMMIT; PRAGMA query_only=ON").unwrap();
         let observed = ObservedCursorRead {
             conn: &conn,
@@ -4489,6 +4583,7 @@ mod tests {
         assert!(!second.has_more);
         assert_eq!(second.tail_cursor, first.tail_cursor);
         assert_eq!(second.next_cursor, first.tail_cursor);
+        assert!(second.events.last().unwrap().seq < second.next_cursor);
         assert!(second.events[0].seq > first.next_cursor);
         assert!(
             first
@@ -4615,12 +4710,34 @@ mod tests {
             &[Value::BigInt(fresh), Value::BigInt(viewer)],
         )
         .unwrap();
+        let shared = insert_message(&conn, project, sender, "shared after empty poll");
+        conn.execute_sync(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             VALUES(?,?,'to',1000000)",
+            &[Value::BigInt(shared), Value::BigInt(project)],
+        )
+        .unwrap();
+        conn.execute_sync(
+            crate::project_mailbox::INSERT_PROJECT_MAILBOX_EVENT_SQL,
+            &[
+                Value::BigInt(project),
+                Value::BigInt(shared),
+                Value::BigInt(1_000_000),
+            ],
+        )
+        .unwrap();
         let resumed =
             inbox_delivery_events_from_conn(&conn, project, viewer, Some(previous_tail), 3)
                 .unwrap();
-        assert_eq!(resumed.events.len(), 1);
-        assert_eq!(resumed.events[0].message_id, fresh);
-        assert!(resumed.events[0].seq > previous_tail);
+        assert_eq!(
+            resumed
+                .events
+                .iter()
+                .map(|event| event.message_id)
+                .collect::<Vec<_>>(),
+            [fresh, shared]
+        );
+        assert!(resumed.events.iter().all(|event| event.seq > previous_tail));
         assert_eq!(resumed.next_cursor, resumed.tail_cursor);
         assert!(!resumed.has_more);
     }
