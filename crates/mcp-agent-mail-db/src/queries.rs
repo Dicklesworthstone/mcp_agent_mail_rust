@@ -248,6 +248,9 @@ type ReceiptBeforeCommitHook = Box<dyn FnOnce(&crate::DbConn) + Send>;
 type AgentCreationBeforeProbeHook = Box<dyn FnOnce(&AgentRow) + Send>;
 
 #[cfg(test)]
+type InboxCursorPublicationHook = Box<dyn FnOnce(&Cx)>;
+
+#[cfg(test)]
 thread_local! {
     /// Whether the message write serializer was held when each post-commit
     /// visibility probe on this thread started (br-kp1in.32 regression test).
@@ -273,7 +276,7 @@ thread_local! {
     static BEFORE_MVCC_RETRY_BACKOFF: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     /// End request authority after its cursor ceiling is durably published.
-    static AFTER_INBOX_CURSOR_PUBLICATION: std::cell::RefCell<Option<fn(&Cx)>> =
+    static AFTER_INBOX_CURSOR_PUBLICATION: std::cell::RefCell<Option<InboxCursorPublicationHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -12976,7 +12979,38 @@ pub async fn fetch_inbox_delivery_events(
     position: impl Into<crate::sync::InboxEventPosition>,
     limit: usize,
 ) -> Outcome<crate::sync::InboxDeliveryEventPage, DbError> {
-    let conn = match acquire_conn(cx, pool).await {
+    fetch_inbox_delivery_events_if_live(cx, pool, project_id, agent_id, position, limit, &|| true)
+        .await
+}
+
+/// Fetch a delivery page only while the caller's request remains live.
+///
+/// MCP request tokens, scope leases and deadlines can end independently of
+/// `Cx`. Check them around checkout, between SQL statements and after cursor
+/// publication so an ended request returns neither events nor cursor bounds.
+pub async fn fetch_inbox_delivery_events_if_live(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+    position: impl Into<crate::sync::InboxEventPosition>,
+    limit: usize,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<crate::sync::InboxDeliveryEventPage, DbError> {
+    let cancellation = || {
+        (cx.checkpoint().is_err() || !request_live()).then(|| {
+            cx.cancel_reason()
+                .unwrap_or_else(|| CancelReason::user("inbox delivery request is no longer live"))
+        })
+    };
+    if let Some(reason) = cancellation() {
+        return Outcome::Cancelled(reason);
+    }
+    let acquired = acquire_conn(cx, pool).await;
+    if let Some(reason) = cancellation() {
+        return Outcome::Cancelled(reason);
+    }
+    let conn = match acquired {
         Outcome::Ok(conn) => conn,
         Outcome::Err(error) => return Outcome::Err(error),
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -13015,6 +13049,7 @@ pub async fn fetch_inbox_delivery_events(
         agent_id,
         position.into(),
         limit,
+        request_live,
     )
 }
 
@@ -13028,6 +13063,7 @@ fn read_and_archive_inbox_delivery_events(
     agent_id: i64,
     position: crate::sync::InboxEventPosition,
     limit: usize,
+    request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<crate::sync::InboxDeliveryEventPage, DbError> {
     // Sparse and currently invisible deliveries can require several bounded
     // SQL pages before a visible window fills. Keep the caller's cancellation
@@ -13038,7 +13074,8 @@ fn read_and_archive_inbox_delivery_events(
     // Keep an uncertain snapshot out of the pool if its cleanup fails or
     // unwinds. Clear retirement only after the complete read scope closes.
     retire_on_drop.store(true, Ordering::Release);
-    let checked = crate::sync::inbox::CancellableRead::new(conn, cx);
+    let checked =
+        crate::sync::inbox::CancellableRead::new(conn, cx).with_request_liveness(request_live);
     let result = crate::sync::inbox_delivery_events_from_conn(
         &checked, project_id, agent_id, position, limit,
     );
@@ -24426,6 +24463,7 @@ mod tests {
                     1,
                     Some(0).into(),
                     10,
+                    &|| true,
                 )
             }));
             if panic_during_read {
@@ -24486,7 +24524,16 @@ mod tests {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .unwrap();
-        for case in ["page", "now", "ahead", "expired"] {
+        for (case, request_only) in [
+            ("page", false),
+            ("now", false),
+            ("ahead", false),
+            ("expired", false),
+            ("page", true),
+            ("now", true),
+            ("ahead", true),
+            ("expired", true),
+        ] {
             let directory = tempfile::tempdir().unwrap();
             let storage_root = directory.path().join("archive");
             let config = crate::pool::DbPoolConfig {
@@ -24535,9 +24582,17 @@ mod tests {
 
             // The one-shot schedule cancels after the real durable write,
             // beyond the SQL reader's last cancellation checkpoint.
+            let request_live = Arc::new(AtomicBool::new(true));
+            let hook_live = Arc::clone(&request_live);
             AFTER_INBOX_CURSOR_PUBLICATION.with_borrow_mut(|hook| {
                 assert!(hook.is_none());
-                *hook = Some(|cx| cx.set_cancel_requested(true));
+                *hook = Some(Box::new(move |cx| {
+                    if request_only {
+                        hook_live.store(false, Ordering::Release);
+                    } else {
+                        cx.set_cancel_requested(true);
+                    }
+                }));
             });
             let cancelled = Cx::for_testing();
             let outcome = read_and_archive_inbox_delivery_events(
@@ -24549,12 +24604,18 @@ mod tests {
                 1,
                 position,
                 2,
+                &|| request_live.load(Ordering::Acquire),
             );
             assert!(
                 matches!(&outcome, Outcome::Cancelled(_)),
                 "{case}: {outcome:?}"
             );
-            assert!(cancelled.is_cancel_requested(), "{case}");
+            assert_eq!(cancelled.is_cancel_requested(), !request_only, "{case}");
+            assert_eq!(
+                request_live.load(Ordering::Acquire),
+                !request_only,
+                "{case}"
+            );
             assert!(
                 AFTER_INBOX_CURSOR_PUBLICATION.with_borrow(|hook| hook.is_none()),
                 "{case}"
@@ -24621,6 +24682,8 @@ mod tests {
         struct Interrupt<'a> {
             conn: &'a crate::DbConn,
             cx: &'a Cx,
+            request_live: &'a AtomicBool,
+            request_only: bool,
             target: &'a str,
             occurrence: usize,
             direct_after: Option<i64>,
@@ -24629,6 +24692,10 @@ mod tests {
             releases_after_cancel: std::cell::Cell<usize>,
         }
         impl Interrupt<'_> {
+            fn is_cancelled(&self) -> bool {
+                self.cx.is_cancel_requested() || !self.request_live.load(Ordering::Acquire)
+            }
+
             fn after(&self, sql: &str, params: &[Value]) {
                 let matches_direct_page = self.direct_after.is_none_or(|after| {
                     sql.contains("FROM inbox_delivery_events AS e WHERE e.agent_id = ?1")
@@ -24638,14 +24705,18 @@ mod tests {
                 if sql.starts_with(self.target) && matches_direct_page {
                     self.seen.set(self.seen.get() + 1);
                     if self.seen.get() == self.occurrence {
-                        self.cx.set_cancel_requested(true);
+                        if self.request_only {
+                            self.request_live.store(false, Ordering::Release);
+                        } else {
+                            self.cx.set_cancel_requested(true);
+                        }
                     }
                 }
             }
         }
         impl crate::pool::SyncQuery for Interrupt<'_> {
             fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<SqlRow>> {
-                if self.cx.is_cancel_requested() {
+                if self.is_cancelled() {
                     self.queries_after_cancel
                         .set(self.queries_after_cancel.get() + 1);
                 }
@@ -24655,7 +24726,7 @@ mod tests {
             }
 
             fn execute_raw(&self, sql: &str) -> Result<()> {
-                if self.cx.is_cancel_requested() && sql == "RELEASE SAVEPOINT am_inbox_read" {
+                if self.is_cancelled() && sql == "RELEASE SAVEPOINT am_inbox_read" {
                     self.releases_after_cancel
                         .set(self.releases_after_cancel.get() + 1);
                 }
@@ -24721,65 +24792,77 @@ mod tests {
             0
         );
 
-        for (target, occurrence, direct_after) in [
-            ("SELECT tail_seq AS tail_cursor", 1, None),
-            // Cancel the actual direct continuation after its first fetched
-            // batch, regardless of interleaved shared or metadata probes.
-            ("SELECT e.seq, e.project_id, e.agent_id", 1, Some(page_size)),
-            (
-                "SELECT id, project_id, sender_id, created_ts, subject",
-                1,
-                None,
-            ),
-            ("SELECT id, name FROM agents", 1, None),
-            ("RELEASE SAVEPOINT am_inbox_read", 1, None),
-        ] {
-            // A nested reader must leave its caller's transaction and
-            // query-only policy intact even when cancellation is observed.
-            conn.execute_raw("BEGIN").unwrap();
-            let cancelled = Cx::for_testing();
-            let interrupt = Interrupt {
-                conn: &conn,
-                cx: &cancelled,
-                target,
-                occurrence,
-                direct_after,
-                seen: std::cell::Cell::new(0),
-                queries_after_cancel: std::cell::Cell::new(0),
-                releases_after_cancel: std::cell::Cell::new(0),
-            };
-            let outcome = read_and_archive_inbox_delivery_events(
-                &cancelled,
-                &pool,
-                &interrupt,
-                &conn.retire_on_drop,
-                1,
-                1,
-                Some(0).into(),
-                limit,
-            );
-            assert!(matches!(outcome, Outcome::Cancelled(_)), "{target}");
-            assert_eq!(interrupt.seen.get(), occurrence, "{target}");
-            assert_eq!(interrupt.queries_after_cancel.get(), 0, "{target}");
-            assert_eq!(
-                interrupt.releases_after_cancel.get(),
-                usize::from(target != "RELEASE SAVEPOINT am_inbox_read"),
-                "{target}"
-            );
-            assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
-            assert!(
-                conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err(),
-                "cancelled cursor read retained its snapshot: {target}"
-            );
-            assert!(conn.execute_raw("BEGIN").is_err(), "{target}");
-            conn.execute_raw("ROLLBACK").unwrap();
-            assert_eq!(
-                conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
-                    .get_as::<i64>(0)
-                    .unwrap(),
-                1,
-                "{target}"
-            );
+        for request_only in [false, true] {
+            for (target, occurrence, direct_after) in [
+                ("SELECT tail_seq AS tail_cursor", 1, None),
+                // Cancel the actual direct continuation after its first fetched
+                // batch, regardless of interleaved shared or metadata probes.
+                ("SELECT e.seq, e.project_id, e.agent_id", 1, Some(page_size)),
+                (
+                    "SELECT id, project_id, sender_id, created_ts, subject",
+                    1,
+                    None,
+                ),
+                ("SELECT id, name FROM agents", 1, None),
+                ("RELEASE SAVEPOINT am_inbox_read", 1, None),
+            ] {
+                // A nested reader must leave its caller's transaction and
+                // query-only policy intact even when cancellation is observed.
+                conn.execute_raw("BEGIN").unwrap();
+                let cancelled = Cx::for_testing();
+                let request_live = AtomicBool::new(true);
+                let interrupt = Interrupt {
+                    conn: &conn,
+                    cx: &cancelled,
+                    request_live: &request_live,
+                    request_only,
+                    target,
+                    occurrence,
+                    direct_after,
+                    seen: std::cell::Cell::new(0),
+                    queries_after_cancel: std::cell::Cell::new(0),
+                    releases_after_cancel: std::cell::Cell::new(0),
+                };
+                let outcome = read_and_archive_inbox_delivery_events(
+                    &cancelled,
+                    &pool,
+                    &interrupt,
+                    &conn.retire_on_drop,
+                    1,
+                    1,
+                    Some(0).into(),
+                    limit,
+                    &|| request_live.load(Ordering::Acquire),
+                );
+                assert!(matches!(outcome, Outcome::Cancelled(_)), "{target}");
+                assert_eq!(cancelled.is_cancel_requested(), !request_only, "{target}");
+                assert_eq!(
+                    request_live.load(Ordering::Acquire),
+                    !request_only,
+                    "{target}"
+                );
+                assert_eq!(interrupt.seen.get(), occurrence, "{target}");
+                assert_eq!(interrupt.queries_after_cancel.get(), 0, "{target}");
+                assert_eq!(
+                    interrupt.releases_after_cancel.get(),
+                    usize::from(target != "RELEASE SAVEPOINT am_inbox_read"),
+                    "{target}"
+                );
+                assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
+                assert!(
+                    conn.execute_raw("RELEASE SAVEPOINT am_inbox_read").is_err(),
+                    "cancelled cursor read retained its snapshot: {target}"
+                );
+                assert!(conn.execute_raw("BEGIN").is_err(), "{target}");
+                conn.execute_raw("ROLLBACK").unwrap();
+                assert_eq!(
+                    conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                        .get_as::<i64>(0)
+                        .unwrap(),
+                    1,
+                    "{target}"
+                );
+            }
         }
         drop(conn);
 
@@ -24796,6 +24879,26 @@ mod tests {
             )),
             Outcome::Cancelled(_)
         ));
+        assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
+        assert_eq!(pool.pool_stats().total_connections, 0);
+        assert!(matches!(
+            runtime.block_on(fetch_inbox_delivery_events_if_live(
+                &cx,
+                &pool,
+                1,
+                1,
+                Some(0),
+                limit,
+                &|| false,
+            )),
+            Outcome::Cancelled(_)
+        ));
+        assert!(!cx.is_cancel_requested());
+        assert_eq!(
+            pool.pool_stats().total_connections,
+            0,
+            "an ended request must not check out a new connection"
+        );
         assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
         let retry = runtime
             .block_on(fetch_inbox_delivery_events(

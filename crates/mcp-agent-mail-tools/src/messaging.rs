@@ -5698,7 +5698,9 @@ pub async fn fetch_inbox_events(
     crate::session_identity::authorize_actor(ctx, &agent, false, "read mail")?;
     let agent_id = agent.id.unwrap_or(0);
 
-    let page = match mcp_agent_mail_db::queries::fetch_inbox_delivery_events(
+    #[cfg(test)]
+    tests::run_before_inbox_events_hook();
+    let outcome = mcp_agent_mail_db::queries::fetch_inbox_delivery_events_if_live(
         ctx.cx(),
         &pool,
         project_id,
@@ -5709,9 +5711,13 @@ pub async fn fetch_inbox_events(
             InboxEventPosition::After(after)
         },
         limit,
+        &|| ctx.ensure_live().is_ok(),
     )
-    .await
-    {
+    .await;
+    // Typed refusals also expose cursor coordinates. Request-local tokens,
+    // scope leases, and deadlines can end independently of the ambient Cx.
+    ensure_request_live(ctx)?;
+    let page = match outcome {
         Outcome::Ok(page) => page,
         Outcome::Err(DbError::InvalidArgument {
             field: "after",
@@ -5758,14 +5764,18 @@ pub async fn fetch_inbox_events(
             })
         })
         .collect();
-    serde_json::to_string(&json!({
+    let response = serde_json::to_string(&json!({
         "events": events,
         "next_cursor": page.next_cursor,
         "has_more": page.has_more,
         "oldest_available_cursor": page.oldest_available_cursor,
         "tail_cursor": page.tail_cursor,
     }))
-    .map_err(|error| McpError::new(McpErrorCode::InternalError, format!("JSON error: {error}")))
+    .map_err(|error| McpError::new(McpErrorCode::InternalError, format!("JSON error: {error}")))?;
+    // Optional activity bookkeeping awaited after the database read; never
+    // return the page if that interval or serialization outlived the request.
+    ensure_request_live(ctx)?;
+    Ok(response)
 }
 
 fn inbox_delivery_cursor_number(message: &str, key: &str) -> Option<i64> {
@@ -6753,6 +6763,8 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static BEFORE_INBOX_RECEIPTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+        static BEFORE_INBOX_EVENTS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
         static BEFORE_EXPLICIT_RECEIPT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
         static AFTER_AUTO_HANDSHAKE_ATTEMPT: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
@@ -6769,6 +6781,13 @@ mod tests {
 
     pub(super) fn run_before_inbox_receipts_hook() {
         let hook = BEFORE_INBOX_RECEIPTS.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn run_before_inbox_events_hook() {
+        let hook = BEFORE_INBOX_EVENTS.with_borrow_mut(Option::take);
         if let Some(hook) = hook {
             hook();
         }
@@ -6802,6 +6821,7 @@ mod tests {
             BEFORE_MESSAGE_ADMISSION.with(|slot| *slot.borrow_mut() = None);
             BEFORE_MESSAGE_REPLAY.with(|slot| *slot.borrow_mut() = None);
             BEFORE_INBOX_RECEIPTS.with(|slot| *slot.borrow_mut() = None);
+            BEFORE_INBOX_EVENTS.with_borrow_mut(|hook| *hook = None);
             BEFORE_EXPLICIT_RECEIPT.with(|slot| *slot.borrow_mut() = None);
             AFTER_AUTO_HANDSHAKE_ATTEMPT.with(|slot| *slot.borrow_mut() = None);
         }
@@ -10933,6 +10953,146 @@ mod tests {
                             .unwrap();
                     assert_eq!(stored.recipients.len(), 1);
                     assert_eq!(stored.recipients[0].kind, kind);
+                }
+            });
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn inbox_events_observe_request_cancellation_after_identity_resolution() {
+        with_messaging_mailbox(&[("MESSAGING_SESSION_IDENTITY", "false")], |mailbox| {
+            let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+            runtime.block_on(async {
+                let cx = Cx::current().expect("fixture context");
+                prepare_receipt_schema(&cx, &mailbox.database_path).await;
+                let pool = get_db_pool().expect("private cursor mailbox");
+                let witness_path = mailbox
+                    .storage_root
+                    .join("recovery-state/delivery-cursor.json");
+                for ending in ["token", "scope", "deadline"] {
+                    let key = format!("/cursor-request-cancellation-{ending}");
+                    let project = ensure_project_row(&cx, &pool, &key).await;
+                    let project_id = project.id.unwrap();
+                    let sender = register_agent_row(&cx, &pool, project_id, "GreenStone").await;
+                    let agent = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    let agent_id = agent.id.unwrap();
+                    let mut messages = Vec::new();
+                    for _ in 0..2 {
+                        messages.push(
+                            create_ack_test_message(
+                                &cx,
+                                &pool,
+                                project_id,
+                                sender.id.unwrap(),
+                                &[(agent_id, "to")],
+                            )
+                            .await,
+                        );
+                    }
+                    let expected = {
+                        let conn = pool
+                            .acquire(&cx)
+                            .await
+                            .into_result()
+                            .expect("cursor control");
+                        let db_conn: &mcp_agent_mail_db::DbConn = &conn;
+                        mcp_agent_mail_db::sync::inbox_delivery_events_from_conn(
+                            db_conn,
+                            project_id,
+                            agent_id,
+                            Some(0),
+                            10,
+                        )
+                        .expect("real retained delivery page")
+                    };
+                    assert_eq!(expected.events.len(), 2);
+                    let witness_before = std::fs::read(&witness_path).expect("cursor witness");
+                    let previous: Value = serde_json::from_slice(&witness_before).unwrap();
+                    assert!(
+                        previous["issued_through"].as_i64().unwrap() < expected.events[0].seq,
+                        "{ending}: the control must contain previously unissued cursors"
+                    );
+
+                    let request_cx = Cx::for_testing();
+                    let (ctx, lease) = McpContext::new(request_cx.clone(), 1)
+                        .begin_request_scope()
+                        .expect("request scope");
+                    let mut retained_scope = Some(lease);
+                    let ended_scope = if ending == "scope" {
+                        retained_scope.take()
+                    } else {
+                        None
+                    };
+                    let hook_ctx = ctx.clone();
+                    let called = std::rc::Rc::new(std::cell::Cell::new(false));
+                    let observed = called.clone();
+                    let hook_guard = MessageAdmissionHookGuard;
+                    BEFORE_INBOX_EVENTS.with_borrow_mut(|hook| {
+                        *hook = Some(Box::new(move || {
+                            observed.set(true);
+                            match ending {
+                                "token" => assert!(hook_ctx.request_cancellation().cancel()),
+                                "scope" => drop(ended_scope),
+                                "deadline" => drop(hook_ctx.with_budget_ceiling(
+                                    asupersync::Budget::new().with_deadline(asupersync::Time::ZERO),
+                                )),
+                                _ => unreachable!("known request ending"),
+                            }
+                        }));
+                    });
+                    let error = fetch_inbox_events(
+                        &ctx,
+                        key.clone(),
+                        agent.name.clone(),
+                        Some(0),
+                        Some(10),
+                        None,
+                    )
+                    .await
+                    .expect_err("ended request cannot expose a cursor page");
+                    drop(hook_guard);
+                    assert!(
+                        called.get(),
+                        "{ending}: request ended after identity resolution"
+                    );
+                    assert_eq!(error.code, McpErrorCode::RequestCancelled, "{ending}");
+                    assert!(ctx.ensure_live().is_err(), "{ending}");
+                    assert!(
+                        !request_cx.is_cancel_requested(),
+                        "{ending}: request-local cancellation must keep the ambient Cx live"
+                    );
+                    assert_eq!(
+                        std::fs::read(&witness_path).unwrap(),
+                        witness_before,
+                        "{ending}: rejecting only after publication is too late"
+                    );
+
+                    let live = McpContext::new(Cx::for_testing(), 2);
+                    let response =
+                        fetch_inbox_events(&live, key, agent.name, Some(0), Some(10), None)
+                            .await
+                            .expect("a fresh request can resume the unchanged delivery page");
+                    let page: Value = serde_json::from_str(&response).unwrap();
+                    let events = page["events"].as_array().unwrap();
+                    assert_eq!(
+                        events
+                            .iter()
+                            .map(|event| event["message_id"].as_i64().unwrap())
+                            .collect::<Vec<_>>(),
+                        messages,
+                        "{ending}"
+                    );
+                    assert!(events.iter().all(|event| event.get("body_md").is_none()));
+                    assert_eq!(page["next_cursor"], expected.next_cursor, "{ending}");
+                    assert_eq!(page["tail_cursor"], expected.tail_cursor, "{ending}");
+                    assert_eq!(page["has_more"], false, "{ending}");
+                    let published: Value =
+                        serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
+                    assert_eq!(
+                        published["issued_through"], expected.tail_cursor,
+                        "{ending}"
+                    );
                 }
             });
         });
