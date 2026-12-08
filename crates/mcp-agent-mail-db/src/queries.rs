@@ -21160,6 +21160,10 @@ pub async fn link_product_to_projects(
             }
         }
 
+        // A deleted product gets here only when every link already existed,
+        // so nothing was written. Its row is gone, and publishing needs it, so
+        // the relink commits as the no-op it is.
+        let publication = if product_missing { None } else { publication };
         let publication = match publication
             .map(|publication| publication.before_commit(tracked.inner))
             .transpose()

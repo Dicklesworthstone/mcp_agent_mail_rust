@@ -3202,3 +3202,65 @@ fn product_writes_wait_out_an_archive_flush_holding_the_recovery_lock() {
         }
     }
 }
+
+/// Relinking a project that is already linked to a deleted product is a no-op,
+/// as aec13e25 says: the link triggers allow it and nothing is written. It used
+/// to fail after the commit, because publishing needs the product row.
+#[test]
+fn relinking_an_existing_link_of_a_deleted_product_is_a_noop() {
+    let (pool, _dir) = make_pool();
+    let project_id = setup_project(&pool);
+    let created = {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::ensure_product(
+                &cx,
+                &pool,
+                Some("prod-deleted-relink"),
+                Some("Deleted Relink"),
+            )
+            .await
+        })
+    };
+    let product_id = match created {
+        Outcome::Ok(row) => row.id.expect("product id"),
+        other => panic!("ensure_product failed: {other:?}"),
+    };
+    let link = |pool: &DbPool| {
+        let pool = pool.clone();
+        block_on(|cx| async move {
+            queries::link_product_to_projects(&cx, &pool, product_id, &[project_id]).await
+        })
+    };
+    match link(&pool) {
+        Outcome::Ok(1) => {}
+        other => panic!("seed link failed: {other:?}"),
+    }
+
+    // The product row goes away; its link stays behind as the
+    // [unknown-product-N] placeholder.
+    let conn = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).expect("open fixture");
+    conn.execute_sync(
+        "DELETE FROM products WHERE id = ?",
+        &[Value::BigInt(product_id)],
+    )
+    .expect("delete the product row");
+    mcp_agent_mail_db::close_db_conn(conn, "deleted product relink fixture");
+
+    match link(&pool) {
+        Outcome::Ok(0) => {}
+        other => {
+            panic!("relinking an existing link of a deleted product must be a no-op: {other:?}")
+        }
+    }
+    let conn = mcp_agent_mail_db::DbConn::open_file(pool.sqlite_path()).expect("open check");
+    let rows = conn
+        .query_sync(
+            "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = ? AND project_id = ?",
+            &[Value::BigInt(product_id), Value::BigInt(project_id)],
+        )
+        .expect("count links");
+    let links: i64 = rows[0].get_named("n").expect("link count");
+    mcp_agent_mail_db::close_db_conn(conn, "deleted product relink check");
+    assert_eq!(links, 1, "the existing link must stay, exactly once");
+}
