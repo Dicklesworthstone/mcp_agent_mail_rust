@@ -296,6 +296,9 @@ fn error_code_catalog_is_stable() {
         "NOT_FOUND",
         "PATH_TOO_LONG",
         "PAYLOAD_TOO_LARGE",
+        // #404: a new link to a product whose row is gone is refused for good,
+        // typed so agents do not retry it as a transient database error.
+        "PRODUCT_DELETED",
         "RECIPIENT_NOT_FOUND",
         // GH#404: a committed receipt whose recovery-state publication
         // failed must not claim archive-only recovery is complete.

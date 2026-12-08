@@ -3839,7 +3839,7 @@ archive body
     }
 
     #[test]
-    fn products_link_accepts_orphaned_product_placeholder() {
+    fn products_link_refuses_orphaned_product_placeholder() {
         let temp = tempfile::tempdir().expect("tempdir");
         let storage_root = temp.path().join("storage");
         let db_path = temp.path().join("product-placeholder-link.sqlite3");
@@ -3916,24 +3916,30 @@ archive body
                     )
                     .expect("delete products row");
 
+                    // 8b32425d refuses a new link to a product whose row is gone:
+                    // no recovery checkpoint could restore it. The refusal is
+                    // permanent and typed, not a database error that reads as
+                    // transient, and nothing is written.
                     let ctx = McpContext::new(cx.clone(), 1);
-                    let response = products_link(
+                    let refusal = products_link(
                         &ctx,
                         format!("[unknown-product-{product_id}]"),
                         target_project.human_key.clone(),
                     )
                     .await
-                    .expect("products_link should succeed");
-                    let parsed: ProductsLinkResponse =
-                        serde_json::from_str(&response).expect("parse products_link response");
-                    assert_eq!(parsed.product.id, product_id);
-                    assert_eq!(
-                        parsed.product.product_uid,
-                        format!("[unknown-product-{product_id}]")
+                    .expect_err("linking a deleted product must be refused");
+                    let data = refusal.data.as_ref().expect("refusal data");
+                    assert_eq!(data["error"]["type"], "PRODUCT_DELETED", "{refusal:?}");
+                    assert_eq!(data["error"]["recoverable"], false, "{refusal:?}");
+                    let message = data["error"]["message"].as_str().unwrap_or_default();
+                    assert!(
+                        message.contains(&format!("Product {product_id} no longer exists")),
+                        "{message}"
                     );
-                    assert_eq!(parsed.project.id, target_project.id.unwrap_or(0));
-                    assert_eq!(parsed.project.slug, target_project.slug);
-                    assert!(parsed.linked, "expected idempotent link success");
+                    assert!(
+                        !message.to_ascii_lowercase().contains("try again"),
+                        "{message}"
+                    );
 
                     let linked_projects = match mcp_agent_mail_db::queries::list_product_projects(
                         &cx, &pool, product_id,
@@ -3944,13 +3950,13 @@ archive body
                         other => panic!("list_product_projects failed: {other:?}"),
                     };
                     assert_eq!(
-                        linked_projects.len(),
-                        2,
-                        "expected both the seeded and new project links to remain visible"
+                        linked_projects
+                            .iter()
+                            .map(|project| project.id)
+                            .collect::<Vec<_>>(),
+                        vec![existing_project.id],
+                        "the refused link must not be written; the seeded link stays"
                     );
-                    assert!(linked_projects.iter().any(|project| {
-                        project.id == target_project.id && project.slug == target_project.slug
-                    }));
                 });
             },
         );

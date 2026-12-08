@@ -946,6 +946,26 @@ pub mod tool_util {
                     }),
                 ),
             ),
+            // #404: a new link to a product whose row is gone is refused for
+            // good. A typed code keeps agents from retrying it like a transient
+            // database error.
+            DbError::InvalidArgument {
+                field: "product_deleted",
+                message,
+            } => legacy_tool_error(
+                "PRODUCT_DELETED",
+                message.clone(),
+                false,
+                db_error_data(
+                    classification,
+                    &failure_envelope,
+                    json!({
+                        "entity": "Product",
+                        "state": "deleted",
+                        "error_detail": message,
+                    }),
+                ),
+            ),
             DbError::InvalidArgument { field, message } => legacy_tool_error(
                 "INVALID_ARGUMENT",
                 format!(

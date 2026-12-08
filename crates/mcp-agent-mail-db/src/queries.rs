@@ -166,6 +166,25 @@ where
     }
 }
 
+/// The refusal for a new link to a product whose row is gone.
+///
+/// Such a product survives only as the `[unknown-product-N]` placeholder its
+/// leftover links give it. 8b32425d refuses a new link to it, because no
+/// recovery checkpoint could restore one. That is permanent, so say so: the
+/// trigger's abort would reach callers as a database error that reads as
+/// transient.
+fn product_deleted_error(product_id: i64) -> DbError {
+    DbError::invalid(
+        "product_deleted",
+        format!(
+            "Product {product_id} no longer exists ([unknown-product-{product_id}] only names \
+             the links it left behind), so no project can be newly linked to it. Retrying \
+             will not help: create a product with ensure_product and link the project to \
+             that one."
+        ),
+    )
+}
+
 fn prepare_product_publication(
     pool: &DbPool,
     conn: &crate::DbConn,
@@ -21043,9 +21062,47 @@ pub async fn link_product_to_projects(
 
         try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
 
+        // The link triggers (8b32425d) refuse only a link that would be new, so
+        // relinking an existing link of a deleted product stays a no-op.
+        let product_missing = !project_ids.is_empty()
+            && try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(
+                    traw_query(
+                        cx,
+                        &tracked,
+                        "SELECT 1 AS present FROM products WHERE id = ?",
+                        &[Value::BigInt(product_id)],
+                    )
+                    .await
+                )
+            )
+            .is_empty();
+
         let mut linked = 0usize;
         let now = now_micros();
         for &project_id in project_ids {
+            if product_missing
+                && try_in_tx!(
+                    cx,
+                    &tracked,
+                    map_sql_outcome(
+                        traw_query(
+                            cx,
+                            &tracked,
+                            "SELECT 1 AS present FROM product_project_links \
+                             WHERE product_id = ? AND project_id = ?",
+                            &[Value::BigInt(product_id), Value::BigInt(project_id)],
+                        )
+                        .await
+                    )
+                )
+                .is_empty()
+            {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(product_deleted_error(product_id));
+            }
             // Use INSERT OR IGNORE to handle duplicates gracefully
             let sql = "INSERT OR IGNORE INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)";
             let params = [
