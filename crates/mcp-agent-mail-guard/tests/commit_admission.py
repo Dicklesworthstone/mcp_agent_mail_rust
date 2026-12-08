@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -155,6 +156,110 @@ class CommitAdmissionTests(unittest.TestCase):
         self.assertEqual(before, (index.read_bytes(), target.read_bytes()))
         self.assertIn(tip, repo.git("ls-remote", str(remote), "refs/heads/main"))
         self.assert_refused(repo.run("git", "commit", "-m", "foreign edit", check=False))
+
+    def test_commit_cap_counts_only_unadmitted_commits_on_real_push(self):
+        repo = self.repository()
+        remote = repo.root / "remote.git"
+        repo.git("init", "-q", "--bare", str(remote))
+        repo.git("push", "-q", str(remote), "main")
+        repo.install("post-commit", "pre-push")
+        for number in range(10):
+            repo.commit_file("admitted.txt", f"{number}\n", f"admitted {number}")
+        for number in range(5):
+            repo.commit_file("fresh.txt", f"{number}\n", f"unadmitted {number}",
+                             env={"AGENT_MAIL_BYPASS": "1"})
+        self.assertEqual(len(repo.records()), 10)
+        repo.lease()
+        started = time.monotonic()
+        pushed = repo.run("git", "push", "-q", str(remote), "main",
+                          env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "5"}, check=False)
+        elapsed = time.monotonic() - started
+        self.assertEqual(pushed.returncode, 0, pushed.stderr)
+        self.assertIn(repo.git("rev-parse", "HEAD"),
+                      repo.git("ls-remote", str(remote), "refs/heads/main"))
+        print(json.dumps({"case": "admitted-history-push", "commits": 15,
+                          "admitted": 10, "inspection_cap": 5,
+                          "elapsed_seconds": round(elapsed, 3)}), flush=True)
+
+    def test_unadmitted_commit_cap_still_refuses_and_warn_mode_still_warns(self):
+        repo = self.repository()
+        repo.install("pre-push")
+        for number in range(3):
+            repo.commit_file("fresh.txt", f"{number}\n", f"unadmitted {number}")
+        repo.lease()
+        capped = repo.guard("pre-push", env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "2"})
+        self.assertEqual(capped.returncode, 2, capped.stderr)
+        self.assertIn("more than 2 commits without valid admission", capped.stderr)
+        self.assertIn("AGENT_MAIL_GUARD_PUSH_MAX_COMMITS", capped.stderr)
+        warned = repo.guard("pre-push", env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "2",
+                                            "AGENT_MAIL_GUARD_MODE": "warn"})
+        self.assertEqual(warned.returncode, 0, warned.stderr)
+        self.assertIn("WARNING", warned.stderr)
+        unlimited = repo.guard("pre-push", env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "0"})
+        self.assertEqual(unlimited.returncode, 0, unlimited.stderr)
+
+    def test_reserved_rename_and_merge_remain_visible_behind_200_admitted_commits(self):
+        for mode in ("rename", "merge"):
+            with self.subTest(mode=mode):
+                repo = self.repository("-" + mode)
+                repo.install("post-commit", "pre-push")
+                if mode == "rename":
+                    repo.git("mv", "leased.txt", "renamed.txt")
+                    repo.git("commit", "-qm", "unadmitted rename",
+                             env={"AGENT_MAIL_BYPASS": "1"})
+                else:
+                    repo.git("checkout", "-qb", "side")
+                    repo.commit_file("leased.txt", "side version\n", "admitted side")
+                    repo.git("checkout", "-q", "main")
+                    repo.commit_file("leased.txt", "main version\n", "admitted main")
+                    conflict = repo.run("git", "merge", "--no-ff", "-qm", "merge", "side",
+                                        check=False)
+                    self.assertNotEqual(conflict.returncode, 0)
+                    repo.commit_file("leased.txt", "merged resolution\n", "unadmitted merge",
+                                     env={"AGENT_MAIL_BYPASS": "1"})
+                for number in range(200):
+                    repo.commit_file("admitted.txt", f"{number}\n", f"admitted {number}")
+                self.assertEqual(len(repo.records()), 200 if mode == "rename" else 202)
+                for pattern in (("leased.txt", "renamed.txt") if mode == "rename"
+                                else ("leased.txt",)):
+                    repo.lease(pattern)
+                    refused = repo.guard("pre-push",
+                                         env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "1"})
+                    self.assert_refused(refused)
+                    self.assertIn(pattern, refused.stderr)
+                    self.assertNotIn("scan was also truncated", refused.stderr)
+
+    def test_total_history_walk_cap_remains_independent_of_valid_admissions(self):
+        repo = self.repository()
+        repo.commit_file("fresh.txt", "unadmitted ancestor\n", "unadmitted")
+        repo.install("post-commit", "pre-push")
+        for number in range(12):
+            repo.commit_file("admitted.txt", f"{number}\n", f"admitted {number}")
+        self.assertEqual(len(repo.records()), 12)
+        repo.lease()
+        program = repo.repo / ".git" / "hooks" / "pre-push"
+        # Exercise the real scanner, receipts, Git processes and refusal path
+        # with a smaller explicit walk budget, without manufacturing 20k commits.
+        probe = """
+import runpy, sys
+guard = runpy.run_path(sys.argv[1], run_name='guard_walk_bound_probe')
+scan = guard['_scan_push_commits']
+def bounded_scan(*args, **kwargs):
+    kwargs['max_walk'] = int(sys.argv[2])
+    return scan(*args, **kwargs)
+guard['get_push_files'].__globals__['_scan_push_commits'] = bounded_scan
+guard['main']()
+"""
+        update = f"refs/heads/main {repo.git('rev-parse', 'HEAD')} refs/heads/main {repo.base}\n"
+        capped = repo.run(sys.executable, "-c", probe, str(program), "8", data=update,
+                          env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "2"}, check=False)
+        self.assertEqual(capped.returncode, 2, capped.stderr)
+        self.assertIn("history walk stopped", capped.stderr)
+        self.assertIn("AGENT_MAIL_GUARD_PUSH_MAX_COMMITS", capped.stderr)
+        self.assertNotIn("commits without valid admission", capped.stderr)
+        complete = repo.run(sys.executable, "-c", probe, str(program), "13", data=update,
+                            env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "2"}, check=False)
+        self.assertEqual(complete.returncode, 0, complete.stderr)
 
     def test_admitted_tip_never_exempts_unadmitted_ancestor(self):
         repo = self.repository()

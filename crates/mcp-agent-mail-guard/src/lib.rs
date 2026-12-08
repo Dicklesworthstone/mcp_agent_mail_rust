@@ -674,7 +674,7 @@ def get_staged_files():
 # The scan is now ONE `git rev-list | git diff-tree --stdin` pipeline per
 # pushed ref, parsed as it streams, and it is bounded three ways:
 #
-#   AGENT_MAIL_GUARD_PUSH_MAX_COMMITS   commits listed per ref     (default 2000)
+#   AGENT_MAIL_GUARD_PUSH_MAX_COMMITS   unadmitted commits per ref (default 2000)
 #   AGENT_MAIL_GUARD_PUSH_MAX_PATHS     path records read per ref  (default 100000)
 #   AGENT_MAIL_GUARD_PUSH_TIMEOUT_SECS  wall clock for the scan    (default 120)
 #
@@ -767,11 +767,15 @@ def _kill_quietly(proc):
     except OSError:
         pass
 
-def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=None, strict=False):
+def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=None, strict=False,
+                       max_commits=None, max_walk=None):
     """Stream `git rev-list ... | git diff-tree --stdin` into `files`.
 
-    Returns (records, capped, timed_out). Both git processes are killed the
-    moment the record cap or the deadline is reached. A segfault-shaped exit
+    Returns (records, path_capped, timed_out, commit_capped, walk_capped).
+    Admission is checked before charging the inspection cap; every OID still
+    counts toward the separate history-walk cap. At either commit bound only
+    rev-list is stopped, so diff-tree can finish the already forwarded input.
+    Both git processes are killed at the path cap or deadline. A segfault-shaped exit
     is retried the way _run_git_with_retry() retries; any other failure of
     either process is a fail_closed() exit.
     """
@@ -789,6 +793,7 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
          "-m" if strict else "--cc", "--stdin"]
     )
     rev_list_args = _git_argv(rev_list_args)
+    filter_commits = admissions is not None or max_commits is not None or max_walk is not None
     scan_env = _guard_git_env()
     if strict:
         # Read the immutable object's real parents even if a concurrent fetch
@@ -799,16 +804,17 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
     for attempt in range(len(delays) + 1):
         left = _seconds_left(deadline)
         if left is not None and left <= 0:
-            return 0, False, True
+            return 0, False, True, False, False
         scratch = set()
         parser = _NameStatusStream(scratch, max_paths, strict)
+        commit_capped = walk_capped = False
         rev_list = subprocess.Popen(
             rev_list_args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env=scan_env,
         )
         try:
             diff_tree = subprocess.Popen(
-                diff_tree_args, stdin=subprocess.PIPE if admissions else rev_list.stdout,
+                diff_tree_args, stdin=subprocess.PIPE if filter_commits else rev_list.stdout,
                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=scan_env,
             )
         except Exception:
@@ -817,15 +823,28 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
             raise
         filter_errors = []
         filter_thread = None
-        if admissions:
+        if filter_commits:
             def _forward_unadmitted():
+                nonlocal commit_capped, walk_capped
+                walked = inspected = 0
                 try:
                     for line in rev_list.stdout:
                         oid = line.strip().decode("ascii")
                         if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", oid):
                             raise ValueError("invalid commit object ID")
-                        if not admissions.admitted(oid):
-                            diff_tree.stdin.write(line)
+                        walked += 1
+                        if max_walk is not None and walked > max_walk:
+                            walk_capped = True
+                            _kill_quietly(rev_list)
+                            break
+                        if admissions is not None and admissions.admitted(oid):
+                            continue
+                        inspected += 1
+                        if max_commits is not None and inspected > max_commits:
+                            commit_capped = True
+                            _kill_quietly(rev_list)
+                            break
+                        diff_tree.stdin.write(line)
                     diff_tree.stdin.close()
                 except BaseException as exc:
                     filter_errors.append(str(exc))
@@ -883,17 +902,17 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
 
         if parser.capped:
             files.update(scratch)
-            return parser.records, True, False
-        if diff_tree_rc == 0 and rev_list_rc == 0:
+            return parser.records, True, False, commit_capped, walk_capped
+        if diff_tree_rc == 0 and (rev_list_rc == 0 or commit_capped or walk_capped):
             if filter_errors:
                 fail_closed("mcp-agent-mail: commit admission filtering failed")
             if strict and (parser._tail or parser._paths_left):
                 raise ValueError("incomplete committed-path record")
             files.update(scratch)
-            return parser.records, False, False
+            return parser.records, False, False, commit_capped, walk_capped
         if expired.is_set():
             files.update(scratch)
-            return parser.records, False, True
+            return parser.records, False, True, commit_capped, walk_capped
         if (_is_segfault_rc(diff_tree_rc) or _is_segfault_rc(rev_list_rc)) and attempt < len(delays):
             sleep_s = delays[attempt] * _random.uniform(0.75, 1.25)
             sys.stderr.write(
@@ -911,7 +930,7 @@ def _scan_push_commits(rev_list_args, files, max_paths, deadline, admissions=Non
             "mcp-agent-mail: guard failed to inspect pushed commit paths: "
             + (diff_tree_err or "git diff-tree exited with status %d" % diff_tree_rc)
         )
-    return 0, False, False  # unreachable: the loop returns or exits
+    return 0, False, False, False, False  # unreachable: the loop returns or exits
 
 def get_push_files(admissions=None):
     """Get (paths, unchecked) for the push (for pre-push).
@@ -922,6 +941,9 @@ def get_push_files(admissions=None):
     files = set()
     unchecked = []
     max_commits = push_scan_bound(PUSH_MAX_COMMITS_ENV, PUSH_MAX_COMMITS_DEFAULT)
+    # Valid receipts do not consume the inspection allowance, but a history
+    # made entirely of admitted commits must still have a finite walk budget.
+    max_walk = None if max_commits is None else max(10 * max_commits, 20000)
     max_paths = push_scan_bound(PUSH_MAX_PATHS_ENV, PUSH_MAX_PATHS_DEFAULT)
     timeout = push_scan_bound(PUSH_TIMEOUT_ENV, PUSH_TIMEOUT_SECS_DEFAULT)
     deadline = None if timeout is None else _time.monotonic() + timeout
@@ -953,39 +975,27 @@ def get_push_files(admissions=None):
                 rev_args = ["%s..%s" % (remote_sha, local_sha)]
                 what = "push %s..%s" % (remote_sha[:12], local_sha[:12])
 
-            # Bound 1: how many commits, without walking past the cap. `-n`
-            # stops the walk itself, so this is cheap on any history size.
-            count_args = ["git", "rev-list", "--count"]
-            if max_commits is not None:
-                count_args += ["-n", str(max_commits + 1)]  # stops the walk right past the cap
-            res = _run_git_with_retry(
-                count_args + rev_args,
-                capture_output=True, text=True, timeout=_seconds_left(deadline),
+            # Probe one extra OID to distinguish a completed walk from a
+            # truncated one, independently of how many receipts are valid.
+            list_args = ["git", "rev-list"]
+            if max_walk is not None:
+                list_args += ["-n", str(max_walk + 1)]
+            records, capped, timed_out, commit_capped, walk_capped = _scan_push_commits(
+                list_args + rev_args, files, max_paths, deadline,
+                admissions=admissions, max_commits=max_commits, max_walk=max_walk,
             )
-            if res.returncode != 0:
-                detail = (res.stderr or "").strip()
-                if not detail:
-                    detail = "git rev-list exited with status %d" % res.returncode
-                fail_closed(
-                    "mcp-agent-mail: guard failed to enumerate pushed commits: " + detail
-                )
-            count = int((res.stdout or "").strip() or "0")
-            if count == 0:
-                continue
-            inspect = count
-            if max_commits is not None and count > max_commits:
-                inspect = max_commits
+            if commit_capped:
                 unchecked.append(
-                    "%s has more than %d commits; only the newest %d were inspected "
-                    "(raise %s)" % (what, max_commits, max_commits, PUSH_MAX_COMMITS_ENV)
+                    "%s has more than %d commits without valid admission; only the newest %d "
+                    "unadmitted commits were inspected (raise %s)"
+                    % (what, max_commits, max_commits, PUSH_MAX_COMMITS_ENV)
                 )
-
-            # Bounds 2 and 3: one streamed pipeline, capped on records read and
-            # on the shared deadline.
-            records, capped, timed_out = _scan_push_commits(
-                ["git", "rev-list", "-n", str(inspect)] + rev_args, files, max_paths, deadline,
-                admissions=admissions,
-            )
+            if walk_capped:
+                unchecked.append(
+                    "%s: the history walk stopped after %d commits, including admitted commits "
+                    "(raise %s; the history bound is max(10 * commit bound, 20000))"
+                    % (what, max_walk, PUSH_MAX_COMMITS_ENV)
+                )
             if capped:
                 unchecked.append(
                     "%s: the path scan stopped after %d path records (raise %s)"
@@ -1001,7 +1011,7 @@ def get_push_files(admissions=None):
         raise
     except subprocess.TimeoutExpired:
         unchecked.append(
-            "the scan ran out of its %ds budget while counting pushed commits (raise %s)"
+            "the scan ran out of its %ds budget while enumerating pushed commits (raise %s)"
             % (timeout, PUSH_TIMEOUT_ENV)
         )
     except Exception as exc:
@@ -1271,12 +1281,12 @@ def admit_committed_head():
         timeout = push_scan_bound(PUSH_TIMEOUT_ENV, PUSH_TIMEOUT_SECS_DEFAULT)
         deadline = None if timeout is None else _time.monotonic() + timeout
         files = set()
-        _, capped, expired = _scan_push_commits(
+        _, capped, expired, commit_capped, walk_capped = _scan_push_commits(
             ["git", "rev-list", "--no-walk", oid], files,
             push_scan_bound(PUSH_MAX_PATHS_ENV, PUSH_MAX_PATHS_DEFAULT), deadline,
             strict=True,
         )
-        if capped or expired:
+        if capped or expired or commit_capped or walk_capped:
             raise ValueError("the complete commit inspection exceeded its scan bound")
         reservations, archive = get_active_reservations(strict=True)
         repo = get_repo_root()
