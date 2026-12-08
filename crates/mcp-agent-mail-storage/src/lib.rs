@@ -708,6 +708,23 @@ impl FenceLease {
                 guard
             }
         };
+        Self::from_guard(guard, site)
+    }
+
+    #[track_caller]
+    fn try_acquire() -> Option<Self> {
+        let guard = match ARCHIVE_PUBLICATION_FENCE.try_lock() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        Some(Self::from_guard(guard, std::panic::Location::caller()))
+    }
+
+    fn from_guard(
+        guard: std::sync::MutexGuard<'static, ()>,
+        site: &'static std::panic::Location<'static>,
+    ) -> Self {
         let thread = std::thread::current();
         *FENCE_HOLDER
             .lock()
@@ -978,8 +995,10 @@ pub fn with_archive_mutation_for_test<T>(path: &Path, action: impl FnOnce() -> T
     action()
 }
 
-/// Run a non-blocking snapshot publication check while physical archive
-/// mutations are excluded. The callback must not initiate an archive write.
+/// Wait for physical archive mutations to finish, then run a short snapshot
+/// publication check under exclusion. The callback must not initiate an
+/// archive write. Deadline-bound readers should use
+/// [`try_with_archive_snapshot_publication_fence`] instead.
 #[track_caller]
 pub fn with_archive_snapshot_publication_fence<T>(publish: impl FnOnce() -> T) -> T {
     // Latent self-deadlock guard (concurrency audit F3): the publication fence
@@ -998,6 +1017,17 @@ pub fn with_archive_snapshot_publication_fence<T>(publish: impl FnOnce() -> T) -
     );
     let _fence = FenceLease::acquire();
     publish()
+}
+
+/// Try a snapshot publication check without waiting for the archive fence.
+/// Returns `None` without running the callback when another holder owns the
+/// fence. The callback must be short and must not initiate an archive write.
+/// Keep rejected or displaced snapshot owners outside the callback so their
+/// potentially slow cleanup runs after exclusion has ended.
+#[track_caller]
+pub fn try_with_archive_snapshot_publication_fence<T>(publish: impl FnOnce() -> T) -> Option<T> {
+    let _fence = FenceLease::try_acquire()?;
+    Some(publish())
 }
 
 /// Monotonic generation advanced on entry to and exit from every physical
@@ -21651,6 +21681,84 @@ mod tests {
             }),
             "a released lease must not stay recorded"
         );
+    }
+
+    #[test]
+    fn snapshot_publication_try_fence_refuses_a_held_fence_without_running_the_callback() {
+        if !isolated_coalescer_regression(
+            "tests::snapshot_publication_try_fence_refuses_a_held_fence_without_running_the_callback",
+        ) {
+            return;
+        }
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let holder = std::thread::Builder::new()
+            .name("snapshot-fence-holder".to_string())
+            .spawn(move || {
+                with_archive_snapshot_publication_fence(|| {
+                    held_tx
+                        .send(archive_publication_fence_holder().unwrap())
+                        .unwrap();
+                    release_rx.recv().unwrap();
+                });
+            })
+            .unwrap();
+        let original_holder = held_rx.recv().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let contender_calls = Arc::clone(&calls);
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel();
+        let contender = std::thread::spawn(move || {
+            let admitted = try_with_archive_snapshot_publication_fence(|| {
+                contender_calls.fetch_add(1, Ordering::AcqRel);
+            });
+            finished_tx.send(admitted).unwrap();
+        });
+        let while_held = finished_rx.recv_timeout(Duration::from_secs(2));
+        let holder_after_attempt = archive_publication_fence_holder();
+        // Always release before asserting, so a blocking implementation fails
+        // this regression without leaving either native thread parked forever.
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        contender.join().unwrap();
+
+        assert_eq!(while_held, Ok(None));
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+        let recorded = holder_after_attempt.expect("the original lease still owns the fence");
+        assert_eq!(recorded.thread, original_holder.thread);
+        assert_eq!(recorded.site, original_holder.site);
+        assert!(archive_publication_fence_holder().is_none());
+    }
+
+    #[test]
+    fn snapshot_publication_try_fence_recovers_poison_and_records_its_caller() {
+        if !isolated_coalescer_regression(
+            "tests::snapshot_publication_try_fence_recovers_poison_and_records_its_caller",
+        ) {
+            return;
+        }
+        let poisoned = std::panic::catch_unwind(|| {
+            with_archive_snapshot_publication_fence(|| panic!("poison snapshot publication"));
+        });
+        assert!(poisoned.is_err());
+        assert!(ARCHIVE_PUBLICATION_FENCE.is_poisoned());
+        assert!(archive_publication_fence_holder().is_none());
+
+        let publication_line = line!() + 1;
+        let admitted = try_with_archive_snapshot_publication_fence(|| {
+            let holder = archive_publication_fence_holder().expect("recovered lease holder");
+            assert!(
+                try_with_archive_snapshot_publication_fence(|| ()).is_none(),
+                "a nested try must refuse the held fence"
+            );
+            holder
+        });
+        let holder = admitted.expect("a free poisoned fence remains available");
+        assert!(
+            holder.site.contains(&format!("lib.rs:{publication_line}:")),
+            "{holder}"
+        );
+        assert!(archive_publication_fence_holder().is_none());
+        assert_eq!(try_with_archive_snapshot_publication_fence(|| 7), Some(7));
     }
 
     #[test]
