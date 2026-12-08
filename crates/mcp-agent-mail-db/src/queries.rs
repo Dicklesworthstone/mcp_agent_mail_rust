@@ -25776,6 +25776,19 @@ mod tests {
                 .expect("warm pool");
             conn.execute_raw("PRAGMA busy_timeout = 0")
                 .expect("disable writer lock wait for deterministic conflict");
+            drop(conn);
+            // A product write reads the database generation before its
+            // transaction (8b32425d). Migrating pools seed it at startup
+            // (c12cbcdc); this non-migrating fixture must seed it before the
+            // competing writer holds the lock.
+            assert!(
+                db_generation_id(&cx, &pool)
+                    .await
+                    .into_result()
+                    .expect("seed generation")
+                    .is_some(),
+                "the fixture mailbox needs a generation identity"
+            );
         });
         let blocker = crate::DbConn::open_file(pool.sqlite_path()).expect("open competing writer");
         blocker
