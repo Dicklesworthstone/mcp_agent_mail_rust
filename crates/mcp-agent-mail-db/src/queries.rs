@@ -91,13 +91,22 @@ fn archive_project_receipts_after_commit(
     conn: &crate::DbConn,
     project_id: i64,
     agent_id: i64,
+    max_records: usize,
+    should_continue: &dyn Fn() -> bool,
 ) -> crate::DbResult<()> {
     if pool.sqlite_path() == ":memory:" {
         return Ok(());
     }
     pool.verify_sqlite_authority("bulk receipt recovery publication")?;
     let root = pool.validated_storage_root("bulk receipt recovery publication")?;
-    crate::recovery_state::persist_project_receipts(conn, root, project_id, agent_id)
+    crate::recovery_state::persist_project_receipts_if_live(
+        conn,
+        root,
+        project_id,
+        agent_id,
+        max_records,
+        should_continue,
+    )
 }
 
 fn archive_contact_after_commit(
@@ -15558,10 +15567,13 @@ pub async fn mark_messages_read_bulk_if_live(
         crate::cache::read_cache()
             .invalidate_inbox_stats_scoped(cache_scope_for_pool(pool), agent_id);
 
-        // Include already-read receipts: a prior call may have committed its
-        // database changes but failed archive publication, leaving this retry
-        // with no unread rows to select.
-        if let Err(error) = archive_project_receipts_after_commit(pool, &conn, project_id, agent_id)
+        // Durable outbox debt includes earlier committed batches whose archive
+        // publication failed. Retry that debt even when no unread rows remain,
+        // without rescanning the agent's full settled message history.
+        if let Err(error) =
+            archive_project_receipts_after_commit(pool, &conn, project_id, agent_id, limit, &|| {
+                receipt_request_cancellation(cx, request_live).is_none()
+            })
         {
             return Outcome::Err(error);
         }
@@ -33206,6 +33218,82 @@ mod tests {
             let control = mark_messages_read_bulk_if_live(&cx, &pool, 1, 2, None, 10, &|| true)
                 .await.into_result().expect("fresh request can commit the rolled-back batch");
             assert_eq!(control.marked, 2);
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn bulk_receipt_publication_failure_retains_a_committed_batch_for_zero_unread_retry() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (_setup_cx, pool, directory) = setup_test_pool("bulk-receipt-publication-retry.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects (id,slug,human_key,created_at) VALUES(1,'receipt-retry','/tmp/receipt-retry',0);
+                 INSERT INTO agents (id,project_id,name,program,model,inception_ts,last_active_ts)
+                 VALUES(1,1,'Sender','test','test',0,0),(2,1,'Viewer','test','test',0,0);
+                 INSERT INTO messages (id,project_id,sender_id,subject,body_md,created_ts,ack_required)
+                 VALUES(1,1,1,'direct','',100,1),(2,1,1,'shared','',200,1),(3,1,1,'later','',300,1);
+                 INSERT INTO message_recipients (message_id,agent_id,kind,read_ts,ack_ts)
+                 VALUES(1,2,'to',NULL,77),(3,2,'to',NULL,NULL);
+                 INSERT INTO project_mailbox_deliveries (message_id,project_id,kind,delivered_ts)
+                 VALUES(2,1,'to',200);
+                 INSERT INTO project_mailbox_receipts (message_id,agent_id,read_ts,ack_ts)
+                 VALUES(2,2,NULL,88);",
+            ).unwrap();
+            drop(conn);
+            let root = directory.path().join("storage");
+            let publication_lock = std::fs::OpenOptions::new().read(true).write(true)
+                .open(root.join(crate::recovery_state::DIRECTORY).join(".state.lock")).unwrap();
+            fs2::FileExt::lock_exclusive(&publication_lock).unwrap();
+            let failure = mark_messages_read_bulk_if_live(&cx, &pool, 1, 2, None, 2, &|| true).await;
+            let Outcome::Err(error) = failure else { panic!("publication must refuse a held archive lock"); };
+            assert!(crate::recovery_state::is_publication_error(&error));
+            assert!(!is_mvcc_error(&error) && !is_plain_write_contention_error(&error),
+                "committed publication failures cannot consume another SQL batch");
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let receipt_values = |conn: &crate::DbConn| {
+                let direct = conn.query_sync(
+                    "SELECT read_ts,ack_ts FROM message_recipients WHERE message_id=1 AND agent_id=2", &[],
+                ).unwrap();
+                let shared = conn.query_sync(
+                    "SELECT read_ts,ack_ts FROM project_mailbox_receipts WHERE message_id=2 AND agent_id=2", &[],
+                ).unwrap();
+                (direct[0].get_named::<i64>("read_ts").unwrap(),
+                 direct[0].get_named::<i64>("ack_ts").unwrap(),
+                 shared[0].get_named::<i64>("read_ts").unwrap(),
+                 shared[0].get_named::<i64>("ack_ts").unwrap())
+            };
+            let original = receipt_values(&conn);
+            assert!(original.0 > 0 && original.2 > 0);
+            assert_eq!((original.1, original.3), (77, 88));
+            let later = conn.query_sync("SELECT read_ts FROM message_recipients WHERE message_id=3", &[]).unwrap();
+            assert_eq!(later[0].get_named::<Option<i64>>("read_ts").unwrap(), None,
+                "failure after COMMIT must not automatically consume a second batch");
+            let pending = conn.query_sync("SELECT COUNT(*) AS n FROM recovery_receipt_outbox", &[]).unwrap();
+            assert_eq!(pending[0].get_named::<i64>("n").unwrap(), 2);
+            drop(conn);
+            drop(publication_lock);
+
+            let retried = mark_messages_read_bulk_if_live(&cx, &pool, 1, 2, Some(200), 1, &|| true)
+                .await.into_result().unwrap();
+            assert_eq!(retried, BulkMarkReadOutcome { marked: 0, more: false },
+                "zero-unread retries publish retained debt without changing the unread-only more flag");
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            assert_eq!(receipt_values(&conn), original, "retry preserves exact read and ACK timestamps");
+            let pending = conn.query_sync("SELECT COUNT(*) AS n FROM recovery_receipt_outbox", &[]).unwrap();
+            assert_eq!(pending[0].get_named::<i64>("n").unwrap(), 0);
+            let mut archived = Vec::new();
+            crate::recovery_state::visit_records(&root, |record| { archived.push(record); Ok(()) }).unwrap();
+            for (message_id, read_ts, ack_ts) in [(1, original.0, 77), (2, original.2, 88)] {
+                assert!(archived.iter().any(|record| matches!(record,
+                    crate::recovery_state::RecoveryRecord::Receipt(receipt)
+                        if receipt.message_id == message_id && receipt.agent.id == 2
+                            && receipt.read_ts == Some(read_ts) && receipt.ack_ts == Some(ack_ts))));
+            }
         });
     }
 
