@@ -2478,6 +2478,20 @@ mod tests {
                     direct
                         .execute_raw("PRAGMA foreign_keys = OFF")
                         .expect("disable foreign keys for orphaned product link fixture");
+                    // 8b32425d refuses a link to a project that does not exist,
+                    // so make the orphan the way a legacy mailbox has one: link
+                    // the project, then lose it.
+                    direct
+                        .execute_sync(
+                            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+                            &[
+                                Value::BigInt(999),
+                                Value::Text("removed-project-999".to_string()),
+                                Value::Text("/removed-project-999".to_string()),
+                                Value::BigInt(mcp_agent_mail_db::now_micros()),
+                            ],
+                        )
+                        .expect("insert the project the orphaned link will name");
                     direct
                         .execute_sync(
                             "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
@@ -2488,6 +2502,9 @@ mod tests {
                             ],
                         )
                         .expect("insert orphaned product project link");
+                    direct
+                        .execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(999)])
+                        .expect("remove the linked project");
                     drop(direct);
 
                     match mcp_agent_mail_db::queries::create_message_with_recipients(
@@ -3098,6 +3115,20 @@ mod tests {
                     direct
                         .execute_raw("PRAGMA foreign_keys = OFF")
                         .expect("disable foreign keys for orphaned product link fixture");
+                    // 8b32425d refuses a link to a project that does not exist,
+                    // so make the orphan the way a legacy mailbox has one: link
+                    // the project, then lose it.
+                    direct
+                        .execute_sync(
+                            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+                            &[
+                                Value::BigInt(1_001),
+                                Value::Text("removed-project-1001".to_string()),
+                                Value::Text("/removed-project-1001".to_string()),
+                                Value::BigInt(mcp_agent_mail_db::now_micros()),
+                            ],
+                        )
+                        .expect("insert the project the orphaned link will name");
                     direct
                         .execute_sync(
                             "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
@@ -3108,6 +3139,9 @@ mod tests {
                             ],
                         )
                         .expect("insert orphaned product project link");
+                    direct
+                        .execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(1_001)])
+                        .expect("remove the linked project");
                     drop(direct);
 
                     match mcp_agent_mail_db::queries::create_message_with_recipients(
@@ -3449,6 +3483,20 @@ mod tests {
                     direct
                         .execute_raw("PRAGMA foreign_keys = OFF")
                         .expect("disable foreign keys for orphaned product link fixture");
+                    // 8b32425d refuses a link to a project that does not exist,
+                    // so make the orphan the way a legacy mailbox has one: link
+                    // the project, then lose it.
+                    direct
+                        .execute_sync(
+                            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (?, ?, ?, ?)",
+                            &[
+                                Value::BigInt(1_777),
+                                Value::Text("removed-project-1777".to_string()),
+                                Value::Text("/removed-project-1777".to_string()),
+                                Value::BigInt(mcp_agent_mail_db::now_micros()),
+                            ],
+                        )
+                        .expect("insert the project the orphaned link will name");
                     direct
                         .execute_sync(
                             "INSERT INTO product_project_links (product_id, project_id, created_at) VALUES (?, ?, ?)",
@@ -3459,6 +3507,9 @@ mod tests {
                             ],
                         )
                         .expect("insert orphaned product project link");
+                    direct
+                        .execute_sync("DELETE FROM projects WHERE id = ?", &[Value::BigInt(1_777)])
+                        .expect("remove the linked project");
                     drop(direct);
 
                     match mcp_agent_mail_db::queries::create_message_with_recipients(
