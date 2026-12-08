@@ -12998,6 +12998,7 @@ pub async fn fetch_inbox_delivery_events(
         cx,
         pool,
         db_conn,
+        &conn.retire_on_drop,
         project_id,
         agent_id,
         position.into(),
@@ -13005,10 +13006,12 @@ pub async fn fetch_inbox_delivery_events(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_and_archive_inbox_delivery_events(
     cx: &Cx,
     pool: &DbPool,
     conn: &impl crate::pool::SyncQuery,
+    retire_on_drop: &AtomicBool,
     project_id: i64,
     agent_id: i64,
     position: crate::sync::InboxEventPosition,
@@ -13019,11 +13022,27 @@ fn read_and_archive_inbox_delivery_events(
     // active after checkout, including between metadata and hydration reads.
     // Cleanup releases only the reader's savepoint even after cancellation;
     // a cancelled observation must not publish a cursor or a partial page.
+    // Keep an uncertain snapshot out of the pool if its cleanup fails or
+    // unwinds. Clear retirement only after the complete read scope closes.
+    retire_on_drop.store(true, Ordering::Release);
     let checked = crate::sync::inbox::CancellableRead::new(conn, cx);
     let result = crate::sync::inbox_delivery_events_from_conn(
         &checked, project_id, agent_id, position, limit,
     );
-    match checked.finish(result) {
+    let outcome = checked.finish(result);
+    if matches!(
+        &outcome,
+        Outcome::Ok(_)
+            | Outcome::Err(
+                crate::sync::InboxDeliveryEventError::CursorExpired { .. }
+                    | crate::sync::InboxDeliveryEventError::CursorAhead { .. }
+            )
+    ) {
+        // Typed cursor refusals also completed their SQL snapshot normally.
+        // Archive publication happens afterward and cannot leave it open.
+        retire_on_drop.store(false, Ordering::Release);
+    }
+    match outcome {
         Outcome::Ok(page) => {
             if let Err(error) = archive_issued_delivery_cursor(pool, page.tail_cursor) {
                 return Outcome::Err(error);
@@ -24307,6 +24326,130 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn failed_delivery_snapshot_cleanup_retires_checkout_and_preserves_cursor() {
+        struct BrokenCleanup<'a> {
+            conn: &'a crate::DbConn,
+            panic_during_read: bool,
+            release_attempts: std::cell::Cell<usize>,
+        }
+        impl crate::pool::SyncQuery for BrokenCleanup<'_> {
+            fn query_sync(&self, sql: &str, params: &[Value]) -> Result<Vec<SqlRow>> {
+                assert!(
+                    !(self.panic_during_read && sql.starts_with("SELECT tail_seq AS tail_cursor")),
+                    "injected delivery read panic"
+                );
+                self.conn.query_sync(sql, params)
+            }
+
+            fn execute_raw(&self, sql: &str) -> Result<()> {
+                if sql == "RELEASE SAVEPOINT am_inbox_read" {
+                    self.release_attempts.set(self.release_attempts.get() + 1);
+                    // A real engine refusal leaves the reader's actual
+                    // savepoint open, including its best-effort Drop retry.
+                    return self
+                        .conn
+                        .execute_raw("RELEASE SAVEPOINT missing_delivery_cleanup");
+                }
+                self.conn.execute_raw(sql)
+            }
+        }
+
+        for panic_during_read in [false, true] {
+            let directory = tempfile::tempdir().unwrap();
+            let storage_root = directory.path().join("archive");
+            let config = crate::pool::DbPoolConfig {
+                database_url: format!("sqlite:///{}", directory.path().join("mail.db").display()),
+                storage_root: Some(storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..Default::default()
+            };
+            let pool = crate::create_pool(&config).expect("create cursor cleanup test pool");
+            let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap();
+            let cx = Cx::for_testing();
+            let conn = runtime
+                .block_on(acquire_conn(&cx, &pool))
+                .into_result()
+                .unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects(id,slug,human_key,created_at) \
+                 VALUES(1,'cursor-cleanup','/cursor-cleanup',1); \
+                 INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(1,1,'BlueLake','test','test',1,1); \
+                 INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(1,1,1,'retained delivery','private body',1); \
+                 INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(1,1,'to')",
+            )
+            .unwrap();
+            let witness_path = storage_root.join("recovery-state/delivery-cursor.json");
+            let witness_before = std::fs::read(&witness_path).unwrap();
+            let broken = BrokenCleanup {
+                conn: &conn,
+                panic_during_read,
+                release_attempts: std::cell::Cell::new(0),
+            };
+            let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                read_and_archive_inbox_delivery_events(
+                    &cx,
+                    &pool,
+                    &broken,
+                    &conn.retire_on_drop,
+                    1,
+                    1,
+                    Some(0).into(),
+                    10,
+                )
+            }));
+            if panic_during_read {
+                assert!(failed.is_err());
+                assert_eq!(broken.release_attempts.get(), 1);
+            } else {
+                assert!(matches!(failed.unwrap(), Outcome::Err(_)));
+                assert_eq!(broken.release_attempts.get(), 2);
+            }
+            assert!(conn.retire_on_drop.load(Ordering::Acquire));
+            assert!(
+                conn.execute_raw("BEGIN").is_err(),
+                "the failed release must leave a real transaction to retire"
+            );
+            assert_eq!(std::fs::read(&witness_path).unwrap(), witness_before);
+            drop(conn);
+            assert_eq!(pool.pool_stats().total_connections, 0);
+
+            let retried = runtime
+                .block_on(fetch_inbox_delivery_events(&cx, &pool, 1, 1, Some(0), 10))
+                .into_result()
+                .expect("a fresh checkout must resume the same unconsumed delivery");
+            assert_eq!(retried.events.len(), 1);
+            assert_eq!(retried.events[0].message_id, 1);
+            assert_eq!(retried.next_cursor, retried.tail_cursor);
+            assert_eq!(pool.pool_stats().idle_connections, 1);
+
+            let ahead = runtime.block_on(fetch_inbox_delivery_events(
+                &cx,
+                &pool,
+                1,
+                1,
+                Some(retried.tail_cursor + 1),
+                10,
+            ));
+            assert!(matches!(
+                ahead,
+                Outcome::Err(DbError::InvalidArgument { field: "after", .. })
+            ));
+            assert_eq!(
+                pool.pool_stats().idle_connections,
+                1,
+                "clean cursor refusals must keep their checkout reusable"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn cancelled_inbox_delivery_reads_preserve_cursor_witness_and_retry() {
         struct Interrupt<'a> {
             conn: &'a crate::DbConn,
@@ -24432,6 +24575,7 @@ mod tests {
                 &cancelled,
                 &pool,
                 &interrupt,
+                &conn.retire_on_drop,
                 1,
                 1,
                 Some(0).into(),

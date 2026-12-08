@@ -1748,6 +1748,16 @@ fn inbox_delivery_events_in_snapshot(
     let mut events =
         inbox::fetch_delivery_events(conn, project_id, agent_id, cursor, limit_with_probe)
             .map_err(InboxDeliveryEventError::Database)?;
+    if let Some(event) = events.last()
+        && event.seq > tail_cursor
+    {
+        return Err(InboxDeliveryEventError::Database(DbError::Internal(
+            format!(
+                "retained inbox delivery {} exceeds durable tail {tail_cursor}",
+                event.seq
+            ),
+        )));
+    }
     let has_more = events.len() > limit;
     let next_unreturned = if has_more {
         events.pop().map(|event| event.seq)
@@ -1759,7 +1769,15 @@ fn inbox_delivery_events_in_snapshot(
     // every visible event through the hole is returned, resume at its floor.
     // If another retained event still precedes it, report the actual position:
     // resuming can signal expiry, but must never silently skip that event.
-    let next_cursor = if next_unreturned.is_some_and(|seq| seq <= pruned_through_cursor) {
+    let next_cursor = if !has_more {
+        // No unreturned visible event remains in either scoped lane. Consume
+        // trailing invisible/orphan candidates too, or every subsequent poll
+        // repeats their hydration without ever reaching the empty-tail path.
+        // Visibility is evaluated when the page is read: hidden shared events
+        // are already skipped between visible events, and a later policy
+        // change does not retroactively insert them behind a consumed cursor.
+        tail_cursor
+    } else if next_unreturned.is_some_and(|seq| seq <= pruned_through_cursor) {
         last_delivered
     } else {
         last_delivered.max(pruned_through_cursor)
@@ -4231,6 +4249,8 @@ mod tests {
             ] {
                 reader.execute_raw(damage).unwrap();
                 for position in [
+                    InboxEventPosition::After(None),
+                    InboxEventPosition::After(Some(0)),
                     InboxEventPosition::After(Some(tail)),
                     InboxEventPosition::Now,
                 ] {
@@ -4396,6 +4416,7 @@ mod tests {
             (603, "to", true, sender),
             (604, "project", false, viewer),
             (605, "project", false, sender),
+            (606, "project", false, viewer),
         ] {
             conn.execute_sync(
                 "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
@@ -4490,6 +4511,157 @@ mod tests {
             })
             .count();
         assert!(event_pages >= 3, "the fixture must cross candidate pages");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn exhausted_delivery_cursor_consumes_invisible_history_and_resumes_new_mail() {
+        let conn = test_conn();
+        let project = insert_project(&conn);
+        let sender = insert_agent(&conn, project, "Sender");
+        let viewer = insert_agent(&conn, project, "Viewer");
+        let mut previous_tail = 0;
+        let mut empty_poll_calls = Vec::new();
+        for (first, last) in [(1, 32), (33, 1024)] {
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            for start in (first..=last).step_by(128) {
+                let end = (start + 127).min(last);
+                // Alternate permanently invisible shared candidates: the
+                // viewer's own mail and messages sent before it registered.
+                let messages = (start..=end)
+                    .map(|id| {
+                        let (author, created) = if id % 2 == 0 {
+                            (viewer, 1_000_000)
+                        } else {
+                            (sender, 999_999)
+                        };
+                        format!(
+                            "({id},{project},{author},'invisible {id}','private body',{created})"
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",");
+                conn.execute_raw(&format!(
+                    "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                     VALUES {messages}; \
+                     INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+                     SELECT id,project_id,'to',created_ts FROM messages \
+                     WHERE id BETWEEN {start} AND {end}; \
+                     INSERT INTO inbox_delivery_events(project_id,agent_id,message_id,kind,delivered_ts) \
+                     SELECT project_id,NULL,id,'project',created_ts FROM messages \
+                     WHERE id BETWEEN {start} AND {end} ORDER BY id"
+                ))
+                .unwrap();
+            }
+            conn.execute_raw("COMMIT; PRAGMA query_only=ON").unwrap();
+
+            // Bootstrap still examines its retained candidates, and a normal
+            // resumed scan consumes only the complete observed suffix.
+            let observed = ObservedCursorRead {
+                conn: &conn,
+                calls: std::cell::RefCell::new(Vec::new()),
+            };
+            let page = inbox_delivery_events_from_conn(
+                &observed,
+                project,
+                viewer,
+                (first != 1).then_some(previous_tail),
+                3,
+            )
+            .unwrap();
+            assert!(page.events.is_empty());
+            assert!(!page.has_more);
+            assert!(page.tail_cursor > previous_tail);
+            assert_eq!(page.next_cursor, page.tail_cursor);
+            assert!(
+                observed
+                    .calls
+                    .borrow()
+                    .iter()
+                    .any(|(sql, _, rows)| sql.contains("FROM messages") && *rows > 0),
+                "the first scan must actually examine invisible candidates"
+            );
+
+            let polled = ObservedCursorRead {
+                conn: &conn,
+                calls: std::cell::RefCell::new(Vec::new()),
+            };
+            let empty = inbox_delivery_events_from_conn(
+                &polled,
+                project,
+                viewer,
+                Some(page.next_cursor),
+                3,
+            )
+            .unwrap();
+            assert_eq!(empty, page);
+            let calls = polled.calls.into_inner();
+            assert!(calls.iter().all(|(sql, _, rows)| {
+                !sql.contains("FROM messages")
+                    && !sql.contains("JOIN messages")
+                    && !sql.contains("body_md")
+                    && *rows <= 1
+            }));
+            empty_poll_calls.push(calls.len());
+            previous_tail = page.next_cursor;
+            conn.execute_raw("PRAGMA query_only=OFF").unwrap();
+        }
+        assert_eq!(empty_poll_calls[0], empty_poll_calls[1]);
+        assert!(empty_poll_calls[0] <= 16);
+
+        let fresh = insert_message(&conn, project, sender, "after empty poll");
+        conn.execute_sync(
+            "INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(?,?,'to')",
+            &[Value::BigInt(fresh), Value::BigInt(viewer)],
+        )
+        .unwrap();
+        let resumed =
+            inbox_delivery_events_from_conn(&conn, project, viewer, Some(previous_tail), 3)
+                .unwrap();
+        assert_eq!(resumed.events.len(), 1);
+        assert_eq!(resumed.events[0].message_id, fresh);
+        assert!(resumed.events[0].seq > previous_tail);
+        assert_eq!(resumed.next_cursor, resumed.tail_cursor);
+        assert!(!resumed.has_more);
+    }
+
+    #[test]
+    fn consumed_delivery_cursor_keeps_snapshot_visibility_after_policy_changes() {
+        event_snapshot_fixture(|reader, _, project, viewer| {
+            reader
+                .execute_sync(
+                    "UPDATE agents SET contact_policy='block_all' WHERE id=?",
+                    &[Value::BigInt(viewer)],
+                )
+                .unwrap();
+            let blocked =
+                inbox_delivery_events_from_conn(reader, project, viewer, None, 10).unwrap();
+            assert_eq!(blocked.events.len(), 1);
+            assert_eq!(blocked.events[0].kind, "to");
+            assert_eq!(blocked.next_cursor, blocked.tail_cursor);
+
+            reader
+                .execute_sync(
+                    "UPDATE agents SET contact_policy='auto' WHERE id=?",
+                    &[Value::BigInt(viewer)],
+                )
+                .unwrap();
+            let resumed = inbox_delivery_events_from_conn(
+                reader,
+                project,
+                viewer,
+                Some(blocked.next_cursor),
+                10,
+            )
+            .unwrap();
+            assert!(resumed.events.is_empty());
+            assert_eq!(resumed.next_cursor, blocked.next_cursor);
+            // Consuming a cursor does not remove history. An explicit replay
+            // still applies the new visibility policy to retained events.
+            let replay =
+                inbox_delivery_events_from_conn(reader, project, viewer, None, 10).unwrap();
+            assert_eq!(replay.events.len(), 2);
+        });
     }
 
     #[test]
