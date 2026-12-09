@@ -540,14 +540,25 @@ row count, project and holder IDs, timestamps, and requested active/history
 scope. A snapshot is bounded to 10,000 reservations and holder identities and
 4 MiB of JSON; exceeding a bound is an error, never a truncated success.
 
-**Large reservation histories (GH#377):** `am file_reservations list <project>
---all` now handles that specific capacity refusal by requesting a materialized
-paged snapshot from the same authenticated endpoint. This also applies when
+In both complete and paged snapshots, `agents` contains only the distinct
+holders of the returned reservation set. Active-only reads exclude identities
+whose holds are all expired or released, and both modes exclude identities with
+no returned reservation. Retired agents that still hold a returned reservation
+remain included. These identity and byte limits therefore apply to reservation
+holders, independently of the total project roster size (GH#423). An empty
+reservation set has an empty `agents` list; use the project or agent directory
+to discover registered identities without holds.
+
+**Large reservation sets (GH#377, GH#423):** The CLI handles that specific
+capacity refusal by requesting a materialized paged snapshot from the same
+authenticated endpoint, preserving the requested active-only or historical
+scope. This covers both `am file_reservations list <project> --active-only`
+and `--all`, as well as other complete reservation reads. It also applies when
 the matching local daemon is selected automatically. The running server must
 contain the paged-snapshot implementation; upgrade and restart older servers.
 The CLI never substitutes an unverified local database after a server refusal.
 
-The server captures the entire bounded history in one database read scope and
+The server captures the entire requested set in one database read scope and
 releases that connection before serving cached pages. Concurrent inserts,
 deletes, releases, and renewals cannot move page boundaries or change an
 already-captured row. The result is complete **as of that capture**, not as of
@@ -568,10 +579,12 @@ The CLI also bounds the read to 1,024 page requests and a 300-second deadline.
 
 For a raw MCP client, start with
 `resource://file_reservations/<slug>?snapshot_pages=true&active_only=false&format=json`.
+Use `active_only=true` for current holds, keeping that value unchanged on every
+continuation and release request.
 Validate `schema_version: 1` and `consistency: "materialized_snapshot"`, then
 continue with the same URI plus `snapshot_token=<returned-token>` and
-`offset=<next_offset>`. The token, captured timestamp, project, full holder
-roster, history scope, and total count remain identical across every page.
+`offset=<next_offset>`. The token, captured timestamp, project, complete holder
+set, requested active/history scope, and total count remain identical across every page.
 Check contiguous offsets, exact counts, and ascending `(created_ts, id)` order;
 do not publish a complete result until the terminal page accounts for the
 entire `total_count`. Each continuation passes normal server authentication.
@@ -586,7 +599,7 @@ Repeating release is safe; a known token with the wrong project or mailbox
 scope is rejected without removing it. Normal page reads remain repeatable
 until release or expiry. The CLI automatically attempts this cleanup with a
 two-second request timeout, without replacing a successful result or the
-original read error if cleanup fails. This allows repeated large-history reads
+original read error if cleanup fails. This allows repeated large reservation reads
 to reuse the cache immediately. Process termination, lost authorization, and
 older paged servers without the capability still rely on the 300-second expiry.
 

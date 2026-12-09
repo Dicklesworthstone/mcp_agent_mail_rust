@@ -1023,7 +1023,9 @@ pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<Str
     let (project_key, query) = split_param_and_query(&project_key);
     // Roster-only clients must not pay for the shared-mail unread-count join.
     // Preserve the historical unread counts unless explicitly disabled.
-    let with_unread = query.get("unread").is_none_or(|value| parse_bool_param(value));
+    let with_unread = query
+        .get("unread")
+        .is_none_or(|value| parse_bool_param(value));
     let pool = get_resource_db_pool(ctx.cx()).await?;
     let project = resolve_existing_resource_project(ctx, &pool, &project_key).await?;
 
@@ -7449,12 +7451,14 @@ fn reservation_row_is_active_at(
 /// zero-based `offset`; independent ordinary pages are not a snapshot.
 /// `snapshot_pages=true` instead materializes one bounded database snapshot,
 /// then serves immutable pages through authenticated requests for five minutes.
+/// Both snapshot modes include only the holders of returned reservations,
+/// including retired holders, rather than the project's unrelated identities.
 /// Ordinary activity hints share a 1,000-commit / 100 ms cooperative budget.
 /// Unresolved Git activity is null and cannot establish staleness.
 #[allow(clippy::too_many_lines)]
 #[resource(
     uri = "resource://file_reservations/{slug}",
-    description = "List file_reservations for a project, optionally filtering to active-only.\n\nWhy this exists\n---------------\n- File reservations communicate edit intent and reduce collisions across agents.\n- Surfacing them helps humans review ongoing work and resolve contention.\n\nParameters\n----------\nslug : str\n    Project slug or human key.\nactive_only : bool\n    If true (default), returns only unreleased, unexpired reservations.\nsnapshot : bool\n    If true, returns the complete bounded reservation set and project/holder identities from one database read snapshot. Retired holders remain resolvable. Does not accept limit or offset. Refuses more than 10000 reservations or holder identities, or more than 4 MiB JSON.\nsnapshot_pages : bool\n    If true, captures one immutable database snapshot of at most 100000 reservations or holder identities and 64 MiB, including repeated page metadata. Pages contain at most 250 rows and 4 MiB JSON. All pages are prepared before the first is returned. Does not accept snapshot or limit. One oversized row or holder roster is rejected.\nsnapshot_token, offset : str, int\n    Continue snapshot_pages=true with its opaque token and exact next_offset. Keep active_only and project unchanged. Every request is authenticated. Tokens expire five minutes after publication without renewal; server restart or mailbox replacement invalidates them. Unknown/expired tokens and invalid page boundaries are errors; restart from page zero rather than combining reads.\nsnapshot_release : bool\n    If true, releases cached pages after a completed or abandoned read; reservation rows are unchanged. Requires snapshot_pages=true and snapshot_token, and forbids offset, limit and snapshot. Only literal true or false is accepted. Every release is authenticated and an existing token must match the mailbox, project and active_only scope. Unknown, expired or already released tokens acknowledge released=false.\nlimit, offset : int\n    Pagination for ordinary reads; each page is capped at 250 rows. Independent pages are not a consistent snapshot.\n\nReturns\n-------\nWithout either snapshot mode: list[dict], each with { id, agent, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts } and activity hints. Activity enrichment shares a 100 ms cooperative budget and scans at most 1000 Git commits per page. last_git_activity_ts is a recent touch found within the configured activity grace period, not an exhaustive last-touch lookup. It is null when no recent touch was established. If filesystem or Git evidence is incomplete, stale_reasons includes filesystem_activity_unknown or git_activity_unknown and stale remains false. Cancelled or abandoned reads stop enrichment at its next checkpoint.\nWith snapshot=true: { schema_version: 1, complete: true, project, agents, active_only, captured_ts, count, reservations }. Each reservation also includes project_id and agent_id. Activity hints are omitted.\nWith snapshot_pages=true: { schema_version: 1, consistency: materialized_snapshot, supports_release: true, snapshot_token, project, agents, active_only, captured_ts, total_count, offset, count, next_offset, reservations }. Ordering is ascending (created_ts, id). next_offset is null only on the final page, including an empty history. A partial page can have a continuation. Individual pages never claim complete=true; verify all pages and total_count before treating their union as the complete captured database snapshot. captured_ts marks capture start; it is not an exact historical query timestamp. Concurrent grants, releases, renewals and deletions do not change a captured snapshot.\nWith snapshot_release=true: { schema_version: 1, snapshot_token, released }. Pages remain repeatable until explicit release or expiry. Only request release when the first validated page advertises supports_release=true; older servers may omit that capability.\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r4\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://file_reservations/backend-abc123?snapshot=true&active_only=true&format=json\"}}\n```\n\nFor large histories, start with snapshot_pages=true&active_only=false&format=json, then repeat that request with snapshot_token and the returned next_offset. After completion, release the token with snapshot_pages=true&active_only=false&snapshot_token=<token>&snapshot_release=true. Ordinary historical pages remain available with active_only=false&limit=250&offset=0, without snapshot guarantees."
+    description = "List file_reservations for a project, optionally filtering to active-only.\n\nWhy this exists\n---------------\n- File reservations communicate edit intent and reduce collisions across agents.\n- Surfacing them helps humans review ongoing work and resolve contention.\n\nParameters\n----------\nslug : str\n    Project slug or human key.\nactive_only : bool\n    If true (default), returns only unreleased, unexpired reservations.\nsnapshot : bool\n    If true, returns the complete bounded reservation set and project/holder identities from one database read snapshot. In both snapshot modes, agents contains only distinct holders of returned reservations, including retired holders; it is not a project roster. Does not accept limit or offset. Refuses more than 10000 reservations or holder identities, or more than 4 MiB JSON.\nsnapshot_pages : bool\n    If true, captures one immutable database snapshot of at most 100000 reservations or holder identities and 64 MiB, including repeated page metadata. Pages contain at most 250 rows and 4 MiB JSON. All pages are prepared before the first is returned. Does not accept snapshot or limit. One oversized row or holder roster is rejected.\nsnapshot_token, offset : str, int\n    Continue snapshot_pages=true with its opaque token and exact next_offset. Keep active_only and project unchanged. Every request is authenticated. Tokens expire five minutes after publication without renewal; server restart or mailbox replacement invalidates them. Unknown/expired tokens and invalid page boundaries are errors; restart from page zero rather than combining reads.\nsnapshot_release : bool\n    If true, releases cached pages after a completed or abandoned read; reservation rows are unchanged. Requires snapshot_pages=true and snapshot_token, and forbids offset, limit and snapshot. Only literal true or false is accepted. Every release is authenticated and an existing token must match the mailbox, project and active_only scope. Unknown, expired or already released tokens acknowledge released=false.\nlimit, offset : int\n    Pagination for ordinary reads; each page is capped at 250 rows. Independent pages are not a consistent snapshot.\n\nReturns\n-------\nWithout either snapshot mode: list[dict], each with { id, agent, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts } and activity hints. Activity enrichment shares a 100 ms cooperative budget and scans at most 1000 Git commits per page. last_git_activity_ts is a recent touch found within the configured activity grace period, not an exhaustive last-touch lookup. It is null when no recent touch was established. If filesystem or Git evidence is incomplete, stale_reasons includes filesystem_activity_unknown or git_activity_unknown and stale remains false. Cancelled or abandoned reads stop enrichment at its next checkpoint.\nWith snapshot=true: { schema_version: 1, complete: true, project, agents, active_only, captured_ts, count, reservations }. Each reservation also includes project_id and agent_id. Activity hints are omitted.\nWith snapshot_pages=true: { schema_version: 1, consistency: materialized_snapshot, supports_release: true, snapshot_token, project, agents, active_only, captured_ts, total_count, offset, count, next_offset, reservations }. Ordering is ascending (created_ts, id). next_offset is null only on the final page, including an empty history. A partial page can have a continuation. Individual pages never claim complete=true; verify all pages and total_count before treating their union as the complete captured database snapshot. captured_ts marks capture start; it is not an exact historical query timestamp. Concurrent grants, releases, renewals and deletions do not change a captured snapshot.\nWith snapshot_release=true: { schema_version: 1, snapshot_token, released }. Pages remain repeatable until explicit release or expiry. Only request release when the first validated page advertises supports_release=true; older servers may omit that capability.\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r4\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://file_reservations/backend-abc123?snapshot=true&active_only=true&format=json\"}}\n```\n\nFor large histories, start with snapshot_pages=true&active_only=false&format=json, then repeat that request with snapshot_token and the returned next_offset. After completion, release the token with snapshot_pages=true&active_only=false&snapshot_token=<token>&snapshot_release=true. Ordinary historical pages remain available with active_only=false&limit=250&offset=0, without snapshot guarantees."
 )]
 pub async fn file_reservations(ctx: &McpContext, slug: String) -> McpResult<String> {
     let (slug_str, query) = split_param_and_query(&slug);
@@ -13184,6 +13188,193 @@ mod resource_shape_tests {
         )});
         assert!(context_snapshot_json(&payload).is_err());
         assert!(context_snapshot_json(&serde_json::json!({"complete":true})).is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn file_reservation_snapshots_ignore_unrelated_project_identities() {
+        use mcp_agent_mail_db::sqlmodel::Value as SqlValue;
+
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project =
+                    ensure_project(&cx, &pool, "/resources-reservation-holder-snapshot").await;
+                let project_id = project.id.unwrap();
+                let names = [
+                    "BlueLake",
+                    "RedPeak",
+                    "GreenStone",
+                    "GoldRiver",
+                    "GrayPine",
+                    "SilverLake",
+                ];
+                let mut agent_ids = Vec::with_capacity(names.len());
+                for name in names {
+                    agent_ids.push(
+                        register_agent(&cx, &pool, project_id, name)
+                            .await
+                            .id
+                            .unwrap(),
+                    );
+                }
+                let conn = pool
+                    .acquire(&cx)
+                    .await
+                    .into_result()
+                    .expect("seed connection");
+                let project_params = [SqlValue::BigInt(project_id)];
+                conn.execute_raw("BEGIN").expect("begin fixture");
+                // A retired identity still owns an active hold. Other holders
+                // own an expired, a legacy-released, and a sidecar-released hold.
+                conn.execute_sync(
+                    "UPDATE agents SET retired_at = 2 WHERE id = ?",
+                    &[SqlValue::BigInt(agent_ids[1])],
+                )
+                .expect("retire holder without altering its hold");
+                let active_until = mcp_agent_mail_db::now_micros() + 3_600_000_000;
+                for (index, agent_id) in agent_ids[..5].iter().enumerate() {
+                    let id = i64::try_from(index + 1).unwrap();
+                    conn.execute_sync(
+                        "INSERT INTO file_reservations \
+                         (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                         VALUES (?, ?, ?, ?, 1, 'GH#423', 1000000, ?)",
+                        &[
+                            SqlValue::BigInt(id),
+                            SqlValue::BigInt(project_id),
+                            SqlValue::BigInt(*agent_id),
+                            SqlValue::Text(format!("src/{id}.rs")),
+                            SqlValue::BigInt(if index == 2 { 2_000_000 } else { active_until }),
+                        ],
+                    )
+                    .expect("seed hold");
+                }
+                conn.execute_raw(
+                    "UPDATE file_reservations SET released_ts = 3000000 WHERE id = 4; \
+                     INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (5, 3000000)",
+                )
+                .expect("seed both release representations");
+                conn.execute_sync(
+                    "INSERT INTO agents \
+                     (project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                     VALUES (?, 'UnusedIdentity', 'test', 'test', 1, 1, 2)",
+                    &project_params,
+                )
+                .expect("seed unrelated retired identity");
+                for generation in 0..13 {
+                    conn.execute_sync(
+                        &format!(
+                            "INSERT INTO agents \
+                             (project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                             SELECT project_id, name || '-{generation}', 'test', 'test', 1, 1, 2 \
+                             FROM agents WHERE project_id = ? AND name LIKE 'UnusedIdentity%'"
+                        ),
+                        &project_params,
+                    )
+                    .expect("grow unrelated retired roster");
+                }
+                conn.execute_sync(
+                    "INSERT INTO agents \
+                     (project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                     SELECT project_id, name || '-tail', 'test', 'test', 1, 1, 2 \
+                     FROM agents WHERE project_id = ? AND name LIKE 'UnusedIdentity%' \
+                     ORDER BY id LIMIT 1809",
+                    &project_params,
+                )
+                .expect("reach 10001 unrelated identities");
+                conn.execute_raw("COMMIT").expect("commit fixture");
+                let count = conn
+                    .query_sync(
+                        "SELECT COUNT(*) AS count FROM agents WHERE project_id = ?",
+                        &project_params,
+                    )
+                    .expect("fixture roster count")[0]
+                    .get_named::<i64>("count")
+                    .unwrap();
+                assert_eq!(count, 10_007);
+                drop(conn);
+
+                let holders: Vec<_> = names[..5]
+                    .iter()
+                    .zip(&agent_ids)
+                    .map(|(name, id)| {
+                        serde_json::json!({"id": id, "project_id": project_id, "name": name})
+                    })
+                    .collect();
+                let ctx = McpContext::new(cx.clone(), 1);
+                for released in [false, true] {
+                    if released {
+                        let conn = pool
+                            .acquire(&cx)
+                            .await
+                            .into_result()
+                            .expect("release connection");
+                        conn.execute_raw(
+                            "INSERT INTO file_reservation_releases (reservation_id, released_ts) \
+                             VALUES (1, 3000000), (2, 3000000)",
+                        )
+                        .expect("release remaining active holds");
+                    }
+                    for active_only in [true, false] {
+                        let expected_count = if active_only {
+                            if released { 0 } else { 2 }
+                        } else {
+                            5
+                        };
+                        for mode in ["snapshot", "snapshot_pages"] {
+                            let response = file_reservations(
+                                &ctx,
+                                format!(
+                                    "{}?{mode}=true&active_only={active_only}&format=json",
+                                    project.slug
+                                ),
+                            )
+                            .await
+                            .expect("a large unrelated roster cannot reject reservation reads");
+                            assert!(response.len() <= queries::FILE_RESERVATION_SNAPSHOT_MAX_BYTES);
+                            let snapshot = parse_json(&response);
+                            if mode == "snapshot_pages" {
+                                let token = snapshot["snapshot_token"].as_str().unwrap();
+                                let release = file_reservations(
+                                    &ctx,
+                                    format!(
+                                        "{}?snapshot_pages=true&active_only={active_only}&snapshot_token={token}&snapshot_release=true",
+                                        project.slug
+                                    ),
+                                )
+                                .await
+                                .expect("release captured pages");
+                                assert_eq!(parse_json(&release)["released"], true);
+                                assert_eq!(snapshot["total_count"], expected_count);
+                                assert_eq!(snapshot["consistency"], "materialized_snapshot");
+                                assert!(snapshot["next_offset"].is_null());
+                            } else {
+                                assert_eq!(snapshot["complete"], true);
+                            }
+                            assert_eq!(snapshot["active_only"], active_only);
+                            assert_eq!(snapshot["count"], expected_count);
+                            assert_eq!(
+                                snapshot["agents"],
+                                serde_json::json!(&holders[..expected_count])
+                            );
+                            let rows = snapshot["reservations"].as_array().unwrap();
+                            assert_eq!(rows.len(), expected_count);
+                            for (index, row) in rows.iter().enumerate() {
+                                assert_eq!(row["id"], index + 1);
+                                assert_eq!(row["project_id"], project_id);
+                                assert_eq!(row["agent_id"], agent_ids[index]);
+                                assert_eq!(row["agent"], names[index]);
+                                if index >= 3 || (released && index < 2) {
+                                    assert_eq!(row["released_ts"], micros_to_iso(3_000_000));
+                                } else {
+                                    assert!(row["released_ts"].is_null());
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        });
     }
 
     #[test]

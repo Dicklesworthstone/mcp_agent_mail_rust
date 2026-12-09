@@ -19701,7 +19701,9 @@ pub struct FileReservationSnapshotAgent {
 }
 
 /// Project authority, holder identities, and leases observed in one read scope.
-/// Retired identities remain available to resolve historical reservations.
+/// Only holders of returned leases are included, even for historical reads.
+/// Retired holders remain authoritative; unrelated project identities do not
+/// consume the snapshot's row or byte budget.
 #[derive(Debug)]
 pub struct FileReservationSnapshot {
     pub project: ProjectRow,
@@ -19865,19 +19867,14 @@ fn file_reservation_snapshot_with_bounds(
             ),
             &reservation_params,
         )?;
-        let agent_bounds = query(
-            "SELECT COUNT(*) AS row_count, COALESCE(SUM(length(CAST(name AS BLOB))), 0) AS raw_bytes \
-             FROM agents WHERE project_id = ?",
-            &project_params,
-        )?;
         let project_bounds = query(
             "SELECT COUNT(*) AS row_count, COALESCE(SUM(COALESCE(length(CAST(slug AS BLOB)), 0) + \
              COALESCE(length(CAST(human_key AS BLOB)), 0)), 0) AS raw_bytes FROM projects WHERE id = ?",
             &project_params,
         )?;
         let mut raw_bytes = 0_i64;
-        let mut expected_counts = Vec::with_capacity(3);
-        for bounds in [&reservation_bounds, &agent_bounds, &project_bounds] {
+        let mut expected_counts = Vec::with_capacity(2);
+        for bounds in [&reservation_bounds, &project_bounds] {
             let row = bounds.first().ok_or_else(|| {
                 DbError::Internal("missing reservation snapshot bounds".to_string())
             })?;
@@ -19901,6 +19898,75 @@ fn file_reservation_snapshot_with_bounds(
                     .map_err(|_| DbError::Internal("invalid snapshot count".to_string()))?,
             );
         }
+        // GH#423: snapshot authority is the set of returned holders, not the
+        // project directory. Select only bounded integer IDs first so unrelated
+        // (including retired) identities cannot exhaust the row or byte budget.
+        // Keep the release anti-join out of a holder join: the pinned planner
+        // otherwise rescans the release ledger for every candidate (GH#180).
+        let mut holder_params = reservation_params.clone();
+        holder_params.push(Value::BigInt(fetch_limit));
+        let holder_ids = query(
+            &format!(
+                "SELECT DISTINCT fr.agent_id FROM file_reservations fr \
+                 WHERE fr.project_id = ?{predicate} ORDER BY fr.agent_id LIMIT ?"
+            ),
+            &holder_params,
+        )?
+        .iter()
+        .map(|row| {
+            row.get_named::<i64>("agent_id")
+                .map_err(|error| map_sql_error(&error))
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+        if holder_ids.len() > expected_counts[0] {
+            return Err(DbError::Internal(
+                "reservation snapshot holder count exceeds its reservation bound".to_string(),
+            ));
+        }
+        // Preflight every selected name before hydrating any strings. Chunked
+        // primary-key lookups avoid both the full roster scan and SQLite's bind
+        // limit, while the surrounding read savepoint pins all batches.
+        // Check project ownership in the aggregate, not the WHERE clause: a
+        // secondary-index predicate can make the pinned planner scan the whole
+        // project instead of seeking just these holder IDs.
+        for ids in holder_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            let mut params = Vec::with_capacity(ids.len() + 1);
+            params.push(Value::BigInt(project_id));
+            params.extend(ids.iter().copied().map(Value::BigInt));
+            let bounds = query(
+                &format!(
+                    "SELECT COUNT(CASE WHEN project_id = ? THEN 1 END) AS row_count, \
+                     COALESCE(SUM(length(CAST(name AS BLOB))), 0) AS raw_bytes \
+                     FROM agents WHERE id IN ({placeholders})"
+                ),
+                &params,
+            )?;
+            let row = bounds.first().ok_or_else(|| {
+                DbError::Internal("missing reservation holder bounds".to_string())
+            })?;
+            let count = row
+                .get_named::<i64>("row_count")
+                .map_err(|error| map_sql_error(&error))?;
+            let bytes = row
+                .get_named::<i64>("raw_bytes")
+                .map_err(|error| map_sql_error(&error))?;
+            if count < 0 || bytes < 0 {
+                return Err(DbError::Internal(
+                    "invalid reservation holder bounds".to_string(),
+                ));
+            }
+            if usize::try_from(count).ok() != Some(ids.len()) {
+                return Err(DbError::invalid(
+                    "snapshot",
+                    "reservation holder is missing or belongs to another project",
+                ));
+            }
+            raw_bytes = raw_bytes.checked_add(bytes).ok_or_else(limit_error)?;
+            if raw_bytes > byte_limit {
+                return Err(limit_error());
+            }
+        }
         let projects = query(
             "SELECT id, slug, human_key, created_at FROM projects WHERE id = ?",
             &project_params,
@@ -19919,23 +19985,35 @@ fn file_reservation_snapshot_with_bounds(
                 "project identity changed during reservation snapshot",
             ));
         }
-        let agents = query(
-            "SELECT id, project_id, name FROM agents WHERE project_id = ? ORDER BY id LIMIT ?",
-            &[Value::BigInt(project_id), Value::BigInt(fetch_limit)],
-        )?
-        .iter()
-        .map(|row| {
-            Ok(FileReservationSnapshotAgent {
-                id: row.get_named("id").map_err(|error| map_sql_error(&error))?,
-                project_id: row
-                    .get_named("project_id")
-                    .map_err(|error| map_sql_error(&error))?,
-                name: row
-                    .get_named("name")
-                    .map_err(|error| map_sql_error(&error))?,
-            })
-        })
-        .collect::<std::result::Result<Vec<_>, DbError>>()?;
+        let mut agents = Vec::with_capacity(holder_ids.len());
+        for ids in holder_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+            let placeholders = vec!["?"; ids.len()].join(", ");
+            let params: Vec<_> = ids.iter().copied().map(Value::BigInt).collect();
+            let rows = query(
+                &format!(
+                    "SELECT id, project_id, name FROM agents WHERE id IN ({placeholders}) ORDER BY id"
+                ),
+                &params,
+            )?;
+            for row in &rows {
+                let agent = FileReservationSnapshotAgent {
+                    id: row.get_named("id").map_err(|error| map_sql_error(&error))?,
+                    project_id: row
+                        .get_named("project_id")
+                        .map_err(|error| map_sql_error(&error))?,
+                    name: row
+                        .get_named("name")
+                        .map_err(|error| map_sql_error(&error))?,
+                };
+                if agent.project_id != project_id {
+                    return Err(DbError::invalid(
+                        "snapshot",
+                        "reservation holder is missing or belongs to another project",
+                    ));
+                }
+                agents.push(agent);
+            }
+        }
         let released = if active_only {
             "NULL"
         } else {
@@ -19966,16 +20044,14 @@ fn file_reservation_snapshot_with_bounds(
             .map(decode_file_reservation_row)
             .collect::<std::result::Result<Vec<_>, _>>()?;
         if reservations.len() != expected_counts[0]
-            || agents.len() != expected_counts[1]
+            || agents.len() != holder_ids.len()
             || projects.len() != 1
-            || expected_counts[2] != 1
+            || expected_counts[1] != 1
         {
             return Err(DbError::Internal(
                 "reservation snapshot row count changed or exceeded its bound".to_string(),
             ));
         }
-        // Keep the release anti-join out of a holder join: the pinned planner
-        // otherwise rescans the release ledger for every candidate (GH#180).
         // The initial preflight already bounds all materialized strings; now
         // bound repeated holder names before the resource clones them per row.
         let holders: HashMap<_, _> = agents
@@ -25611,6 +25687,20 @@ mod tests {
                 "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
                  VALUES (2, {project_id}, 'GreenStone', 'test', 'test', 1, 1)"
             )).unwrap();
+            // An unrelated identity consumes neither the holder count nor its
+            // name bytes, even when the requested bounds fit exactly one hold.
+            for active_only in [false, true] {
+                let unchanged = file_reservation_snapshot_with_bounds(
+                    &**conn, &project, active_only, 500, 1, raw_bytes,
+                ).unwrap();
+                assert_eq!(unchanged.agents.len(), 1);
+                assert_eq!(unchanged.agents[0].id, 1);
+            }
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                 VALUES (2, {project_id}, 2, 'tests/**', 1, '', 2, 1000)"
+            )).unwrap();
             assert!(matches!(
                 file_reservation_snapshot_with_bounds(
                     &**conn, &project, false, 500, 1, FILE_RESERVATION_PAGED_MAX_BYTES,
@@ -25621,6 +25711,111 @@ mod tests {
                 &**conn, &project, false, 500, 2, FILE_RESERVATION_PAGED_MAX_BYTES,
             ).unwrap();
             assert_eq!(two_holders.agents.len(), 2);
+        });
+    }
+
+    #[test]
+    fn reservation_snapshot_name_budget_excludes_inactive_holders() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_snapshot_holder_bytes.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-holder-bytes")
+                .await
+                .into_result()
+                .unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts, retired_at) VALUES \
+                 (1, {project_id}, 'RetiredHolder', 'test', 'test', 1, 1, 2), \
+                 (2, {project_id}, 'InactiveHolder', 'test', 'test', 1, 1, 2); \
+                 INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) VALUES \
+                 (1, {project_id}, 1, 'src/active.rs', 1, '', 1, 1000), \
+                 (2, {project_id}, 2, 'src/expired.rs', 1, '', 2, 500), \
+                 (3, {project_id}, 2, 'src/released.rs', 1, '', 3, 1000); \
+                 INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (3, 400)"
+            )).unwrap();
+            conn.execute_sync(
+                "UPDATE agents SET name = ? WHERE id = 2",
+                &[Value::Text("x".repeat(FILE_RESERVATION_SNAPSHOT_MAX_BYTES + 1))],
+            ).unwrap();
+            let active = file_reservation_snapshot_from_conn(&**conn, &project, true, 500)
+                .expect("inactive holders must not consume the active byte budget");
+            assert_eq!(active.reservations.len(), 1);
+            assert_eq!(active.agents.len(), 1);
+            assert_eq!(active.agents[0].name, "RetiredHolder");
+            let paged = file_reservation_paged_snapshot_from_conn(&**conn, &project, true, 500)
+                .unwrap();
+            assert_eq!(paged.agents.len(), 1);
+            assert_eq!(paged.agents[0].id, 1);
+            assert!(matches!(
+                file_reservation_snapshot_from_conn(&**conn, &project, false, 500),
+                Err(DbError::InvalidArgument { field: "snapshot_limit", .. })
+            ));
+            conn.execute_raw("UPDATE file_reservations SET expires_ts = 1000 WHERE id = 2").unwrap();
+            assert!(matches!(
+                file_reservation_snapshot_from_conn(&**conn, &project, true, 500),
+                Err(DbError::InvalidArgument { field: "snapshot_limit", .. })
+            ));
+            conn.execute_raw(
+                "UPDATE file_reservations SET expires_ts = 500 WHERE id = 2; \
+                 INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (1, 450)"
+            ).unwrap();
+            let empty = file_reservation_snapshot_from_conn(&**conn, &project, true, 500)
+                .expect("an empty active snapshot needs no holder identities");
+            assert!(empty.reservations.is_empty());
+            assert!(empty.agents.is_empty());
+        });
+    }
+
+    #[test]
+    fn reservation_snapshot_holders_are_deduplicated_across_bind_chunks() {
+        let (cx, pool, _dir) = setup_test_pool("reservation_snapshot_holder_chunks.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/reservation-holder-chunks")
+                .await
+                .into_result()
+                .unwrap();
+            let project_id = project.id.unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let holder_count = MAX_IN_CLAUSE_ITEMS + 1;
+            conn.execute_raw("BEGIN").unwrap();
+            for id in 1..=holder_count {
+                conn.execute_raw(&format!(
+                    "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts, retired_at) \
+                     VALUES ({id}, {project_id}, 'Holder{id}', 'test', 'test', 1, 1, 2); \
+                     INSERT INTO file_reservations \
+                     (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                     VALUES ({id}, {project_id}, {id}, 'src/{id}.rs', 1, '', 1, 1000)"
+                )).unwrap();
+            }
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+                 VALUES (999999, {project_id}, 'IdleAgent', 'test', 'test', 1, 1); \
+                 INSERT INTO file_reservations \
+                 (project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts) \
+                 VALUES ({project_id}, 1, 'src/second.rs', 1, '', 2, 1000); \
+                 COMMIT; PRAGMA query_only=ON"
+            )).unwrap();
+            for active_only in [false, true] {
+                let snapshot = file_reservation_snapshot_from_conn(
+                    &**conn, &project, active_only, 500,
+                ).unwrap();
+                assert_eq!(snapshot.reservations.len(), holder_count + 1);
+                assert_eq!(snapshot.agents.len(), holder_count);
+                for (index, agent) in snapshot.agents.iter().enumerate() {
+                    assert_eq!(agent.id, i64::try_from(index + 1).unwrap());
+                    assert_eq!(agent.project_id, project_id);
+                    assert_eq!(agent.name, format!("Holder{}", index + 1));
+                }
+            }
+            conn.execute_raw("PRAGMA query_only=OFF").unwrap();
         });
     }
 

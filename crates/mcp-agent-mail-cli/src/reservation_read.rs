@@ -512,7 +512,7 @@ pub(crate) struct ServerReservationRead {
 
 /// Read reservations without admitting a new connection to the local mailbox.
 ///
-/// Always require a complete listing. Large histories may use immutable pages
+/// Always require a complete listing. Large snapshots may use immutable pages
 /// captured by the server in one database snapshot; independent OFFSET reads
 /// cannot prove completeness. Native CLI ordering and pagination are applied
 /// only after the complete response has been verified.
@@ -580,16 +580,23 @@ async fn read_reservations_session(
     let (project, before) = read_project_descriptor(session, project_uri, selection).await?;
     let agent_roster = validate_agent_roster(&before, project.id)?;
 
-    let (holder_roster, reservations) =
+    let (mut holder_roster, reservations) =
         read_reservation_snapshot(session, &project, &agent_roster, active_only).await?;
-    if agent_roster
-        .iter()
-        .any(|agent| holder_roster.binary_search(agent).is_err())
+    // Snapshot identities describe the returned holders, not the full project
+    // directory. Keep registered agents without leases available to --agent,
+    // and retired holders available through the atomic snapshot. An identity
+    // present in both authorities must still have the same name.
+    holder_roster.extend_from_slice(&agent_roster);
+    holder_roster.sort();
+    if holder_roster
+        .windows(2)
+        .any(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1)
     {
         return Err(invalid_response(
-            "snapshot omits a registered project identity",
+            "snapshot holder disagrees with the registered project identity",
         ));
     }
+    holder_roster.dedup();
 
     // Revalidate the stored project (and ancestor witness, when selected),
     // creation epoch, and roster so recreation or a newly nearer project
@@ -630,15 +637,15 @@ async fn read_reservation_snapshot(
     .await
     {
         Ok((payload, _)) => payload,
-        Err(error) if error.snapshot_limit && !active_only => {
-            // History-only negotiation after a precise capacity refusal. The
-            // new route retains one immutable DB snapshot, never independent
-            // live pages. Keep the original refusal if negotiation fails.
-            return read_paged_reservation_snapshot(session, project)
+        Err(error) if error.snapshot_limit => {
+            // Negotiate only after a precise capacity refusal, retaining the
+            // requested active/history scope in one immutable DB snapshot.
+            // Keep the original refusal if negotiation fails.
+            return read_paged_reservation_snapshot(session, project, active_only)
                 .await
                 .map_err(|paged_error| {
                     CliError::Other(format!(
-                        "{}; paged reservation history failed: {paged_error}",
+                        "{}; paged reservation snapshot failed: {paged_error}",
                         error.error
                     ))
                 });
@@ -671,14 +678,18 @@ async fn read_reservation_snapshot(
 async fn read_paged_reservation_snapshot(
     session: &ServerResourceSession,
     project: &ResolvedProject,
+    active_only: bool,
 ) -> CliResult<(AgentRoster, Vec<ServerReservation>)> {
     let base_uri = format!(
-        "resource://file_reservations/{}?snapshot_pages=true&active_only=false&format=json",
+        "resource://file_reservations/{}?snapshot_pages=true&active_only={active_only}&format=json",
         encode_resource_component(&project.slug)
     );
     let deadline =
         std::time::Instant::now() + std::time::Duration::from_secs(PAGED_SNAPSHOT_TIMEOUT_SECONDS);
-    let mut state = PagedReservationRead::default();
+    let mut state = PagedReservationRead {
+        active_only,
+        ..PagedReservationRead::default()
+    };
     let result: CliResult<()> = async {
         let mut uri = base_uri.clone();
         for _ in 0..PAGED_SNAPSHOT_MAX_PAGES {
@@ -1283,6 +1294,7 @@ fn validate_snapshot_rows(
 
 #[derive(Default)]
 struct PagedReservationRead {
+    active_only: bool,
     token: String,
     supports_release: bool,
     captured_ts: i64,
@@ -1315,7 +1327,7 @@ impl PagedReservationRead {
         }
         if value.get("schema_version").and_then(Value::as_u64) != Some(1)
             || value.get("consistency").and_then(Value::as_str) != Some("materialized_snapshot")
-            || value.get("active_only").and_then(Value::as_bool) != Some(false)
+            || value.get("active_only").and_then(Value::as_bool) != Some(self.active_only)
             || value
                 .get("complete")
                 .is_some_and(|complete| complete != &Value::Bool(false))
@@ -1386,8 +1398,12 @@ impl PagedReservationRead {
                 "reservation page exceeds the response byte limit",
             ));
         }
-        let (roster, reservations) =
-            validate_snapshot_rows(value, project, false, FILE_RESERVATION_PAGED_MAX_ROWS)?;
+        let (roster, reservations) = validate_snapshot_rows(
+            value,
+            project,
+            self.active_only,
+            FILE_RESERVATION_PAGED_MAX_ROWS,
+        )?;
         let first_page = self.token.is_empty();
         if !first_page
             && (self.token != token
@@ -2089,44 +2105,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn history_pagination_never_negotiates_after_authentication_or_unrelated_rpc_errors() {
-        for status in [200, 401, 403] {
-            let (result, requests) = with_test_server(
-                |_| {
-                    vec![
-                        TestReply::Resource(project()),
-                        TestReply::Raw(
-                            status,
-                            serde_json::json!({
-                                "jsonrpc":"2.0", "error":{"code":-32000,"message":"maintenance window; retry later"}
-                            }),
-                        ),
-                    ]
-                },
-                |config| read_server(config, "test-project", false),
-            );
-            let error = result.unwrap_err().to_string();
-            assert_eq!(requests.len(), 2);
-            if status == 200 {
-                assert!(error.contains("maintenance window"));
-                assert!(!error.contains("authentication"));
-            } else {
-                assert!(
-                    error.contains("authentication failed"),
-                    "HTTP {status}: {error}"
+    fn snapshot_pagination_never_negotiates_after_authentication_or_unrelated_rpc_errors() {
+        for active_only in [false, true] {
+            for status in [200, 401, 403] {
+                let (result, requests) = with_test_server(
+                    |_| {
+                        vec![
+                            TestReply::Resource(project()),
+                            TestReply::Raw(
+                                status,
+                                serde_json::json!({
+                                    "jsonrpc":"2.0", "error":{"code":-32000,"message":"maintenance window; retry later"}
+                                }),
+                            ),
+                        ]
+                    },
+                    |config| read_server(config, "test-project", active_only),
                 );
+                let error = result.unwrap_err().to_string();
+                assert_eq!(requests.len(), 2);
+                if status == 200 {
+                    assert!(error.contains("maintenance window"));
+                    assert!(!error.contains("authentication"));
+                } else {
+                    assert!(
+                        error.contains("authentication failed"),
+                        "HTTP {status}: {error}"
+                    );
+                }
             }
         }
-        let (result, requests) = with_test_server(
-            |_| vec![TestReply::Resource(project()), snapshot_limit_reply()],
-            |config| read_server(config, "test-project", true),
-        );
-        assert!(result.unwrap_err().to_string().contains("10000-row"));
-        assert_eq!(
-            requests.len(),
-            2,
-            "active enforcement reads retain the original snapshot limit"
-        );
     }
 
     #[test]
@@ -2213,6 +2221,113 @@ pub(crate) mod tests {
         let mut page = snapshot_page(rows, offset, total);
         page["supports_release"] = true.into();
         page
+    }
+
+    #[test]
+    fn active_snapshot_capacity_uses_immutable_pages_and_releases_the_active_token() {
+        let total = 251;
+        let holder_count = FILE_RESERVATION_SNAPSHOT_MAX_ROWS + 1;
+        let (result, requests) = with_test_server(
+            |_| {
+                let mut replies = vec![TestReply::Resource(project()), snapshot_limit_reply()];
+                // Older servers materialize the whole roster even when very
+                // few agents hold reservations (GH#423). Accept their bounded
+                // paged snapshot without changing the requested active scope.
+                let agents = serde_json::json!(
+                    (0..holder_count)
+                        .map(|index| serde_json::json!({
+                            "id": index + 12, "project_id": 7,
+                            "name": if index == 0 { "BlueLake".to_string() } else { format!("RetiredHolder{index}") },
+                        }))
+                        .collect::<Vec<_>>()
+                );
+                for offset in (0..total).step_by(LEGACY_RESOURCE_PAGE_MAX) {
+                    let end = (offset + LEGACY_RESOURCE_PAGE_MAX).min(total);
+                    let rows = (offset..end)
+                        .map(|index| reservation(i64::try_from(index + 1).unwrap()))
+                        .collect();
+                    let mut page = releasable_snapshot_page(rows, offset, total);
+                    page["active_only"] = true.into();
+                    page["agents"] = agents.clone();
+                    replies.push(TestReply::Resource(page));
+                }
+                replies.push(TestReply::Resource(serde_json::json!({
+                    "schema_version":1, "snapshot_token":"a".repeat(64), "released":true
+                })));
+                replies.push(TestReply::Resource(project()));
+                replies
+            },
+            |config| read_server(config, "test-project", true),
+        );
+        let read = result.unwrap();
+        assert_eq!(read.reservations.len(), total);
+        assert_eq!(read.agent_names.len(), holder_count);
+        assert!(read.reservations.iter().all(|row| row.agent == "BlueLake"));
+        assert_eq!(requests.len(), 6);
+        let base_uri = "resource://file_reservations/test-project?snapshot_pages=true&active_only=true&format=json";
+        assert_eq!(requests[2]["params"]["uri"], base_uri);
+        assert_eq!(
+            requests[3]["params"]["uri"],
+            format!("{base_uri}&snapshot_token={}&offset=250", "a".repeat(64))
+        );
+        assert_eq!(
+            requests[4]["params"]["uri"],
+            format!(
+                "{base_uri}&snapshot_token={}&snapshot_release=true",
+                "a".repeat(64)
+            )
+        );
+    }
+
+    #[test]
+    fn active_snapshot_pages_reject_released_expired_or_wrong_scope_rows() {
+        for failure in ["released", "expired", "scope"] {
+            let (result, requests) = with_test_server(
+                |_| {
+                    let mut first = releasable_snapshot_page(vec![reservation(1)], 0, 2);
+                    first["active_only"] = true.into();
+                    let mut second = releasable_snapshot_page(vec![reservation(2)], 1, 2);
+                    second["active_only"] = true.into();
+                    match failure {
+                        "released" => {
+                            second["reservations"][0]["released_ts"] =
+                                "2026-10-26T01:10:00Z".into();
+                        }
+                        "expired" => {
+                            second["reservations"][0]["expires_ts"] = second["captured_ts"].clone();
+                        }
+                        "scope" => second["active_only"] = false.into(),
+                        _ => unreachable!(),
+                    }
+                    vec![
+                        TestReply::Resource(project()),
+                        snapshot_limit_reply(),
+                        TestReply::Resource(first),
+                        TestReply::Resource(second),
+                        TestReply::Resource(serde_json::json!({
+                            "schema_version":1, "snapshot_token":"a".repeat(64), "released":true
+                        })),
+                    ]
+                },
+                |config| read_server(config, "test-project", true),
+            );
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("10000-row"), "{failure}: {error}");
+            assert!(error.contains(match failure {
+                "released" => "released reservation in active-only response",
+                "expired" => "expired reservation in active-only snapshot",
+                "scope" => "invalid materialized reservation snapshot page",
+                _ => unreachable!(),
+            }));
+            assert_eq!(requests.len(), 5);
+            assert_eq!(
+                requests[4]["params"]["uri"],
+                format!(
+                    "resource://file_reservations/test-project?snapshot_pages=true&active_only=true&format=json&snapshot_token={}&snapshot_release=true",
+                    "a".repeat(64)
+                )
+            );
+        }
     }
 
     #[test]
@@ -2423,11 +2538,7 @@ pub(crate) mod tests {
     fn automatic_reservation_reads_keep_complete_snapshots_and_registered_agents() {
         let (mut project, mut snapshot) = reservation_read_fixture();
         let idle_agent = serde_json::json!({"id":13,"project_id":7,"name":"IdleAgent"});
-        project["agents"]
-            .as_array_mut()
-            .unwrap()
-            .push(idle_agent.clone());
-        snapshot["agents"].as_array_mut().unwrap().push(idle_agent);
+        project["agents"].as_array_mut().unwrap().push(idle_agent);
         snapshot["reservations"] =
             serde_json::json!((1..=300).map(reservation).collect::<Vec<_>>());
         snapshot["count"] = 300.into();
@@ -2457,6 +2568,73 @@ pub(crate) mod tests {
             requests[2]["params"]["uri"],
             "resource://file_reservations/test-project?snapshot=true&active_only=true&format=json"
         );
+    }
+
+    #[test]
+    fn holder_only_snapshots_keep_registered_agents_and_retired_holders_resolvable() {
+        for active_only in [false, true] {
+            for with_holder in [false, true] {
+                let mut project = project();
+                project["agents"] = serde_json::json!([
+                    {"id":12,"project_id":7,"name":"BlueLake"},
+                    {"id":13,"project_id":7,"name":"IdleAgent"},
+                ]);
+                let mut snapshot = snapshot(vec![], active_only);
+                snapshot["agents"] = serde_json::json!([]);
+                if with_holder {
+                    let mut row = reservation(1);
+                    row["agent_id"] = 14.into();
+                    row["agent"] = "RetiredHolder".into();
+                    if !active_only {
+                        row["released_ts"] = "2026-10-26T01:10:00Z".into();
+                    }
+                    snapshot["agents"] = serde_json::json!([
+                        {"id":14,"project_id":7,"name":"RetiredHolder"},
+                    ]);
+                    snapshot["reservations"] = serde_json::json!([row]);
+                    snapshot["count"] = 1.into();
+                }
+                let (result, requests) = with_test_server(
+                    |_| {
+                        vec![
+                            TestReply::Resource(project.clone()),
+                            TestReply::Resource(snapshot),
+                            TestReply::Resource(project),
+                        ]
+                    },
+                    |config| read_server(config, "test-project", active_only),
+                );
+                let read = result.unwrap();
+                let mut expected_names = vec!["BlueLake", "IdleAgent"];
+                if with_holder {
+                    expected_names.push("RetiredHolder");
+                    assert_eq!(read.reservations[0].agent, "RetiredHolder");
+                }
+                assert_eq!(read.agent_names, expected_names);
+                assert_eq!(read.reservations.len(), usize::from(with_holder));
+                assert_eq!(requests.len(), 3);
+            }
+        }
+    }
+
+    #[test]
+    fn holder_only_snapshots_reject_conflicting_registered_holder_names() {
+        let (project, mut snapshot) = reservation_read_fixture();
+        // The row and snapshot agree internally, but conflict with the same
+        // registered identity from the independent project descriptor.
+        snapshot["agents"][0]["name"] = "ReboundHolder".into();
+        snapshot["reservations"][0]["agent"] = "ReboundHolder".into();
+        let (result, requests) = with_test_server(
+            |_| vec![TestReply::Resource(project), TestReply::Resource(snapshot)],
+            |config| read_server(config, "test-project", true),
+        );
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("snapshot holder disagrees with the registered project identity")
+        );
+        assert_eq!(requests.len(), 2);
     }
 
     #[test]
