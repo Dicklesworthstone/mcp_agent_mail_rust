@@ -275,6 +275,19 @@ pub fn project_inbox_unread_counts_from_conn(
         if !has_project_deliveries(conn, project_id)? {
             return Ok(counts);
         }
+        // A retired or deregistered roster has no shared-mail viewers. Avoid
+        // traversing delivery history at all in that common cleanup case.
+        let eligible = conn.query_sync(
+            "SELECT id FROM agents viewer WHERE viewer.project_id = ? \
+             AND viewer.retired_at IS NULL \
+             AND LOWER(COALESCE(viewer.contact_policy, 'auto')) <> 'block_all' \
+             AND NOT EXISTS (SELECT 1 FROM agent_deregistrations lifecycle \
+                             WHERE lifecycle.agent_id = viewer.id) LIMIT 1",
+            &[Value::BigInt(project_id)],
+        ).map_err(|error| DbError::Sqlite(error.to_string()))?;
+        if eligible.is_empty() {
+            return Ok(counts);
+        }
         let mut floor = None;
         let mut skip_at_floor = 0;
         loop {
@@ -289,6 +302,10 @@ pub fn project_inbox_unread_counts_from_conn(
                  FROM project_mailbox_deliveries d \
                  JOIN messages m ON m.id = d.message_id \
                  JOIN agents viewer ON viewer.project_id = d.project_id \
+                     AND viewer.retired_at IS NULL \
+                     AND LOWER(COALESCE(viewer.contact_policy, 'auto')) <> 'block_all' \
+                     AND NOT EXISTS (SELECT 1 FROM agent_deregistrations lifecycle \
+                                     WHERE lifecycle.agent_id = viewer.id) \
                  LEFT JOIN project_mailbox_receipts pr \
                      ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
                  WHERE d.project_id = ? AND d.message_id IN ({placeholders}) \
