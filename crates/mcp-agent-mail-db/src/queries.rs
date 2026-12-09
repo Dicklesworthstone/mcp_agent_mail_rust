@@ -7332,17 +7332,94 @@ pub async fn list_agents(
     list_agents_bounded(cx, pool, project_id, None, None).await
 }
 
+/// Maximum candidate identities examined by one complete roster read.
+/// Aliases and permanently deregistered rows count toward this bound too.
+pub const AGENT_ROSTER_MAX_ROWS: usize = 10_000;
+/// Maximum UTF-8 profile bytes hydrated by one complete roster read.
+pub const AGENT_ROSTER_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum UTF-8 bytes across the string fields of one agent profile.
+pub const AGENT_ROSTER_MAX_PROFILE_BYTES: usize = 64 * 1024;
+// Preserve the decoder's legacy integer-text coercion without hydrating
+// arbitrarily large TEXT or BLOB values stored in nominal numeric columns.
+const AGENT_ROSTER_MAX_NUMERIC_BYTES: usize = 64;
+
+// Return bounded metadata before approving any profile hydration. BLOB
+// lengths include multi-byte UTF-8 and suffixes after embedded NULs. Invalid
+// required text is a refusal witness, never a silently omitted identity.
+// Numeric TEXT is copied only within its small bound, then validated with the
+// same coercion as the profile decoder. The empty-string retired_at sentinel
+// distinguishes malformed metadata from a legitimately NULL retirement date.
+const AGENT_ROSTER_PREFLIGHT_SQL: &str = "SELECT \
+    CASE WHEN typeof(id) = 'integer' THEN id ELSE NULL END AS id, \
+    CASE WHEN typeof(name) = 'text' AND typeof(program) = 'text' \
+         AND typeof(model) = 'text' AND typeof(task_description) = 'text' \
+         AND typeof(attachments_policy) = 'text' AND typeof(contact_policy) = 'text' \
+         AND (registration_token IS NULL OR typeof(registration_token) = 'text') \
+    THEN length(CAST(name AS BLOB)) + length(CAST(program AS BLOB)) \
+         + length(CAST(model AS BLOB)) + length(CAST(task_description AS BLOB)) \
+         + CASE WHEN attachments_policy = '' THEN 4 ELSE length(CAST(attachments_policy AS BLOB)) END \
+         + CASE WHEN contact_policy = '' THEN 4 ELSE length(CAST(contact_policy AS BLOB)) END \
+         + COALESCE(length(CAST(registration_token AS BLOB)), 0) \
+         + CASE WHEN typeof(inception_ts) = 'text' THEN length(CAST(inception_ts AS BLOB)) ELSE 0 END \
+         + CASE WHEN typeof(last_active_ts) = 'text' THEN length(CAST(last_active_ts AS BLOB)) ELSE 0 END \
+         + CASE WHEN typeof(reaper_exempt) = 'text' THEN length(CAST(reaper_exempt AS BLOB)) ELSE 0 END \
+         + CASE WHEN typeof(retired_at) = 'text' THEN length(CAST(retired_at AS BLOB)) ELSE 0 END \
+         + CASE WHEN typeof(project_id) = 'text' THEN length(CAST(project_id AS BLOB)) ELSE 0 END \
+    ELSE NULL END AS profile_bytes, \
+    CASE WHEN typeof(inception_ts) IN ('integer', 'real') \
+              OR (typeof(inception_ts) = 'text' AND length(CAST(inception_ts AS BLOB)) <= ?3) \
+         THEN inception_ts ELSE NULL END AS inception_ts, \
+    CASE WHEN typeof(last_active_ts) IN ('integer', 'real') \
+              OR (typeof(last_active_ts) = 'text' AND length(CAST(last_active_ts AS BLOB)) <= ?3) \
+         THEN last_active_ts ELSE NULL END AS last_active_ts, \
+    CASE WHEN typeof(reaper_exempt) IN ('integer', 'real') \
+              OR (typeof(reaper_exempt) = 'text' AND length(CAST(reaper_exempt AS BLOB)) <= ?3) \
+         THEN reaper_exempt ELSE NULL END AS reaper_exempt, \
+    CASE WHEN retired_at IS NULL OR typeof(retired_at) IN ('integer', 'real') \
+              OR (typeof(retired_at) = 'text' AND length(CAST(retired_at AS BLOB)) <= ?3) \
+         THEN retired_at ELSE '' END AS retired_at, \
+    CASE WHEN typeof(project_id) IN ('integer', 'real') \
+              OR (typeof(project_id) = 'text' AND length(CAST(project_id AS BLOB)) <= ?3) \
+         THEN project_id ELSE NULL END AS project_id \
+    FROM agents WHERE project_id = ?1 LIMIT ?2";
+
+const AGENT_ROSTER_PROFILE_COLUMNS: &str = "id, project_id, name, program, model, task_description, \
+    inception_ts, last_active_ts, attachments_policy, contact_policy, reaper_exempt, \
+    registration_token, retired_at";
+
+fn agent_roster_limit_error() -> DbError {
+    DbError::invalid(
+        "agent_roster",
+        format!(
+            "complete agent roster exceeds {AGENT_ROSTER_MAX_ROWS} candidate rows, \
+             {AGENT_ROSTER_MAX_PROFILE_BYTES} bytes per profile, or \
+             {AGENT_ROSTER_MAX_BYTES} total profile bytes, or contains invalid profile metadata"
+        ),
+    )
+}
+
 /// List canonical registered identities, including retired agents.
 ///
-/// Discovery must resolve case variants exactly like `get_agent`: the first
-/// registered row owns the name even when a newer alias is active. Apply that
-/// identity rule before excluding permanent deregistrations. One statement
-/// observes identity and lifecycle state together; callers may partition the
-/// result into active and retired rosters without a second ledger read.
+/// Returns a complete bounded roster or an error, never a truncated roster.
+/// Identity and lifecycle observations share one read snapshot.
 pub async fn list_agent_roster(
     cx: &Cx,
     pool: &DbPool,
     project_id: i64,
+) -> Outcome<Vec<AgentRow>, DbError> {
+    list_agent_roster_with_request_liveness(cx, pool, project_id, &|| true).await
+}
+
+/// Read the bounded roster while its consuming request remains live.
+///
+/// Cancellation is checked between the numeric preflight, bounded profile
+/// hydration and lifecycle lookups. A cancelled or failed observation never
+/// returns a partial roster or returns an uncertain snapshot to the pool.
+pub async fn list_agent_roster_with_request_liveness(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<Vec<AgentRow>, DbError> {
     let conn = match acquire_conn(cx, pool).await {
         Outcome::Ok(conn) => conn,
@@ -7350,42 +7427,140 @@ pub async fn list_agent_roster(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
-    let tracked = tracked(&*conn);
-    // Avoid per-row correlated aggregate/EXISTS fallbacks in the runtime
-    // engine. Canonicalize the ordered project rows in Rust, retaining the
-    // lifecycle ledger value from the same statement as the agent profile.
-    let sql = "SELECT a.id, a.project_id, a.name, a.program, a.model, a.task_description, \
-               a.inception_ts, a.last_active_ts, a.attachments_policy, a.contact_policy, \
-               a.reaper_exempt, a.registration_token, a.retired_at, d.agent_id \
-               FROM agents a LEFT JOIN agent_deregistrations d ON d.agent_id = a.id \
-               WHERE a.project_id = ? ORDER BY a.id ASC";
-    match map_sql_outcome(traw_query(cx, &tracked, sql, &[Value::BigInt(project_id)]).await) {
-        Outcome::Ok(rows) => {
-            let mut seen_names = HashSet::new();
-            let mut agents: Vec<_> = rows
-                .iter()
-                .filter_map(|row| {
-                    let agent = decode_agent_row_indexed(row);
-                    if !seen_names.insert(agent.name.to_ascii_lowercase())
-                        || row.get(13).and_then(value_as_i64).is_some()
-                    {
-                        return None;
-                    }
-                    Some(agent)
-                })
-                .collect();
-            agents.sort_by(|left, right| {
-                right
-                    .last_active_ts
-                    .cmp(&left.last_active_ts)
-                    .then_with(|| right.id.cmp(&left.id))
-            });
-            Outcome::Ok(agents)
-        }
-        Outcome::Err(error) => Outcome::Err(error),
-        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    conn.retire_on_drop.store(true, Ordering::Release);
+    let checked =
+        crate::sync::inbox::CancellableRead::new(&*conn, cx).with_request_liveness(request_live);
+    let outcome = checked.finish(list_agent_roster_from_conn(&checked, project_id));
+    if matches!(&outcome, Outcome::Ok(_)) {
+        conn.retire_on_drop.store(false, Ordering::Release);
     }
+    outcome
+}
+
+/// Read complete canonical identities with bounded SQL results and hydration.
+///
+/// The first registered row owns a case-insensitive name even when a newer
+/// alias is active. Resolve that identity before excluding deregistrations.
+/// Callers can wrap `conn` in a cancellable reader to checkpoint each statement.
+#[allow(clippy::too_many_lines)]
+pub fn list_agent_roster_from_conn(
+    conn: &impl crate::pool::SyncQuery,
+    project_id: i64,
+) -> std::result::Result<Vec<AgentRow>, DbError> {
+    crate::sync::inbox::with_snapshot(conn, || {
+        let rows = conn
+            .query_sync(
+                AGENT_ROSTER_PREFLIGHT_SQL,
+                &[
+                    Value::BigInt(project_id),
+                    Value::BigInt(i64::try_from(AGENT_ROSTER_MAX_ROWS + 1).unwrap_or(i64::MAX)),
+                    Value::BigInt(
+                        i64::try_from(AGENT_ROSTER_MAX_NUMERIC_BYTES).unwrap_or(i64::MAX),
+                    ),
+                ],
+            )
+            .map_err(|error| map_sql_error(&error))?;
+        if rows.len() > AGENT_ROSTER_MAX_ROWS {
+            return Err(agent_roster_limit_error());
+        }
+        let mut ids = Vec::with_capacity(rows.len());
+        let mut total_bytes = 0_usize;
+        for row in rows {
+            let id = row
+                .get_named::<i64>("id")
+                .map_err(|_| agent_roster_limit_error())?;
+            if [2, 3, 4]
+                .iter()
+                .any(|&index| row.get(index).and_then(value_as_i64).is_none())
+                || !(matches!(row.get(5), Some(Value::Null))
+                    || row.get(5).and_then(value_as_i64).is_some())
+                || row.get(6).and_then(value_as_i64) != Some(project_id)
+            {
+                return Err(agent_roster_limit_error());
+            }
+            let bytes = row
+                .get_named::<i64>("profile_bytes")
+                .ok()
+                .and_then(|bytes| usize::try_from(bytes).ok())
+                .ok_or_else(agent_roster_limit_error)?;
+            total_bytes = total_bytes
+                .checked_add(bytes)
+                .ok_or_else(agent_roster_limit_error)?;
+            if id <= 0
+                || bytes > AGENT_ROSTER_MAX_PROFILE_BYTES
+                || total_bytes > AGENT_ROSTER_MAX_BYTES
+            {
+                return Err(agent_roster_limit_error());
+            }
+            ids.push(id);
+        }
+        ids.sort_unstable();
+        if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err(agent_roster_limit_error());
+        }
+
+        let mut seen_names = HashSet::new();
+        let mut agents = Vec::new();
+        for page in ids.chunks(crate::sync::inbox::PAGE_SIZE) {
+            // PK-only hydration avoids the runtime engine's full-history join
+            // fallback. The preflight approved every byte in this snapshot.
+            let (sql, params) =
+                crate::sync::inbox::lookup_query("agents", AGENT_ROSTER_PROFILE_COLUMNS, page);
+            let rows = conn
+                .query_sync(&sql, &params)
+                .map_err(|error| map_sql_error(&error))?;
+            let mut profiles: Vec<_> = rows.iter().map(decode_agent_row_indexed).collect();
+            profiles.sort_by_key(|agent| agent.id);
+            if profiles
+                .iter()
+                .map(|agent| agent.id)
+                .ne(page.iter().copied().map(Some))
+                || profiles.iter().any(|agent| agent.project_id != project_id)
+            {
+                return Err(DbError::Internal(
+                    "agent roster changed inside its read snapshot".to_string(),
+                ));
+            }
+            let placeholders = std::iter::repeat_n("?", page.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let lifecycle = conn
+                .query_sync(
+                    &format!(
+                        "SELECT agent_id FROM agent_deregistrations \
+                         WHERE agent_id IN ({placeholders}) LIMIT {}",
+                        page.len() + 1
+                    ),
+                    &params,
+                )
+                .map_err(|error| map_sql_error(&error))?;
+            let mut deregistered = HashSet::new();
+            for row in lifecycle {
+                let id = row
+                    .get_named::<i64>("agent_id")
+                    .map_err(|error| map_sql_error(&error))?;
+                if page.binary_search(&id).is_err() || !deregistered.insert(id) {
+                    return Err(DbError::Internal(
+                        "invalid agent roster lifecycle observation".to_string(),
+                    ));
+                }
+            }
+            for agent in profiles {
+                if seen_names.insert(agent.name.to_ascii_lowercase())
+                    && !agent.id.is_some_and(|id| deregistered.contains(&id))
+                {
+                    agents.push(agent);
+                }
+            }
+        }
+        agents.sort_by(|left, right| {
+            right
+                .last_active_ts
+                .cmp(&left.last_active_ts)
+                .then_with(|| right.id.cmp(&left.id))
+        });
+        Ok(agents)
+    })
 }
 
 // Bound each projected value in SQL, before the driver materializes strings.

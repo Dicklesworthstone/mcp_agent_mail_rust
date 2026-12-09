@@ -365,6 +365,331 @@ fn agent_discovery_roster_preserves_canonical_lifecycle_with_legacy_aliases() {
     });
 }
 
+fn bounded_roster_fixture() -> mcp_agent_mail_db::DbConnGuard {
+    let conn = mcp_agent_mail_db::guard_db_conn(
+        mcp_agent_mail_db::DbConn::open_memory().expect("open roster fixture"),
+        "bounded roster fixture",
+    );
+    // Leave imported numeric metadata without affinity or NOT NULL guards so
+    // tests can exercise legacy coercions and malformed values verbatim.
+    conn.execute_raw(
+        "CREATE TABLE agents (
+            id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL DEFAULT 1,
+            name TEXT NOT NULL, program TEXT NOT NULL DEFAULT '',
+            model TEXT NOT NULL DEFAULT '', task_description TEXT NOT NULL DEFAULT '',
+            inception_ts DEFAULT 0, last_active_ts DEFAULT 0,
+            attachments_policy TEXT NOT NULL DEFAULT 'auto',
+            contact_policy TEXT NOT NULL DEFAULT 'auto', reaper_exempt DEFAULT 0,
+            registration_token TEXT, retired_at);
+         CREATE INDEX idx_agents_project_name ON agents(project_id, name);
+         CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY, deregistered_at INTEGER);",
+    )
+    .expect("initialize roster fixture");
+    conn
+}
+
+struct ObservedRosterRead<'a> {
+    conn: &'a mcp_agent_mail_db::DbConn,
+    queries: std::cell::RefCell<Vec<String>>,
+}
+
+impl mcp_agent_mail_db::pool::SyncQuery for ObservedRosterRead<'_> {
+    fn query_sync(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
+        self.queries.borrow_mut().push(sql.to_string());
+        assert!(!sql.contains(" JOIN "), "roster reads cannot expand a join");
+        assert!(
+            !sql.contains(" ORDER BY "),
+            "roster hydration must not materialize a project sort"
+        );
+        let rows = self.conn.query_sync(sql, params)?;
+        if sql.contains(" AS profile_bytes") {
+            assert!(rows.len() <= queries::AGENT_ROSTER_MAX_ROWS + 1);
+            for row in &rows {
+                assert_eq!(row.len(), 7);
+                for index in 0..row.len() {
+                    if let Some(Value::Text(value)) = row.get(index) {
+                        assert!(value.len() <= 64, "numeric metadata is bounded in SQL");
+                    }
+                }
+            }
+        } else {
+            assert!(params.len() <= 256);
+            assert!(rows.len() <= 256);
+        }
+        Ok(rows)
+    }
+
+    fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
+        self.conn.execute_raw(sql)
+    }
+}
+
+#[test]
+fn agent_roster_keeps_canonical_lifecycle_across_hydration_pages() {
+    let conn = bounded_roster_fixture();
+    let values = (1..=258)
+        .map(|id| format!("({id}, 'Agent{id:05}')"))
+        .collect::<Vec<_>>()
+        .join(",");
+    conn.execute_raw(&format!("INSERT INTO agents (id, name) VALUES {values}"))
+        .unwrap();
+    conn.execute_raw(
+        "UPDATE agents SET name = 'blueLake', retired_at = 1 WHERE id = 1;
+         UPDATE agents SET name = 'greenCastle' WHERE id = 2;
+         UPDATE agents SET name = 'BlueLake' WHERE id = 257;
+         UPDATE agents SET name = 'GreenCastle' WHERE id = 258;
+         INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (2, 1);
+         PRAGMA query_only = ON;",
+    )
+    .unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    let roster = queries::list_agent_roster_from_conn(&observed, 1).unwrap();
+    assert_eq!(roster.len(), 255);
+    assert!(roster.iter().any(|agent| {
+        agent.id == Some(1) && agent.name == "blueLake" && agent.retired_at == Some(1)
+    }));
+    assert!(roster.iter().all(|agent| {
+        !agent.name.eq_ignore_ascii_case("greenCastle") && !matches!(agent.id, Some(257 | 258))
+    }));
+}
+
+#[test]
+fn agent_roster_bounds_candidates_before_lifecycle_filtering() {
+    let conn = bounded_roster_fixture();
+    conn.execute_raw("BEGIN").unwrap();
+    for first in (1..=queries::AGENT_ROSTER_MAX_ROWS).step_by(256) {
+        let last = (first + 255).min(queries::AGENT_ROSTER_MAX_ROWS);
+        let values = (first..=last)
+            .map(|id| format!("({id}, 'Agent{id:05}')"))
+            .collect::<Vec<_>>()
+            .join(",");
+        conn.execute_raw(&format!("INSERT INTO agents (id, name) VALUES {values}"))
+            .unwrap();
+    }
+    conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    let roster = queries::list_agent_roster_from_conn(&observed, 1).unwrap();
+    assert_eq!(roster.len(), queries::AGENT_ROSTER_MAX_ROWS);
+    assert_eq!(
+        roster.first().unwrap().id,
+        Some(i64::try_from(queries::AGENT_ROSTER_MAX_ROWS).unwrap())
+    );
+    assert_eq!(roster.last().unwrap().id, Some(1));
+
+    conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+    let overflow = queries::AGENT_ROSTER_MAX_ROWS + 1;
+    conn.execute_raw(&format!(
+        "INSERT INTO agents (id, name) VALUES ({overflow}, 'OverLimit');
+         INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES ({overflow}, 1);
+         PRAGMA query_only = ON;"
+    ))
+    .unwrap();
+    observed.queries.borrow_mut().clear();
+    let error = queries::list_agent_roster_from_conn(&observed, 1).unwrap_err();
+    assert!(error.to_string().contains("complete agent roster exceeds"));
+    assert_eq!(
+        observed.queries.borrow().len(),
+        1,
+        "over-limit candidates are refused before profiles or lifecycle hydration"
+    );
+    assert!(
+        queries::list_agent_roster_from_conn(&*conn, 2)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn agent_roster_bounds_utf8_and_nul_profile_bytes_before_hydration() {
+    let conn = bounded_roster_fixture();
+    // Name plus the two default policies uses nine bytes. A leading NUL must
+    // not hide the UTF-8 suffix from the SQL preflight.
+    let payload = format!(
+        "\0{}",
+        "é".repeat((queries::AGENT_ROSTER_MAX_PROFILE_BYTES - 10) / 2)
+    );
+    assert_eq!(payload.len() + 9, queries::AGENT_ROSTER_MAX_PROFILE_BYTES);
+    conn.execute_sync(
+        "INSERT INTO agents (id, name, task_description) VALUES (1, 'A', ?)",
+        &[Value::Text(payload.clone())],
+    )
+    .unwrap();
+    conn.execute_raw("PRAGMA query_only = ON").unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    let roster = queries::list_agent_roster_from_conn(&observed, 1).unwrap();
+    assert_eq!(roster[0].task_description, payload);
+    conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+    conn.execute_sync(
+        "UPDATE agents SET task_description = ? WHERE id = 1",
+        &[Value::Text(format!("{payload}x"))],
+    )
+    .unwrap();
+    conn.execute_raw("PRAGMA query_only = ON").unwrap();
+    observed.queries.borrow_mut().clear();
+    assert!(queries::list_agent_roster_from_conn(&observed, 1).is_err());
+    assert_eq!(observed.queries.borrow().len(), 1);
+}
+
+#[test]
+fn agent_roster_refuses_non_text_profiles_before_hydration() {
+    for field in ["program", "registration_token"] {
+        let conn = bounded_roster_fixture();
+        conn.execute_raw("INSERT INTO agents (id, name) VALUES (1, 'BlueLake')")
+            .unwrap();
+        conn.execute_raw(&format!(
+            "UPDATE agents SET {field} = zeroblob(1); PRAGMA query_only = ON"
+        ))
+        .unwrap();
+        let observed = ObservedRosterRead {
+            conn: &conn,
+            queries: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(queries::list_agent_roster_from_conn(&observed, 1).is_err());
+        assert_eq!(observed.queries.borrow().len(), 1);
+    }
+}
+
+#[test]
+fn agent_roster_refuses_malformed_numeric_metadata_before_hydration() {
+    for field in [
+        "inception_ts",
+        "last_active_ts",
+        "reaper_exempt",
+        "retired_at",
+    ] {
+        for value in [
+            "NULL",
+            "''",
+            "'not an integer'",
+            "CAST(zeroblob(65) AS TEXT)",
+            "zeroblob(65537)",
+        ] {
+            let conn = bounded_roster_fixture();
+            conn.execute_raw("INSERT INTO agents (id, name) VALUES (1, 'BlueLake')")
+                .unwrap();
+            conn.execute_raw(&format!(
+                "UPDATE agents SET {field} = {value}; PRAGMA query_only = ON"
+            ))
+            .unwrap();
+            let observed = ObservedRosterRead {
+                conn: &conn,
+                queries: std::cell::RefCell::new(Vec::new()),
+            };
+            let result = queries::list_agent_roster_from_conn(&observed, 1);
+            if field == "retired_at" && value == "NULL" {
+                let roster = result.expect("NULL retirement metadata means active");
+                assert_eq!(roster.len(), 1);
+                assert_eq!(roster[0].retired_at, None);
+            } else {
+                assert!(result.is_err(), "{field} = {value} must refuse the roster");
+                assert_eq!(
+                    observed.queries.borrow().len(),
+                    1,
+                    "invalid numeric metadata cannot reach profile hydration"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn agent_roster_preserves_bounded_legacy_numeric_coercions() {
+    let conn = bounded_roster_fixture();
+    conn.execute_raw(
+        "INSERT INTO agents (id, name, inception_ts, last_active_ts, reaper_exempt, retired_at)
+         VALUES (1, 'BlueLake', '+123', '00456', '1', '789'),
+                (2, 'GreenCastle', 123.75, 456.25, 1.5, NULL);
+         PRAGMA query_only = ON;",
+    )
+    .unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    let roster = queries::list_agent_roster_from_conn(&observed, 1).unwrap();
+    assert_eq!(roster.len(), 2);
+    for agent in &roster {
+        assert_eq!(agent.inception_ts, 123);
+        assert_eq!(agent.last_active_ts, 456);
+        assert_eq!(agent.reaper_exempt, 1);
+    }
+    assert_eq!(roster[0].id, Some(2));
+    assert_eq!(roster[0].retired_at, None);
+    assert_eq!(roster[1].id, Some(1));
+    assert_eq!(roster[1].retired_at, Some(789));
+}
+
+#[test]
+fn agent_roster_bounds_total_profile_bytes_without_partial_results() {
+    let conn = bounded_roster_fixture();
+    conn.execute_raw("BEGIN").unwrap();
+    let count = queries::AGENT_ROSTER_MAX_BYTES / queries::AGENT_ROSTER_MAX_PROFILE_BYTES;
+    for id in 1..=count {
+        let name = format!("Agent{id:05}");
+        let payload = "x".repeat(queries::AGENT_ROSTER_MAX_PROFILE_BYTES - name.len() - 8);
+        conn.execute_sync(
+            "INSERT INTO agents (id, name, task_description) VALUES (?, ?, ?)",
+            &[
+                Value::BigInt(i64::try_from(id).unwrap()),
+                Value::Text(name),
+                Value::Text(payload),
+            ],
+        )
+        .unwrap();
+    }
+    conn.execute_raw("COMMIT; PRAGMA query_only = ON").unwrap();
+    assert_eq!(
+        queries::list_agent_roster_from_conn(&*conn, 1)
+            .unwrap()
+            .len(),
+        count
+    );
+    conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+    conn.execute_raw("INSERT INTO agents (name) VALUES ('OverBudget'); PRAGMA query_only = ON")
+        .unwrap();
+    let observed = ObservedRosterRead {
+        conn: &conn,
+        queries: std::cell::RefCell::new(Vec::new()),
+    };
+    assert!(queries::list_agent_roster_from_conn(&observed, 1).is_err());
+    assert_eq!(observed.queries.borrow().len(), 1);
+}
+
+#[test]
+fn agent_roster_cancellation_stops_after_preflight_and_releases_snapshot() {
+    let (pool, _dir) = make_pool();
+    let project = setup_project(&pool);
+    let agent = setup_agent(&pool, project, "BlueLake");
+    block_on(|cx| async move {
+        let checkpoints = AtomicU64::new(0);
+        let request_live = || checkpoints.fetch_add(1, Ordering::Relaxed) < 2;
+        let outcome =
+            queries::list_agent_roster_with_request_liveness(&cx, &pool, project, &request_live)
+                .await;
+        assert!(matches!(outcome, Outcome::Cancelled(_)));
+        assert_eq!(checkpoints.load(Ordering::Relaxed), 3);
+        let roster = queries::list_agent_roster(&cx, &pool, project)
+            .await
+            .into_result()
+            .expect("cancelled snapshot must not poison another roster read");
+        assert_eq!(roster.len(), 1);
+        assert_eq!(roster[0].id, Some(agent));
+    });
+}
+
 #[test]
 fn agent_lifecycle_preserves_history_and_gates_routing_atomically() {
     let (pool, _dir) = make_pool();
