@@ -995,7 +995,8 @@ pub struct AgentListEntry {
     pub retired_at: Option<String>,
     pub project_id: i64,
     pub attachments_policy: String,
-    pub unread_count: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unread_count: Option<i64>,
 }
 
 /// Project reference for agents list
@@ -1019,7 +1020,10 @@ pub struct AgentsListResponse {
     description = "List all registered agents in a project for easy agent discovery.\n\nThis is the recommended way to discover other agents working on a project.\n\nWhen to use\n-----------\n- At the start of a coding session to see who else is working on the project.\n- Before sending messages to discover available recipients.\n- To check if a specific agent is registered before attempting contact.\n\nParameters\n----------\nproject_key : str\n    Project slug or human key (both work).\n\nReturns\n-------\ndict\n    {\n      \"project\": { \"slug\": \"...\", \"human_key\": \"...\" },\n      \"agents\": [\n        {\n          \"name\": \"BackendDev\",\n          \"program\": \"claude-code\",\n          \"model\": \"sonnet-4.5\",\n          \"task_description\": \"API development\",\n          \"inception_ts\": \"2025-10-25T...\",\n          \"last_active_ts\": \"2025-10-25T...\",\n          \"unread_count\": 3\n        },\n        ...\n      ]\n    }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r5\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://agents/backend-abc123\"}}\n```\n\nNotes\n-----\n- Agent names are NOT the same as your program name or user name.\n- Use the returned names when calling tools like whois(), request_contact(), send_message().\n- Agents in different projects cannot see each other - project isolation is enforced."
 )]
 pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<String> {
-    let (project_key, _query) = split_param_and_query(&project_key);
+    let (project_key, query) = split_param_and_query(&project_key);
+    // Roster-only clients must not pay for the shared-mail unread-count join.
+    // Preserve the historical unread counts unless explicitly disabled.
+    let with_unread = query.get("unread").is_none_or(|value| parse_bool_param(value));
     let pool = get_resource_db_pool(ctx.cx()).await?;
     let project = resolve_existing_resource_project(ctx, &pool, &project_key).await?;
 
@@ -1032,12 +1036,17 @@ pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<Str
     )?;
 
     // Direct and eligible shared deliveries must agree with each agent's inbox.
-    let conn = acquire_resource_conn(ctx.cx(), &pool).await?;
-    let unread_counts = mcp_agent_mail_db::project_mailbox::project_inbox_unread_counts_from_conn(
-        &*conn, project_id,
-    )
-    .map_err(db_error_to_mcp_error)?;
-    drop(conn);
+    let unread_counts = if with_unread {
+        let conn = acquire_resource_conn(ctx.cx(), &pool).await?;
+        let counts = mcp_agent_mail_db::project_mailbox::project_inbox_unread_counts_from_conn(
+            &*conn, project_id,
+        )
+        .map_err(db_error_to_mcp_error)?;
+        drop(conn);
+        Some(counts)
+    } else {
+        None
+    };
 
     let mut active_agents = Vec::new();
     let mut retired_agents = Vec::new();
@@ -1056,7 +1065,9 @@ pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<Str
             retired_at,
             project_id: agent.project_id,
             attachments_policy: agent.attachments_policy,
-            unread_count: *unread_counts.get(&agent_id).unwrap_or(&0),
+            unread_count: unread_counts
+                .as_ref()
+                .map(|counts| *counts.get(&agent_id).unwrap_or(&0)),
         };
         if is_retired {
             retired_agents.push(entry);
