@@ -429,6 +429,36 @@ impl mcp_agent_mail_db::pool::SyncQuery for ObservedRosterRead<'_> {
 }
 
 #[test]
+fn agent_roster_empty_project_requires_readable_lifecycle_authority() {
+    for mutation in [
+        "ALTER TABLE agent_deregistrations RENAME TO retained_deregistrations",
+        "ALTER TABLE agent_deregistrations RENAME TO retained_deregistrations;
+         CREATE VIEW agent_deregistrations AS SELECT * FROM missing_lifecycle_source",
+        "ALTER TABLE agent_deregistrations RENAME TO retained_deregistrations;
+         CREATE TABLE agent_deregistrations (unrelated_id INTEGER PRIMARY KEY)",
+    ] {
+        let conn = bounded_roster_fixture();
+        assert!(
+            queries::list_agent_roster_from_conn(&*conn, 1)
+                .unwrap()
+                .is_empty(),
+            "an intact ledger allows a genuinely empty roster"
+        );
+        conn.execute_raw(mutation).unwrap();
+        conn.execute_raw("PRAGMA query_only = ON").unwrap();
+        let observed = ObservedRosterRead {
+            conn: &conn,
+            queries: std::cell::RefCell::new(Vec::new()),
+        };
+        assert!(
+            queries::list_agent_roster_from_conn(&observed, 1).is_err(),
+            "an unreadable lifecycle ledger must not become an empty roster: {mutation}"
+        );
+        assert_eq!(observed.queries.borrow().len(), 2);
+    }
+}
+
+#[test]
 fn agent_roster_keeps_canonical_lifecycle_across_hydration_pages() {
     let conn = bounded_roster_fixture();
     let values = (1..=258)

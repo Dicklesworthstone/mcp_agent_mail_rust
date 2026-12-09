@@ -336,20 +336,33 @@ fn roster_unread_viewers(
     project_id: i64,
     budget: &mut RosterUnreadBudget,
 ) -> Result<Vec<RosterUnreadViewer>, DbError> {
+    // A wholly retired/blocked or empty roster must still observe lifecycle
+    // authority. The former EXISTS query checked this even with no viewers.
+    conn.query_sync("SELECT agent_id FROM agent_deregistrations LIMIT 0", &[])
+        .map_err(roster_unread_sql_error)?;
     let maximum = crate::queries::AGENT_ROSTER_MAX_ROWS;
     // Only integers cross the driver boundary: neither large task/profile
     // strings nor a lifecycle join can multiply this bounded observation.
+    // Guard the policy before LOWER allocates its result. This helper owns a
+    // separate snapshot from roster hydration and is also called independently.
     let rows = budget.query(
         conn,
         "SELECT id, \
          CASE WHEN typeof(inception_ts) = 'integer' THEN inception_ts ELSE NULL END AS inception_ts, \
-         CASE WHEN retired_at IS NULL \
-              AND LOWER(COALESCE(contact_policy, 'auto')) <> 'block_all' \
-              THEN 1 ELSE 0 END AS eligible \
-         FROM agents WHERE project_id = ? LIMIT ?",
+         CASE WHEN retired_at IS NOT NULL THEN 0 \
+              WHEN contact_policy IS NULL THEN 1 \
+              WHEN typeof(contact_policy) <> 'text' THEN NULL \
+              WHEN length(CAST(contact_policy AS BLOB)) > ?3 THEN NULL \
+              WHEN LOWER(contact_policy) = 'block_all' THEN 0 \
+              ELSE 1 END AS eligible \
+         FROM agents WHERE project_id = ?1 LIMIT ?2",
         &[
             Value::BigInt(project_id),
             Value::BigInt(i64::try_from(maximum + 1).unwrap_or(i64::MAX)),
+            Value::BigInt(
+                i64::try_from(crate::queries::AGENT_ROSTER_MAX_PROFILE_BYTES)
+                    .unwrap_or(i64::MAX),
+            ),
         ],
         maximum + 1,
     )?;
@@ -360,7 +373,7 @@ fn roster_unread_viewers(
     for row in rows {
         if row
             .get_named::<i64>("eligible")
-            .map_err(roster_unread_sql_error)?
+            .map_err(|_| roster_unread_limit_error())?
             != 0
         {
             let id = row.get_named("id").map_err(roster_unread_sql_error)?;
@@ -2428,6 +2441,114 @@ mod tests {
                 "unreadable direct receipt authority must not become zero counts: {replacement}"
             );
         }
+    }
+
+    #[test]
+    fn roster_unread_ineligible_viewers_still_require_lifecycle_authority() {
+        for (mutation, replacement) in [
+            ("UPDATE agents SET retired_at = 1000", ""),
+            (
+                "UPDATE agents SET contact_policy = 'BLOCK_ALL'",
+                "CREATE VIEW agent_deregistrations AS SELECT * FROM missing_lifecycle",
+            ),
+            (
+                "UPDATE agents SET project_id = 2 WHERE project_id = 1",
+                "CREATE TABLE agent_deregistrations (lost_agent_id INTEGER)",
+            ),
+        ] {
+            let conn = resource_delivery_fixture();
+            conn.execute_raw(mutation).unwrap();
+            assert_eq!(
+                project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+                HashMap::from([(2, 1), (8, 1)]),
+                "healthy lifecycle authority preserves direct history"
+            );
+            conn.execute_raw("ALTER TABLE agent_deregistrations RENAME TO retained_lifecycle")
+                .unwrap();
+            if !replacement.is_empty() {
+                conn.execute_raw(replacement).unwrap();
+            }
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            assert!(
+                project_inbox_unread_counts_from_conn(&conn, 1).is_err(),
+                "empty/retired/blocked viewers cannot mask unreadable lifecycle authority: {mutation}"
+            );
+            conn.execute_raw("BEGIN; ROLLBACK").unwrap();
+        }
+    }
+
+    #[test]
+    fn roster_unread_policies_are_bounded_before_case_folding() {
+        // Legacy profiles can have a nullable policy. Keep that historical
+        // auto-policy behavior while refusing malformed active profile data.
+        let conn = DbConn::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, inception_ts INTEGER,
+                                  retired_at INTEGER, contact_policy TEXT);
+             CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY);
+             CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER, sender_id INTEGER, created_ts INTEGER);
+             CREATE INDEX idx_roster_message_time ON messages(project_id, created_ts);
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, read_ts INTEGER,
+                                             PRIMARY KEY(message_id, agent_id));
+             CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY, project_id INTEGER);
+             CREATE TABLE project_mailbox_receipts (message_id INTEGER, agent_id INTEGER, read_ts INTEGER,
+                                                   ack_ts INTEGER, PRIMARY KEY(message_id, agent_id));
+             INSERT INTO agents VALUES (1, 1, 0, NULL, 'auto'), (2, 1, 0, NULL, NULL),
+                                       (3, 1, 0, NULL, 'BLOCK_ALL'), (4, 1, 101, NULL, 'auto');
+             INSERT INTO messages VALUES (10, 1, 1, 100);
+             INSERT INTO project_mailbox_deliveries VALUES (10, 1);",
+        )
+        .unwrap();
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+            HashMap::from([(2, 1)]),
+            "NULL contact policy retains the auto default"
+        );
+        conn.execute_sync(
+            "UPDATE agents SET contact_policy = ? WHERE id = 2",
+            &[Value::Text(
+                "x".repeat(crate::queries::AGENT_ROSTER_MAX_PROFILE_BYTES),
+            )],
+        )
+        .unwrap();
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+            HashMap::from([(2, 1)]),
+            "the policy byte ceiling is inclusive"
+        );
+        conn.execute_sync(
+            "UPDATE agents SET contact_policy = ? WHERE id = 2",
+            &[Value::Text("x".repeat(
+                crate::queries::AGENT_ROSTER_MAX_PROFILE_BYTES + 1,
+            ))],
+        )
+        .unwrap();
+        let error = project_inbox_unread_counts_from_conn(&conn, 1)
+            .expect_err("oversized active policy must refuse the complete count");
+        assert!(matches!(
+            error,
+            DbError::InvalidArgument {
+                field: "unread",
+                ..
+            }
+        ));
+        conn.execute_raw("UPDATE agents SET contact_policy = zeroblob(8) WHERE id = 2")
+            .unwrap();
+        assert!(
+            project_inbox_unread_counts_from_conn(&conn, 1).is_err(),
+            "a small malformed BLOB policy is not a successfully observed auto policy"
+        );
+        conn.execute_raw(
+            "UPDATE agents SET retired_at = 200, contact_policy = zeroblob(1048576) WHERE id = 2;
+             INSERT INTO message_recipients VALUES (10, 2, NULL);
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        assert_eq!(
+            project_inbox_unread_counts_from_conn(&conn, 1).unwrap(),
+            HashMap::from([(2, 1)]),
+            "retired policies are not evaluated and historical direct delivery still counts"
+        );
     }
 
     #[test]

@@ -7527,6 +7527,12 @@ pub fn list_agent_roster_from_conn(
             return Err(agent_roster_limit_error());
         }
 
+        // An empty roster still requires readable lifecycle authority, as the
+        // former join did. Validate the ledger without hydrating any rows so
+        // a missing table or broken view cannot become a successful empty read.
+        conn.query_sync("SELECT agent_id FROM agent_deregistrations LIMIT 0", &[])
+            .map_err(|error| map_sql_error(&error))?;
+
         let mut seen_names = HashSet::new();
         let mut agents = Vec::new();
         for page in ids.chunks(crate::sync::inbox::PAGE_SIZE) {
