@@ -7428,9 +7428,37 @@ pub async fn list_agent_roster_with_request_liveness(
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
     conn.retire_on_drop.store(true, Ordering::Release);
+    let db_conn: &crate::DbConn = &conn;
     let checked =
-        crate::sync::inbox::CancellableRead::new(&*conn, cx).with_request_liveness(request_live);
+        crate::sync::inbox::CancellableRead::new(db_conn, cx).with_request_liveness(request_live);
     let outcome = checked.finish(list_agent_roster_from_conn(&checked, project_id));
+    if matches!(&outcome, Outcome::Ok(_)) {
+        conn.retire_on_drop.store(false, Ordering::Release);
+    }
+    outcome
+}
+
+/// Count roster unread mail on a retirement-aware read lease.
+///
+/// Successful reads return their closed snapshot to the pool. Cancellation,
+/// errors and unwinding retire the handle, including failures to release the
+/// read savepoint, so a retry cannot inherit an uncertain snapshot.
+pub async fn project_inbox_unread_counts_with_request_liveness(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<HashMap<i64, i64>, DbError> {
+    let conn = match acquire_conn(cx, pool).await {
+        Outcome::Ok(conn) => conn,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    conn.retire_on_drop.store(true, Ordering::Release);
+    let db_conn: &crate::DbConn = &conn;
+    let outcome =
+        crate::project_mailbox::project_inbox_unread_counts(cx, db_conn, project_id, request_live);
     if matches!(&outcome, Outcome::Ok(_)) {
         conn.retire_on_drop.store(false, Ordering::Release);
     }

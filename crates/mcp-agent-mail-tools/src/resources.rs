@@ -1017,34 +1017,48 @@ pub struct AgentsListResponse {
 /// List agents in a project.
 #[resource(
     uri = "resource://agents/{project_key}",
-    description = "List all registered agents in a project for easy agent discovery.\n\nThis is the recommended way to discover other agents working on a project.\n\nWhen to use\n-----------\n- At the start of a coding session to see who else is working on the project.\n- Before sending messages to discover available recipients.\n- To check if a specific agent is registered before attempting contact.\n\nParameters\n----------\nproject_key : str\n    Project slug or human key (both work).\n\nReturns\n-------\ndict\n    {\n      \"project\": { \"slug\": \"...\", \"human_key\": \"...\" },\n      \"agents\": [\n        {\n          \"name\": \"BackendDev\",\n          \"program\": \"claude-code\",\n          \"model\": \"sonnet-4.5\",\n          \"task_description\": \"API development\",\n          \"inception_ts\": \"2025-10-25T...\",\n          \"last_active_ts\": \"2025-10-25T...\",\n          \"unread_count\": 3\n        },\n        ...\n      ]\n    }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"r5\",\"method\":\"resources/read\",\"params\":{\"uri\":\"resource://agents/backend-abc123\"}}\n```\n\nNotes\n-----\n- Agent names are NOT the same as your program name or user name.\n- Use the returned names when calling tools like whois(), request_contact(), send_message().\n- Agents in different projects cannot see each other - project isolation is enforced."
+    description = "List registered agents in a project for agent discovery.\n\nWhen to use\n-----------\n- At the start of a coding session to discover available recipients.\n- Before sending a message or requesting contact.\n- For frequent roster polling, use unread=false to skip message and receipt reads.\n\nParameters\n----------\nproject_key : str\n    Project slug or human key (both work).\nunread : bool\n    Defaults to true. Only literal true or false is accepted. With false, unread_count is omitted from every entry; it is not reported as zero. With true, exact direct and eligible shared unread counts are computed within a bounded scan budget. If that budget is exceeded, the read fails and recommends unread=false.\n\nReturns\n-------\ndict\n    { project: { slug, human_key }, agents: [...], retired_agents: [...] }. Entries include id, name, program, model, task_description, inception_ts, last_active_ts, project_id, attachments_policy, and optional unread_count and retired_at. Canonical identities are returned completely or the read fails; no truncated roster or partial count is returned.\n\nLimits\n------\nAt most 10000 stored project profiles, 64 KiB of text per profile, 4 MiB of profile text in total, and 4 MiB of JSON. These limits also apply with unread=false. Reads observe cancellation and request deadlines between bounded database statements.\n\nExample\n-------\nresource://agents/backend-abc123?unread=false&format=json\n\nNotes\n-----\n- Agent names are NOT the same as your program name or user name.\n- Use the returned names when calling tools like whois(), request_contact(), send_message().\n- Agents in different projects cannot see each other - project isolation is enforced."
 )]
 pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<String> {
+    ensure_request_live(ctx)?;
     let (project_key, query) = split_param_and_query(&project_key);
-    // Roster-only clients must not pay for the shared-mail unread-count join.
-    // Preserve the historical unread counts unless explicitly disabled.
-    let with_unread = query
-        .get("unread")
-        .is_none_or(|value| parse_bool_param(value));
+    // Unread counts remain exact and enabled by default, but discovery-only
+    // clients can avoid all message and receipt work explicitly.
+    let with_unread = match query.get("unread").map(String::as_str) {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(_) => return Err(McpError::invalid_params("unread must be true or false")),
+    };
     let pool = get_resource_db_pool(ctx.cx()).await?;
     let project = resolve_existing_resource_project(ctx, &pool, &project_key).await?;
 
     let project_id = project.id.unwrap_or(0);
+    ensure_request_live(ctx)?;
 
     // Read canonical identity and lifecycle together so discovery agrees with
     // recipient resolution, including imported case-variant identities.
     let agents = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::list_agent_roster(ctx.cx(), &pool, project_id).await,
+        mcp_agent_mail_db::queries::list_agent_roster_with_request_liveness(
+            ctx.cx(),
+            &pool,
+            project_id,
+            &|| ensure_request_live(ctx).is_ok(),
+        )
+        .await,
     )?;
 
     // Direct and eligible shared deliveries must agree with each agent's inbox.
+    ensure_request_live(ctx)?;
     let unread_counts = if with_unread {
-        let conn = acquire_resource_conn(ctx.cx(), &pool).await?;
-        let counts = mcp_agent_mail_db::project_mailbox::project_inbox_unread_counts_from_conn(
-            &*conn, project_id,
-        )
-        .map_err(db_error_to_mcp_error)?;
-        drop(conn);
+        let counts = db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::project_inbox_unread_counts_with_request_liveness(
+                ctx.cx(),
+                &pool,
+                project_id,
+                &|| ensure_request_live(ctx).is_ok(),
+            )
+            .await,
+        )?;
         Some(counts)
     } else {
         None
@@ -1053,6 +1067,7 @@ pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<Str
     let mut active_agents = Vec::new();
     let mut retired_agents = Vec::new();
     for agent in agents {
+        ensure_request_live(ctx)?;
         let agent_id = agent.id.unwrap_or(0);
         let retired_at = agent.retired_at.map(micros_to_iso);
         let is_retired = retired_at.is_some();
@@ -1089,8 +1104,26 @@ pub async fn agents_list(ctx: &McpContext, project_key: String) -> McpResult<Str
 
     tracing::debug!("Listing agents in project {}", project_key);
 
-    serde_json::to_string(&response)
-        .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+    let json = bounded_roster_json(&response)?;
+    ensure_request_live(ctx)?;
+    Ok(json)
+}
+
+fn bounded_roster_json(value: &impl Serialize) -> McpResult<String> {
+    let mut buffer = ResourceJsonBuffer {
+        bytes: Vec::new(),
+        overflow: false,
+        limit: mcp_agent_mail_db::queries::AGENT_ROSTER_MAX_BYTES,
+    };
+    if let Err(error) = serde_json::to_writer(&mut buffer, value) {
+        return Err(if buffer.overflow {
+            McpError::invalid_params("complete agent roster exceeds the 4 MiB JSON limit")
+        } else {
+            McpError::internal_error(format!("agent roster JSON error: {error}"))
+        });
+    }
+    String::from_utf8(buffer.bytes)
+        .map_err(|_| McpError::internal_error("agent roster JSON is not UTF-8"))
 }
 
 // ============================================================================
@@ -3044,6 +3077,7 @@ async fn project_details_impl(
     slug: String,
     query: HashMap<String, String>,
 ) -> McpResult<String> {
+    ensure_request_live(ctx)?;
     let timeline = match query.get("timeline").map(String::as_str) {
         None | Some("false") => false,
         Some("true") => true,
@@ -3114,8 +3148,15 @@ async fn project_details_impl(
     // Preserve canonical identity and deregistration rules in both modes.
     // Default discovery advertises active recipients; history readers can
     // explicitly request retired identities without changing their lifecycle.
+    ensure_request_live(ctx)?;
     let agents = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::list_agent_roster(ctx.cx(), &pool, project_id).await,
+        mcp_agent_mail_db::queries::list_agent_roster_with_request_liveness(
+            ctx.cx(),
+            &pool,
+            project_id,
+            &|| ensure_request_live(ctx).is_ok(),
+        )
+        .await,
     )?;
 
     let response = ProjectDetailResponse {
@@ -3143,8 +3184,9 @@ async fn project_details_impl(
 
     tracing::debug!("Getting project details for {}", slug);
 
-    serde_json::to_string(&response)
-        .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+    let json = bounded_roster_json(&response)?;
+    ensure_request_live(ctx)?;
+    Ok(json)
 }
 
 /// Product with linked projects
@@ -8097,19 +8139,18 @@ struct ReservationSnapshotWireRow<'a> {
 /// Bound JSON escaping while it is serialized. A raw string that fits the DB
 /// budget can expand sixfold on the wire; rejecting only after `to_string`
 /// would allocate that expansion before enforcing the response budget.
-struct ReservationJsonBuffer {
+struct ResourceJsonBuffer {
     bytes: Vec<u8>,
     overflow: bool,
+    limit: usize,
 }
 
-impl std::io::Write for ReservationJsonBuffer {
+impl std::io::Write for ResourceJsonBuffer {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.bytes.len().saturating_add(bytes.len())
-            > mcp_agent_mail_db::queries::FILE_RESERVATION_SNAPSHOT_MAX_BYTES
-        {
+        if self.bytes.len().saturating_add(bytes.len()) > self.limit {
             self.overflow = true;
             return Err(std::io::Error::other(
-                "reservation JSON response limit exceeded",
+                "resource JSON response limit exceeded",
             ));
         }
         self.bytes.extend_from_slice(bytes);
@@ -8122,9 +8163,10 @@ impl std::io::Write for ReservationJsonBuffer {
 }
 
 fn bounded_reservation_json(value: &impl Serialize) -> McpResult<String> {
-    let mut buffer = ReservationJsonBuffer {
+    let mut buffer = ResourceJsonBuffer {
         bytes: Vec::new(),
         overflow: false,
+        limit: mcp_agent_mail_db::queries::FILE_RESERVATION_SNAPSHOT_MAX_BYTES,
     };
     if let Err(error) = serde_json::to_writer(&mut buffer, value) {
         return Err(if buffer.overflow {
@@ -9834,6 +9876,155 @@ mod resource_shape_tests {
                     );
                 });
             },
+        );
+    }
+
+    #[test]
+    fn agents_resource_unread_opt_out_does_not_read_receipts() {
+        with_serialized_resources_env(
+            &[("DATABASE_POOL_SIZE", "1"), ("DATABASE_MAX_OVERFLOW", "0")],
+            || {
+                run_async(|cx| async move {
+                    let pool = seed_pool();
+                    let project = ensure_project(&cx, &pool, "/roster-only-resource").await;
+                    let project_id = project.id.unwrap();
+                    register_agent(&cx, &pool, project_id, "BlueLake").await;
+                    let retired = register_agent(&cx, &pool, project_id, "RedPeak").await;
+                    queries::set_agent_retired_at(
+                        &cx,
+                        &pool,
+                        retired.id.unwrap(),
+                        Some(mcp_agent_mail_db::now_micros()),
+                    )
+                    .await
+                    .into_result()
+                    .expect("retire historical identity");
+                    let conn = acquire_resource_conn(&cx, &pool).await.unwrap();
+                    conn.execute_raw(
+                        "ALTER TABLE message_recipients RENAME TO retained_direct_receipts;
+                         ALTER TABLE project_mailbox_receipts RENAME TO retained_shared_receipts;",
+                    )
+                    .expect("make any receipt read fail");
+                    drop(conn);
+
+                    let state = fastmcp_core::SessionState::new();
+                    let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
+                    let mut router = fastmcp_server::Router::new();
+                    router.add_resource(AgentsListResource);
+                    let response = router
+                        .handle_resources_read(
+                            &ctx,
+                            &fastmcp_protocol::ReadResourceParams {
+                                uri: format!(
+                                    "resource://agents/{}?unread=false&format=json",
+                                    project.slug
+                                ),
+                                meta: None,
+                            },
+                            state,
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("roster-only read must not depend on receipt tables");
+                    let response = serde_json::to_value(response).unwrap();
+                    let roster = parse_json(response["contents"][0]["text"].as_str().unwrap());
+                    assert_eq!(roster["agents"].as_array().unwrap().len(), 1);
+                    assert_eq!(roster["retired_agents"].as_array().unwrap().len(), 1);
+                    for group in ["agents", "retired_agents"] {
+                        assert!(
+                            roster[group]
+                                .as_array()
+                                .unwrap()
+                                .iter()
+                                .all(|entry| entry.get("unread_count").is_none()),
+                            "omitted counts must not be represented as zero: {group}"
+                        );
+                    }
+                    assert!(
+                        agents_list(&ctx, project.slug.clone()).await.is_err(),
+                        "default exact counts must report unreadable receipt authority"
+                    );
+
+                    let conn = acquire_resource_conn(&cx, &pool).await.unwrap();
+                    conn.execute_raw(
+                        "ALTER TABLE retained_direct_receipts RENAME TO message_recipients;
+                         ALTER TABLE retained_shared_receipts RENAME TO project_mailbox_receipts;",
+                    )
+                    .expect("restore receipt authority");
+                    drop(conn);
+                    let restored = parse_json(
+                        &agents_list(&ctx, project.slug)
+                            .await
+                            .expect("a failed count cannot poison the next read lease"),
+                    );
+                    for group in ["agents", "retired_agents"] {
+                        assert_eq!(restored[group][0]["unread_count"], 0);
+                    }
+                });
+            },
+        );
+    }
+
+    #[test]
+    fn agents_resource_rejects_invalid_unread_before_database_access() {
+        run_async(|cx| async move {
+            let ctx = McpContext::new(cx, 1);
+            for value in ["", "0", "1", "FALSE", "yes"] {
+                let error = agents_list(&ctx, format!("missing-project?unread={value}"))
+                    .await
+                    .expect_err("unread must be an explicit boolean");
+                assert_eq!(error.code, McpErrorCode::InvalidParams);
+                assert!(error.to_string().contains("unread must be true or false"));
+            }
+        });
+    }
+
+    #[test]
+    fn roster_resources_reject_cancelled_and_expired_requests_before_database_access() {
+        run_async(|cx| async move {
+            for expired in [false, true] {
+                let ctx = McpContext::new(cx.clone(), 1);
+                let sibling = McpContext::new(cx.clone(), 2);
+                if expired {
+                    drop(ctx.clone().with_budget_ceiling(
+                        asupersync::Budget::new().with_deadline(asupersync::Time::ZERO),
+                    ));
+                } else {
+                    ctx.request_cancellation().cancel();
+                }
+                for result in [
+                    agents_list(&ctx, "missing-project?unread=false".to_string()).await,
+                    project_details(&ctx, "missing-project".to_string()).await,
+                ] {
+                    assert_eq!(
+                        result.expect_err("ended roster request").code,
+                        McpErrorCode::RequestCancelled
+                    );
+                }
+                assert!(ensure_request_live(&sibling).is_ok());
+                assert!(!cx.is_cancel_requested());
+            }
+        });
+    }
+
+    #[test]
+    fn roster_json_limits_include_escaping_without_retaining_oversized_output() {
+        let limit = mcp_agent_mail_db::queries::AGENT_ROSTER_MAX_BYTES;
+        let exact = "x".repeat(limit - 2);
+        assert_eq!(bounded_roster_json(&exact).unwrap().len(), limit);
+        let escaped = "\0".repeat(limit / 6 + 1);
+        let mut buffer = ResourceJsonBuffer {
+            bytes: Vec::new(),
+            overflow: false,
+            limit,
+        };
+        assert!(serde_json::to_writer(&mut buffer, &escaped).is_err());
+        assert!(buffer.overflow);
+        assert!(buffer.bytes.len() <= limit);
+        assert_eq!(
+            bounded_roster_json(&escaped).unwrap_err().code,
+            McpErrorCode::InvalidParams
         );
     }
 

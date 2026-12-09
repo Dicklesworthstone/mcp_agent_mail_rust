@@ -1023,6 +1023,23 @@ resource://config/environment
 
 `resource://agents/...` and `resource://file_reservations/...` take the project in the path segment. Inbox, mailbox, thread, and message resources put the agent or thread in the path and the project in the query string.
 
+For roster polling, use `resource://agents/<project-slug>?unread=false&format=json`.
+This returns the canonical active and retired identities without reading messages
+or receipts, and omits `unread_count` from every entry. The default
+`unread=true` keeps exact direct and eligible shared unread counts. Its database
+work has a budget of 100,000 row visits (including repeated timestamp-offset work)
+and 10,000 data queries, plus fixed schema checks and bounded overflow probes.
+An over-budget read returns an error recommending `unread=false` instead of
+returning partial counts. Only literal `true` or `false` is accepted.
+
+Agent discovery and project-detail rosters refuse more than 10,000 stored project
+profiles, more than 64 KiB of text in one profile, more than 4 MiB of profile text
+in total, or more than 4 MiB of serialized JSON. Profile limits are checked before
+loading text; the JSON limit is enforced during serialization, including escaping.
+These limits also apply to `unread=false`. A successful roster is complete under
+the canonical identity and lifecycle rules; over-limit results are never silently
+truncated. Cancelled or expired requests stop between bounded database statements.
+
 ### Macros vs. Granular Tools
 
 - **Prefer macros when you want speed** or are on a smaller model: `macro_start_session`, `macro_prepare_thread`, `macro_file_reservation_cycle`, `macro_contact_handshake`

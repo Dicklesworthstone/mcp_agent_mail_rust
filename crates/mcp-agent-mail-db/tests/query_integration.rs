@@ -691,6 +691,45 @@ fn agent_roster_cancellation_stops_after_preflight_and_releases_snapshot() {
 }
 
 #[test]
+fn roster_unread_counts_retire_cancelled_leases_without_losing_mail() {
+    let (pool, _dir) = make_pool();
+    let project = setup_project(&pool);
+    let sender = setup_agent(&pool, project, "BlueLake");
+    let reader = setup_agent(&pool, project, "GreenCastle");
+    send_msg(
+        &pool,
+        project,
+        sender,
+        reader,
+        "retained unread",
+        "body",
+        None,
+    );
+    block_on(|cx| async move {
+        let checkpoints = AtomicU64::new(0);
+        let request_live = || checkpoints.fetch_add(1, Ordering::Relaxed) < 2;
+        let cancelled = queries::project_inbox_unread_counts_with_request_liveness(
+            &cx,
+            &pool,
+            project,
+            &request_live,
+        )
+        .await;
+        assert!(matches!(cancelled, Outcome::Cancelled(_)));
+        let counts = queries::project_inbox_unread_counts_with_request_liveness(
+            &cx,
+            &pool,
+            project,
+            &|| true,
+        )
+        .await
+        .into_result()
+        .expect("another reader can acquire a clean lease after cancellation");
+        assert_eq!(counts, std::collections::HashMap::from([(reader, 1)]));
+    });
+}
+
+#[test]
 fn agent_lifecycle_preserves_history_and_gates_routing_atomically() {
     let (pool, _dir) = make_pool();
     let project_id = setup_project(&pool);
