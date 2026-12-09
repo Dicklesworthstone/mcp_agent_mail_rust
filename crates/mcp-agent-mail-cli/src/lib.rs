@@ -12675,6 +12675,7 @@ fn handle_list_projects_with_database_url(
         database_url,
         Some(&config.storage_root),
         "list-projects",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let conn = opened.conn();
 
@@ -17045,6 +17046,31 @@ enum CanonicalSnapshotSourceKind {
     StagedFamilyCopy,
 }
 
+/// State the required authority before source selection can materialize an
+/// archive fallback. Rebuilt message history cannot preserve a live ledger's
+/// delivery coordinates, even when receipt salvage is complete.
+#[derive(Debug, Clone, Copy)]
+enum CanonicalReadRequirement {
+    ArchiveFallback,
+    DurableDeliveryCursor,
+}
+
+impl CanonicalReadRequirement {
+    fn require_archive_fallback(self) -> CliResult<()> {
+        match self {
+            Self::ArchiveFallback => Ok(()),
+            Self::DurableDeliveryCursor => Err(delivery_cursor_state_unavailable()),
+        }
+    }
+}
+
+fn delivery_cursor_state_unavailable() -> CliError {
+    CliError::Other(
+        "RECOVERY_STATE_UNAVAILABLE: archive fallback cannot establish durable delivery cursors; recover the mailbox before polling inbox-events. Unfiltered message history remains readable."
+            .to_string(),
+    )
+}
+
 struct CanonicalSnapshotSource {
     actual_path: PathBuf,
     reported_path: PathBuf,
@@ -17052,6 +17078,13 @@ struct CanonicalSnapshotSource {
     receipt_state_preserved: bool,
     _snapshot_dir: Option<mcp_agent_mail_db::pool::EphemeralSnapshotTempDir>,
     _staged_family: Option<mcp_agent_mail_db::pool::SqliteHealthProbeSource>,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Observe real archive materialization entry, before allocation or salvage.
+    static CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 
 impl std::fmt::Debug for CanonicalSnapshotSource {
@@ -17142,6 +17175,8 @@ impl CanonicalSnapshotSource {
         live_salvage_db_path: Option<&Path>,
         context: &str,
     ) -> CliResult<Self> {
+        #[cfg(test)]
+        CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
         let snapshot_dir = canonical_mailbox_snapshot_tempdir(
             mcp_agent_mail_db::pool::EphemeralSnapshotKind::Mailbox,
             context,
@@ -17277,10 +17312,9 @@ impl CanonicalSnapshotSource {
             // the live mailbox. Receipt preservation does not prove cursor
             // continuity, and publishing a rebased archive tail would make
             // the next fallback rebuild expire the cursor we just returned.
-            CanonicalSnapshotSourceKind::ArchiveSnapshot => Err(CliError::Other(
-                "RECOVERY_STATE_UNAVAILABLE: archive fallback cannot establish durable delivery cursors; recover the mailbox before polling inbox-events. Unfiltered message history remains readable."
-                    .to_string(),
-            )),
+            CanonicalSnapshotSourceKind::ArchiveSnapshot => {
+                Err(delivery_cursor_state_unavailable())
+            }
         }
     }
 
@@ -17580,6 +17614,7 @@ fn resolve_canonical_snapshot_source_path(
     storage_root: &Path,
     storage_root_is_explicit: bool,
     context: &str,
+    requirement: CanonicalReadRequirement,
 ) -> CliResult<CanonicalSnapshotSource> {
     // br-kp1in.18: every CLI canonical read (robot search, ...) passes here.
     // The full inventory opens and parses every archive message file, so
@@ -17598,6 +17633,7 @@ fn resolve_canonical_snapshot_source_path(
 
     if candidate_display == ":memory:" || !source_candidate.exists() {
         if archive_has_state && archive_authoritative_for_path {
+            requirement.require_archive_fallback()?;
             tracing::warn!(
                 operation = context,
                 source = candidate_display,
@@ -17639,6 +17675,7 @@ fn resolve_canonical_snapshot_source_path(
                         )
                         && let Some(detail) = doctor_archive_db_drift_detail(archive, &db_inventory)
                     {
+                        requirement.require_archive_fallback()?;
                         tracing::warn!(
                             operation = context,
                             source = %opened_path.display(),
@@ -17657,6 +17694,7 @@ fn resolve_canonical_snapshot_source_path(
                     Ok(CanonicalSnapshotSource::live(opened_path))
                 }
                 Err(error) if archive_has_state && archive_authoritative_for_path => {
+                    requirement.require_archive_fallback()?;
                     tracing::warn!(
                         operation = context,
                         source = %opened_path.display(),
@@ -17676,6 +17714,7 @@ fn resolve_canonical_snapshot_source_path(
             }
         }
         Err(error) if archive_has_state && archive_authoritative_for_path => {
+            requirement.require_archive_fallback()?;
             tracing::warn!(
                 operation = context,
                 source = candidate_display,
@@ -17724,6 +17763,7 @@ fn resolve_canonical_snapshot_source_with_database_url(
     storage_root: &Path,
     storage_root_is_explicit: bool,
     context: &str,
+    requirement: CanonicalReadRequirement,
 ) -> CliResult<CanonicalSnapshotSource> {
     let source_candidate = resolve_read_only_sqlite_source_path_with_database_url(database_url)?;
     resolve_canonical_snapshot_source_path(
@@ -17731,6 +17771,7 @@ fn resolve_canonical_snapshot_source_with_database_url(
         storage_root,
         storage_root_is_explicit,
         context,
+        requirement,
     )
 }
 
@@ -17793,6 +17834,7 @@ fn open_canonical_async_read_source_with_database_url(
         &storage_root,
         storage_root_is_explicit,
         context,
+        CanonicalReadRequirement::ArchiveFallback,
     )?
     .materialize_for_async_read_pool(context)?;
     Ok((storage_root, mailbox_read_locks, source))
@@ -17802,6 +17844,7 @@ fn open_db_sync_canonical_read_with_database_url(
     database_url: &str,
     storage_root_override: Option<&Path>,
     context: &str,
+    requirement: CanonicalReadRequirement,
 ) -> CliResult<CanonicalReadDb> {
     let storage_root = resolve_mailbox_activity_storage_root(storage_root_override);
     let storage_root_is_explicit =
@@ -17812,6 +17855,7 @@ fn open_db_sync_canonical_read_with_database_url(
         &storage_root,
         storage_root_is_explicit,
         context,
+        requirement,
     )?;
     let conn = source.open_read_only(context)?;
     Ok(CanonicalReadDb {
@@ -18057,11 +18101,13 @@ fn require_inbox_events_read_schema(
 
 fn open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
     database_url: &str,
+    requirement: CanonicalReadRequirement,
 ) -> CliResult<CanonicalReadInboxDb> {
     let read_db = open_db_sync_canonical_read_with_database_url(
         database_url,
         None,
         "mail inbox sqlite read",
+        requirement,
     )?;
     if sqlite_conn_supports_mail_inbox_reads(read_db.conn())? {
         return Ok(CanonicalReadInboxDb { read_db });
@@ -18074,7 +18120,10 @@ fn open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
 pub(crate) fn open_db_sync_mail_inbox_with_database_url_and_path(
     database_url: &str,
 ) -> CliResult<CanonicalReadInboxDb> {
-    open_db_sync_mail_inbox_best_effort_with_database_url_and_path(database_url)
+    open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
+        database_url,
+        CanonicalReadRequirement::ArchiveFallback,
+    )
 }
 
 fn open_db_sync_robot_best_effort_with_database_url(
@@ -21104,6 +21153,7 @@ fn handle_file_reservations(action: FileReservationsCommand) -> CliResult<()> {
         &config.database_url,
         Some(&config.storage_root),
         "file reservations",
+        CanonicalReadRequirement::ArchiveFallback,
     )
     .map_err(reservation_server_read_error)?;
     let result = handle_file_reservations_with_conn(opened.conn(), action);
@@ -22141,6 +22191,7 @@ fn handle_acks(action: AcksCommand) -> CliResult<()> {
         &cfg.database_url,
         Some(&config.storage_root),
         "acks",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     opened.require_receipt_state()?;
     handle_acks_with_conn(opened.conn(), action)
@@ -22292,6 +22343,7 @@ fn handle_contacts(action: ContactsCommand) -> CliResult<()> {
         &cfg.database_url,
         Some(&config.storage_root),
         "contacts",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let conn = opened.conn().as_franken().ok_or_else(|| {
         CliError::Other(
@@ -23514,6 +23566,7 @@ fn handle_list_acks(project_key: &str, agent_name: &str, limit: i64) -> CliResul
         &cfg.database_url,
         Some(&config.storage_root),
         "list-acks",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     opened.require_receipt_state()?;
     handle_list_acks_with_conn(opened.conn(), project_key, agent_name, limit)
@@ -29434,6 +29487,7 @@ fn handle_projects_adopt(
         database_url,
         Some(&config.storage_root),
         "projects adopt dry-run",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let conn = opened.conn().as_franken().ok_or_else(|| {
         CliError::Other(
@@ -41062,6 +41116,7 @@ fn handle_mail(action: MailCommand) -> CliResult<()> {
                 &cfg.database_url,
                 Some(&config.storage_root),
                 "mail count",
+                CanonicalReadRequirement::ArchiveFallback,
             )?;
             handle_mail_count_sync(
                 opened.conn(),
@@ -41076,6 +41131,7 @@ fn handle_mail(action: MailCommand) -> CliResult<()> {
                 &cfg.database_url,
                 Some(&config.storage_root),
                 "mail status",
+                CanonicalReadRequirement::ArchiveFallback,
             )?;
             handle_mail_status_sync(opened.conn(), action)
         }
@@ -53992,6 +54048,7 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn inbox_events_direct_refuses_archive_cursors_without_publishing_a_ceiling() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("mailbox.sqlite3");
@@ -54043,6 +54100,7 @@ http_headers = { Authorization = "Bearer secret" }
                     }
                     let cursor_before = std::fs::read(&cursor_path).ok();
                     let mailbox_before = std::fs::read(&db_path).ok();
+                    CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(|attempts| attempts.set(0));
                     // Cover a successful page, position-now, and the expired
                     // and ahead branches that also publish restart cursors.
                     for (after, position_now) in [
@@ -54067,6 +54125,12 @@ http_headers = { Authorization = "Bearer secret" }
                         let detail = error.to_string();
                         assert!(detail.contains("RECOVERY_STATE_UNAVAILABLE"), "{detail}");
                         assert!(detail.contains("durable delivery cursors"), "{detail}");
+                        assert_eq!(
+                            CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get),
+                            0,
+                            "cursor rejection must precede archive materialization: \
+                             checkpoint={checkpoint_present}, after={after:?}, now={position_now}"
+                        );
                         assert_eq!(std::fs::read(&cursor_path).ok(), cursor_before);
                         assert_eq!(std::fs::read(&db_path).ok(), mailbox_before);
                     }
@@ -54082,6 +54146,10 @@ http_headers = { Authorization = "Bearer secret" }
                     .expect("archive history remains readable without issuing a cursor");
                     assert_eq!(history.len(), 1);
                     assert_eq!(history[0]["subject"], "Retained delivery");
+                    assert!(
+                        CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get) > 0,
+                        "the ordinary-history control must materialize the real archive"
+                    );
                     assert_eq!(std::fs::read(&cursor_path).ok(), cursor_before);
                     assert_eq!(std::fs::read(&db_path).ok(), mailbox_before);
                 }
@@ -54090,6 +54158,7 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn inbox_events_direct_refuses_archive_ahead_even_with_complete_live_salvage() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("mailbox.sqlite3");
@@ -54131,25 +54200,72 @@ http_headers = { Authorization = "Bearer secret" }
                 ("STORAGE_ROOT", storage_root.to_str().unwrap()),
             ],
             || {
+                CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(|attempts| attempts.set(0));
                 let opened = open_db_sync_mail_inbox_with_database_url_and_path(&db_url).unwrap();
                 assert!(opened.read_db.source.uses_archive_snapshot());
                 opened
                     .require_receipt_state()
                     .expect("complete live salvage preserves receipt state");
                 drop(opened);
+                assert!(
+                    CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get) > 0,
+                    "the receipt-salvage control must materialize the real archive"
+                );
 
-                let error = inbox_events_direct(&InboxEventsDirectConfig {
-                    project_key: "ahead-project".to_string(),
-                    agent_name: "Alice".to_string(),
-                    after: None,
-                    limit: 10,
-                    position_now: false,
-                })
-                .expect_err("receipt salvage does not authorize replayed delivery cursors");
-                let InboxEventsReadError::Other(error) = error else {
-                    panic!("expected unavailable delivery state, got {error:?}");
-                };
-                assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+                CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(|attempts| attempts.set(0));
+                for (after, position_now) in [
+                    (None, false),
+                    (None, true),
+                    (Some(0), false),
+                    (Some(i64::MAX), false),
+                ] {
+                    let error = inbox_events_direct(&InboxEventsDirectConfig {
+                        project_key: "ahead-project".to_string(),
+                        agent_name: "Alice".to_string(),
+                        after,
+                        limit: 10,
+                        position_now,
+                    })
+                    .expect_err("receipt salvage does not authorize replayed delivery cursors");
+                    let InboxEventsReadError::Other(error) = error else {
+                        panic!("expected unavailable delivery state, got {error:?}");
+                    };
+                    assert!(error.to_string().contains("RECOVERY_STATE_UNAVAILABLE"));
+                    assert_eq!(
+                        CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get),
+                        0,
+                        "cursor rejection must precede archive materialization: \
+                         after={after:?}, now={position_now}"
+                    );
+                    assert_eq!(std::fs::read(&cursor_path).unwrap(), cursor_before);
+                    assert_eq!(sqlite_message_count(&db_path), 1);
+                }
+
+                let history = fetch_mail_inbox_direct_with_database_url(
+                    &db_url,
+                    "ahead-project",
+                    "Alice",
+                    false,
+                    None,
+                    10,
+                    true,
+                )
+                .expect("ordinary history must retain the archive-only delivery");
+                assert_eq!(history.len(), 2);
+                assert!(
+                    history
+                        .iter()
+                        .any(|message| message["subject"] == "Live delivery")
+                );
+                assert!(
+                    history
+                        .iter()
+                        .any(|message| message["subject"] == "Archive-only delivery")
+                );
+                assert!(
+                    CANONICAL_ARCHIVE_SNAPSHOT_ATTEMPTS.with(std::cell::Cell::get) > 0,
+                    "the ordinary-history control must materialize the real archive"
+                );
                 assert_eq!(std::fs::read(&cursor_path).unwrap(), cursor_before);
                 assert_eq!(sqlite_message_count(&db_path), 1);
             },
@@ -62255,6 +62371,7 @@ http_headers = { Authorization = "Bearer secret" }
                     &storage_root,
                     true,
                     "archive save",
+                    CanonicalReadRequirement::ArchiveFallback,
                 )
                 .expect("resolve canonical snapshot source");
                 assert!(
@@ -90968,6 +91085,7 @@ startup_timeout_sec = 42
             &db_url,
             Some(&storage_root),
             "list-projects under live server",
+            CanonicalReadRequirement::ArchiveFallback,
         )
         .expect("read-only canonical DB open should not conflict with live server lock");
 
@@ -94927,6 +95045,7 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
         &config.storage_root,
         true,
         "share export",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let source_path = source.reported_path().display().to_string();
 
@@ -95145,6 +95264,7 @@ fn run_share_update(params: ShareUpdateParams) -> CliResult<()> {
         &config.storage_root,
         true,
         "share update",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let source_path = source.reported_path().display().to_string();
 
@@ -97748,6 +97868,7 @@ fn archive_save_state_with_progress(
         storage_root,
         storage_root_is_explicit,
         "archive save",
+        CanonicalReadRequirement::ArchiveFallback,
     )?;
     let timestamp = Utc::now();
     let timestamp = timestamp.with_nanosecond(0).unwrap_or(timestamp);
@@ -104379,8 +104500,11 @@ fn inbox_events_direct(
     config: &InboxEventsDirectConfig,
 ) -> Result<InboxEventsPage, InboxEventsReadError> {
     let pool_config = mcp_agent_mail_db::DbPoolConfig::from_env();
-    let read_db = open_db_sync_mail_inbox_with_database_url_and_path(&pool_config.database_url)
-        .map_err(InboxEventsReadError::Other)?;
+    let read_db = open_db_sync_mail_inbox_best_effort_with_database_url_and_path(
+        &pool_config.database_url,
+        CanonicalReadRequirement::DurableDeliveryCursor,
+    )
+    .map_err(InboxEventsReadError::Other)?;
     // Validate the ledger before exposing either events or cursor-error
     // restart coordinates. Keep the read handle and its existing mailbox
     // activity lock alive through cursor publication.
