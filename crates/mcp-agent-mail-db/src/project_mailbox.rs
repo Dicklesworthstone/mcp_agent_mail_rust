@@ -409,7 +409,7 @@ fn roster_unread_viewers(
 /// A numeric projection and an index-prefix equality avoid history-sized
 /// joins and sorting. A sentinel refuses excessive fanout before a larger
 /// result is materialized. Duplicate legacy recipient slots still count one
-/// unread message if any slot is unread, matching COUNT(DISTINCT message_id).
+/// unread message if any slot is unread, matching `COUNT(DISTINCT message_id)`.
 fn roster_unread_receipts(
     conn: &impl crate::pool::SyncQuery,
     table: &str,
