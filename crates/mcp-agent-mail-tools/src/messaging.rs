@@ -5484,7 +5484,7 @@ pub async fn fetch_inbox(
         }
     }
     // An archive snapshot never writes back (see above), activity included.
-    if live_sqlite_path.is_some() {
+    if live_sqlite_path.is_some() && mark_read != Some(false) {
         crate::tool_util::touch_acting_agent_after_live_read(ctx, &read_pool, agent.id).await;
     }
     phase.mark("downstream_cache_update");
@@ -5746,8 +5746,8 @@ pub async fn fetch_inbox_events(
         }
         outcome => db_outcome_to_mcp_result(outcome)?,
     };
-    crate::tool_util::touch_acting_agent_after_live_read(ctx, &pool, agent.id).await;
-
+    // Cursor polling is observational: watchers must not refresh the agent's
+    // active-work timestamp or indefinitely protect abandoned reservations.
     let events: Vec<_> = page
         .events
         .into_iter()
