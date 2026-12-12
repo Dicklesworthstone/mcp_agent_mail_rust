@@ -5172,6 +5172,8 @@ ${args_xml}
     </dict>
     <key>ThrottleInterval</key>
     <integer>30</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>$(plist_xml_escape "$log_dir")/stdout.log</string>
     <key>StandardErrorPath</key>

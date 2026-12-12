@@ -47995,6 +47995,10 @@ fn build_launchd_plist_content(
     // genuinely misconfigured WorkingDirectory / binary would flood
     // ~/Library/Logs/agent-mail/ with thousands of entries per minute
     // before the operator noticed.
+    //
+    // ProcessType=Interactive: without it launchd holds the job at priority 20.
+    // On a Mac busy with builds that measured about 1% of one core, and startup
+    // took over half an hour with every client locked out.
     let mut env_entries = vec![
         launchd_env_entry("RUST_LOG", "info"),
         launchd_env_entry("HOME", home),
@@ -48035,6 +48039,8 @@ fn build_launchd_plist_content(
     </dict>
     <key>ThrottleInterval</key>
     <integer>30</integer>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>SoftResourceLimits</key>
     <dict>
         <key>NumberOfFiles</key>
@@ -50738,6 +50744,10 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
         assert!(
             plist.contains("<key>ThrottleInterval</key>\n    <integer>30</integer>"),
             "plist must set ThrottleInterval=30 as an adjacent key/value pair: {plist}"
+        );
+        assert!(
+            plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"),
+            "plist must opt out of launchd's throttled default tier: {plist}"
         );
         assert!(
             !plist.contains("HTTP_BEARER_TOKEN"),

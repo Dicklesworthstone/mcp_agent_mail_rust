@@ -172,6 +172,8 @@ storage_a="$tmp/storage-a"
 plist_a="$home_a/Library/LaunchAgents/com.agent-mail.plist"
 write_test_plist "$plist_a" "$home_a" "$storage_a" || fail "normal plist write failed"
 grep -q '<string>/opt/agent mail/bin/am</string>' "$plist_a" || fail "missing am binary argument"
+grep -A1 '<key>ProcessType</key>' "$plist_a" | grep -q '<string>Interactive</string>' \
+    || fail "plist leaves the server in launchd's throttled default tier"
 token_a="$home_a/.config/mcp-agent-mail/service-token"
 grep -Fq '<key>HTTP_BEARER_TOKEN_FILE</key>' "$plist_a" || fail "missing credential-file reference"
 grep -Fq "<string>$token_a</string>" "$plist_a" || fail "wrong service credential path"
