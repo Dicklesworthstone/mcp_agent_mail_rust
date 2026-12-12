@@ -1151,6 +1151,16 @@ fn expand_tilde(input: &str) -> PathBuf {
     PathBuf::from(input)
 }
 
+/// Follow only the registered project root; the activity walker still rejects
+/// symlinks inside that root so a reservation cannot inspect outside files.
+fn reservation_resolve_workspace_root(project_human_key: &str) -> Option<PathBuf> {
+    let workspace = std::fs::canonicalize(project_human_key).ok()?;
+    std::fs::metadata(&workspace)
+        .ok()
+        .filter(std::fs::Metadata::is_dir)
+        .map(|_| workspace)
+}
+
 async fn reservation_pattern_activity_for_project(
     ctx: &McpContext,
     project_human_key: &str,
@@ -1171,12 +1181,9 @@ async fn reservation_pattern_activity_for_project(
         // Resolve only the registered workspace root. Compatibility symlinks
         // for renamed projects are valid; descendant symlinks remain rejected
         // by the filesystem activity walker to prevent escapes from the root.
-        let Ok(workspace) = std::fs::canonicalize(&project_human_key) else {
+        let Some(workspace) = reservation_resolve_workspace_root(&project_human_key) else {
             return (false, unknown());
         };
-        if !std::fs::metadata(&workspace).is_ok_and(|meta| meta.is_dir()) {
-            return (false, unknown());
-        }
         // Use exactly the probe's normalization. Legacy paths such as "./ "
         // and "./ ." otherwise become an empty probe or a directory glob that
         // cannot match root-relative descendants.
@@ -4200,6 +4207,40 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[cfg(unix)]
+    #[test]
+    fn stale_reservation_probe_resolves_symlinked_workspace_root() {
+        use std::os::unix::fs::symlink;
+
+        let scratch = std::env::temp_dir().join(format!(
+            "am-stale-workspace-{}-{}",
+            std::process::id(),
+            RESERVATION_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let real = scratch.join("renamed");
+        let alias = scratch.join("old-name");
+        std::fs::create_dir_all(&real).expect("create workspace");
+        symlink(&real, &alias).expect("create compatibility symlink");
+
+        assert_eq!(
+            reservation_resolve_workspace_root(alias.to_str().expect("utf-8 path")),
+            Some(std::fs::canonicalize(&real).expect("canonical root"))
+        );
+        assert!(reservation_resolve_workspace_root(
+            scratch.join("missing").to_str().expect("utf-8 path")
+        ).is_none());
+        let file = real.join("file.txt");
+        std::fs::write(&file, b"not a workspace").expect("create file");
+        assert!(reservation_resolve_workspace_root(
+            file.to_str().expect("utf-8 path")
+        ).is_none());
+
+        std::fs::remove_file(file).expect("remove test file");
+        std::fs::remove_file(alias).expect("remove test symlink");
+        std::fs::remove_dir(real).expect("remove test workspace");
+        std::fs::remove_dir(scratch).expect("remove test scratch directory");
+    }
 
     static RESERVATION_TEST_LOCK: Mutex<()> = Mutex::new(());
     static RESERVATION_TEST_COUNTER: AtomicU64 = AtomicU64::new(1);
