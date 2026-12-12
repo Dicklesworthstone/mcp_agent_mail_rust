@@ -1168,8 +1168,13 @@ async fn reservation_pattern_activity_for_project(
         if !keep_going() {
             return (false, unknown());
         }
-        let workspace = PathBuf::from(&project_human_key);
-        if !std::fs::symlink_metadata(&workspace).is_ok_and(|meta| meta.is_dir()) {
+        // Resolve only the registered workspace root. Compatibility symlinks
+        // for renamed projects are valid; descendant symlinks remain rejected
+        // by the filesystem activity walker to prevent escapes from the root.
+        let Ok(workspace) = std::fs::canonicalize(&project_human_key) else {
+            return (false, unknown());
+        };
+        if !std::fs::metadata(&workspace).is_ok_and(|meta| meta.is_dir()) {
             return (false, unknown());
         }
         // Use exactly the probe's normalization. Legacy paths such as "./ "
