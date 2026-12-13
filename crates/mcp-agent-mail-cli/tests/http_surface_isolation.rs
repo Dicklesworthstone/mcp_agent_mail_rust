@@ -226,6 +226,121 @@ fn seed_poll_histories(
 
 const POLL_LIMIT: usize = 100;
 
+/// GH#424. Let the real CLI finish negotiating the route, then hold only
+/// the tool response. A timed-out poll must not send the cursor a second
+/// time on the alternate route. A longer deadline must get the same page.
+#[test]
+fn inbox_events_waits_for_one_poll_with_the_selected_deadline() {
+    use std::io::{BufRead as _, BufReader};
+
+    let am = Path::new(env!("CARGO_BIN_EXE_am"));
+    for (path, timeout, delay_ms, success) in
+        [("/mcp/", "1", 1800, false), ("/api/", "8", 3500, true)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut child = ChildGuard(
+            isolated_command(am, dir.path())
+                .unwrap()
+                .env("HTTP_PATH", path)
+                .args(["inbox-events", "--json", "--host", "127.0.0.1"])
+                .args(["--port", &port.to_string(), "--project", "polling"])
+                .args(["--agent", "BlueLake", "--after", "42"])
+                .args(["--timeout-seconds", timeout])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for method in ["ping", "tools/call"] {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "missing {method}");
+                        assert!(child.0.try_wait().unwrap().is_none(), "CLI exited early");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("accept: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            assert_eq!(line, format!("POST {path} HTTP/1.1\r\n"));
+            let mut length = None;
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, value) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(request["method"], method);
+            let result = if method == "ping" {
+                serde_json::json!({})
+            } else {
+                assert_eq!(request["params"]["name"], "fetch_inbox_events");
+                assert_eq!(request["params"]["arguments"]["after"], 42);
+                std::thread::sleep(Duration::from_millis(delay_ms));
+                let page = serde_json::json!({
+                    "events": [], "next_cursor": 43, "tail_cursor": 43, "has_more": false
+                });
+                serde_json::json!({"content":[{"type":"text", "text":page.to_string()}]})
+            };
+            let reply = serde_json::json!({
+                "jsonrpc":"2.0", "id":request["id"], "result":result
+            })
+            .to_string();
+            let sent = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            if method == "ping" || success {
+                sent.unwrap();
+            }
+        }
+        let status = loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                break status;
+            }
+            assert!(Instant::now() < deadline, "poll hung");
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(
+            listener.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        let response: serde_json::Value =
+            serde_json::from_reader(child.0.stdout.take().unwrap()).unwrap();
+        assert_eq!(status.success(), success, "{response}");
+        if success {
+            assert_eq!(response["next_cursor"], 43);
+        } else {
+            assert_eq!(response["code"], "inbox_events_unavailable");
+            assert!(response["message"].as_str().unwrap().contains("timed out"));
+            assert!(response.get("next_cursor").is_none());
+        }
+    }
+}
+
 fn run_poll(
     mut command: Command,
     stdout: &Path,

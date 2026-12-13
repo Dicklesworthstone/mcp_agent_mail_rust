@@ -659,6 +659,14 @@ pub enum Commands {
         /// Return the current durable tail cursor with no events.
         #[arg(long)]
         position_now: bool,
+        /// HTTP response deadline in seconds for each route ping and the
+        /// single fetch_inbox_events call. A timeout never retries the poll.
+        #[arg(
+            long,
+            default_value_t = CHECK_INBOX_RPC_TIMEOUT_SECS,
+            value_parser = clap::value_parser!(u64).range(1..=u64::from(u32::MAX))
+        )]
+        timeout_seconds: u64,
         /// Allow a direct SQLite read only when no daemon is reachable.
         #[arg(long)]
         direct: bool,
@@ -4282,6 +4290,7 @@ fn dispatch_command(command: Commands) -> CliResult<()> {
             after,
             limit,
             position_now,
+            timeout_seconds,
             direct,
             format,
             json,
@@ -4293,6 +4302,7 @@ fn dispatch_command(command: Commands) -> CliResult<()> {
             after,
             limit,
             position_now,
+            timeout_seconds,
             direct,
             format,
             json,
@@ -10586,6 +10596,7 @@ fn handle_inbox_events(
     after: Option<i64>,
     limit: usize,
     position_now: bool,
+    timeout_seconds: u64,
     direct: bool,
     format: Option<output::CliOutputFormat>,
     json: bool,
@@ -10648,7 +10659,7 @@ fn handle_inbox_events(
     let config = Config::from_env();
     let explicit_endpoint = host.is_some() || port.is_some();
     let (host, port) = hook_server_host_port(&config, host, port);
-    let rpc_config = resolve_check_inbox_rpc_config_reader(
+    let mut rpc_config = resolve_check_inbox_rpc_config_reader(
         |key| {
             if explicit_endpoint && key == "AGENT_MAIL_URL" {
                 None
@@ -10663,6 +10674,7 @@ fn handle_inbox_events(
         &config.http_path,
         local_server_bearer_token(&config),
     );
+    rpc_config.timeout_seconds = timeout_seconds;
     let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
         .build()
         .map_err(|error| CliError::Other(format!("runtime error: {error}")));
@@ -52395,6 +52407,24 @@ http_headers = { Authorization = "Bearer secret" }
         assert_eq!(payload["params"]["arguments"]["after"], 41);
         assert_eq!(payload["params"]["arguments"]["limit"], 25);
         assert_eq!(payload["params"]["arguments"]["position_now"], false);
+    }
+
+    #[test]
+    fn inbox_events_timeout_preserves_the_default_and_rejects_invalid_deadlines() {
+        let cli = Cli::try_parse_from(["am", "inbox-events"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Commands::InboxEvents {
+                timeout_seconds: 3,
+                ..
+            })
+        ));
+        for invalid in ["0", "-1", "1.5", "18446744073709551615"] {
+            assert!(
+                Cli::try_parse_from(["am", "inbox-events", "--timeout-seconds", invalid]).is_err(),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]
@@ -103052,6 +103082,14 @@ fn read_blocking_http_chunk<R: std::io::Read>(
     deadline: std::time::Instant,
 ) -> CliResult<usize> {
     loop {
+        // A peer can keep every read successful by sending a byte before
+        // each socket poll expires. Progress must not renew the deadline.
+        if std::time::Instant::now() >= deadline {
+            return Err(CliError::Other(format!(
+                "request to {server_url} timed out after the response deadline expired \
+                 (the server may still be processing the request)"
+            )));
+        }
         match stream.read(chunk) {
             Ok(read) => return Ok(read),
             Err(error)
@@ -103662,6 +103700,19 @@ mod blocking_http_chunk_tests {
             read_blocking_http_chunk(&mut reader, &mut chunk, "http://x/mcp/", far_deadline())
                 .expect_err("connection reset must be fatal");
         assert!(matches!(err, CliError::Other(msg) if msg.contains("transport failure calling")));
+    }
+
+    #[test]
+    fn available_bytes_do_not_extend_an_expired_response_deadline() {
+        let mut reader = ScriptedReader::new(vec![Ok(b"a"), Ok(b"b")]);
+        let mut chunk = [0; 1];
+        read_blocking_http_chunk(&mut reader, &mut chunk, "http://x/mcp/", far_deadline())
+            .expect("first response fragment");
+        let expired = std::time::Instant::now();
+        let error = read_blocking_http_chunk(&mut reader, &mut chunk, "http://x/mcp/", expired)
+            .expect_err("a slow stream must not extend the response deadline");
+        assert!(error.to_string().contains("response deadline expired"));
+        assert_eq!(reader.steps.len(), 1, "no further read after the deadline");
     }
 
     #[test]
