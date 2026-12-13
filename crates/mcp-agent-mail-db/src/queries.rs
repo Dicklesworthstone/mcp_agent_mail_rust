@@ -2031,6 +2031,73 @@ async fn begin_concurrent_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcom
     }
 }
 
+/// Dropping a future or unwinding inside BEGIN leaves both the connection
+/// policy and transaction state uncertain. Discard only this checkout.
+struct PendingMessageBegin<'a> {
+    tracked: &'a TrackedConnection<'a>,
+    armed: bool,
+}
+
+impl Drop for PendingMessageBegin<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tracked.retire_on_drop();
+        }
+    }
+}
+
+/// An unrelated writer can keep BEGIN IMMEDIATE waiting for the entire
+/// request busy timeout. Yield both the message serializer and the pool slot
+/// to the existing whole-transaction retry loop instead (br-gb2fj). Only
+/// admission is fail-fast. In particular, COMMIT retains its normal policy.
+async fn begin_message_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbError> {
+    if tracked.inner.path() == ":memory:" || *MVCC_MAX_RETRIES == 0 {
+        // An in-memory mailbox has no external writer. With retries disabled
+        // the engine's own wait is the caller's only contention budget.
+        return begin_concurrent_tx(cx, tracked).await;
+    }
+    let previous = match tracked.inner.query_sync("PRAGMA busy_timeout;", &[]) {
+        Ok(rows) => rows.first().and_then(row_first_i64),
+        Err(error) => return Outcome::Err(map_sql_error(&error)),
+    };
+    let Some(timeout) = previous.filter(|value| *value >= 0) else {
+        return Outcome::Err(DbError::Internal(
+            "missing or invalid busy timeout before message transaction".to_string(),
+        ));
+    };
+    let mut pending = PendingMessageBegin {
+        tracked,
+        armed: true,
+    };
+    if timeout != 0
+        && let Err(error) = tracked.inner.execute_raw("PRAGMA busy_timeout = 0;")
+    {
+        return Outcome::Err(map_sql_error(&error));
+    }
+    let outcome = begin_concurrent_tx(cx, tracked).await;
+    // The adapter declines all async SQL after cancellation. Restore via the
+    // same synchronous handle as rollback_tx, even on cancelled/failed BEGIN.
+    if timeout != 0
+        && let Err(error) = tracked
+            .inner
+            .execute_raw(&format!("PRAGMA busy_timeout = {timeout};"))
+    {
+        tracing::warn!(
+            db_path = %tracked.inner.path(),
+            error = %error,
+            "message_begin_busy_timeout_restore_failed"
+        );
+        // Never start the body with a changed policy. try_in_tx! will
+        // roll back a successful BEGIN before retiring this checkout.
+        return match outcome {
+            Outcome::Ok(()) => Outcome::Err(map_sql_error(&error)),
+            other => other,
+        };
+    }
+    pending.armed = matches!(outcome, Outcome::Panicked(_));
+    outcome
+}
+
 /// Commit the current transaction and opportunistically publish it to
 /// canonical SQLite readers without waiting for their snapshots.
 ///
@@ -10977,8 +11044,7 @@ async fn create_message_with_recipients_tx(
     idempotency: Option<IdempotencyClaim<'_>>,
     idempotency_expires_ts: i64,
 ) -> Outcome<Option<IdempotentOutcome<MessageRow>>, DbError> {
-    // Use MVCC concurrent transaction for page-level parallelism.
-    try_in_tx!(cx, tracked, begin_concurrent_tx(cx, tracked).await);
+    try_in_tx!(cx, tracked, begin_message_tx(cx, tracked).await);
 
     // A caller may have waited behind attachment work, pool acquisition or
     // another message since preflight. Recheck in every MVCC attempt, before
@@ -44112,6 +44178,179 @@ mod tests {
             assert!(observed_at(next_line, true));
             std::thread::spawn(move || drop(next)).join().unwrap();
             assert!(!observed_at(next_line, true));
+        });
+    }
+
+    fn message_busy_timeout(conn: &crate::DbConn) -> i64 {
+        conn.query_sync("PRAGMA busy_timeout;", &[]).unwrap()[0]
+            .get_as::<i64>(0)
+            .unwrap()
+    }
+
+    /// Hold the native writer until the send has yielded BOTH scarce
+    /// resources. The watchdog releases it even if BEGIN blocks, so the
+    /// pre-fix path fails the observation instead of hanging the test.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn message_begin_yields_serializer_and_checkout_to_a_native_writer() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (cx, pool, _dir) = setup_test_pool("message-native-writer.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let (project_id, sender_id, recipients) = runtime.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/message-native-writer")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let mut agents = Vec::new();
+            for name in ["BlueLake", "GreenCastle", "RedFox"] {
+                agents.push(
+                    create_agent(&cx, &pool, project_id, name, "test", "test", None, None)
+                        .await
+                        .into_result()
+                        .unwrap()
+                        .id
+                        .unwrap(),
+                );
+            }
+            pool.archive_seed(&cx, "native writer test")
+                .await
+                .into_result()
+                .unwrap();
+            (
+                project_id,
+                agents[0],
+                [(agents[1], "to"), (agents[2], "cc")],
+            )
+        });
+        let checkout = runtime
+            .block_on(acquire_conn(&cx, &pool))
+            .into_result()
+            .unwrap();
+        let timeout = message_busy_timeout(&checkout);
+        assert!(timeout > 5_000, "the control must outlast the watchdog");
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (yield_tx, yield_rx) = mpsc::channel();
+        let path = pool.sqlite_path().to_string();
+        let writer = std::thread::spawn(move || {
+            let blocker = crate::DbConn::open_file(path).unwrap();
+            blocker.execute_raw("BEGIN IMMEDIATE").unwrap();
+            ready_tx.send(()).unwrap();
+            let observation = yield_rx.recv_timeout(Duration::from_secs(5));
+            blocker.execute_raw("ROLLBACK").unwrap();
+            observation
+        });
+        ready_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Independent control on the exact one-slot pool used by the send.
+        checkout.execute_raw("PRAGMA busy_timeout = 0").unwrap();
+        let busy = checkout.execute_raw("BEGIN IMMEDIATE").unwrap_err();
+        assert!(
+            is_plain_write_contention_error(&map_sql_error(&busy)),
+            "{busy}"
+        );
+        checkout
+            .execute_raw(&format!("PRAGMA busy_timeout = {timeout}"))
+            .unwrap();
+        drop(checkout);
+
+        let observed = pool.clone();
+        BEFORE_MVCC_RETRY_BACKOFF.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                let _ = yield_tx.send((
+                    observed.message_id_allocator().message_write_is_locked(),
+                    observed.pool_stats().active_connections,
+                ));
+            }));
+        });
+        let send = || {
+            create_message_with_recipients_idempotent(
+                &cx,
+                &pool,
+                project_id,
+                sender_id,
+                "native contention",
+                "body",
+                None,
+                "normal",
+                true,
+                "[]",
+                &recipients,
+                IdempotencyClaim {
+                    project_id,
+                    tool: "send_message",
+                    key: "native-writer-key",
+                    fingerprint: "recipient-pair",
+                },
+            )
+        };
+        let created = runtime.block_on(send());
+        BEFORE_MVCC_RETRY_BACKOFF.with(|slot| *slot.borrow_mut() = None);
+        let observation = writer.join().unwrap();
+        let Outcome::Ok(IdempotentOutcome::Fresh(row)) = created else {
+            panic!("send did not recover after writer release: {created:?}");
+        };
+        let replay = runtime.block_on(send());
+        assert!(
+            matches!(replay, Outcome::Ok(IdempotentOutcome::Replayed(prior)) if prior.id == row.id)
+        );
+        let conn = runtime
+            .block_on(acquire_conn(&cx, &pool))
+            .into_result()
+            .unwrap();
+        assert_eq!(message_busy_timeout(&conn), timeout);
+        for (table, expected) in [
+            ("messages", 1),
+            ("message_recipients", 2),
+            ("inbox_delivery_events", 2),
+            ("idempotency_keys", 1),
+        ] {
+            assert_eq!(
+                conn.query_sync(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                    .unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                expected,
+                "incorrect {table} count after retry and replay",
+            );
+        }
+        assert_eq!(
+            observation,
+            Ok((false, 0)),
+            "send must yield before writer release"
+        );
+    }
+
+    #[test]
+    fn message_begin_restores_custom_wait_before_writes_and_after_cancellation() {
+        let (cx, pool, _dir) = setup_test_pool("message-begin-policy.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let tracked = tracked(&*conn);
+            conn.execute_raw("PRAGMA busy_timeout = 8123").unwrap();
+            let cancelled = Cx::for_testing();
+            cancelled.cancel_with(
+                asupersync::types::CancelKind::User,
+                Some("cancel admission"),
+            );
+            assert!(matches!(
+                begin_message_tx(&cancelled, &tracked).await,
+                Outcome::Cancelled(_)
+            ));
+            rollback_tx(&cancelled, &tracked).await;
+            assert_eq!(message_busy_timeout(&conn), 8123);
+            assert!(!tracked.retire_on_drop.unwrap().load(Ordering::Acquire));
+            begin_message_tx(&cx, &tracked).await.into_result().unwrap();
+            assert_eq!(message_busy_timeout(&conn), 8123, "inside the transaction");
+            rollback_tx(&cx, &tracked).await;
+            assert_eq!(message_busy_timeout(&conn), 8123);
         });
     }
 
