@@ -12695,7 +12695,8 @@ fn with_profile_publication<T>(
                 message: "agent profile project lock busy".to_string(),
             }),
         };
-        let busy = match process.and_then(|process| lock.acquire().map(|()| process)) {
+        let ownership = process.and_then(|process| lock.acquire().map(|()| process));
+        let busy = match ownership {
             Ok(_process) => {
                 mcp_agent_mail_core::global_metrics()
                     .storage
@@ -12710,9 +12711,8 @@ fn with_profile_publication<T>(
                 lock.release()?;
                 return result;
             }
-            Err(error @ (StorageError::LockContention { .. } | StorageError::LockTimeout(_)))
-                if !nested =>
-            {
+            Err(error) if nested => return Err(error),
+            Err(error @ (StorageError::LockContention { .. } | StorageError::LockTimeout(_))) => {
                 error
             }
             Err(error) => return Err(error),
@@ -23045,6 +23045,18 @@ mod tests {
                 project_slug: archive.slug.clone(),
                 agent_json: publication_agent_profile(),
             };
+            // A direct fallback invoked under an outer publication window
+            // cannot release its caller's fence to wait. It must return the
+            // contention to that caller without sleeping or writing a profile.
+            {
+                let _outer = ArchiveMutationGuard::begin_at(&archive.repo_root);
+                let result = wbq_execute_op(&op, "nested-profile");
+                assert!(matches!(
+                    result,
+                    Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
+                ));
+                assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 1);
+            }
             let (busy_tx, busy_rx) = std::sync::mpsc::channel();
             let (resume_tx, resume_rx) = std::sync::mpsc::channel();
             let worker = std::thread::spawn(move || {
