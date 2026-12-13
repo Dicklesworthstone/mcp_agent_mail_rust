@@ -198,6 +198,96 @@ class CommitAdmissionTests(unittest.TestCase):
         unlimited = repo.guard("pre-push", env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "0"})
         self.assertEqual(unlimited.returncode, 0, unlimited.stderr)
 
+    def test_pre_push_walks_directory_chains_per_scan_not_per_receipt(self):
+        repo = self.repository()
+        repo.install("post-commit", "pre-push")
+        tips = [repo.commit_file("leased.txt", f"{n}\n", f"checked {n}") for n in range(12)]
+        self.assertEqual(len(repo.records()), len(tips))
+        repo.lease()
+        program = repo.repo / ".git" / "hooks" / "pre-push"
+        probe = """
+import json, runpy, sys
+guard = runpy.run_path(sys.argv[1], run_name='guard_walk_cost_probe')
+open_chain = guard['_open_directory_chain']
+read_regular = guard['_read_regular']
+walks = []
+reads = []
+def counted_open(path):
+    walks.append(path)
+    return open_chain(path)
+def counted_read(path, *args, **kwargs):
+    if kwargs.get('private') and path.endswith('.json'):
+        reads.append(path)
+    return read_regular(path, *args, **kwargs)
+scope = guard['main'].__globals__
+scope['_open_directory_chain'] = counted_open
+scope['_read_regular'] = counted_read
+try:
+    guard['main']()
+finally:
+    print(json.dumps({'directory_walks': len(walks), 'receipt_reads': len(reads)}))
+"""
+        counts = []
+        for commits in (1, len(tips)):
+            update = f"refs/heads/main {tips[commits - 1]} refs/heads/main {repo.base}\n"
+            result = repo.run(sys.executable, "-c", probe, str(program), data=update)
+            stats = json.loads(result.stdout)
+            self.assertEqual(stats["receipt_reads"], commits)
+            self.assertGreater(stats["directory_walks"], 0)
+            counts.append(stats["directory_walks"])
+            print(json.dumps({"case": "push-directory-walks", **stats}), flush=True)
+        self.assertEqual(counts[0], counts[1])
+
+    def test_swap_receipt_directory_during_scan_refuses_before_push_returns(self):
+        repo = self.repository()
+        repo.install("post-commit", "pre-push")
+        tip = repo.commit_file("leased.txt", "checked\n", "checked")
+        repo.lease()
+        program = repo.repo / ".git" / "hooks" / "pre-push"
+        probe = """
+import os, runpy, sys
+guard = runpy.run_path(sys.argv[1], run_name='guard_swap_probe')
+scan = guard['get_push_files']
+def swap_after_scan(admissions):
+    files, unchecked = scan(admissions)
+    assert admissions.excluded and not files and not unchecked
+    namespace = os.path.join(admissions.store.common, guard['ADMISSION_DIRECTORY'])
+    os.rename(namespace, namespace + '.retained')
+    os.mkdir(namespace, 0o700)
+    return files, unchecked
+guard['main'].__globals__['get_push_files'] = swap_after_scan
+guard['main']()
+"""
+        update = f"refs/heads/main {tip} refs/heads/main {repo.base}\n"
+        result = repo.run(sys.executable, "-c", probe, str(program), data=update, check=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("admission authority changed during the push", result.stderr)
+
+    def test_unsafe_or_unavailable_receipt_io_keeps_normal_push_inspection(self):
+        for mode in ("symlink", "no-dirfd", "shallow"):
+            with self.subTest(mode=mode):
+                repo = self.repository("-" + mode)
+                repo.install("post-commit", "pre-push")
+                tip = repo.commit_file("leased.txt", "checked\n", "checked")
+                self.assertEqual(len(repo.records()), 1)
+                repo.lease()
+                if mode == "symlink":
+                    receipt = repo.records()[0]
+                    retained = receipt.rename(repo.root / "original")
+                    receipt.symlink_to(retained)
+                if mode == "shallow":
+                    (repo.repo / ".git" / "shallow").write_text(repo.base + "\n")
+                if mode == "no-dirfd":
+                    program = repo.repo / ".git" / "hooks" / "pre-push"
+                    update = f"refs/heads/main {tip} refs/heads/main {repo.base}\n"
+                    probe = ("import os, runpy, sys; os.supports_dir_fd = set(); "
+                             "runpy.run_path(sys.argv[1], run_name='__main__')")
+                    result = repo.run(sys.executable, "-c", probe, str(program),
+                                      data=update, check=False)
+                else:
+                    result = repo.guard("pre-push")
+                self.assert_refused(result)
+
     def test_reserved_rename_and_merge_remain_visible_behind_200_admitted_commits(self):
         for mode in ("rename", "merge"):
             with self.subTest(mode=mode):

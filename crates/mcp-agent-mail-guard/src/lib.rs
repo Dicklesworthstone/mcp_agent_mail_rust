@@ -1122,8 +1122,8 @@ class _AdmissionStore:
             if checked_binding is not None and self.binding != checked_binding:
                 raise ValueError("project/archive authority changed after commit inspection")
             # Retained handles prevent inode reuse from disguising replacement.
-            # Repeated receipt checks walk only these few directories, never
-            # the archive's reservation population once per pushed commit.
+            # A push reads each receipt relative to the retained directory
+            # and revalidates these authority paths at the scan boundary.
             for path_key, identity_key in (
                     ("repository", "repository_identity"),
                     ("project", "project_identity"),
@@ -1200,9 +1200,12 @@ class _AdmissionStore:
     def _name(self, oid):
         return self.prefix + "-" + oid + ".json"
 
-    def admitted(self, oid):
+    def admitted(self, oid, *, defer_namespace_check=False):
+        # Only a bounded push scan can defer validation. A standalone lookup
+        # must never trust a receipt after its authority has been replaced.
         try:
-            self._check_namespace()
+            if not defer_namespace_check:
+                self._check_namespace()
             raw = _read_regular(self._name(oid), ADMISSION_MAX_BYTES, self.fd, private=True)
             record = json.loads(raw)
             payload = record["payload"]
@@ -1210,7 +1213,8 @@ class _AdmissionStore:
                      and payload["complete"] is True and payload["mode"] == "block"
                      and hmac.compare_digest(record["mac"], hmac.new(
                          self.key, _json_bytes(payload), hashlib.sha256).hexdigest()))
-            self._check_namespace()
+            if not defer_namespace_check:
+                self._check_namespace()
             return valid
         except Exception:
             # Unavailable or substituted evidence never exempts the commit.
@@ -1232,6 +1236,19 @@ class _PushAdmissions:
         self.initialized = False
         self.store = None
         self.excluded = False
+        self.scanning = False
+
+    def __enter__(self):
+        self.scanning = True
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        self.scanning = False
+        try:
+            if exc_type is None:
+                self.verify_exclusions()
+        finally:
+            self.close()
 
     def admitted(self, oid):
         if not self.initialized:
@@ -1242,7 +1259,8 @@ class _PushAdmissions:
                 self.store = _AdmissionStore(archive_root=archive)
             except (Exception, SystemExit):
                 self.store = None
-        admitted = self.store is not None and self.store.admitted(oid)
+        admitted = self.store is not None and self.store.admitted(
+            oid, defer_namespace_check=self.scanning)
         self.excluded = self.excluded or admitted
         return admitted
 
@@ -2164,12 +2182,10 @@ def main():
 
     unchecked = []
     if HOOK_NAME == "pre-push":
-        admissions = _PushAdmissions()
-        try:
+        # Every excluded commit remains provisional until the context
+        # revalidates the pinned directories, even on an all-admitted push.
+        with _PushAdmissions() as admissions:
             files_to_check, unchecked = get_push_files(admissions)
-            admissions.verify_exclusions()
-        finally:
-            admissions.close()
     else:
         files_to_check = get_staged_files()
 
