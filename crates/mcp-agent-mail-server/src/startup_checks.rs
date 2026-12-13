@@ -2551,10 +2551,8 @@ fn probe_integrity_with_cancellation(
             // verdict repeats size-proportional database sanity probes,
             // discovers owners and writes an archive writability probe whose
             // results this recovery decision never consumes.
-            let archive_drift = resolved_db_path.as_deref().map(|db_path| {
-                mcp_agent_mail_db::inspect_mailbox_archive_drift(db_path, &config.storage_root)
-            });
-            if let Some(drift) = archive_drift
+            let archive = pool.check_startup_archive();
+            if let Ok((drift, _)) = &archive
                 && drift.state == mcp_agent_mail_db::MailboxArchiveDriftState::ArchiveAhead
             {
                 tracing::warn!(
@@ -2573,7 +2571,7 @@ fn probe_integrity_with_cancellation(
             // which already produces a yellow doctor signal).
             #[cfg(test)]
             record_startup_work(2);
-            match pool.advance_message_id_floor_from_archive() {
+            match archive.map(|(_, floor)| floor) {
                 Ok(Some(new_floor)) => {
                     tracing::warn!(
                         new_floor,

@@ -80,9 +80,14 @@ fn scan_until_settled(
     storage_root: &Path,
     hook: &mut impl FnMut(&Path, descriptor_scan::Phase),
 ) -> DbResult<Option<i64>> {
+    retry_on_archive_append(|| descriptor_scan::scan(storage_root, hook))
+}
+
+#[cfg(unix)]
+fn retry_on_archive_append<T>(mut scan: impl FnMut() -> DbResult<T>) -> DbResult<T> {
     let mut attempt = 1;
     loop {
-        match descriptor_scan::scan(storage_root, hook) {
+        match scan() {
             Err(DbError::Internal(message))
                 if attempt < ARCHIVE_SCAN_ATTEMPTS
                     && message.contains(ARCHIVE_CONTENTS_CHANGED) =>
@@ -97,6 +102,51 @@ fn scan_until_settled(
             result => return result,
         }
     }
+}
+
+/// Collect drift evidence during the strict floor walk. The floor always comes
+/// from the descriptor scan, never the more permissive drift parser. In
+/// particular a file larger than the reconstruction cap still reserves its ID
+/// but cannot contribute to a recovery decision.
+#[cfg(unix)]
+pub(crate) fn scan_startup_archive(
+    storage_root: &Path,
+) -> DbResult<(crate::reconstruct::ArchiveMessageInventory, Option<i64>)> {
+    scan_startup_archive_with_hook(storage_root, &mut |_, _| {})
+}
+
+#[cfg(unix)]
+fn scan_startup_archive_with_hook(
+    storage_root: &Path,
+    hook: &mut impl FnMut(&Path, descriptor_scan::Phase),
+) -> DbResult<(crate::reconstruct::ArchiveMessageInventory, Option<i64>)> {
+    use crate::reconstruct::{ArchiveMessageInventory, MAX_ARCHIVE_ARTIFACT_BYTES};
+    use descriptor_scan::Phase;
+    use std::collections::BTreeSet;
+
+    retry_on_archive_append(|| {
+        // An unsuccessful attempt must leave no counts, IDs or project
+        // identities behind, even if it failed on the last directory.
+        let mut inventory = ArchiveMessageInventory::default();
+        let mut seen = BTreeSet::new();
+        let mut duplicates = BTreeSet::new();
+        let floor = descriptor_scan::scan(storage_root, &mut |path, phase| {
+            hook(path, phase);
+            match phase {
+                Phase::Project => inventory.record_project(path),
+                Phase::Message { id, bytes } => {
+                    inventory.canonical_message_files += 1;
+                    if bytes > MAX_ARCHIVE_ARTIFACT_BYTES {
+                        inventory.parse_errors += 1;
+                    } else {
+                        inventory.record_message_id(id, &mut seen, &mut duplicates);
+                    }
+                }
+                Phase::Classified | Phase::Opened | Phase::Scanned => {}
+            }
+        })?;
+        Ok((inventory, floor))
+    })
 }
 
 /// Keep every open relative to a retained directory. Generation checks reject
@@ -138,6 +188,8 @@ mod descriptor_scan {
         Classified,
         Opened,
         Scanned,
+        Project,
+        Message { id: i64, bytes: u64 },
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -322,8 +374,13 @@ mod descriptor_scan {
             let id = read_message_id_from_frontmatter(&child.path, &child.file)?;
             hook(&child.path, Phase::Scanned);
             validate_generation(&child)?;
+            let bytes = u64::try_from(child.stat.st_size).unwrap_or(u64::MAX);
+            hook(&child.path, Phase::Message { id, bytes });
             Some(id)
         } else {
+            if level == Level::Projects {
+                hook(&child.path, Phase::Project);
+            }
             let next = match level {
                 Level::Root => Level::Projects,
                 Level::Projects => Level::Project,
@@ -1330,6 +1387,99 @@ mod tests {
 
         let max = max_message_id_in_archive(root).expect("scan canonical archive");
         assert_eq!(max, Some(3846));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_archive_reads_each_uncommitted_file_once_and_matches_drift_inventory() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let agents = root.join("projects/empty/agents/RedFox");
+        fs::create_dir_all(&agents).unwrap();
+        fs::write(agents.join("profile.json"), "{}").unwrap();
+        fs::write(
+            root.join("projects/empty/project.json"),
+            r#"{"slug":"empty","human_key":"/data/projects/empty"}"#,
+        )
+        .unwrap();
+        for (project, name, id) in [("a", "one", 7), ("b", "two", 7), ("b", "three", 97)] {
+            write_canonical_message(root, project, "2026", "12", &format!("{name}.md"), id);
+        }
+        let mut reads = 0;
+        let (inventory, floor) = scan_startup_archive_with_hook(root, &mut |path, phase| {
+            if phase == descriptor_scan::Phase::Opened
+                && path.extension().is_some_and(|e| e == "md")
+            {
+                reads += 1;
+            }
+        })
+        .unwrap();
+        assert_eq!(reads, 3);
+        assert_eq!(floor, Some(97));
+        assert_eq!(inventory.projects, 3);
+        assert_eq!(inventory.agents, 1);
+        assert_eq!(inventory.unique_message_ids, 2);
+        assert_eq!(inventory.duplicate_canonical_message_ids, 1);
+        assert_eq!(
+            inventory,
+            crate::reconstruct::scan_archive_message_inventory(root)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_archive_discards_inventory_on_directory_retry() {
+        let dir = tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let root = canonical.as_path();
+        write_canonical_message(root, "a", "2026", "12", "one.md", 7);
+        let month = root.join("projects/a/messages/2026/12");
+        let mut passes = 0;
+        let (inventory, floor) = scan_startup_archive_with_hook(root, &mut |path, phase| {
+            if path == month && phase == descriptor_scan::Phase::Scanned {
+                passes += 1;
+                if passes == 1 {
+                    write_canonical_message(root, "a", "2026", "12", "late.md", 101);
+                }
+            }
+        })
+        .unwrap();
+        assert_eq!(passes, 2);
+        assert_eq!(floor, Some(101));
+        assert_eq!(inventory.canonical_message_files, 2);
+        assert_eq!(inventory.duplicate_canonical_message_files, 0);
+        assert_eq!(
+            inventory,
+            crate::reconstruct::scan_archive_message_inventory(root)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_archive_keeps_reconstruction_cap_separate_from_allocator_authority() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        write_canonical_message(root, "a", "2026", "12", "large.md", 110);
+        let path = root.join("projects/a/messages/2026/12/large.md");
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES + 1)
+            .unwrap();
+        let (inventory, floor) = scan_startup_archive(root).unwrap();
+        assert_eq!(floor, Some(110));
+        assert_eq!(inventory.parse_errors, 1);
+        assert_eq!(inventory.latest_message_id, None);
+        assert_eq!(
+            inventory,
+            crate::reconstruct::scan_archive_message_inventory(root)
+        );
+
+        fs::write(path, "legacy\n---json\n{\"id\":120}\n---\n").unwrap();
+        assert!(scan_startup_archive(root).is_err());
+        let legacy = crate::reconstruct::scan_archive_message_inventory(root);
+        assert_eq!(legacy.latest_message_id, Some(120));
     }
 
     #[test]

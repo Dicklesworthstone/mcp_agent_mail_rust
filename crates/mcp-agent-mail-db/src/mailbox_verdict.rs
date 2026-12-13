@@ -1229,6 +1229,13 @@ pub fn inspect_mailbox_archive_drift(
     }
 
     let archive_inventory = scan_archive_message_inventory(archive_root);
+    compare_mailbox_archive_inventory(db_path, &archive_inventory)
+}
+
+pub(crate) fn compare_mailbox_archive_inventory(
+    db_path: &Path,
+    archive_inventory: &crate::reconstruct::ArchiveMessageInventory,
+) -> MailboxArchiveDriftVerdict {
     let db_inventory = match inspect_mailbox_db_inventory(db_path) {
         Ok(inventory) => inventory,
         Err(error) => {
@@ -1248,7 +1255,7 @@ pub fn inspect_mailbox_archive_drift(
         }
     };
     let missing_projects =
-        archive_missing_project_identities(&archive_inventory, &db_inventory.project_identities);
+        archive_missing_project_identities(archive_inventory, &db_inventory.project_identities);
     let archive_message_count = archive_inventory.unique_message_ids;
     let db_message_count = db_inventory.messages;
     let archive_messages_ahead = archive_message_count > db_message_count;

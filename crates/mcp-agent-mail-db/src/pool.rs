@@ -4969,6 +4969,55 @@ impl DbPool {
         }
     }
 
+    /// Compare the archive to a healthy primary and, unless reconciliation
+    /// takes precedence, repair its allocator. The startup caller holds the
+    /// exclusive mailbox activity lock throughout. Archive-ahead recovery
+    /// takes priority even when legacy files prevent proving an ID floor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on changed authority or an unprovable allocator
+    /// floor. No partial scan can authorize an advance.
+    pub fn check_startup_archive(
+        &self,
+    ) -> DbResult<(crate::MailboxArchiveDriftVerdict, Option<i64>)> {
+        let path = self.validated_sqlite_path("message-id floor database authority")?;
+        if self.sqlite_path == ":memory:" {
+            return Ok((
+                crate::inspect_mailbox_archive_drift(path, self.storage_root_alias()),
+                None,
+            ));
+        }
+        let root = self.validated_storage_root("message-id floor archive scan")?;
+        self.verify_storage_root_authority("message-id floor archive scan")?;
+        self.verify_sqlite_authority("message-id floor database authority")?;
+
+        // Preserve the legacy inventory's wider grammar on a strict refusal.
+        // Its best-effort maximum is never an allocator input.
+        #[cfg(unix)]
+        let (inventory, floor) = match crate::id_floor::scan_startup_archive(root) {
+            Ok((inventory, floor)) => (inventory, Ok(floor)),
+            Err(error) => (
+                crate::reconstruct::scan_archive_message_inventory(root),
+                Err(error),
+            ),
+        };
+        #[cfg(not(unix))]
+        let inventory = crate::reconstruct::scan_archive_message_inventory(root);
+
+        self.verify_storage_root_authority("message-id floor archive scan")?;
+        self.verify_sqlite_authority("message-id floor database authority")?;
+        let drift = crate::mailbox_verdict::compare_mailbox_archive_inventory(path, &inventory);
+        if drift.state == crate::MailboxArchiveDriftState::ArchiveAhead || !path.exists() {
+            return Ok((drift, None));
+        }
+        #[cfg(unix)]
+        let advance = self.apply_archive_floor(floor?)?;
+        #[cfg(not(unix))]
+        let advance = self.advance_message_id_floor_from_archive()?;
+        Ok((drift, advance))
+    }
+
     /// Advance the `messages` table's autoincrement allocator if the
     /// archive at `self.storage_root` has a higher `id` than the live
     /// database. Belt-and-suspenders against the failure mode reported
@@ -4996,6 +5045,10 @@ impl DbPool {
         let storage_root = self.validated_storage_root("message-id floor archive scan")?;
         self.verify_storage_root_authority("message-id floor archive scan")?;
         let archive_max = crate::id_floor::max_message_id_in_archive(storage_root)?;
+        self.apply_archive_floor(archive_max)
+    }
+
+    fn apply_archive_floor(&self, archive_max: Option<i64>) -> DbResult<Option<i64>> {
         self.verify_storage_root_authority("message-id floor archive scan")?;
         self.verify_sqlite_authority("message-id floor database authority")?;
         if archive_max.is_none() {
@@ -27412,6 +27465,11 @@ mod tests {
         });
 
         write_id_floor_canonical_message(&storage_root, "archived-project", 9001);
+
+        let (drift, advance) = pool.check_startup_archive().expect("inspect startup archive");
+        assert_eq!(drift.state, crate::MailboxArchiveDriftState::ArchiveAhead);
+        assert_eq!(drift.archive_latest_message_id, Some(9001));
+        assert_eq!(advance, None, "reconciliation must precede floor repair");
 
         assert_eq!(
             pool.advance_message_id_floor_from_archive()

@@ -790,7 +790,20 @@ pub struct ArchiveMessageInventory {
 }
 
 impl ArchiveMessageInventory {
-    fn record_message_id(&mut self, message_id: i64, seen_ids: &mut BTreeSet<i64>) {
+    pub(crate) fn record_project(&mut self, path: &Path) {
+        self.projects += 1;
+        if let Some(identity) = scan_archive_project_identity(path) {
+            self.project_identities.insert(identity);
+        }
+        self.agents += count_project_archive_agents(path, &mut self.parse_errors);
+    }
+
+    pub(crate) fn record_message_id(
+        &mut self,
+        message_id: i64,
+        seen_ids: &mut BTreeSet<i64>,
+        duplicate_ids: &mut BTreeSet<i64>,
+    ) {
         self.latest_message_id = Some(
             self.latest_message_id
                 .map_or(message_id, |current| current.max(message_id)),
@@ -799,6 +812,9 @@ impl ArchiveMessageInventory {
             self.unique_message_ids += 1;
         } else {
             self.duplicate_canonical_message_files += 1;
+            if duplicate_ids.insert(message_id) {
+                self.duplicate_canonical_message_ids += 1;
+            }
         }
     }
 }
@@ -1662,11 +1678,7 @@ pub fn scan_archive_message_inventory(storage_root: &Path) -> ArchiveMessageInve
         if !file_type.is_dir() || file_type.is_symlink() {
             continue;
         }
-        inventory.projects += 1;
-        if let Some(identity) = scan_archive_project_identity(&path) {
-            inventory.project_identities.insert(identity);
-        }
-        inventory.agents += count_project_archive_agents(&path, &mut inventory.parse_errors);
+        inventory.record_project(&path);
         scan_project_archive_message_inventory(
             &path.join("messages"),
             &mut inventory,
@@ -1675,7 +1687,6 @@ pub fn scan_archive_message_inventory(storage_root: &Path) -> ArchiveMessageInve
         );
     }
 
-    inventory.duplicate_canonical_message_ids = duplicate_ids.len();
     inventory
 }
 
@@ -1796,11 +1807,7 @@ fn scan_project_archive_message_inventory(
                 inventory.canonical_message_files += 1;
                 match scan_archive_message_id(&file_path) {
                     Ok(Some(message_id)) => {
-                        let existed = seen_ids.contains(&message_id);
-                        inventory.record_message_id(message_id, seen_ids);
-                        if existed {
-                            duplicate_ids.insert(message_id);
-                        }
+                        inventory.record_message_id(message_id, seen_ids, duplicate_ids);
                     }
                     Ok(None) => {}
                     Err(_) => inventory.parse_errors += 1,
