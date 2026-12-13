@@ -24,12 +24,13 @@ use std::hash::{Hash, Hasher};
 
 use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::mail_explorer::{AckFilter, Direction, ExplorerStats, GroupMode, SortMode};
-use mcp_agent_mail_db::pool::DbPoolConfig;
 use mcp_agent_mail_db::sqlmodel::{Row, Value};
 use mcp_agent_mail_db::timestamps::{micros_to_iso, now_micros};
 
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
-use crate::tui_screens::{DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg};
+use crate::tui_screens::{
+    DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg, SearchDebounce, SearchMailbox,
+};
 
 // ──────────────────────────────────────────────────────────────────────
 // Constants
@@ -47,7 +48,6 @@ fn sanitize_diagnostic_value(value: &str) -> String {
 const MAX_TEXT_FILTER_IDS: usize = 600;
 const MAX_CANDIDATE_MESSAGES_DEFAULT: usize = 256;
 const MAX_CANDIDATE_MESSAGES_FILTERED: usize = 2048;
-const DEBOUNCE_TICKS: u8 = 1;
 
 /// Default SLA threshold for overdue acks: 30 minutes in microseconds.
 const ACK_SLA_THRESHOLD_MICROS: i64 = 30 * 60 * 1_000_000;
@@ -399,12 +399,10 @@ pub struct MailExplorerScreen {
     active_filter: FilterSlot,
 
     // DB/search state
-    db_conn: Option<DbConn>,
-    _db_snapshot_dir: Option<crate::SnapshotDirGuard>,
-    db_conn_attempted: bool,
+    mailbox: Option<SearchMailbox>,
     db_context_unavailable: bool,
     last_error: Option<String>,
-    debounce_remaining: u8,
+    search_debounce: SearchDebounce,
     search_dirty: bool,
 
     // Pressure board
@@ -425,7 +423,7 @@ pub struct MailExplorerScreen {
 
     /// Cached text filter IDs: (`search_text`, result).
     /// Avoids re-creating pool/runtime/Cx when only direction/sort/ack changed.
-    cached_text_filter: Option<(String, Option<std::collections::HashSet<i64>>)>,
+    cached_text_filter: Option<(String, std::collections::HashSet<i64>)>,
     /// Query/filter signature that produced the last successfully loaded DB-backed result set.
     last_loaded_query_signature: Option<ExplorerQuerySignature>,
     /// Cursor position at last `sync_focused_event` call, avoids rebuild when unchanged.
@@ -451,12 +449,10 @@ impl MailExplorerScreen {
             stats: ExplorerStats::default(),
             focus: Focus::ResultList,
             active_filter: FilterSlot::Direction,
-            db_conn: None,
-            _db_snapshot_dir: None,
-            db_conn_attempted: false,
+            mailbox: None,
             db_context_unavailable: false,
             last_error: None,
-            debounce_remaining: 0,
+            search_debounce: SearchDebounce::default(),
             search_dirty: true,
 
             pressure_mode: false,
@@ -515,27 +511,24 @@ impl MailExplorerScreen {
     }
 
     fn ensure_db_conn(&mut self, state: &TuiSharedState) {
-        if self.db_conn.is_some() || self.db_conn_attempted {
-            return;
-        }
-        self.db_conn_attempted = true;
         let cfg = state.config_snapshot();
-        match crate::open_observability_sync_db_connection(
-            &cfg.raw_database_url,
-            std::path::Path::new(&cfg.storage_root),
-            "explorer screen",
-        ) {
-            Ok(Some(db)) => {
-                let (conn, _, snapshot_dir) = db.into_parts();
-                self.db_conn = Some(conn);
-                self._db_snapshot_dir = snapshot_dir;
+        if let Some(mailbox) = &self.mailbox {
+            if mailbox.matches(&cfg) {
+                return;
             }
-            Ok(None) => {}
+            self.mailbox = None;
+            self.cached_text_filter = None;
+            self.clear_entries();
+            self.pressure_board = PressureBoard::default();
+            self.pressure_dirty = true;
+        }
+        match SearchMailbox::open(&cfg, "explorer screen") {
+            Ok(mailbox) => self.mailbox = mailbox,
             Err(error) => {
                 tracing::warn!(error = %error, "explorer screen db bind failed");
             }
         }
-        self.db_context_unavailable = self.db_conn.is_none();
+        self.db_context_unavailable = self.mailbox.is_none();
     }
 
     fn current_query_signature(&self) -> ExplorerQuerySignature {
@@ -549,102 +542,68 @@ impl MailExplorerScreen {
         }
     }
 
-    fn can_preserve_previous_entries_on_db_unavailable(
-        &self,
-        query_signature: &ExplorerQuerySignature,
-    ) -> bool {
-        !self.entries.is_empty()
-            && self.last_loaded_query_signature.as_ref() == Some(query_signature)
+    fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.stats = ExplorerStats::default();
+        self.cursor = 0;
+        self.detail_scroll = 0;
+        self.last_loaded_query_signature = None;
+        self.last_synced_cursor = None;
+        self.focused_synthetic = None;
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn load_entries(&mut self, text_filter: &str) -> Result<Vec<DisplayEntry>, String> {
+        let mailbox = self
+            .mailbox
+            .as_ref()
+            .ok_or_else(|| "database connection unavailable".to_string())?;
+        // Reuse search IDs across direction/sort/ack changes only within
+        // this mailbox and data generation.
+        if text_filter.is_empty() {
+            self.cached_text_filter = None;
+        } else if self
+            .cached_text_filter
+            .as_ref()
+            .is_none_or(|(query, _)| query != text_filter)
+        {
+            let ids = Self::resolve_text_filter_message_ids(mailbox, text_filter)?;
+            self.cached_text_filter = Some((text_filter.to_owned(), ids));
+        }
+        let conn = mailbox.db.conn();
+        let text_match_ids = self.cached_text_filter.as_ref().map(|(_, ids)| ids);
+        let candidate_ids = self.recent_candidate_message_ids(conn, text_match_ids)?;
+        let mut all_entries = Vec::new();
+        if self.direction != Direction::Outbound {
+            all_entries.extend(self.fetch_inbound(conn, candidate_ids.as_ref())?);
+        }
+        if self.direction != Direction::Inbound {
+            all_entries.extend(self.fetch_outbound(conn, candidate_ids.as_ref())?);
+        }
+        Ok(all_entries)
+    }
+
     fn execute_query(&mut self, state: &TuiSharedState) {
         let query_signature = self.current_query_signature();
         self.ensure_db_conn(state);
-        let Some(conn) = self.db_conn.take() else {
-            let preserve_previous =
-                self.can_preserve_previous_entries_on_db_unavailable(&query_signature);
-            if !preserve_previous {
-                self.entries.clear();
-                self.cursor = 0;
-                self.detail_scroll = 0;
-            }
-            self.search_dirty = false;
-            self.db_context_unavailable = true;
-            self.db_conn_attempted = false; // allow retry on next tick
-            self.emit_db_unavailable_diagnostic(
-                state,
-                "database connection unavailable",
-                preserve_previous,
-            );
-            return;
-        };
-        self.db_context_unavailable = false;
-
-        let text_filter = query_signature.text_filter.clone();
-
-        // Use cached text filter IDs when the search text hasn't changed,
-        // avoiding expensive pool/runtime/Cx recreation on direction/sort/ack changes.
-        let cache_hit = self
-            .cached_text_filter
-            .as_ref()
-            .filter(|(t, _)| *t == text_filter)
-            .map(|(_, ids)| ids.clone());
-
-        let text_match_ids = if let Some(ids) = cache_hit {
-            ids
-        } else {
-            match Self::resolve_text_filter_message_ids(&text_filter) {
-                Ok(ids) => {
-                    self.cached_text_filter = Some((text_filter.clone(), ids.clone()));
-                    ids
+        self.search_dirty = false;
+        self.search_debounce.clear();
+        let mut all_entries = match self.load_entries(&query_signature.text_filter) {
+            Ok(entries) => entries,
+            Err(error) => {
+                // Stale rows and their quick actions are valid only for
+                // the same mailbox, text, direction, agent and filters.
+                let preserve_previous = !self.entries.is_empty()
+                    && self.last_loaded_query_signature.as_ref() == Some(&query_signature);
+                if !preserve_previous {
+                    self.clear_entries();
                 }
-                Err(e) => {
-                    self.last_error = Some(e);
-                    self.db_conn = Some(conn);
-                    self.search_dirty = false;
-                    return;
+                if self.db_context_unavailable {
+                    self.emit_db_unavailable_diagnostic(state, &error, preserve_previous);
                 }
-            }
-        };
-
-        let candidate_ids = match self.recent_candidate_message_ids(&conn, text_match_ids.as_ref())
-        {
-            Ok(ids) => ids,
-            Err(e) => {
-                self.last_error = Some(e);
-                self.db_conn = Some(conn);
-                self.search_dirty = false;
+                self.last_error = Some(error);
                 return;
             }
         };
-
-        // Build and execute inbound + outbound queries
-        let mut all_entries = Vec::new();
-
-        if self.direction != Direction::Outbound {
-            match self.fetch_inbound(&conn, candidate_ids.as_ref()) {
-                Ok(entries) => all_entries.extend(entries),
-                Err(e) => {
-                    self.last_error = Some(e);
-                    self.db_conn = Some(conn);
-                    self.search_dirty = false;
-                    return;
-                }
-            }
-        }
-
-        if self.direction != Direction::Inbound {
-            match self.fetch_outbound(&conn, candidate_ids.as_ref()) {
-                Ok(entries) => all_entries.extend(entries),
-                Err(e) => {
-                    self.last_error = Some(e);
-                    self.db_conn = Some(conn);
-                    self.search_dirty = false;
-                    return;
-                }
-            }
-        }
 
         // Compute stats
         self.stats = compute_stats(&all_entries);
@@ -668,7 +627,7 @@ impl MailExplorerScreen {
         } else {
             agent_filter
         };
-        let text_filter_diag = sanitize_diagnostic_value(&text_filter);
+        let text_filter_diag = sanitize_diagnostic_value(&query_signature.text_filter);
 
         let cfg = state.config_snapshot();
         let transport_mode = cfg.transport_mode().to_string();
@@ -697,10 +656,9 @@ impl MailExplorerScreen {
         }
         self.detail_scroll = 0;
         self.last_error = None;
-        self.search_dirty = false;
         self.last_loaded_query_signature = Some(query_signature);
         self.last_synced_cursor = None; // force focused event rebuild with new entries
-        self.db_conn = Some(conn);
+        self.focused_synthetic = None;
     }
 
     #[allow(clippy::unused_self)] // consistent signature across screens
@@ -737,15 +695,10 @@ impl MailExplorerScreen {
     }
 
     fn resolve_text_filter_message_ids(
+        mailbox: &SearchMailbox,
         text_filter: &str,
-    ) -> Result<Option<std::collections::HashSet<i64>>, String> {
-        if text_filter.is_empty() {
-            return Ok(None);
-        }
-
-        let pool_cfg = DbPoolConfig::from_env();
-        let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
-            .map_err(|e| format!("search filter pool init failed: {e}"))?;
+    ) -> Result<std::collections::HashSet<i64>, String> {
+        let pool = mailbox.query_pool()?;
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .map_err(|e| format!("search filter runtime init failed: {e}"))?;
@@ -768,7 +721,7 @@ impl MailExplorerScreen {
                     .into_iter()
                     .map(|result| result.id)
                     .collect();
-                Ok(Some(ids))
+                Ok(ids)
             }
             Outcome::Err(e) => Err(format!("search filter query failed: {e}")),
             Outcome::Cancelled(_) => Err("search filter query cancelled".to_string()),
@@ -778,10 +731,9 @@ impl MailExplorerScreen {
 
     fn refresh_pressure_board(&mut self, state: &TuiSharedState) {
         self.ensure_db_conn(state);
-        let Some(conn) = self.db_conn.take() else {
+        let Some(mailbox) = &self.mailbox else {
             self.pressure_dirty = false;
             self.db_context_unavailable = true;
-            self.db_conn_attempted = false; // allow retry on next tick
             self.emit_db_unavailable_diagnostic(
                 state,
                 "database connection unavailable (pressure)",
@@ -793,9 +745,10 @@ impl MailExplorerScreen {
 
         let now = now_micros();
 
-        let overdue_acks = Self::query_overdue_acks(&conn, now);
-        let unread_hotspots = Self::query_unread_hotspots(&conn);
-        let reservation_pressure = Self::query_reservation_pressure(&conn, now);
+        let conn = mailbox.db.conn();
+        let overdue_acks = Self::query_overdue_acks(conn, now);
+        let unread_hotspots = Self::query_unread_hotspots(conn);
+        let reservation_pressure = Self::query_reservation_pressure(conn, now);
 
         self.pressure_board = PressureBoard {
             overdue_acks: overdue_acks.unwrap_or_default(),
@@ -811,7 +764,6 @@ impl MailExplorerScreen {
             self.pressure_cursor = self.pressure_cursor.min(total_cards - 1);
         }
         self.pressure_dirty = false;
-        self.db_conn = Some(conn);
     }
 
     fn query_overdue_acks(conn: &DbConn, now: i64) -> Result<Vec<AckPressureCard>, String> {
@@ -1224,15 +1176,19 @@ impl MailExplorerScreen {
             })
     }
 
-    const fn toggle_active_filter(&mut self) {
+    fn request_query(&mut self) {
+        self.search_dirty = true;
+        self.search_debounce.clear();
+    }
+
+    fn toggle_active_filter(&mut self) {
         match self.active_filter {
             FilterSlot::Direction => self.direction = next_direction(self.direction),
             FilterSlot::Sort => self.sort_mode = next_sort(self.sort_mode),
             FilterSlot::Group => self.group_mode = next_group(self.group_mode),
             FilterSlot::Ack => self.ack_filter = next_ack(self.ack_filter),
         }
-        self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.request_query();
     }
 
     fn reset_filters(&mut self) {
@@ -1243,8 +1199,7 @@ impl MailExplorerScreen {
         self.agent_filter.clear();
         self.cached_text_filter = None;
         self.last_synced_cursor = None;
-        self.search_dirty = true;
-        self.debounce_remaining = 0;
+        self.request_query();
     }
 }
 
@@ -1377,8 +1332,8 @@ impl MailScreen for MailExplorerScreen {
             match self.focus {
                 Focus::SearchBar => match key.code {
                     KeyCode::Enter => {
-                        self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.cached_text_filter = None;
+                        self.request_query();
                         self.focus = Focus::ResultList;
                         self.search_input.set_focused(false);
                     }
@@ -1395,7 +1350,7 @@ impl MailScreen for MailExplorerScreen {
                         self.search_input.handle_event(event);
                         if self.search_input.value() != before {
                             self.search_dirty = true;
-                            self.debounce_remaining = DEBOUNCE_TICKS;
+                            self.search_debounce.restart();
                         }
                     }
                 },
@@ -1480,18 +1435,15 @@ impl MailScreen for MailExplorerScreen {
                     // Quick filter toggles
                     KeyCode::Char('D') => {
                         self.direction = next_direction(self.direction);
-                        self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.request_query();
                     }
                     KeyCode::Char('s') => {
                         self.sort_mode = next_sort(self.sort_mode);
-                        self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.request_query();
                     }
                     KeyCode::Char('a') => {
                         self.ack_filter = next_ack(self.ack_filter);
-                        self.search_dirty = true;
-                        self.debounce_remaining = 0;
+                        self.request_query();
                     }
                     // Toggle pressure board
                     KeyCode::Char('P') => {
@@ -1517,24 +1469,24 @@ impl MailScreen for MailExplorerScreen {
         let current_gen = state.data_generation();
         let dirty = super::dirty_since(&self.last_data_gen, &current_gen);
 
-        // User-driven search (debounce) — NOT gated on data generation
-        // because the user may be typing a new query with no server-side
-        // data change.
-        if self.search_dirty {
-            if self.debounce_remaining > 0 {
-                self.debounce_remaining -= 1;
-            } else {
-                self.execute_query(state);
-            }
+        if dirty.db_stats {
+            self.cached_text_filter = None;
+        }
+        if self.search_dirty && self.search_debounce.is_ready() {
+            self.execute_query(state);
         }
 
-        // Pressure board refresh: user-driven flag AND db_stats change.
-        if self.pressure_mode && self.pressure_dirty && dirty.db_stats {
+        // Opening the board needs a first read even on an idle mailbox.
+        if self.pressure_mode && self.pressure_dirty {
             self.refresh_pressure_board(state);
         }
 
         self.sync_focused_event();
         self.last_data_gen = current_gen;
+    }
+
+    fn prefers_fast_tick(&self, _state: &TuiSharedState) -> bool {
+        self.search_dirty && self.search_debounce.prefers_fast_tick()
     }
 
     fn focused_event(&self) -> Option<&crate::tui_events::MailEvent> {
@@ -1744,8 +1696,7 @@ impl MailScreen for MailExplorerScreen {
             DeepLinkTarget::ExplorerForAgent(name) => {
                 self.agent_filter.clone_from(name);
                 self.direction = Direction::Inbound;
-                self.search_dirty = true;
-                self.debounce_remaining = 0;
+                self.request_query();
                 true
             }
             _ => false,
@@ -2509,6 +2460,140 @@ mod tests {
         assert!(screen.entries.is_empty());
         assert!(screen.search_dirty);
         assert_eq!(screen.agent_filter, "");
+    }
+
+    #[test]
+    fn typed_explorer_search_coalesces_edits_until_elapsed_and_returns_to_idle() {
+        use std::time::{Duration, Instant};
+        let state = TuiSharedState::new(&broken_db_config());
+        let mut screen = MailExplorerScreen::new();
+        screen.search_dirty = false;
+        assert!(!screen.prefers_fast_tick(&state));
+
+        for ch in ['/', 'a'] {
+            screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char(ch))), &state);
+        }
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now() + Duration::from_secs(60));
+        for tick in 1..=10 {
+            screen.tick(tick, &state);
+        }
+        assert!(state.screen_diagnostics_since(0).is_empty());
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('b'))), &state);
+        assert_eq!(screen.search_input.value(), "ab");
+        assert!(screen.prefers_fast_tick(&state));
+        screen.search_debounce.deadline = Some(Instant::now() - Duration::from_millis(1));
+        screen.tick(11, &state);
+        assert!(screen.db_context_unavailable);
+        assert!(!screen.prefers_fast_tick(&state));
+        for tick in 12..=32 {
+            screen.tick(tick, &state);
+        }
+        assert_eq!(state.screen_diagnostics_since(0).len(), 1);
+
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('c'))), &state);
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Enter)), &state);
+        assert!(screen.search_debounce.is_ready());
+        assert!(screen.prefers_fast_tick(&state));
+        screen.tick(33, &state);
+        assert_eq!(state.screen_diagnostics_since(0).len(), 2);
+        assert!(!screen.prefers_fast_tick(&state));
+    }
+
+    #[test]
+    fn explorer_text_search_reads_the_displayed_archive_and_rebinds_on_mailbox_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = mcp_agent_mail_core::Config {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
+                &dir.path().join("missing.sqlite3"),
+            ),
+            storage_root: dir.path().join("archive"),
+            ..Default::default()
+        };
+        let project = config.storage_root.join("projects/alpha");
+        let messages = project.join("messages/2026/04");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"alpha","human_key":"/alpha","created_at":0}"#,
+        )
+        .unwrap();
+        for (id, subject) in [(1, "orchard"), (2, "meadow")] {
+            let header = serde_json::json!({
+                "id": id, "from": "BlueLake", "to": ["RedFox"], "subject": subject,
+                "importance": "normal", "created_ts": "2026-04-01T12:00:00Z"
+            });
+            std::fs::write(
+                messages.join(format!("2026-04-01T12-00-00Z__{subject}__{id}.md")),
+                format!("---json\n{header}\n---\n\n{subject}\n"),
+            )
+            .unwrap();
+        }
+        let state = TuiSharedState::new(&config);
+        let mut screen = MailExplorerScreen::new();
+        screen.direction = Direction::Outbound;
+        screen.search_input.set_value("orchard");
+        screen.tick(1, &state);
+        assert_eq!(screen.last_error, None);
+        assert_eq!(screen.entries.len(), 1);
+        assert_eq!(screen.entries[0].subject, "orchard");
+        assert!(screen.focused_event().is_some());
+        assert!(!dir.path().join("missing.sqlite3").exists());
+        assert!(!config.storage_root.join("search_index").exists());
+
+        screen.search_input.set_value("absenttoken");
+        screen.request_query();
+        screen.tick(2, &state);
+        assert_eq!(screen.last_error, None);
+        assert!(screen.entries.is_empty());
+        assert!(screen.focused_event().is_none());
+
+        screen.search_input.set_value("meadow");
+        screen.request_query();
+        screen.tick(3, &state);
+        assert_eq!(screen.entries.len(), 1);
+        assert_eq!(screen.entries[0].subject, "meadow");
+        let mut other = state.config_snapshot();
+        other.storage_root = dir.path().join("elsewhere").display().to_string();
+        state.update_config_snapshot(other);
+        screen.request_query();
+        screen.tick(4, &state);
+        assert!(screen.db_context_unavailable);
+        assert!(screen.cached_text_filter.is_none());
+        assert!(screen.entries.is_empty());
+        assert_eq!(screen.stats.outbound_count, 0);
+        assert!(screen.focused_event().is_none());
+    }
+
+    #[test]
+    fn explorer_query_error_only_preserves_results_for_the_same_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("incomplete.sqlite3");
+        let conn = DbConn::open_file(path.to_str().unwrap()).unwrap();
+        conn.execute_raw("CREATE TABLE messages (id INTEGER PRIMARY KEY)")
+            .unwrap();
+        drop(conn);
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&path),
+            storage_root: dir.path().to_path_buf(),
+            ..Default::default()
+        });
+        let mut screen = MailExplorerScreen::new();
+        screen.entries = vec![test_entry(42, 100, Direction::Outbound)];
+        screen.last_loaded_query_signature = Some(screen.current_query_signature());
+        screen.tick(1, &state);
+        assert!(!screen.db_context_unavailable);
+        assert!(screen.last_error.is_some());
+        assert_eq!(screen.entries.len(), 1);
+        assert!(screen.focused_event().is_some());
+
+        screen.receive_deep_link(&DeepLinkTarget::ExplorerForAgent("BlueLake".to_string()));
+        screen.tick(2, &state);
+        assert!(screen.last_error.is_some());
+        assert!(screen.entries.is_empty());
+        assert!(screen.focused_event().is_none());
+        assert!(!screen.prefers_fast_tick(&state));
     }
 
     #[test]
@@ -3760,11 +3845,18 @@ mod tests {
         screen.execute_query(&state);
         assert!(screen.db_context_unavailable);
 
-        // db_conn_attempted should be reset to allow retry
-        assert!(
-            !screen.db_conn_attempted,
-            "db_conn_attempted should be reset after failure to allow retry"
-        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("restored.sqlite3");
+        let conn = DbConn::open_file(path.to_str().unwrap()).unwrap();
+        create_explorer_query_schema(&conn);
+        drop(conn);
+        let mut restored = state.config_snapshot();
+        restored.raw_database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&path);
+        restored.storage_root = dir.path().display().to_string();
+        state.update_config_snapshot(restored);
+        screen.execute_query(&state);
+        assert!(!screen.db_context_unavailable);
+        assert_eq!(screen.last_error, None);
     }
 
     #[test]

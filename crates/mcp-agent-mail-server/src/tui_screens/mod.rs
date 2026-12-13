@@ -77,6 +77,59 @@ impl SearchDebounce {
     }
 }
 
+/// Keep scope lookups, search candidates and displayed rows on the same
+/// observed mailbox. An archive fallback owns a private SQLite file whose
+/// lifetime must cover both the synchronous reads and search service calls.
+struct SearchMailbox {
+    db: crate::ObservabilitySyncDb,
+    database_url: String,
+    storage_root: String,
+}
+
+impl SearchMailbox {
+    fn open(
+        cfg: &crate::tui_bridge::ConfigSnapshot,
+        context: &str,
+    ) -> Result<Option<Self>, String> {
+        let db = crate::open_observability_sync_db_connection(
+            &cfg.raw_database_url,
+            std::path::Path::new(&cfg.storage_root),
+            context,
+        )?;
+        Ok(db.map(|db| Self {
+            db,
+            database_url: cfg.raw_database_url.clone(),
+            storage_root: cfg.storage_root.clone(),
+        }))
+    }
+
+    fn matches(&self, cfg: &crate::tui_bridge::ConfigSnapshot) -> bool {
+        self.database_url == cfg.raw_database_url && self.storage_root == cfg.storage_root
+    }
+
+    fn query_pool(&self) -> Result<mcp_agent_mail_db::DbPool, String> {
+        let config = mcp_agent_mail_db::DbPoolConfig {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(std::path::Path::new(
+                &self.db.sqlite_path,
+            )),
+            storage_root: Some(self.storage_root.clone().into()),
+            min_connections: 0,
+            max_connections: 4,
+            run_migrations: false,
+            ..Default::default()
+        };
+        if let Some(primary) = &self.db.archive_primary_path {
+            // Never retain a temporary DB in the process-wide pool cache.
+            // Its private lexical index must not replace the live index.
+            mcp_agent_mail_db::create_query_only_pool(&config)
+                .map(|pool| pool.with_search_identity_path(primary))
+        } else {
+            mcp_agent_mail_db::get_or_create_live_query_only_pool(&config)
+        }
+        .map_err(|error| format!("failed to open search pool: {error}"))
+    }
+}
+
 /// Zero-allocation case-insensitive string comparison for sort comparators.
 /// Folds ASCII bytes to lowercase on the fly — no heap allocation per call.
 #[inline]
