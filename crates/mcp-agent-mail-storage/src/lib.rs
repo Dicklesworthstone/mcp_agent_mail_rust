@@ -2048,13 +2048,14 @@ fn finish_direct_write(
         .storage
         .archive_direct_write_latency_us
         .record(duration_as_micros_u64(started.elapsed()));
-    // A reservation refused for contention changed nothing and, like a refused
-    // admission of any other op, is not an archive failure.
-    let contended_reservation = matches!(op, WriteOp::FileReservation { .. })
-        && matches!(
-            &result,
-            Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
-        );
+    // Failing to acquire project ownership is not evidence of Git damage.
+    let project_busy = matches!(
+        op,
+        WriteOp::FileReservation { .. } | WriteOp::AgentProfile { .. }
+    ) && matches!(
+        &result,
+        Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
+    );
     // A request abandoning admission is not evidence that its archive failed.
     // Keep the failed-request counters, but do not let cancelled callers trip
     // the archive breaker or trigger recovery of a healthy repository. An
@@ -2066,7 +2067,7 @@ fn finish_direct_write(
             &result,
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
         );
-    if !contended_reservation
+    if !project_busy
         && !cancelled_reservation
         && !matches!(
             &result,
@@ -5491,24 +5492,33 @@ fn wbq_execute_op(op: &WriteOp, log_context: &'static str) -> Result<()> {
     // other's, the swarm-scale p99 of ~25 s.
     // Immutable messages release their window during retry backoff; every
     // attempt rechecks canonical identity under its project lock.
-    // Mutable profiles/signals retain one window across retries so an older
-    // failed write cannot interleave with and replace a newer publication.
-    let _mutation = if matches!(
+    // Keep mutable writes ordered across retries. Profiles transfer ownership
+    // of their window here only after both project locks have been acquired.
+    // A busy project must not pin the global fence while waiting to start.
+    let mut mutation = if matches!(
         op,
-        WriteOp::FileReservation { .. } | WriteOp::MessageBundle { .. }
+        WriteOp::NotificationSignal { .. } | WriteOp::ClearSignal { .. }
     ) {
-        None
-    } else {
         Some(ArchiveMutationGuard::begin_at(write_op_storage_root(op)))
+    } else {
+        None
     };
     let mut attempts = 0;
     loop {
-        let result = wbq_execute_op_inner(op);
+        let result = wbq_execute_op_inner(op, &mut mutation);
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
                 attempts += 1;
-                if attempts >= 3 {
+                // A profile already spent its project admission budget, or
+                // must defer because its caller owns the publication window.
+                // Never sleep on a project refusal while retaining that fence.
+                let profile_busy = matches!(op, WriteOp::AgentProfile { .. })
+                    && matches!(
+                        &e,
+                        StorageError::LockContention { .. } | StorageError::LockTimeout(_)
+                    );
+                if attempts >= 3 || profile_busy {
                     return Err(e);
                 }
                 match &e {
@@ -5530,7 +5540,7 @@ fn wbq_execute_op(op: &WriteOp, log_context: &'static str) -> Result<()> {
     }
 }
 
-fn wbq_execute_op_inner(op: &WriteOp) -> Result<()> {
+fn wbq_execute_op_inner(op: &WriteOp, mutation: &mut Option<ArchiveMutationGuard>) -> Result<()> {
     #[cfg(test)]
     wbq_run_before_execute_test_hook();
 
@@ -5562,7 +5572,7 @@ fn wbq_execute_op_inner(op: &WriteOp) -> Result<()> {
             agent_json,
         } => {
             let archive = ensure_archive(config, project_slug)?;
-            write_agent_profile_with_config(&archive, config, agent_json)
+            write_agent_profile_admitted(&archive, config, agent_json, mutation)
         }
         WriteOp::FileReservation {
             project_slug,
@@ -12651,6 +12661,93 @@ fn committed_agent_profile_publication(
         .map_err(StorageError::from)
 }
 
+#[cfg(test)]
+thread_local! {
+    static PROFILE_PROJECT_BUSY_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Never sleep on a project's mutex or advisory lock under the global fence.
+/// An enclosing writer cannot give back its own window, so it must defer on
+/// contention. An ordinary writer may wait outside, then acquire both locks
+/// afresh. No profile bytes, HEAD evidence or lifecycle state cross that wait.
+fn with_profile_publication<T>(
+    archive: &ProjectArchive,
+    retained: &mut Option<ArchiveMutationGuard>,
+    publish: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let nested = ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get) != 0;
+    let repo_root = archive_repo_root_checked(archive)?;
+    let process_lock = archive_process_lock(archive)?;
+    let path = archive_project_root_checked(archive)?.join(".archive.lock");
+    let started = Instant::now();
+    let deadline = started + FileLock::new(path.clone()).timeout;
+    loop {
+        let mutation = ArchiveMutationGuard::begin_at(repo_root);
+        let mut lock = FileLock::new(path.clone())
+            .without_message_tree_mutation()
+            .with_timeout(Duration::ZERO)
+            .with_max_retries(0);
+        let process = match process_lock.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => Ok(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(StorageError::LockContention {
+                message: "agent profile project lock busy".to_string(),
+            }),
+        };
+        let busy = match process.and_then(|process| lock.acquire().map(|()| process)) {
+            Ok(_process) => {
+                mcp_agent_mail_core::global_metrics()
+                    .storage
+                    .archive_lock_wait_us
+                    .record(duration_as_micros_u64(started.elapsed()));
+                // Once publication starts, retain the same fence across WBQ
+                // retries. Never replace an outer guard with a nested one.
+                if !nested {
+                    *retained = Some(mutation);
+                }
+                let result = publish();
+                lock.release()?;
+                return result;
+            }
+            Err(error @ (StorageError::LockContention { .. } | StorageError::LockTimeout(_)))
+                if !nested =>
+            {
+                error
+            }
+            Err(error) => return Err(error),
+        };
+        drop(mutation);
+        #[cfg(test)]
+        if let Some(hook) = PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
+        // Wait for the contended layer only. Release the probe before the
+        // next fence acquisition to preserve the global -> project order.
+        while matches!(
+            process_lock.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ) {
+            if Instant::now() >= deadline {
+                return Err(busy);
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(busy);
+        }
+        if matches!(busy, StorageError::LockTimeout(_)) {
+            let mut probe = FileLock::new(path.clone())
+                .without_message_tree_mutation()
+                .with_timeout(remaining)
+                .with_max_retries(0);
+            probe.acquire_existing_parent()?;
+            probe.release()?;
+        }
+    }
+}
+
 /// Write an agent's profile.json using explicit config for author info.
 ///
 /// Permanent lifecycle evidence in both the working file and Git HEAD is
@@ -12660,6 +12757,15 @@ pub fn write_agent_profile_with_config(
     archive: &ProjectArchive,
     config: &Config,
     agent: &serde_json::Value,
+) -> Result<()> {
+    write_agent_profile_admitted(archive, config, agent, &mut None)
+}
+
+fn write_agent_profile_admitted(
+    archive: &ProjectArchive,
+    config: &Config,
+    agent: &serde_json::Value,
+    retained: &mut Option<ArchiveMutationGuard>,
 ) -> Result<()> {
     let name = agent
         .get("name")
@@ -12671,8 +12777,7 @@ pub fn write_agent_profile_with_config(
     // Keep ordinary profile writes in the same cross-process critical section
     // as lifecycle reconciliation. The publication fence precedes the project
     // lock, matching every other archive writer's lock order.
-    let _mutation = ArchiveMutationGuard::begin_at(repo_root);
-    let rel = with_project_lock_inner(archive, true, false, || {
+    let rel = with_profile_publication(archive, retained, || {
         let project_root = archive_project_root_checked(archive)?;
         let profile_dir = project_root.join("agents").join(name);
         let profile_path = profile_dir.join("profile.json");
@@ -12727,8 +12832,8 @@ fn write_agent_reaper_exemption_with_config(
     }
 
     let repo_root = archive_repo_root_checked(archive)?;
-    let _mutation = ArchiveMutationGuard::begin_at(repo_root);
-    let changed_path = with_project_lock_inner(archive, true, false, || {
+    let mut retained = None;
+    let changed_path = with_profile_publication(archive, &mut retained, || {
         let project_root = archive_project_root_checked(archive)?;
         let profile_dir = project_root.join("agents").join(name);
         // ensure_dir's fast cache is not authority for a subsequent read.
@@ -22916,6 +23021,85 @@ mod tests {
         profile
     }
 
+    #[test]
+    fn wbq_profile_waits_outside_fence_and_rechecks_lifecycle_after_admission() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_profile_waits_outside_fence_and_rechecks_lifecycle_after_admission",
+        ) {
+            return;
+        }
+        for foreign in [false, true] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "busy-profile").unwrap();
+            let other = ensure_archive(&config, "other-profile").unwrap();
+            let process = archive_process_lock(&archive).unwrap();
+            let process_owner = (!foreign).then(|| process.lock().unwrap());
+            let file_owner = foreign.then(|| {
+                let mut file = FileLock::new(archive.lock_path.clone());
+                file.acquire().unwrap();
+                file
+            });
+            let op = WriteOp::AgentProfile {
+                config: config.clone(),
+                project_slug: archive.slug.clone(),
+                agent_json: publication_agent_profile(),
+            };
+            let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| {
+                    *slot.borrow_mut() = Some(Box::new(move || {
+                        assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                        busy_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(15)).unwrap();
+                    }));
+                });
+                wbq_execute_envelopes(&[WbqOpEnvelope {
+                    enqueued_at: Instant::now(),
+                    op: Box::new(op),
+                }])
+            });
+
+            // A real project-lock refusal reached the wait boundary. While
+            // that same owner remains, a different project must publish.
+            busy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(archive_mutations_active(), 0);
+            write_agent_profile_with_config(&other, &config, &publication_agent_profile()).unwrap();
+            flush_async_commits();
+            assert!(!committed_publication_profile(&other).is_empty());
+            assert!(!archive.root.join("agents/BlueLake/profile.json").exists());
+            drop(process_owner);
+            drop(file_owner);
+            if foreign {
+                // A newer terminal lifecycle wins the race for this project.
+                write_agent_profile_with_config(
+                    &archive,
+                    &config,
+                    &publication_deregistered_profile(),
+                )
+                .unwrap();
+                flush_async_commits();
+            }
+            resume_tx.send(()).unwrap();
+            let result = worker.join().unwrap();
+            if foreign {
+                assert!(
+                    matches!(result, Err(StorageError::InvalidPath(_))),
+                    "{result:?}"
+                );
+            } else {
+                result.unwrap();
+            }
+            flush_async_commits();
+            let profile = read_agent_profile(&archive, "BlueLake").unwrap().unwrap();
+            assert_eq!(profile["deregistered_at"].is_string(), foreign);
+            let committed: serde_json::Value =
+                serde_json::from_slice(&committed_publication_profile(&archive)).unwrap();
+            assert_eq!(profile, committed);
+        }
+    }
+
     fn committed_publication_profile(archive: &ProjectArchive) -> Vec<u8> {
         let repo = Repository::open(&archive.repo_root).unwrap();
         let tree = repo.head().unwrap().peel_to_tree().unwrap();
@@ -32669,7 +32853,7 @@ mod tests {
             let inject_panic: Box<dyn FnOnce()> = Box::new(move || {
                 // Materialize only the first message before the batch fails.
                 // All its ops still need verification, including this one.
-                wbq_execute_op_inner(&partial_op).unwrap();
+                wbq_execute_op_inner(&partial_op, &mut None).unwrap();
                 let _: Result<()> = with_project_lock(&panic_archive, || {
                     panic!("injected archive writer panic after partial materialization");
                 });
