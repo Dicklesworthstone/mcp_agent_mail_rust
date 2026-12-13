@@ -10675,11 +10675,13 @@ async fn ensure_message_participants_active_in_tx(
     tracked: &TrackedConnection<'_>,
     sender_id: i64,
     recipients: &[(i64, &str)],
-) -> Outcome<(), DbError> {
+) -> Outcome<HashMap<i64, AgentLifecycle>, DbError> {
     let mut participant_ids = Vec::with_capacity(recipients.len().saturating_add(1));
     participant_ids.push(sender_id);
+    // The send entry point already deduplicated recipients by agent id.
+    // Only a self-delivery can repeat the sender we just put first.
     for &(agent_id, _) in recipients {
-        if !participant_ids.contains(&agent_id) {
+        if agent_id != sender_id {
             participant_ids.push(agent_id);
         }
     }
@@ -10920,6 +10922,12 @@ async fn ensure_cross_project_message_contacts_in_tx(
     Outcome::Ok(())
 }
 
+struct AgentLifecycle {
+    name: Option<String>,
+    retired_at: Option<i64>,
+    deregistered_at: Option<i64>,
+}
+
 /// Revalidate distinct agent identities at the same transaction boundary as
 /// the new work they authorize. Reservations and contacts additionally require
 /// participants to belong to their project; cached tool-layer checks are insufficient.
@@ -10928,8 +10936,8 @@ async fn ensure_agents_active_in_tx(
     tracked: &TrackedConnection<'_>,
     agent_ids: &[i64],
     project_id: Option<i64>,
-) -> Outcome<(), DbError> {
-    let mut states: HashMap<i64, (String, Option<i64>, Option<i64>)> = HashMap::new();
+) -> Outcome<HashMap<i64, AgentLifecycle>, DbError> {
+    let mut states = HashMap::with_capacity(agent_ids.len());
     for chunk in agent_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
         let mut sql = format!(
             "SELECT a.id, a.name, a.retired_at, d.deregistered_at, d.agent_id \
@@ -10953,13 +10961,10 @@ async fn ensure_agents_active_in_tx(
             let Some(agent_id) = row.get(0).and_then(value_as_i64) else {
                 continue;
             };
-            let name = row
-                .get(1)
-                .and_then(|value| match value {
-                    Value::Text(name) => Some(name.clone()),
-                    _ => None,
-                })
-                .unwrap_or_else(|| format!("agent-{agent_id}"));
+            let name = match row.get(1) {
+                Some(Value::Text(name)) => Some(name.clone()),
+                _ => None,
+            };
             let retired_at = match decode_lifecycle_timestamp(row.get(2), "agents.retired_at", true)
             {
                 Ok(timestamp) => timestamp,
@@ -10983,25 +10988,42 @@ async fn ensure_agents_active_in_tx(
                     ));
                 }
             };
-            states.insert(agent_id, (name, retired_at, deregistered_at));
+            states.insert(
+                agent_id,
+                AgentLifecycle {
+                    name,
+                    retired_at,
+                    deregistered_at,
+                },
+            );
         }
     }
 
     for agent_id in agent_ids {
-        let Some((name, retired_at, deregistered_at)) = states.remove(agent_id) else {
+        let Some(agent) = states.get(agent_id) else {
             let identifier = project_id.map_or_else(
                 || agent_id.to_string(),
                 |project_id| format!("{agent_id} in project {project_id}"),
             );
             return Outcome::Err(DbError::not_found("Agent", identifier));
         };
-        if let Some(timestamp) = deregistered_at {
+        // Only diagnostics may use a synthetic name. A message envelope
+        // must have the actual name from this transaction's snapshot.
+        let diagnostic_name = || {
+            agent
+                .name
+                .clone()
+                .unwrap_or_else(|| format!("agent-{agent_id}"))
+        };
+        if let Some(timestamp) = agent.deregistered_at {
+            let name = diagnostic_name();
             return Outcome::Err(DbError::invalid(
                 "agent_deregistered",
                 format!("Agent '{name}' was deregistered at {timestamp}"),
             ));
         }
-        if let Some(timestamp) = retired_at {
+        if let Some(timestamp) = agent.retired_at {
+            let name = diagnostic_name();
             return Outcome::Err(DbError::invalid(
                 "agent_retired",
                 format!("Agent '{name}' was retired at {timestamp}"),
@@ -11009,7 +11031,7 @@ async fn ensure_agents_active_in_tx(
         }
     }
 
-    Outcome::Ok(())
+    Outcome::Ok(states)
 }
 
 const INSERT_MESSAGE_RECIPIENT_SQL: &str = "INSERT INTO message_recipients \
@@ -11108,7 +11130,7 @@ async fn create_message_with_recipients_tx(
         );
         return Outcome::Ok(None);
     };
-    try_in_tx!(
+    let mut participants = try_in_tx!(
         cx,
         tracked,
         ensure_message_participants_active_in_tx(cx, tracked, sender_id, recipients).await
@@ -11162,39 +11184,25 @@ async fn create_message_with_recipients_tx(
         });
     }
 
-    // Fetch recipient names to build recipients_json
+    // Reuse the names checked with lifecycle eligibility. Walk the original
+    // recipient order, independent of SQL result order and bind chunking.
     let mut to_names = Vec::new();
     let mut cc_names = Vec::new();
     let mut bcc_names = Vec::new();
-
-    if !recipients.is_empty() {
-        let mut name_map = std::collections::HashMap::new();
-        for chunk in recipients.chunks(MAX_IN_CLAUSE_ITEMS) {
-            let ph = placeholders(chunk.len());
-            let lookup_sql = format!("SELECT id, name FROM agents WHERE id IN ({ph})");
-            let params: Vec<Value> = chunk.iter().map(|(id, _)| Value::BigInt(*id)).collect();
-            let agent_rows = try_in_tx!(
-                cx,
-                tracked,
-                map_sql_outcome(traw_query(cx, tracked, &lookup_sql, &params).await)
-            );
-            for r in agent_rows {
-                if let (Ok(id), Ok(name)) = (r.get_as::<i64>(0), r.get_as::<String>(1)) {
-                    name_map.insert(id, name);
-                }
-            }
-        }
-
-        for (id, kind) in recipients {
-            if let Some(name) = name_map.get(id) {
-                match *kind {
-                    "cc" => cc_names.push(name.clone()),
-                    "bcc" => bcc_names.push(name.clone()),
-                    _ => to_names.push(name.clone()),
-                }
-            }
+    for (id, kind) in recipients {
+        let Some(name) = participants.remove(id).and_then(|agent| agent.name) else {
+            rollback_tx(cx, tracked).await;
+            return Outcome::Err(DbError::Schema(format!(
+                "missing recipient name for agent {id}"
+            )));
+        };
+        match *kind {
+            "cc" => cc_names.push(name),
+            "bcc" => bcc_names.push(name),
+            _ => to_names.push(name),
         }
     }
+    drop(participants);
 
     // GH#282: the shared-mailbox address appears in the slot the sender used,
     // so every reader of the envelope (and the archive frontmatter) shows that
@@ -36295,6 +36303,11 @@ mod tests {
             .into_result()
             .expect("create message with a duplicated recipient id must succeed");
 
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&message.recipients_json).unwrap(),
+                serde_json::json!({"to": ["GreenStone", "PurpleElk"], "cc": [], "bcc": []})
+            );
+
             let message_id = message.id.expect("message id");
             let rows = list_message_recipients_by_message(&cx, &pool, project_id, message_id)
                 .await
@@ -42010,6 +42023,7 @@ mod tests {
             let harness = Harness::with_seed(17, "inbox_stats_chunking");
             let recipient_names = harness.agent_names(SQLITE_MAX_BIND_PARAMS + 1);
             let mut recipients = Vec::with_capacity(recipient_names.len());
+            let mut expected_names = Vec::with_capacity(recipient_names.len());
             let mut first_recipient_id = None;
             let mut last_recipient_id = None;
             for name in recipient_names {
@@ -42027,12 +42041,13 @@ mod tests {
                 .into_result()
                 .expect("create recipient");
                 let agent_id = agent.id.expect("recipient id");
+                expected_names.push(agent.name);
                 first_recipient_id.get_or_insert(agent_id);
                 last_recipient_id = Some(agent_id);
                 recipients.push((agent_id, "to"));
             }
 
-            create_message_with_recipients(
+            let message = create_message_with_recipients(
                 &cx,
                 &pool,
                 project_id,
@@ -42048,6 +42063,13 @@ mod tests {
             .await
             .into_result()
             .expect("create message for many recipients");
+            let envelope: serde_json::Value =
+                serde_json::from_str(&message.recipients_json).expect("recipients json");
+            assert_eq!(
+                envelope["to"],
+                serde_json::json!(expected_names),
+                "recipient order and names must survive every lifecycle query chunk"
+            );
 
             for recipient_id in [
                 first_recipient_id.expect("first recipient id"),
