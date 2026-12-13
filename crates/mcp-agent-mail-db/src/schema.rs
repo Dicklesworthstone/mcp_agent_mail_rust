@@ -956,13 +956,10 @@ pub(crate) fn migration_sql_statements(migration: &Migration) -> Vec<&str> {
         RELEVANT_LEXICAL_IDENTITY_STATEMENTS.to_vec()
     } else if migration.id == INBOX_DELIVERY_CURSOR_SEEK_MIGRATION {
         INBOX_DELIVERY_CURSOR_SEEK_STATEMENTS.to_vec()
-    } else if migration.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
-        && migration.up == RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n")
+    } else if let Some(statements) = contact_trigger_replacement(&migration.id)
+        && migration.up == statements.join(";\n")
     {
-        RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS
-            .iter()
-            .map(String::as_str)
-            .collect()
+        statements.iter().map(String::as_str).collect()
     } else {
         vec![migration_execution_sql(migration)]
     }
@@ -1162,8 +1159,8 @@ pub(crate) fn validate_multi_statement_migration_schema(
         Ok(())
     } else if migration.id == RELEVANT_LEXICAL_IDENTITY_MIGRATION {
         validate_relevant_lexical_identity_schema(migration, rows)
-    } else if migration.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION {
-        if migration.up != RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS.join(";\n") {
+    } else if let Some(statements) = contact_trigger_replacement(&migration.id) {
+        if migration.up != statements.join(";\n") {
             return Err(SqlError::Custom(
                 "contact recovery source migration definition differs from its checked statements"
                     .to_string(),
@@ -1357,6 +1354,7 @@ const RECOVERY_CONTACT_SOURCE_V39_SQL: &str = "FROM agents a JOIN projects ap ON
      AND b.id = NEW.b_agent_id AND b.project_id = NEW.b_project_id";
 
 pub(crate) const RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION: &str = "v39_recovery_contact_source_join";
+pub(crate) const RECOVERY_CONTACT_LOOKUP_MIGRATION: &str = "v42_recovery_contact_endpoint_lookups";
 
 static RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS: std::sync::LazyLock<[String; 4]> =
     std::sync::LazyLock::new(|| {
@@ -1368,7 +1366,57 @@ static RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS: std::sync::LazyLock<[String; 4]>
         ]
     });
 
+static RECOVERY_CONTACT_LOOKUP_STATEMENTS: std::sync::LazyLock<[String; 4]> =
+    std::sync::LazyLock::new(|| {
+        [
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_insert".to_string(),
+            recovery_contact_lookup_trigger(false),
+            "DROP TRIGGER IF EXISTS trg_recovery_contact_update".to_string(),
+            recovery_contact_lookup_trigger(true),
+        ]
+    });
+
+fn contact_trigger_replacement(id: &str) -> Option<&'static [String; 4]> {
+    match id {
+        RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION => Some(&RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS),
+        RECOVERY_CONTACT_LOOKUP_MIGRATION => Some(&RECOVERY_CONTACT_LOOKUP_STATEMENTS),
+        _ => None,
+    }
+}
+
+// Keep the exact text of the v38/v39 migrations for installed ledgers.
 fn recovery_contact_outbox_trigger(update: bool, source: &str) -> String {
+    contact_snapshot_trigger(
+        update,
+        &format!("NOT EXISTS (SELECT 1 {source})"),
+        &format!(
+            "a.id, a.name, ap.id, ap.slug, ap.human_key, \
+             b.id, b.name, bp.id, bp.slug, bp.human_key {source}"
+        ),
+    )
+}
+
+// GH#427: the native engine can materialize the entire agent cross product
+// before applying v39's WHERE clause. Validate each endpoint by primary key
+// before replacing any pending snapshot, even with foreign keys disabled.
+// The projection has no FROM clause and always emits exactly one row.
+fn recovery_contact_lookup_trigger(update: bool) -> String {
+    contact_snapshot_trigger(
+        update,
+        "NOT EXISTS (SELECT 1 FROM agents WHERE id = NEW.a_agent_id AND project_id = NEW.a_project_id) \
+         OR NOT EXISTS (SELECT 1 FROM projects WHERE id = NEW.a_project_id) \
+         OR NOT EXISTS (SELECT 1 FROM agents WHERE id = NEW.b_agent_id AND project_id = NEW.b_project_id) \
+         OR NOT EXISTS (SELECT 1 FROM projects WHERE id = NEW.b_project_id)",
+        "NEW.a_agent_id, (SELECT name FROM agents WHERE id = NEW.a_agent_id), \
+         NEW.a_project_id, (SELECT slug FROM projects WHERE id = NEW.a_project_id), \
+         (SELECT human_key FROM projects WHERE id = NEW.a_project_id), \
+         NEW.b_agent_id, (SELECT name FROM agents WHERE id = NEW.b_agent_id), \
+         NEW.b_project_id, (SELECT slug FROM projects WHERE id = NEW.b_project_id), \
+         (SELECT human_key FROM projects WHERE id = NEW.b_project_id)",
+    )
+}
+
+fn contact_snapshot_trigger(update: bool, missing_endpoint: &str, endpoints: &str) -> String {
     let (event, suffix, changed) = if update {
         (
             "UPDATE",
@@ -1386,7 +1434,7 @@ fn recovery_contact_outbox_trigger(update: bool, source: &str) -> String {
         "CREATE TRIGGER IF NOT EXISTS trg_recovery_contact_{suffix} \
          AFTER {event} ON agent_links{changed} BEGIN \
              SELECT RAISE(ABORT, 'recovery contact source identity is missing') \
-             WHERE NOT EXISTS (SELECT 1 {source}); \
+             WHERE {missing_endpoint}; \
              DELETE FROM recovery_contact_outbox \
              WHERE from_agent_id = NEW.a_agent_id AND to_agent_id = NEW.b_agent_id; \
              INSERT INTO recovery_contact_outbox \
@@ -1394,8 +1442,7 @@ fn recovery_contact_outbox_trigger(update: bool, source: &str) -> String {
                   from_agent_id, from_agent_name, from_project_id, from_project_slug, from_project_human_key, \
                   to_agent_id, to_agent_name, to_project_id, to_project_slug, to_project_human_key) \
              SELECT NEW.id, NEW.status, NEW.reason, NEW.created_ts, NEW.updated_ts, NEW.expires_ts, \
-                    a.id, a.name, ap.id, ap.slug, ap.human_key, \
-                    b.id, b.name, bp.id, bp.slug, bp.human_key {source}; \
+                    {endpoints}; \
          END"
     )
 }
@@ -3530,6 +3577,13 @@ pub fn schema_migrations() -> Vec<Migration> {
         ));
     }
 
+    migrations.push(Migration::new(
+        RECOVERY_CONTACT_LOOKUP_MIGRATION.to_string(),
+        "capture contact recovery snapshots with independent endpoint lookups".to_string(),
+        RECOVERY_CONTACT_LOOKUP_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
+
     // These indexes are also present in the latest static DDL, which gives
     // them generated v1 migration IDs. On an existing pre-v27/v28 database,
     // however, their columns do not exist until the explicit evolution
@@ -5440,6 +5494,7 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
                 | SHARED_CURSOR_LIFECYCLE_MIGRATION
                 | RELEVANT_LEXICAL_IDENTITY_MIGRATION
                 | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                | RECOVERY_CONTACT_LOOKUP_MIGRATION
                 | INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
         ) {
             match migration_set_is_complete(cx, conn, std::slice::from_ref(migration)).await {
@@ -5508,6 +5563,7 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
                         | SHARED_CURSOR_LIFECYCLE_MIGRATION
                         | RELEVANT_LEXICAL_IDENTITY_MIGRATION
                         | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                        | RECOVERY_CONTACT_LOOKUP_MIGRATION
                         | INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
                 ) {
                     execute_checked_multi_statement_migration(cx, conn, migration).await
@@ -6115,23 +6171,26 @@ mod tests {
     }
 
     #[test]
-    fn recovery_contact_source_join_preserves_v38_checksums() {
+    fn recovery_contact_source_upgrades_preserve_historical_checksums() {
         let migrations = schema_migrations_base();
         // Recorded by the v38 binary before the contact-source correction.
         for (id, checksum) in [
             ("v38_trg_recovery_contact_insert", "086d42fcaba0c21e"),
             ("v38_trg_recovery_contact_update", "91193e94dbd1c543"),
+            (RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION, "ea7ead43982e7523"),
         ] {
             let migration = migrations.iter().find(|item| item.id == id).unwrap();
             assert_eq!(migration.checksum(), checksum, "{id}");
         }
-        let replacement = migrations
-            .iter()
-            .find(|item| item.id == RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION)
-            .unwrap();
-        let statements = migration_sql_statements(replacement);
-        assert_eq!(statements.len(), 4);
-        assert_eq!(statements.join(";\n"), replacement.up);
+        for id in [
+            RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION,
+            RECOVERY_CONTACT_LOOKUP_MIGRATION,
+        ] {
+            let replacement = migrations.iter().find(|item| item.id == id).unwrap();
+            let statements = migration_sql_statements(replacement);
+            assert_eq!(statements.len(), 4);
+            assert_eq!(statements.join(";\n"), replacement.up);
+        }
     }
 
     async fn assert_product_recovery_outbox<C: Connection + crate::pool::SyncQuery>(
@@ -6380,7 +6439,7 @@ mod tests {
             "INSERT INTO contact_upgrade_fault VALUES(1)".to_string(),
             format!(
                 "CREATE TRIGGER refuse_contact_upgrade_ledger BEFORE INSERT ON {MIGRATIONS_TABLE_NAME} \
-                 WHEN NEW.id='{RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION}' \
+                 WHEN NEW.id IN ('{RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION}', '{RECOVERY_CONTACT_LOOKUP_MIGRATION}') \
                  AND (SELECT enabled FROM contact_upgrade_fault)=1 \
                  BEGIN SELECT RAISE(ABORT,'fixture contact upgrade ledger failure'); END"
             ),
@@ -6540,7 +6599,121 @@ mod tests {
             .map(|row| row.values().cloned().collect::<Vec<_>>())
             .collect::<Vec<_>>();
         assert_eq!(ledger_after, ledger_before);
-        updated
+        // Upgrade a real recorded v39 mailbox with an unpublished decision.
+        // A failed ledger write must roll back both replacements together.
+        let lookup = schema_migrations_base()
+            .into_iter()
+            .find(|m| m.id == RECOVERY_CONTACT_LOOKUP_MIGRATION)
+            .unwrap();
+        let before_lookup = migration_snapshot();
+        conn.execute(cx, "UPDATE contact_upgrade_fault SET enabled=1", &[])
+            .await
+            .into_result()
+            .unwrap();
+        let error = run_specific_migrations(cx, conn, vec![lookup.clone()])
+            .await
+            .into_result()
+            .expect_err("v42 ledger failure must restore both v39 triggers");
+        assert!(
+            error
+                .to_string()
+                .contains("fixture contact upgrade ledger failure"),
+            "{error}"
+        );
+        assert_eq!(migration_snapshot(), before_lookup);
+        assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
+        conn.execute(cx, "UPDATE contact_upgrade_fault SET enabled=0", &[])
+            .await
+            .into_result()
+            .unwrap();
+        assert_eq!(
+            run_specific_migrations(cx, conn, vec![lookup.clone()])
+                .await
+                .into_result()
+                .unwrap(),
+            [RECOVERY_CONTACT_LOOKUP_MIGRATION]
+        );
+        assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
+        let installed = migration_snapshot();
+        assert_eq!(&installed[1][..ledger_before.len()], &ledger_before);
+        assert_eq!(installed[0].len(), 2);
+        for row in &installed[0] {
+            let Value::Text(sql) = &row[1] else {
+                panic!("expected trigger SQL")
+            };
+            assert!(!sql.to_ascii_uppercase().contains(" JOIN "), "{sql}");
+        }
+        assert!(
+            run_specific_migrations(cx, conn, vec![lookup])
+                .await
+                .into_result()
+                .unwrap()
+                .is_empty()
+        );
+
+        // Both projects exist. A mismatched endpoint must fail independently
+        // of foreign-key enforcement, without losing the pending decision.
+        for sql in [
+            "UPDATE agent_links SET a_project_id=19 WHERE id=93",
+            "UPDATE agent_links SET b_project_id=7 WHERE id=93",
+            "INSERT INTO agent_links(a_project_id,a_agent_id,b_project_id,b_agent_id,created_ts,updated_ts) \
+             VALUES(7,29,19,17,1,1)",
+        ] {
+            let error = conn.execute(cx, sql, &[]).await.into_result().unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("recovery contact source identity is missing"),
+                "{error}"
+            );
+            assert_eq!(recovery_contact_source_join_snapshot(conn), updated);
+        }
+        // Exercise both trigger paths at the GH#427 roster size. Keep this
+        // after the installed SQL check so a reintroduced cross join fails
+        // before a native test worker can materialize millions of pairs.
+        for start in (100..2750).step_by(50) {
+            let batch = (start..start + 50)
+                .map(|id| format!("({id},7,'Other{id}','test','test',1,1)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute(cx, &format!(
+                "INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) VALUES {batch}"
+            ), &[]).await.into_result().unwrap();
+        }
+        conn.execute(cx, "DELETE FROM agent_links WHERE id=93", &[])
+            .await
+            .into_result()
+            .unwrap();
+        conn.execute(
+            cx,
+            "INSERT INTO agent_links(id,a_project_id,a_agent_id,b_project_id,b_agent_id, \
+             status,reason,created_ts,updated_ts,expires_ts) \
+             VALUES(93,7,17,19,29,'pending','upgrade request',30,40,900)",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let fresh = recovery_contact_source_join_snapshot(conn);
+        assert!(fresh.0 > updated.0);
+        assert_eq!(fresh.1, inserted.1);
+        conn.execute(
+            cx,
+            "UPDATE agent_links SET status='pending' WHERE id=93",
+            &[],
+        )
+        .await
+        .into_result()
+        .unwrap();
+        assert_eq!(recovery_contact_source_join_snapshot(conn), fresh);
+        conn.execute(cx,
+            "UPDATE agent_links SET status='blocked',reason='upgrade decision',updated_ts=7,expires_ts=NULL WHERE id=93",
+            &[],
+        ).await.into_result().unwrap();
+        let decision = recovery_contact_source_join_snapshot(conn);
+        assert!(decision.0 > fresh.0);
+        assert_eq!(decision.1, updated.1);
+        decision
     }
 
     #[test]
