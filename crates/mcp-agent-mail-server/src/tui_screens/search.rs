@@ -48,7 +48,9 @@ use crate::tui_persist::{
     ScreenFilterPresetStore, configured_console_persist_path,
     load_screen_filter_presets_or_default, save_screen_filter_presets, screen_filter_presets_path,
 };
-use crate::tui_screens::{DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg, SearchDebounce};
+use crate::tui_screens::{
+    DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg, SearchDebounce, SearchMailbox,
+};
 
 // ──────────────────────────────────────────────────────────────────────
 // Constants
@@ -1437,8 +1439,7 @@ pub struct SearchCockpitScreen {
     query_lab_visible: bool,
 
     // Search state
-    db_conn: Option<DbConn>,
-    _db_snapshot_dir: Option<crate::SnapshotDirGuard>,
+    mailbox: Option<SearchMailbox>,
     metadata_database_url: String,
     db_conn_attempted: bool,
     db_context_unavailable: bool,
@@ -1555,8 +1556,7 @@ impl SearchCockpitScreen {
             active_facet: FacetSlot::DocKind,
             query_help_visible: false,
             query_lab_visible: false,
-            db_conn: None,
-            _db_snapshot_dir: None,
+            mailbox: None,
             metadata_database_url: String::new(),
             db_conn_attempted: false,
             db_context_unavailable: false,
@@ -2117,14 +2117,32 @@ impl SearchCockpitScreen {
         });
     }
 
-    fn ensure_metadata_database_url(&mut self, state: &TuiSharedState) {
-        let cfg = state.config_snapshot();
-        if self.metadata_database_url == cfg.raw_database_url {
-            return;
+    fn bind_search_context(&mut self, cfg: &crate::tui_bridge::ConfigSnapshot) {
+        if self.mailbox.as_ref().is_some_and(|db| !db.matches(cfg))
+            || (!self.metadata_database_url.is_empty()
+                && self.metadata_database_url != cfg.raw_database_url)
+        {
+            // IDs (including pinned project IDs and preview cache keys)
+            // are local to one mailbox. Keep a scoped search constrained
+            // until the operator chooses a project in the new mailbox.
+            self.mailbox = None;
+            self.db_conn_attempted = false;
+            self.scope_project = None;
+            self.scope_label = None;
+            self.last_loaded_search_signature = None;
+            self.last_diagnostics = None;
+            self.focused_synthetic = None;
+            self.clear_search_results_state();
+            *self.rendered_cache.get_mut() = RenderedTextCache::default();
+            self.saved_recipes.clear();
+            self.query_history.clear();
+            self.history_cursor = None;
+            self.recipes_loaded = false;
         }
-
-        self.metadata_database_url = cfg.raw_database_url;
-        self.recipes_loaded = false;
+        if self.metadata_database_url != cfg.raw_database_url {
+            self.metadata_database_url.clone_from(&cfg.raw_database_url);
+            self.recipes_loaded = false;
+        }
     }
 
     fn open_live_metadata_operation_db_connection(&self) -> Result<DbConn, String> {
@@ -2139,32 +2157,19 @@ impl SearchCockpitScreen {
     }
 
     /// Ensure we have DB connections.
-    fn ensure_db_conn(&mut self, state: &TuiSharedState) {
-        if self.db_conn.is_some() || self.db_conn_attempted {
-            self.ensure_metadata_database_url(state);
-            self.ensure_recipes_loaded();
-            return;
-        }
-        self.db_conn_attempted = true;
-        let cfg = state.config_snapshot();
-        match crate::open_observability_sync_db_connection(
-            &cfg.raw_database_url,
-            std::path::Path::new(&cfg.storage_root),
-            "search screen",
-        ) {
-            Ok(Some(db)) => {
-                let (conn, _, snapshot_dir) = db.into_parts();
-                self.db_conn = Some(conn);
-                self._db_snapshot_dir = snapshot_dir;
-            }
-            Ok(None) => {}
-            Err(error) => {
-                tracing::warn!(error = %error, "search screen db bind failed");
+    fn ensure_db_conn(&mut self, cfg: &crate::tui_bridge::ConfigSnapshot) {
+        if !self.db_conn_attempted {
+            self.db_conn_attempted = true;
+            match SearchMailbox::open(cfg, "search screen") {
+                Ok(mailbox) => self.mailbox = mailbox,
+                Err(error) => {
+                    self.mailbox = None;
+                    tracing::warn!(error = %error, "search screen db bind failed");
+                }
             }
         }
-        self.ensure_metadata_database_url(state);
         self.ensure_recipes_loaded();
-        self.db_context_unavailable = self.db_conn.is_none();
+        self.db_context_unavailable = self.mailbox.is_none();
     }
 
     /// Build a `SearchQuery` from the current facet state.
@@ -2205,6 +2210,8 @@ impl SearchCockpitScreen {
     #[allow(clippy::too_many_lines)]
     fn execute_search(&mut self, state: &TuiSharedState) {
         let started = Instant::now();
+        let cfg = state.config_snapshot();
+        self.bind_search_context(&cfg);
         let raw = self.query_input.value().trim().to_string();
         let previous_diagnostics = self.last_diagnostics.clone();
         self.search_exec_count = self.search_exec_count.saturating_add(1);
@@ -2240,9 +2247,8 @@ impl SearchCockpitScreen {
 
         self.highlight_terms = extract_query_terms(&raw);
 
-        self.ensure_db_conn(state);
-        let cfg = state.config_snapshot();
-        let Some(conn) = self.db_conn.take() else {
+        self.ensure_db_conn(&cfg);
+        let Some(mailbox) = self.mailbox.take() else {
             let preserved_stale = self.can_preserve_previous_results_on_failure(&search_signature);
             if preserved_stale {
                 self.last_diagnostics = previous_diagnostics;
@@ -2263,8 +2269,8 @@ impl SearchCockpitScreen {
         };
         self.db_context_unavailable = false;
 
-        let search_result = self.search_current_view(&conn, &raw, &cfg);
-        self.db_conn = Some(conn);
+        let search_result = self.search_current_view(&mailbox, &raw);
+        self.mailbox = Some(mailbox);
 
         let results = match search_result {
             Ok(results) => results,
@@ -2288,8 +2294,7 @@ impl SearchCockpitScreen {
                 // failures while still recovering automatically.  This must
                 // run AFTER search_dirty=false so the retry flag sticks.
                 if is_structural {
-                    self.db_conn = None;
-                    self._db_snapshot_dir = None;
+                    self.mailbox = None;
                     self.db_conn_attempted = false;
                     self.search_dirty = true;
                     self.search_debounce.defer_for(Duration::from_secs(5));
@@ -2447,14 +2452,18 @@ impl SearchCockpitScreen {
         }
     }
 
-    /// Run a search for a single doc kind.
+    /// Resolve the scope and all selected document kinds from one source.
     fn search_current_view(
         &mut self,
-        conn: &DbConn,
+        mailbox: &SearchMailbox,
         raw: &str,
-        cfg: &crate::tui_bridge::ConfigSnapshot,
     ) -> Result<Vec<ResultEntry>, String> {
+        let conn = mailbox.db.conn();
         let (project_id, product_id) = self.resolve_scope(conn)?;
+        let search = (!raw.is_empty())
+            .then(|| UnifiedSearch::new(mailbox, raw))
+            .transpose()
+            .map_err(|error| format!("Search failed: {error}"))?;
         let selected_kind = self.doc_kind_filter.doc_kind();
         let mut results = Vec::new();
         for kind in [DocKind::Message, DocKind::Agent, DocKind::Project] {
@@ -2463,10 +2472,10 @@ impl SearchCockpitScreen {
             }
             results.extend(match kind {
                 DocKind::Message | DocKind::Thread => {
-                    self.search_messages(conn, raw, cfg, project_id, product_id)?
+                    self.search_messages(conn, search.as_ref(), project_id, product_id)?
                 }
                 DocKind::Agent | DocKind::Project => {
-                    Self::search_metadata(conn, raw, cfg, kind, project_id, product_id)?
+                    Self::search_metadata(conn, search.as_ref(), kind, project_id, product_id)?
                 }
             });
         }
@@ -2479,17 +2488,16 @@ impl SearchCockpitScreen {
     fn search_messages(
         &mut self,
         conn: &DbConn,
-        raw: &str,
-        cfg: &crate::tui_bridge::ConfigSnapshot,
+        search: Option<&UnifiedSearch<'_>>,
         project_id: Option<i64>,
         product_id: Option<i64>,
     ) -> Result<Vec<ResultEntry>, String> {
-        if raw.is_empty() {
+        let Some(search) = search else {
             return self.search_messages_recent(conn, project_id, product_id);
-        }
+        };
 
         let mut query = SearchQuery {
-            text: raw.to_string(),
+            text: search.text.to_owned(),
             text_fields: self.field_scope.text_fields(),
             doc_kind: DocKind::Message,
             project_id,
@@ -2510,12 +2518,7 @@ impl SearchCockpitScreen {
             query.thread_id = Some(tid.clone());
         }
 
-        match run_unified_search(
-            &query,
-            self.search_mode,
-            &cfg.raw_database_url,
-            &cfg.storage_root,
-        ) {
+        match run_unified_search(&query, self.search_mode, search) {
             Ok(resp) => {
                 self.last_diagnostics =
                     derive_tui_degraded_diagnostics(resp.explain.as_ref(), self.search_mode);
@@ -2591,13 +2594,12 @@ impl SearchCockpitScreen {
     /// Search agent or project metadata inside the same facet as the messages.
     fn search_metadata(
         conn: &DbConn,
-        raw: &str,
-        cfg: &crate::tui_bridge::ConfigSnapshot,
+        search: Option<&UnifiedSearch<'_>>,
         kind: DocKind,
         project_id: Option<i64>,
         product_id: Option<i64>,
     ) -> Result<Vec<ResultEntry>, String> {
-        if raw.is_empty() {
+        let Some(search) = search else {
             let (select, column, order) = match kind {
                 DocKind::Agent => (
                     "SELECT id, name, task_description, project_id, 0.0 AS score FROM agents",
@@ -2632,21 +2634,16 @@ impl SearchCockpitScreen {
             } else {
                 query_project_rows(conn, &sql, &params)
             };
-        }
+        };
         let query = SearchQuery {
-            text: raw.to_string(),
+            text: search.text.to_owned(),
             doc_kind: kind,
             project_id,
             product_id,
             limit: Some(MAX_RESULTS),
             ..Default::default()
         };
-        match run_unified_search(
-            &query,
-            SearchModeFilter::Auto,
-            &cfg.raw_database_url,
-            &cfg.storage_root,
-        ) {
+        match run_unified_search(&query, SearchModeFilter::Auto, search) {
             Ok(resp) => Ok(map_unified_results(resp.results, &[])),
             Err(e) => Err(format!("Search failed: {e}")),
         }
@@ -3529,6 +3526,9 @@ impl MailScreen for SearchCockpitScreen {
                         return Cmd::None;
                     }
                     KeyCode::Enter => {
+                        // An explicit submit also rechecks archive drift
+                        // when an external writer did not notify the TUI.
+                        self.db_conn_attempted = false;
                         self.search_dirty = true;
                         self.search_debounce.clear();
                         self.focus = Focus::ResultList;
@@ -3771,8 +3771,16 @@ impl MailScreen for SearchCockpitScreen {
     fn tick(&mut self, _tick_count: u64, state: &TuiSharedState) {
         // ── Dirty-state gated data ingestion ────────────────────────
         let current_gen = state.data_generation();
-        // Search is purely user-driven (debounce-gated), so we track
-        // the generation for baseline continuity but do not gate on it.
+        // An archive reconstruction is immutable. Re-evaluate its source on
+        // the next user query after a change, never on background ticks.
+        if current_gen.db_stats_gen != self.last_data_gen.db_stats_gen
+            && self
+                .mailbox
+                .as_ref()
+                .is_some_and(|mailbox| mailbox.db.archive_primary_path.is_some())
+        {
+            self.db_conn_attempted = false;
+        }
 
         if self.search_dirty && self.search_debounce.is_ready() {
             self.execute_search(state);
@@ -4255,21 +4263,36 @@ impl MailScreen for SearchCockpitScreen {
     }
 }
 
+/// One short-lived search session for a submitted text query. Browsing
+/// recent results does not need a runtime, pool or lexical index.
+struct UnifiedSearch<'a> {
+    text: &'a str,
+    pool: mcp_agent_mail_db::DbPool,
+    runtime: asupersync::runtime::Runtime,
+}
+
+impl<'a> UnifiedSearch<'a> {
+    fn new(mailbox: &SearchMailbox, text: &'a str) -> Result<Self, String> {
+        let pool = mailbox.query_pool()?;
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .map_err(|e| format!("failed to initialize async runtime: {e}"))?;
+        Ok(Self {
+            text,
+            pool,
+            runtime,
+        })
+    }
+}
+
 fn run_unified_search(
     query: &SearchQuery,
     mode: SearchModeFilter,
-    database_url: &str,
-    storage_root: &str,
+    search: &UnifiedSearch<'_>,
 ) -> Result<mcp_agent_mail_db::search_planner::SearchResponse, String> {
-    let observed_pool = crate::open_observability_db_pool(
-        database_url,
-        std::path::Path::new(storage_root),
-        "tui unified search",
-    )?;
-    let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
-        .build()
-        .map_err(|e| format!("failed to initialize async runtime: {e}"))?;
-    let cx = runtime.request_cx_with_budget(asupersync::Budget::INFINITE);
+    let cx = search
+        .runtime
+        .request_cx_with_budget(asupersync::Budget::INFINITE);
     let options = SearchOptions {
         scope_ctx: None,
         redaction_policy: None,
@@ -4277,14 +4300,8 @@ fn run_unified_search(
         search_engine: Some(mode.search_engine()),
         surface: None,
     };
-    match runtime.block_on(async {
-        mcp_agent_mail_db::search_service::execute_search(
-            &cx,
-            observed_pool.pool(),
-            query,
-            &options,
-        )
-        .await
+    match search.runtime.block_on(async {
+        mcp_agent_mail_db::search_service::execute_search(&cx, &search.pool, query, &options).await
     }) {
         Outcome::Ok(scoped) => Ok(mcp_agent_mail_db::search_planner::SearchResponse {
             results: scoped.results.into_iter().map(|row| row.result).collect(),
@@ -6512,13 +6529,23 @@ mod tests {
             limit: Some(10),
             ..Default::default()
         };
-        let response = run_unified_search(
-            &query,
-            SearchModeFilter::Auto,
-            &format!("sqlite:///{}", db_path.display()),
-            storage_root.to_string_lossy().as_ref(),
-        )
-        .expect("search response");
+        let cfg = crate::tui_bridge::ConfigSnapshot::from_config(&mcp_agent_mail_core::Config {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&db_path),
+            storage_root,
+            ..Default::default()
+        });
+        let mailbox = SearchMailbox::open(&cfg, "search test").unwrap().unwrap();
+        let session = UnifiedSearch::new(&mailbox, &query.text).unwrap();
+        assert_ne!(
+            session.pool.sqlite_path(),
+            session.pool.search_identity_path()
+        );
+        assert_eq!(
+            session.pool.search_identity_path(),
+            mailbox.db.primary_sqlite_path()
+        );
+        let response =
+            run_unified_search(&query, SearchModeFilter::Auto, &session).expect("search response");
         assert!(
             response
                 .results
@@ -6526,6 +6553,75 @@ mod tests {
                 .any(|result| result.thread_id.as_deref() == Some("thread-search-only")),
             "unified search should query the archive-backed snapshot when the live db is stale"
         );
+    }
+
+    #[test]
+    fn search_all_kinds_keeps_one_archive_source_and_drops_foreign_scope_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = mcp_agent_mail_core::Config {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
+                &dir.path().join("missing.sqlite3"),
+            ),
+            storage_root: dir.path().join("first"),
+            ..Default::default()
+        };
+        write_archive_message(&config.storage_root, "first", "Alice update", "Alice");
+        let state = TuiSharedState::new(&config);
+        let mut screen = SearchCockpitScreen::new();
+        screen.doc_kind_filter = DocKindFilter::All;
+        screen.query_input.set_value("Alice");
+        screen.tick(1, &state);
+        assert_eq!(screen.last_error, None);
+        let first = screen.mailbox.as_ref().unwrap().db.sqlite_path.clone();
+        assert!(
+            screen
+                .results
+                .iter()
+                .any(|row| row.doc_kind == DocKind::Agent)
+        );
+        let project = screen
+            .results
+            .iter()
+            .find(|row| row.doc_kind == DocKind::Message)
+            .and_then(|row| row.project_id)
+            .expect("message from the same archive");
+        assert!(!dir.path().join("missing.sqlite3").exists());
+
+        screen.scope_mode = ScopeMode::Project;
+        screen.scope_project = Some(project);
+        screen.search_dirty = true;
+        screen.tick(2, &state);
+        assert_eq!(screen.last_error, None);
+        assert_eq!(screen.mailbox.as_ref().unwrap().db.sqlite_path, first);
+        assert!(!screen.results.is_empty());
+        assert!(
+            screen
+                .results
+                .iter()
+                .all(|row| row.project_id == Some(project))
+        );
+
+        // The new archive can contain an unrelated project at the same ID.
+        let other = dir.path().join("second");
+        write_archive_message(&other, "second", "Alice update", "Alice");
+        let mut cfg = state.config_snapshot();
+        cfg.storage_root = other.display().to_string();
+        state.update_config_snapshot(cfg);
+        screen.search_dirty = true;
+        screen.tick(3, &state);
+        assert_eq!(screen.scope_mode, ScopeMode::Project);
+        assert_eq!(screen.scope_project, None);
+        assert!(
+            screen
+                .last_error
+                .as_deref()
+                .unwrap()
+                .contains("needs a project")
+        );
+        assert!(screen.results.is_empty());
+        assert!(screen.focused_event().is_none());
+        assert!(screen.query_history.is_empty());
+        assert!(!screen.prefers_fast_tick(&state));
     }
 
     #[test]
@@ -6576,7 +6672,7 @@ mod tests {
         screen.execute_search(&state);
 
         assert!(
-            screen._db_snapshot_dir.is_some(),
+            screen.mailbox.as_ref().unwrap().db.uses_archive_snapshot(),
             "search results should use an archive-backed snapshot when the live db is stale"
         );
         assert_eq!(
@@ -9229,7 +9325,15 @@ mod tests {
     fn search_failure_preserves_previous_results_for_same_signature() {
         let state = crate::tui_bridge::TuiSharedState::new(&mcp_agent_mail_core::Config::default());
         let mut screen = SearchCockpitScreen::new();
-        screen.db_conn = Some(DbConn::open_memory().expect("open in-memory sqlite"));
+        let cfg = state.config_snapshot();
+        screen.mailbox = Some(SearchMailbox {
+            db: crate::ObservabilitySyncDb::live(
+                DbConn::open_memory().unwrap(),
+                ":memory:".to_owned(),
+            ),
+            database_url: cfg.raw_database_url,
+            storage_root: cfg.storage_root,
+        });
         screen.db_conn_attempted = true;
         screen.results = vec![make_msg_entry()];
         screen.total_sql_rows = screen.results.len();
@@ -9383,6 +9487,11 @@ mod tests {
 
         let cfg = crate::tui_bridge::TuiSharedState::new(&mcp_agent_mail_core::Config::default())
             .config_snapshot();
+        let mailbox = SearchMailbox {
+            db: crate::ObservabilitySyncDb::live(conn, ":memory:".to_owned()),
+            database_url: cfg.raw_database_url,
+            storage_root: cfg.storage_root,
+        };
         screen.scope_project = Some(1);
         for kind in [
             DocKindFilter::Agents,
@@ -9396,7 +9505,7 @@ mod tests {
                 (ScopeMode::Product, &[1, 2][..]),
             ] {
                 screen.scope_mode = scope;
-                let rows = screen.search_current_view(&conn, "", &cfg).unwrap();
+                let rows = screen.search_current_view(&mailbox, "").unwrap();
                 let kinds = if kind == DocKindFilter::All {
                     vec![DocKind::Agent, DocKind::Project, DocKind::Message]
                 } else {
@@ -9415,7 +9524,7 @@ mod tests {
             screen.scope_project = None;
             assert!(
                 screen
-                    .search_current_view(&conn, "", &cfg)
+                    .search_current_view(&mailbox, "")
                     .unwrap_err()
                     .contains("needs a project")
             );
