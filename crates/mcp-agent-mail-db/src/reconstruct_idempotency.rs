@@ -17,6 +17,7 @@ use std::collections::{HashMap, HashSet};
 const ERROR_PREFIX: &str = "send idempotency recovery refused: ";
 const METADATA_BATCH_ROWS: usize = 128;
 const MAILBOX_SEND_TOOL: &str = "mailbox/send_message";
+const MAILBOX_REPLY_TOOL: &str = "mailbox/reply_message";
 const MAILBOX_RESERVATION_TOOL: &str = "mailbox/file_reservation_paths";
 const MAILBOX_ACKNOWLEDGEMENT_TOOL: &str = "mailbox/acknowledge_message";
 // Public keys allow 255 Unicode characters (up to 1020 UTF-8 bytes). The DB
@@ -130,7 +131,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
         source,
         "SELECT 1 AS invalid FROM idempotency_keys \
          WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
-                        'mailbox/send_message', 'mailbox/file_reservation_paths', \
+                        'mailbox/send_message', 'mailbox/reply_message', \
+                        'mailbox/file_reservation_paths', \
                         'mailbox/acknowledge_message') \
            AND typeof(expires_ts) <> 'integer' LIMIT 1",
         &[],
@@ -143,7 +145,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
         source,
         "SELECT 1 AS live FROM idempotency_keys \
          WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
-                        'mailbox/send_message', 'mailbox/file_reservation_paths', \
+                        'mailbox/send_message', 'mailbox/reply_message', \
+                        'mailbox/file_reservation_paths', \
                         'mailbox/acknowledge_message') \
            AND expires_ts >= ? LIMIT 1",
         &[Value::BigInt(cutoff)],
@@ -158,7 +161,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     if query(
         source,
         "SELECT 1 AS live FROM idempotency_keys \
-         WHERE tool IN ('send_message', 'reply_message', 'mailbox/send_message', \
+         WHERE tool IN ('send_message', 'reply_message', \
+                        'mailbox/send_message', 'mailbox/reply_message', \
                         'mailbox/acknowledge_message') \
            AND expires_ts >= ? LIMIT 1",
         &[Value::BigInt(cutoff)],
@@ -1123,7 +1127,8 @@ pub fn salvage_send_claims(
                  length(CAST(result_json AS BLOB)) AS result_bytes \
                  FROM idempotency_keys \
                  WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
-                                'mailbox/send_message', 'mailbox/file_reservation_paths', \
+                                'mailbox/send_message', 'mailbox/reply_message', \
+                                'mailbox/file_reservation_paths', \
                                 'mailbox/acknowledge_message') \
                    AND expires_ts >= ?{continuation} \
                  ORDER BY idempotency_keys.project_id, idempotency_keys.tool, idempotency_keys.idempotency_key \
@@ -1138,7 +1143,10 @@ pub fn salvage_send_claims(
             let tool = field!(row, "tool", String);
             let mailbox_claim = matches!(
                 tool.as_str(),
-                MAILBOX_SEND_TOOL | MAILBOX_RESERVATION_TOOL | MAILBOX_ACKNOWLEDGEMENT_TOOL
+                MAILBOX_SEND_TOOL
+                    | MAILBOX_REPLY_TOOL
+                    | MAILBOX_RESERVATION_TOOL
+                    | MAILBOX_ACKNOWLEDGEMENT_TOOL
             );
             // The proof-bearing DB entrypoints already accept empty opaque
             // fingerprints. Preserve those claims without relaxing ordinary
@@ -1163,6 +1171,7 @@ pub fn salvage_send_claims(
                     | "reply_message"
                     | "file_reservation_paths"
                     | MAILBOX_SEND_TOOL
+                    | MAILBOX_REPLY_TOOL
                     | MAILBOX_RESERVATION_TOOL
                     | MAILBOX_ACKNOWLEDGEMENT_TOOL
             ) {
@@ -1291,7 +1300,7 @@ pub fn salvage_send_claims(
                     project_ids,
                     agent_ids,
                 )?;
-                if tool == "reply_message" {
+                if matches!(tool.as_str(), "reply_message" | MAILBOX_REPLY_TOOL) {
                     verify_reply_parent(
                         source,
                         target,
@@ -3139,6 +3148,123 @@ mod tests {
                 .get_named::<i64>("count")
                 .unwrap(),
             2
+        );
+    }
+
+    #[test]
+    fn mailbox_reply_receipt_preserves_actor_and_exact_parent_through_salvage() {
+        let (source, target, original) = reply_mailboxes();
+        let mut saved = serde_json::to_value(&original).unwrap();
+        saved["opaque_extension"] = serde_json::json!({"retained": true});
+        record_mailbox_claim(
+            &source,
+            MAILBOX_REPLY_TOOL,
+            "mailbox/v1/102/reply/opaque-key",
+            &saved.to_string(),
+            i64::MAX,
+        );
+        restore_replies(&source, &target).unwrap();
+        let rows = target
+            .query_sync(
+                "SELECT tool, idempotency_key, payload_fingerprint, result_json \
+                 FROM idempotency_keys",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].get_named::<String>("tool").unwrap(),
+            MAILBOX_REPLY_TOOL
+        );
+        assert_eq!(
+            rows[0].get_named::<String>("idempotency_key").unwrap(),
+            "mailbox/v1/2/reply/opaque-key"
+        );
+        assert_eq!(
+            rows[0].get_named::<String>("payload_fingerprint").unwrap(),
+            "mailbox-fingerprint"
+        );
+        saved["id"] = JsonValue::from(4);
+        saved["project_id"] = JsonValue::from(1);
+        saved["sender_id"] = JsonValue::from(2);
+        let restored: JsonValue =
+            serde_json::from_str(&rows[0].get_named::<String>("result_json").unwrap()).unwrap();
+        assert_eq!(restored, saved);
+        assert_eq!(reply_parent(&target, 4).unwrap(), 7);
+    }
+
+    #[test]
+    fn mailbox_reply_recovery_refuses_retargeted_parent_or_replaced_actor() {
+        for mutation in ["parent", "actor", "lineage", "expiry"] {
+            let (source, target, original) = reply_mailboxes();
+            record_mailbox_claim(
+                &source,
+                MAILBOX_REPLY_TOOL,
+                "mailbox/v1/102/retry",
+                &serde_json::to_string(&original).unwrap(),
+                i64::MAX,
+            );
+            match mutation {
+                "parent" => {
+                    target
+                        .execute_raw(
+                            "UPDATE messages SET body_md = 'different parent' WHERE id = 7",
+                        )
+                        .unwrap();
+                }
+                "actor" => {
+                    target
+                        .execute_raw("UPDATE agents SET inception_ts = 2 WHERE id = 2")
+                        .unwrap();
+                }
+                "lineage" => {
+                    target
+                        .execute_raw(
+                            "UPDATE messages SET archive_metadata_json = '{}' WHERE id = 4",
+                        )
+                        .unwrap();
+                }
+                "expiry" => {
+                    source
+                        .execute_raw("UPDATE idempotency_keys SET expires_ts = 'unknown'")
+                        .unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let error = restore_replies(&source, &target).unwrap_err();
+            assert!(is_refusal(&error), "{mutation}: {error}");
+            assert!(
+                target
+                    .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                    .unwrap()
+                    .is_empty(),
+                "{mutation}: unsafe retry authority must not be restored"
+            );
+        }
+        let (source, target, original) = reply_mailboxes();
+        record_mailbox_claim(
+            &source,
+            MAILBOX_REPLY_TOOL,
+            "mailbox/v1/102/remapped-parent",
+            &serde_json::to_string(&original).unwrap(),
+            i64::MAX,
+        );
+        let recovery = inspect_source(&source).unwrap();
+        let error = salvage_send_claims(
+            &source,
+            &target,
+            &HashMap::from([(101, 1)]),
+            &HashMap::from([(102, 2), (103, 3)]),
+            &HashMap::from([(104, 4), (7, 8)]),
+            &HashMap::new(),
+            &HashSet::new(),
+            &recovery,
+        )
+        .unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("numeric request identity changed")
         );
     }
 

@@ -14,9 +14,13 @@
 //! - [`queries::authenticate_mailbox_actor`] validates the current identity.
 //! - [`queries::create_message_with_recipients_with_actor_proof`] sends to
 //!   explicit recipients in the same project, enforcing contact policy.
+//! - [`queries::reply_message_with_actor_proof`] replies to a visible parent,
+//!   preserving its thread and exact immediate-parent lineage.
 //! - [`queries::fetch_inbox_with_actor_proof`] reads that agent's inbox.
 //! - [`queries::list_thread_messages_with_actor_proof`] reads visible thread
 //!   messages, applying visibility before the result limit.
+//! - [`queries::mark_message_read_with_actor_proof`] records a read receipt,
+//!   preserving the first read timestamp without acknowledging delivery.
 //! - [`queries::acknowledge_message_with_actor_proof`] acknowledges delivery.
 //! - [`queries::create_file_reservations_with_actor_proof`] and
 //!   [`queries::release_reservations_with_actor_proof`] operate on its leases.
@@ -56,19 +60,23 @@
 //! }
 //! ```
 //!
-//! For keyed send, acknowledgement and reservation requests, the host supplies an
-//! [`IdempotencyClaim`] whose fingerprint covers the normalized arguments.
-//! Use the canonical tool name (`send_message`, `acknowledge_message` or
-//! `file_reservation_paths`); the authenticated entry point isolates its stored
-//! keys by actor and from ordinary tool requests. A replay describes the
-//! original database result, not renewed authority to publish an old lease.
+//! For keyed send, reply, acknowledgement and reservation requests, the host
+//! supplies an [`IdempotencyClaim`] whose fingerprint covers the normalized
+//! arguments. Use the canonical tool name (`send_message`, `reply_message`,
+//! `acknowledge_message` or `file_reservation_paths`); the authenticated entry
+//! point isolates its stored keys by actor and from ordinary tool requests.
+//! A replay describes the original database result, not renewed authority to
+//! publish an old lease.
 //! When reconstruction has a readable source database, it preserves live
-//! `mailbox/send_message`, `mailbox/file_reservation_paths` and versioned
-//! `mailbox/acknowledge_message` receipts. It proves actor ownership and
-//! incarnation while remapping actor-key prefixes and result identities.
+//! `mailbox/send_message`, `mailbox/reply_message`,
+//! `mailbox/file_reservation_paths` and versioned `mailbox/acknowledge_message`
+//! receipts. It proves actor ownership and incarnation while remapping actor-key
+//! prefixes and result identities.
 //! Opaque client suffixes and fingerprints are preserved, including empty
 //! values already accepted by these database entry points. Send and reservation
 //! fingerprints must use request identities that survive database row remapping.
+//! Replies also prove the same immutable immediate parent and stored lineage;
+//! the numeric parent ID supplied in the original request must stay unchanged.
 //! Acknowledgements also prove the same immutable message and exact direct or
 //! shared delivery receipt; their numeric request message ID must stay unchanged.
 //! Earlier acknowledgement tuples contain only timestamps and cannot prove that

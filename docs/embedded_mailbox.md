@@ -82,6 +82,7 @@ database ID remapping does not change request identity.
 | Method | Behavior |
 | --- | --- |
 | `send(cx, &SendRequest)` | Same-project delivery to explicit `To`, `Cc`, or `Bcc` agent IDs; Markdown body, optional thread label/topic, importance, ACK request, and optional retry key. |
+| `reply(cx, parent_id, &SendRequest)` | Replies to one exact visible message, inherits its thread, and durably records its immediate parent. Omit the requested thread to inherit it; an explicit thread must match. Retry keys are separate from sends. |
 | `inbox(cx, since_ts, limit, include_bodies)` | Non-consuming private inbox read; it does not mark mail read or acknowledged. |
 | `mark_read(cx, message_id)` | Marks the caller's eligible delivery read, preserving the first read timestamp and leaving acknowledgement state unchanged. |
 | `thread(cx, thread_id, limit)` | Returns only messages visible to the caller. Visibility is applied before the limit; non-senders do not receive BCC lists. |
@@ -90,10 +91,18 @@ database ID remapping does not change request identity.
 | `release(cx, paths, ids)` | Releases the caller's selected leases. `None, None` releases all of that caller's leases; explicitly empty filters are rejected. |
 | `repair(cx, &mut cursor, &stop)` | Runs agent-lifecycle, message, active-reservation, terminal-release, and receipt/contact/product recovery for the injected store, with separate bounded progress reports. |
 
+Replies take explicit recipients, subject, body, topic, importance, and ACK
+intent. Only thread assignment is inherited: an unthreaded parent starts a
+numeric thread using its own ID. The write transaction checks the exact parent's
+visibility, including eligible shared-mailbox delivery; seeing another message
+in the same thread does not authorize replying to a hidden parent. Same-key
+replays retain their original message and lineage even if the parent is later
+rethreaded or no longer visible, while current caller authority is still required.
+
 This facade does not register agents, broadcast, resolve cross-project names,
-process attachments, or infer immediate reply parents. Thread labels group
-messages; they are not reply lineage. Numeric thread labels must already be
-explicitly stored and visible to the caller. Inbox and thread limits are at most
+or process attachments. Ordinary sends with a thread label do not establish
+reply lineage. Their numeric thread labels must already be explicitly stored
+and visible to the caller. Inbox and thread limits are at most
 1000. A reservation result can contain fewer grants than requested when other
 holders conflict; inspect the returned rows before treating paths as acquired.
 
@@ -105,7 +114,7 @@ preserves that timestamp without needing an idempotency key, and still rechecks
 the current credential and active lifecycle. A receipt-sidecar error can follow
 the database commit; retry `mark_read` for the same message to finish publication.
 
-`send` and `reserve` return `Published<IdempotentOutcome<_>>`; `release` returns
+`send`, `reply`, and `reserve` return `Published<IdempotentOutcome<_>>`; `release` returns
 `Published<Vec<FileReservationRow>>`. `Fresh` and `Replayed` describe the database
 receipt. A replay preserves the original result and does not renew or reacquire
 a historical reservation. Inspect `Published::archive` separately:
@@ -149,14 +158,16 @@ runs through the shared coalescer, including previously sealed work on a quiet
 restart. A host needing to confirm Git durability before exit can call
 `flush_async_commits_with_timeout` and require `AsyncCommitFlushStatus::Drained`.
 
-Readable-source database salvage retains authenticated send and reservation
-claims and versioned authenticated ACK claims. It proves the caller's project,
-identity and incarnation before remapping actor-key prefixes, and preserves
-opaque fingerprints and original results. An ACK claim also requires the same
-immutable message, exact direct or shared delivery, and original read and ACK
-timestamps. Its numeric message ID must remain unchanged because the request
-fingerprint includes that ID. Malformed evidence or claim collisions refuse
-reconstruction.
+Readable-source database salvage retains authenticated send, reply, reservation,
+and versioned ACK claims. It proves the caller's project, identity and
+incarnation before remapping actor-key prefixes and saved row IDs, and preserves
+opaque fingerprints and historical results. Reply claims also require the same
+immediate parent ID and immutable parent identity: a numeric parent remap is
+refused because its opaque request fingerprint cannot safely be retargeted.
+An ACK claim requires the same immutable message, exact direct or shared
+delivery, and original read and ACK timestamps. Its numeric message ID must
+remain unchanged because the request fingerprint includes that ID. Malformed
+evidence or claim collisions refuse reconstruction.
 
 Earlier ACK claims stored only a timestamp tuple. They remain replayable in
 the original database, but an unexpired tuple refuses reconstruction because
@@ -175,9 +186,10 @@ The runner invokes the exact `embedded_mailbox` parent in the storage crate's
 `it` test binary. That parent launches disposable initialization and restart
 processes plus an intentionally wrong visibility control that must fail. The
 fixture checks a committed send with deferred publication, successful repair on
-retry, send/ACK/reservation replay after restart, independent read and ACK state
-across restart, private thread/BCC reads, rotated-credential and hidden-delivery
-read refusal, reservation conflicts, and ownership-limited release.
+retry, send/reply/ACK/reservation replay after restart, exact reply lineage in
+canonical/outbox/inbox files and Git HEAD, independent read and ACK state across
+restart, private thread/BCC reads, rotated-credential and hidden-delivery read
+refusal, reservation conflicts, and ownership-limited release.
 Three additional processes exercise an ACK that commits before its archive
 publication fails, repair after restart without another ACK, and reconstruction
 from a fresh Git checkout after a second restart. They verify outbox retirement,

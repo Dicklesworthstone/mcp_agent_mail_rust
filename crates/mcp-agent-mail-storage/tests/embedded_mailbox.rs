@@ -297,7 +297,22 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         idempotency_key: Some("lease-v1"),
     };
     let checkpoint_path = root.join("committed-receipts.json");
+    let reply_to = [Recipient {
+        agent_id: sender_id,
+        kind: RecipientKind::To,
+    }];
+    let reply_request = SendRequest {
+        subject: "Ready",
+        body_md: "The consumer is ready.",
+        recipients: &reply_to,
+        thread_id: None,
+        topic: None,
+        importance: "normal",
+        ack_required: false,
+        idempotency_key: Some("ready-v1"),
+    };
     let first_id;
+    let reply_id;
     let lease_id;
     let private_id;
     let private_read_ts;
@@ -351,28 +366,11 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
             expected_ack.0, first_read,
             "ACK must preserve the original read time"
         );
-        let reply_to = [Recipient {
-            agent_id: sender_id,
-            kind: RecipientKind::To,
-        }];
-        let reply = success(
-            recipient
-                .send(
-                    cx,
-                    &SendRequest {
-                        subject: "Ready",
-                        body_md: "The consumer is ready.",
-                        recipients: &reply_to,
-                        thread_id: Some(THREAD),
-                        topic: None,
-                        importance: "normal",
-                        ack_required: false,
-                        idempotency_key: Some("ready-v1"),
-                    },
-                )
-                .await,
-        );
+        let reply = success(recipient.reply(cx, first_id, &reply_request).await);
+        assert!(matches!(reply.value, IdempotentOutcome::Fresh(_)));
         assert_eq!(reply.archive, ArchivePublication::Published);
+        reply_id = receipt(&reply.value).id.unwrap();
+        assert_reply_archive(config, &project.slug, receipt(&reply.value), first_id);
         let private_to = [Recipient {
             agent_id: blind_id,
             kind: RecipientKind::To,
@@ -398,6 +396,26 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         private_id = receipt(&private.value).id.unwrap();
         assert!(matches!(
             recipient
+                .reply(
+                    cx,
+                    private_id,
+                    &SendRequest {
+                        idempotency_key: None,
+                        ..reply_request
+                    },
+                )
+                .await,
+            Outcome::Err(MailboxError::Database(DbError::NotFound { .. }))
+        ));
+        assert!(matches!(
+            outsider.reply(cx, first_id, &reply_request).await,
+            Outcome::Err(MailboxError::Database(DbError::NotFound { .. }))
+        ));
+        let changed_parent = success(recipient.reply(cx, private_id, &reply_request).await);
+        assert!(changed_parent.value.is_conflict());
+        assert_eq!(changed_parent.archive, ArchivePublication::NotRequired);
+        assert!(matches!(
+            recipient
                 .acknowledge(cx, private_id, Some("forbidden-ack"))
                 .await,
             Outcome::Err(_)
@@ -418,7 +436,7 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         assert_eq!(retry.archive, ArchivePublication::Published);
         std::fs::write(
             &checkpoint_path,
-            json!({"first_id": first_id,
+            json!({"first_id": first_id, "reply_id": reply_id,
             "lease_id": lease_id, "ack": expected_ack,
             "private_id": private_id, "private_read_ts": private_read_ts})
             .to_string(),
@@ -429,6 +447,7 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         let checkpoint: Value =
             serde_json::from_slice(&std::fs::read(&checkpoint_path).unwrap()).unwrap();
         first_id = checkpoint["first_id"].as_i64().unwrap();
+        reply_id = checkpoint["reply_id"].as_i64().unwrap();
         lease_id = checkpoint["lease_id"].as_i64().unwrap();
         private_id = checkpoint["private_id"].as_i64().unwrap();
         private_read_ts = checkpoint["private_read_ts"].as_i64().unwrap();
@@ -440,6 +459,11 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         assert!(replay.value.is_replayed());
         assert_eq!(receipt(&replay.value).id, Some(first_id));
         assert_eq!(replay.archive, ArchivePublication::Published);
+        let reply = success(recipient.reply(cx, first_id, &reply_request).await);
+        assert!(reply.value.is_replayed());
+        assert_eq!(receipt(&reply.value).id, Some(reply_id));
+        assert_eq!(reply.archive, ArchivePublication::Published);
+        assert_reply_archive(config, &project.slug, receipt(&reply.value), first_id);
         let grant = success(sender.reserve(cx, &grant_request).await);
         assert!(grant.value.is_replayed());
         assert_eq!(receipt(&grant.value)[0].id, Some(lease_id));
@@ -496,6 +520,56 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         initializing,
     )
     .await;
+}
+
+fn assert_reply_archive(
+    config: &Config,
+    project_slug: &str,
+    reply: &mcp_agent_mail_db::MessageRow,
+    parent_id: i64,
+) {
+    assert_eq!(reply.thread_id.as_deref(), Some(THREAD));
+    let archive = mcp_agent_mail_storage::open_archive(config, project_slug)
+        .unwrap()
+        .expect("the published reply has a project archive");
+    let created = mcp_agent_mail_db::micros_to_naive(reply.created_ts).and_utc();
+    let paths = mcp_agent_mail_storage::message_paths(
+        &archive,
+        "RedFox",
+        &["BlueLake".to_string()],
+        &created,
+        &reply.subject,
+        reply.id.unwrap(),
+    )
+    .unwrap();
+    let root = std::fs::canonicalize(&config.storage_root).unwrap();
+    let repo = git2::Repository::open(&root).unwrap();
+    let tree = repo
+        .head()
+        .unwrap()
+        .peel_to_commit()
+        .unwrap()
+        .tree()
+        .unwrap();
+    for path in [&paths.canonical, &paths.outbox]
+        .into_iter()
+        .chain(&paths.inbox)
+    {
+        let (envelope, body) = mcp_agent_mail_storage::read_message_file(path).unwrap();
+        assert_eq!(envelope["reply_to"], parent_id);
+        assert_eq!(envelope["thread_id"], THREAD);
+        assert_eq!(body, "The consumer is ready.");
+        let canonical = std::fs::canonicalize(path).unwrap();
+        let entry = tree
+            .get_path(canonical.strip_prefix(&root).unwrap())
+            .unwrap();
+        let blob = repo.find_blob(entry.id()).unwrap();
+        assert_eq!(
+            blob.content(),
+            std::fs::read(path).unwrap().as_slice(),
+            "the exact reply parent must survive in every committed message copy"
+        );
+    }
 }
 
 async fn check_read_without_ack(

@@ -7,9 +7,10 @@
 //! A session proof is appropriate only for a session authenticated by the host.
 //!
 //! This boundary supports same-project, explicit-recipient plain-text sends,
-//! private inbox/thread reads, acknowledgement and file reservations. It does
-//! not auto-register identities, resolve cross-project names, or infer reply
-//! parents. Thread labels associate messages without fabricating reply lineage.
+//! exact-parent replies, private inbox/thread reads, read receipts,
+//! acknowledgement and file reservations. It does not auto-register identities
+//! or resolve cross-project names. Replies name their immediate parent;
+//! ordinary thread labels associate messages without inventing reply lineage.
 //! No MCP server or async runtime is constructed. Existing archive writers may
 //! lazily start their shared Git commit workers; filesystem/Git operations are
 //! synchronous and cancellation is cooperative, not a hard I/O deadline.
@@ -73,10 +74,10 @@ macro_rules! mailbox_result {
     };
 }
 
-/// Database, input or source failures. Send/reservation archive failures are
+/// Database, input or source failures. Message/reservation archive failures are
 /// carried in [`Published::archive`] so callers retain the committed receipt.
-/// The acknowledgement engine can report a recovery-sidecar error after its
-/// DB commit; retry that operation with the same idempotency key.
+/// Read and acknowledgement engines can report a recovery-sidecar error after
+/// DB commit; retry the same message and retain any acknowledgement key.
 #[derive(Debug, Error)]
 pub enum MailboxError {
     #[error(transparent)]
@@ -143,6 +144,9 @@ pub struct Recipient {
 }
 
 /// Markdown is stored verbatim; attachment processing is deliberately absent.
+/// For replies, omit `thread_id` to inherit the parent's thread, or supply the
+/// same thread explicitly. Subject, recipients, topic, importance and ACK intent
+/// remain explicit; they are not copied from another message.
 #[derive(Debug)]
 pub struct SendRequest<'a> {
     pub subject: &'a str,
@@ -278,11 +282,35 @@ impl<'a> Mailbox<'a> {
 
     /// Send to named agents in the same project. The transaction rechecks
     /// credentials, active lifecycle, contact policy and idempotency together.
-    #[allow(clippy::too_many_lines)]
     pub async fn send(
         &self,
         cx: &Cx,
         request: &SendRequest<'_>,
+    ) -> Outcome<Published<IdempotentOutcome<MessageRow>>, MailboxError> {
+        self.send_inner(cx, request, None).await
+    }
+
+    /// Reply to an exact visible parent in this project. Thread inheritance,
+    /// parent visibility and live caller authority are checked together in the
+    /// write transaction. Retry keys are isolated from ordinary sends.
+    pub async fn reply(
+        &self,
+        cx: &Cx,
+        parent_id: i64,
+        request: &SendRequest<'_>,
+    ) -> Outcome<Published<IdempotentOutcome<MessageRow>>, MailboxError> {
+        if parent_id <= 0 {
+            return Outcome::Err(invalid("parent_id", "expected a positive message ID"));
+        }
+        self.send_inner(cx, request, Some(parent_id)).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn send_inner(
+        &self,
+        cx: &Cx,
+        request: &SendRequest<'_>,
+        reply_to: Option<i64>,
     ) -> Outcome<Published<IdempotentOutcome<MessageRow>>, MailboxError> {
         mailbox_result!(validate_send(self.config, request));
         let _activity = mailbox_try!(self.admit(cx).await);
@@ -313,7 +341,8 @@ impl<'a> Mailbox<'a> {
             recipients.push((recipient.agent_id, recipient.kind.as_str()));
         }
         named.sort_unstable();
-        if let Some(thread) = request.thread_id
+        if reply_to.is_none()
+            && let Some(thread) = request.thread_id
             && thread.bytes().all(|byte| byte.is_ascii_digit())
         {
             let visible = mailbox_try!(self.thread(cx, thread, 1).await);
@@ -328,13 +357,44 @@ impl<'a> Mailbox<'a> {
             }
         }
         let topic = request.topic.map(str::trim);
-        let fingerprint = fingerprint(&json!({
+        let mut request_identity = json!({
             "version": 1, "project": project.human_key, "sender": actor.name,
             "subject": request.subject, "body_md": request.body_md,
             "recipients": named, "thread_id": request.thread_id, "topic": topic,
             "importance": request.importance, "ack_required": request.ack_required,
-        }));
-        let value = mailbox_try!(
+        });
+        // Preserve the existing send fingerprint exactly. A reply additionally
+        // binds its numeric immediate parent; salvage must prove that identity
+        // unchanged before preserving its opaque retry fingerprint.
+        if let Some(parent_id) = reply_to {
+            request_identity["reply_to"] = json!(parent_id);
+        }
+        let fingerprint = fingerprint(&request_identity);
+        let tool = if reply_to.is_some() {
+            "reply_message"
+        } else {
+            "send_message"
+        };
+        let idempotency = claim(self.project_id, tool, request.idempotency_key, &fingerprint);
+        let value = mailbox_try!(if let Some(parent_id) = reply_to {
+            queries::reply_message_with_actor_proof(
+                cx,
+                self.pool,
+                self.project_id,
+                self.agent_id,
+                parent_id,
+                request.subject,
+                request.body_md,
+                request.thread_id,
+                topic,
+                request.importance,
+                request.ack_required,
+                &recipients,
+                self.proof,
+                idempotency,
+            )
+            .await
+        } else {
             queries::create_message_with_recipients_with_actor_proof(
                 cx,
                 self.pool,
@@ -348,15 +408,10 @@ impl<'a> Mailbox<'a> {
                 request.ack_required,
                 &recipients,
                 self.proof,
-                claim(
-                    self.project_id,
-                    "send_message",
-                    request.idempotency_key,
-                    &fingerprint
-                ),
+                idempotency,
             )
             .await
-        );
+        });
         let archive = match &value {
             IdempotentOutcome::Conflict(_) => ArchivePublication::NotRequired,
             IdempotentOutcome::Fresh(row) | IdempotentOutcome::Replayed(row) => {

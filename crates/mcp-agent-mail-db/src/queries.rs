@@ -10484,8 +10484,96 @@ pub async fn create_message_with_recipients_with_actor_proof(
     proof: MessageSenderProof<'_>,
     idempotency: Option<IdempotencyClaim<'_>>,
 ) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+    create_mailbox_message_with_actor_proof(
+        cx,
+        pool,
+        project_id,
+        sender_id,
+        subject,
+        body_md,
+        thread_id,
+        topic,
+        None,
+        importance,
+        ack_required,
+        recipients,
+        proof,
+        idempotency,
+    )
+    .await
+}
+
+/// Reply to one visible message in the authenticated caller's project.
+///
+/// The write transaction proves visibility of the exact parent and inherits
+/// its thread (or its numeric ID for an unthreaded root). An optional requested
+/// thread must equal that inherited thread. A visible sibling never grants
+/// access to a hidden parent. The immediate parent is retained in the same
+/// transaction as the new message, its deliveries and its retry claim.
+///
+/// Claims use `reply_message`, isolated from sends and from other actors.
+/// An authorized replay returns the frozen result before revisiting a parent
+/// or contact policy that may have changed since the original delivery.
+#[allow(clippy::too_many_arguments)]
+pub async fn reply_message_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    sender_id: i64,
+    parent_id: i64,
+    subject: &str,
+    body_md: &str,
+    thread_id: Option<&str>,
+    topic: Option<&str>,
+    importance: &str,
+    ack_required: bool,
+    recipients: &[(i64, &str)],
+    proof: MessageSenderProof<'_>,
+    idempotency: Option<IdempotencyClaim<'_>>,
+) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+    create_mailbox_message_with_actor_proof(
+        cx,
+        pool,
+        project_id,
+        sender_id,
+        subject,
+        body_md,
+        thread_id,
+        topic,
+        Some(parent_id),
+        importance,
+        ack_required,
+        recipients,
+        proof,
+        idempotency,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn create_mailbox_message_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    sender_id: i64,
+    subject: &str,
+    body_md: &str,
+    thread_id: Option<&str>,
+    topic: Option<&str>,
+    reply_to: Option<i64>,
+    importance: &str,
+    ack_required: bool,
+    recipients: &[(i64, &str)],
+    proof: MessageSenderProof<'_>,
+    idempotency: Option<IdempotencyClaim<'_>>,
+) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+    let (tool, stored_tool) = if reply_to.is_some() {
+        ("reply_message", "mailbox/reply_message")
+    } else {
+        ("send_message", "mailbox/send_message")
+    };
     if let Err(error) = validate_mailbox_actor_scope(project_id, sender_id, proof)
-        .and_then(|()| validate_actor_idempotency_scope(project_id, "send_message", idempotency))
+        .and_then(|()| validate_actor_idempotency_scope(project_id, tool, idempotency))
     {
         return Outcome::Err(error);
     }
@@ -10504,7 +10592,7 @@ pub async fn create_message_with_recipients_with_actor_proof(
     let idempotency = idempotency
         .zip(scoped_key.as_deref())
         .map(|(claim, key)| IdempotencyClaim {
-            tool: "mailbox/send_message",
+            tool: stored_tool,
             key,
             ..claim
         });
@@ -10517,7 +10605,7 @@ pub async fn create_message_with_recipients_with_actor_proof(
         body_md,
         thread_id,
         topic,
-        None,
+        reply_to,
         importance,
         ack_required,
         "[]",
@@ -10575,8 +10663,10 @@ async fn create_message_with_recipients_authorized_impl(
             message: "a project mailbox delivery is addressed as to or cc".to_string(),
         });
     }
+    let authenticated_reply =
+        matches!(sender_proof, Some(MessageAdmissionProof::MailboxActor(_))) && reply_to.is_some();
     if reply_to.is_some_and(|parent| parent <= 0)
-        || (reply_to.is_some() && thread_id.is_none_or(str::is_empty))
+        || (!authenticated_reply && reply_to.is_some() && thread_id.is_none_or(str::is_empty))
     {
         return Outcome::Err(DbError::InvalidArgument {
             field: "reply_to",
@@ -11288,6 +11378,80 @@ const INSERT_MESSAGE_RECIPIENT_SQL: &str = "INSERT INTO message_recipients \
     (message_id, agent_id, kind, read_ts, ack_ts) \
     VALUES (?, ?, ?, NULL, NULL) ON CONFLICT DO NOTHING";
 
+/// Resolve one exact parent using the authenticated writer's snapshot. Project
+/// membership alone does not expose private deliveries, and a thread label is
+/// never a substitute for the parent message's own visibility.
+async fn mailbox_reply_thread_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    sender_id: i64,
+    parent_id: i64,
+    requested_thread: Option<&str>,
+) -> Outcome<String, DbError> {
+    let rows = match map_sql_outcome(
+        traw_query(
+            cx,
+            tracked,
+            &format!(
+                "SELECT CASE WHEN length(CAST(m.thread_id AS BLOB)) <= 128 \
+                             THEN m.thread_id END AS thread_id, \
+                        length(CAST(m.thread_id AS BLOB)) AS thread_bytes \
+                 FROM messages m WHERE m.id = ? AND m.project_id = ? \
+                 AND (m.sender_id = ? \
+                      OR EXISTS (SELECT 1 FROM message_recipients r \
+                                 WHERE r.message_id = m.id AND r.agent_id = ?) \
+                      OR EXISTS (SELECT 1 FROM project_mailbox_deliveries d \
+                                 JOIN agents viewer ON viewer.id = ? \
+                                 WHERE d.message_id = m.id AND {}))",
+                crate::project_mailbox::visible_to_viewer_sql!()
+            ),
+            &[
+                Value::BigInt(parent_id),
+                Value::BigInt(project_id),
+                Value::BigInt(sender_id),
+                Value::BigInt(sender_id),
+                Value::BigInt(sender_id),
+            ],
+        )
+        .await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let Some(parent) = rows.first() else {
+        return Outcome::Err(DbError::not_found("Message", parent_id.to_string()));
+    };
+    let (stored_thread, thread_bytes) = match (
+        parent.get_as::<Option<String>>(0),
+        parent.get_as::<Option<i64>>(1),
+    ) {
+        (Ok(thread), Ok(bytes)) => (thread, bytes),
+        (Err(error), _) | (_, Err(error)) => return Outcome::Err(map_sql_error(&error)),
+    };
+    if thread_bytes.is_some_and(|bytes| bytes > 128) {
+        return Outcome::Err(DbError::invalid(
+            "thread_id",
+            "The reply parent's thread exceeds the embedded mailbox limit.",
+        ));
+    }
+    let thread = canonical_thread_id(parent_id, stored_thread.as_deref());
+    if !thread.as_bytes()[0].is_ascii_alphanumeric()
+        || !thread
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+        || requested_thread.is_some_and(|requested| requested != thread)
+    {
+        return Outcome::Err(DbError::invalid(
+            "thread_id",
+            "A reply must retain its parent's valid thread.",
+        ));
+    }
+    Outcome::Ok(thread)
+}
+
 /// Inner transaction body for [`create_message_with_recipients`].
 ///
 /// Runs BEGIN CONCURRENT → INSERT message → INSERT recipients → COMMIT.
@@ -11370,6 +11534,23 @@ async fn create_message_with_recipients_tx(
             }
         }
     }
+
+    // Derive lineage only after the replay gate: replay cannot create mail or
+    // change its parent, even if retention has since removed that parent. A
+    // fresh reply must re-prove visibility inside every write attempt.
+    let reply_thread = if matches!(sender_proof, Some(MessageAdmissionProof::MailboxActor(_)))
+        && let Some(parent_id) = reply_to
+    {
+        Some(try_in_tx!(
+            cx,
+            tracked,
+            mailbox_reply_thread_in_tx(cx, tracked, project_id, sender_id, parent_id, thread_id)
+                .await
+        ))
+    } else {
+        None
+    };
+    let thread_id = reply_thread.as_deref().or(thread_id);
 
     // None requests archive seeding from the caller outside this transaction.
     // The caller must repeat this same authoritative key check with the seed.
@@ -29659,6 +29840,474 @@ mod tests {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn mailbox_test_reply(
+        cx: &Cx,
+        pool: &DbPool,
+        actor: &AgentRow,
+        recipient_id: i64,
+        parent_id: i64,
+        thread: Option<&str>,
+        proof: MessageSenderProof<'_>,
+        claim: Option<IdempotencyClaim<'_>>,
+    ) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+        reply_message_with_actor_proof(
+            cx,
+            pool,
+            actor.project_id,
+            actor.id.unwrap(),
+            parent_id,
+            "Reply",
+            "The exact parent matters.",
+            thread,
+            Some("progress"),
+            "normal",
+            true,
+            &[(recipient_id, "to")],
+            proof,
+            claim,
+        )
+        .await
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_replies_preserve_lineage_and_isolate_retry_keys() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-replies.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-replies")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "actor").await;
+            let outsider = mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "other").await;
+            let proof = mailbox_test_proof(project_id, "RedFox", "actor");
+            for parent_thread in [None, Some("named-conversation")] {
+                let parent = create_message_with_recipients(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    "Root",
+                    "Private root",
+                    parent_thread,
+                    "normal",
+                    false,
+                    "[]",
+                    &[(actor.id.unwrap(), "bcc")],
+                )
+                .await
+                .into_result()
+                .unwrap();
+                let parent_id = parent.id.unwrap();
+                let expected_thread =
+                    parent_thread.map_or_else(|| parent_id.to_string(), str::to_string);
+                let key = format!("reply-{parent_id}");
+                let claim = IdempotencyClaim {
+                    project_id,
+                    tool: "reply_message",
+                    key: &key,
+                    fingerprint: "original-reply",
+                };
+                let first = mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &actor,
+                    sender.id.unwrap(),
+                    parent_id,
+                    None,
+                    proof,
+                    Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                assert!(matches!(first, IdempotentOutcome::Fresh(_)));
+                let reply = first.result().unwrap();
+                assert_eq!(reply.thread_id.as_deref(), Some(expected_thread.as_str()));
+                assert_eq!(reply.topic.as_deref(), Some("progress"));
+                assert_eq!(reply.body_md, "The exact parent matters.");
+                let conn = pool.acquire(&cx).await.into_result().unwrap();
+                let rows = conn
+                    .query_sync(
+                        "SELECT archive_metadata_json FROM messages WHERE id = ?",
+                        &[Value::BigInt(reply.id.unwrap())],
+                    )
+                    .unwrap();
+                let metadata: serde_json::Value =
+                    serde_json::from_str(&rows[0].get_as::<String>(0).unwrap()).unwrap();
+                assert_eq!(metadata, serde_json::json!({"reply_to": parent_id}));
+                drop(conn);
+                let repeated = mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &actor,
+                    sender.id.unwrap(),
+                    parent_id,
+                    None,
+                    proof,
+                    Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                assert!(repeated.is_replayed());
+                assert_eq!(repeated.result().unwrap().id, reply.id);
+                let changed = mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &actor,
+                    sender.id.unwrap(),
+                    parent_id,
+                    None,
+                    proof,
+                    Some(IdempotencyClaim {
+                        fingerprint: "different-parent-or-body",
+                        ..claim
+                    }),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                let IdempotentOutcome::Conflict(conflict) = changed else {
+                    panic!("a changed reply must conflict");
+                };
+                assert_eq!(conflict.tool, "reply_message");
+                assert_eq!(conflict.key, key);
+                let sent = create_message_with_recipients_with_actor_proof(
+                    &cx,
+                    &pool,
+                    project_id,
+                    actor.id.unwrap(),
+                    "Separate send",
+                    "Not a reply",
+                    Some(&expected_thread),
+                    None,
+                    "normal",
+                    false,
+                    &[(sender.id.unwrap(), "to")],
+                    proof,
+                    Some(IdempotencyClaim {
+                        tool: "send_message",
+                        ..claim
+                    }),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                assert!(matches!(sent, IdempotentOutcome::Fresh(_)));
+                assert_ne!(sent.result().unwrap().id, reply.id);
+                assert!(matches!(
+                    mailbox_test_reply(
+                        &cx,
+                        &pool,
+                        &actor,
+                        sender.id.unwrap(),
+                        parent_id,
+                        Some("wrong-thread"),
+                        proof,
+                        None,
+                    )
+                    .await,
+                    Outcome::Err(DbError::InvalidArgument {
+                        field: "thread_id",
+                        ..
+                    })
+                ));
+                assert!(matches!(
+                    mailbox_test_reply(
+                        &cx,
+                        &pool,
+                        &outsider,
+                        sender.id.unwrap(),
+                        parent_id,
+                        None,
+                        mailbox_test_proof(project_id, "GreenStone", "other"),
+                        Some(claim),
+                    )
+                    .await,
+                    Outcome::Err(DbError::NotFound { .. })
+                ));
+            }
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_reply_replay_keeps_history_but_rechecks_actor() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-reply-authority.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let project_id =
+                ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-reply-authority")
+                    .await
+                    .into_result()
+                    .unwrap()
+                    .id
+                    .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "old").await;
+            let outsider = mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "other").await;
+            let parent = create_message_with_recipients(
+                &cx,
+                &pool,
+                project_id,
+                sender.id.unwrap(),
+                "Root",
+                "Original parent",
+                None,
+                "normal",
+                false,
+                "[]",
+                &[(actor.id.unwrap(), "to")],
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let parent_id = parent.id.unwrap();
+            let old = mailbox_test_proof(project_id, "RedFox", "old");
+            let claim = IdempotencyClaim {
+                project_id,
+                tool: "reply_message",
+                key: "once",
+                fingerprint: "exact-parent",
+            };
+            let first = mailbox_test_reply(
+                &cx,
+                &pool,
+                &actor,
+                sender.id.unwrap(),
+                parent_id,
+                None,
+                old,
+                Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let original = first.result().unwrap();
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_sync(
+                "UPDATE messages SET thread_id = 'later-thread' WHERE id = ?",
+                &[Value::BigInt(parent_id)],
+            )
+            .unwrap();
+            conn.execute_sync(
+                "UPDATE message_recipients SET agent_id = ? WHERE message_id = ?",
+                &[
+                    Value::BigInt(outsider.id.unwrap()),
+                    Value::BigInt(parent_id),
+                ],
+            )
+            .unwrap();
+            drop(conn);
+            // Seeing an existing reply does not grant access to its hidden
+            // parent, even when the two have shared a thread in the past.
+            assert!(matches!(
+                mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &actor,
+                    sender.id.unwrap(),
+                    parent_id,
+                    None,
+                    old,
+                    None,
+                )
+                .await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+            let replayed = mailbox_test_reply(
+                &cx,
+                &pool,
+                &actor,
+                sender.id.unwrap(),
+                parent_id,
+                None,
+                old,
+                Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert!(replayed.is_replayed());
+            assert_eq!(replayed.result().unwrap().id, original.id);
+            assert_eq!(replayed.result().unwrap().thread_id, original.thread_id);
+            update_agent_registration_token(&cx, &pool, actor.id.unwrap(), "current")
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &actor,
+                    sender.id.unwrap(),
+                    parent_id,
+                    None,
+                    old,
+                    Some(claim),
+                )
+                .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "agent_credential_mismatch",
+                    ..
+                })
+            ));
+            let current = mailbox_test_proof(project_id, "RedFox", "current");
+            assert!(
+                mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &actor,
+                    sender.id.unwrap(),
+                    parent_id,
+                    None,
+                    current,
+                    Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap()
+                .is_replayed()
+            );
+            set_agent_retired_at(&cx, &pool, actor.id.unwrap(), Some(now_micros()))
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &actor,
+                    sender.id.unwrap(),
+                    parent_id,
+                    None,
+                    current,
+                    Some(claim),
+                )
+                .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "agent_retired",
+                    ..
+                })
+            ));
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            assert_eq!(
+                conn.query_sync("SELECT COUNT(*) FROM messages", &[])
+                    .unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                2
+            );
+        });
+    }
+
+    #[test]
+    fn authenticated_mailbox_reply_checks_shared_parent_eligibility() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-shared-parent.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-shared-parent")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "actor").await;
+            let parent = create_message_with_recipients_topic(
+                &cx,
+                &pool,
+                project_id,
+                sender.id.unwrap(),
+                "Shared",
+                "Existing members only",
+                Some("shared-thread"),
+                None,
+                None,
+                "normal",
+                false,
+                "[]",
+                &[],
+                Some("to"),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let first = mailbox_test_reply(
+                &cx,
+                &pool,
+                &actor,
+                sender.id.unwrap(),
+                parent.id.unwrap(),
+                None,
+                mailbox_test_proof(project_id, "RedFox", "actor"),
+                None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(
+                first.result().unwrap().thread_id.as_deref(),
+                Some("shared-thread")
+            );
+            set_agent_contact_policy(&cx, &pool, actor.id.unwrap(), "block_all")
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &actor,
+                    sender.id.unwrap(),
+                    parent.id.unwrap(),
+                    None,
+                    mailbox_test_proof(project_id, "RedFox", "actor"),
+                    None,
+                )
+                .await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+            let late = mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "late").await;
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_sync(
+                "UPDATE agents SET inception_ts = ? WHERE id = ?",
+                &[
+                    Value::BigInt(parent.created_ts + 1),
+                    Value::BigInt(late.id.unwrap()),
+                ],
+            )
+            .unwrap();
+            drop(conn);
+            assert!(matches!(
+                mailbox_test_reply(
+                    &cx,
+                    &pool,
+                    &late,
+                    sender.id.unwrap(),
+                    parent.id.unwrap(),
+                    None,
+                    mailbox_test_proof(project_id, "GreenStone", "late"),
+                    None,
+                )
+                .await,
+                Outcome::Err(DbError::NotFound { .. })
+            ));
+        });
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn authenticated_mailbox_reads_filter_before_limit_and_hide_bcc() {
@@ -29844,6 +30493,287 @@ mod tests {
             .unwrap();
             assert_eq!(shared.len(), 1);
             assert_eq!(shared[0].id, broadcast.id.unwrap());
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_mark_read_preserves_ack_and_recipient_scope() {
+        let (_setup_cx, pool, _dir) = setup_test_pool("authenticated-mailbox-mark-read.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("consumer-owned runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-mark-read")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "recipient").await;
+            let outsider =
+                mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "outsider").await;
+            let actor_id = actor.id.unwrap();
+            let proof = mailbox_test_proof(project_id, "RedFox", "recipient");
+            let message_id = create_message_with_recipients(
+                &cx,
+                &pool,
+                project_id,
+                sender.id.unwrap(),
+                "Read before acknowledging",
+                "Reading this request does not complete it.",
+                None,
+                "normal",
+                true,
+                "[]",
+                &[(actor_id, "to")],
+            )
+            .await
+            .into_result()
+            .unwrap()
+            .id
+            .unwrap();
+
+            for (viewer_id, rejected_proof) in [
+                (
+                    actor_id,
+                    mailbox_test_proof(project_id, "RedFox", "wrong-token"),
+                ),
+                (
+                    actor_id,
+                    mailbox_test_proof(project_id + 1, "RedFox", "recipient"),
+                ),
+                (
+                    outsider.id.unwrap(),
+                    mailbox_test_proof(project_id, "GreenStone", "outsider"),
+                ),
+                (
+                    sender.id.unwrap(),
+                    mailbox_test_proof(project_id, "BlueLake", "sender"),
+                ),
+            ] {
+                assert!(matches!(
+                    mark_message_read_with_actor_proof(
+                        &cx,
+                        &pool,
+                        viewer_id,
+                        message_id,
+                        rejected_proof,
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ));
+            }
+            let unread = fetch_inbox_with_actor_proof(
+                &cx, &pool, project_id, actor_id, None, 10, true, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(unread.len(), 1);
+            assert_eq!((unread[0].read_ts, unread[0].ack_ts), (None, None));
+
+            let first = mark_message_read_with_actor_proof(&cx, &pool, actor_id, message_id, proof)
+                .await
+                .into_result()
+                .unwrap();
+            assert!(first > 0);
+            assert_eq!(
+                mark_message_read_with_actor_proof(&cx, &pool, actor_id, message_id, proof,)
+                    .await
+                    .into_result()
+                    .unwrap(),
+                first,
+                "read retries must preserve the first timestamp without a key"
+            );
+            let inbox = fetch_inbox_with_actor_proof(
+                &cx, &pool, project_id, actor_id, None, 10, true, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!((inbox[0].read_ts, inbox[0].ack_ts), (Some(first), None));
+            let stats = get_inbox_stats(&cx, &pool, actor_id)
+                .await
+                .into_result()
+                .unwrap()
+                .unwrap();
+            assert_eq!(stats.unread_count, 0);
+            assert_eq!(stats.ack_pending_count, 1);
+            let mut archived = Vec::new();
+            crate::recovery_state::visit_records(pool.storage_root(), |record| {
+                archived.push(record);
+                Ok(())
+            })
+            .unwrap();
+            assert!(
+                archived.iter().any(|record| matches!(record,
+                    crate::recovery_state::RecoveryRecord::Receipt(receipt)
+                        if receipt.message_id == message_id && receipt.agent.id == actor_id
+                            && receipt.read_ts == Some(first) && receipt.ack_ts.is_none()
+                )),
+                "the independent recovery record must retain read without ACK"
+            );
+
+            let ack =
+                acknowledge_message_with_actor_proof(&cx, &pool, actor_id, message_id, proof, None)
+                    .await
+                    .into_result()
+                    .unwrap();
+            let timestamps = *ack.result().unwrap();
+            assert_eq!(timestamps.0, first);
+            assert!(timestamps.1 > 0);
+            assert_eq!(
+                mark_message_read_with_actor_proof(&cx, &pool, actor_id, message_id, proof,)
+                    .await
+                    .into_result()
+                    .unwrap(),
+                first
+            );
+            let inbox = fetch_inbox_with_actor_proof(
+                &cx, &pool, project_id, actor_id, None, 10, true, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(
+                (inbox[0].read_ts, inbox[0].ack_ts),
+                (Some(first), Some(timestamps.1)),
+                "reading an acknowledged delivery must not replace either timestamp"
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_mark_read_rechecks_rotation_and_terminal_lifecycle() {
+        let (_setup_cx, pool, _dir) = setup_test_pool("authenticated-mailbox-read-authority.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("consumer-owned runtime context");
+            let project_id =
+                ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-read-authority")
+                    .await
+                    .into_result()
+                    .unwrap()
+                    .id
+                    .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "old-token").await;
+            let actor_id = actor.id.unwrap();
+            let old = mailbox_test_proof(project_id, "RedFox", "old-token");
+            let mut ids = Vec::new();
+            for subject in ["Already read", "Must stay unread"] {
+                let message = create_message_with_recipients(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    subject,
+                    "Only a current active recipient may consume this delivery.",
+                    None,
+                    "normal",
+                    true,
+                    "[]",
+                    &[(actor_id, "to")],
+                )
+                .await
+                .into_result()
+                .unwrap();
+                ids.push(message.id.unwrap());
+            }
+            let read_ts = mark_message_read_with_actor_proof(&cx, &pool, actor_id, ids[0], old)
+                .await
+                .into_result()
+                .unwrap();
+            update_agent_registration_token(&cx, &pool, actor_id, "current-token")
+                .await
+                .into_result()
+                .unwrap();
+            for &message_id in &ids {
+                assert!(matches!(
+                    mark_message_read_with_actor_proof(&cx, &pool, actor_id, message_id, old,)
+                        .await,
+                    Outcome::Err(_)
+                ));
+            }
+            let current = mailbox_test_proof(project_id, "RedFox", "current-token");
+            let session = MessageSenderProof::Session {
+                project_id,
+                agent_name: "RedFox",
+                inception_ts: actor.inception_ts,
+            };
+            for proof in [current, session] {
+                assert_eq!(
+                    mark_message_read_with_actor_proof(&cx, &pool, actor_id, ids[0], proof,)
+                        .await
+                        .into_result()
+                        .unwrap(),
+                    read_ts
+                );
+            }
+            let replacement = MessageSenderProof::Session {
+                project_id,
+                agent_name: "RedFox",
+                inception_ts: actor.inception_ts.saturating_add(1),
+            };
+            assert!(matches!(
+                mark_message_read_with_actor_proof(&cx, &pool, actor_id, ids[1], replacement,)
+                    .await,
+                Outcome::Err(_)
+            ));
+            set_agent_retired_at(&cx, &pool, actor_id, Some(now_micros()))
+                .await
+                .into_result()
+                .unwrap();
+            for proof in [current, session] {
+                for &message_id in &ids {
+                    assert!(matches!(
+                        mark_message_read_with_actor_proof(
+                            &cx, &pool, actor_id, message_id, proof,
+                        ).await,
+                        Outcome::Err(_)
+                    ));
+                }
+            }
+            set_agent_retired_at(&cx, &pool, actor_id, None)
+                .await
+                .into_result()
+                .unwrap();
+            deregister_agent(&cx, &pool, actor_id, now_micros())
+                .await
+                .into_result()
+                .unwrap();
+            for proof in [current, session] {
+                for &message_id in &ids {
+                    assert!(matches!(
+                        mark_message_read_with_actor_proof(
+                            &cx, &pool, actor_id, message_id, proof,
+                        ).await,
+                        Outcome::Err(_)
+                    ));
+                }
+            }
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn
+                .query_sync(
+                    "SELECT message_id, read_ts, ack_ts FROM message_recipients \
+                 WHERE agent_id = ? ORDER BY message_id",
+                    &[Value::BigInt(actor_id)],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            for (row, expected_read) in rows.iter().zip([Some(read_ts), None]) {
+                assert_eq!(
+                    row.get_named::<Option<i64>>("read_ts").unwrap(),
+                    expected_read
+                );
+                assert_eq!(row.get_named::<Option<i64>>("ack_ts").unwrap(), None);
+            }
         });
     }
 
@@ -30190,287 +31120,6 @@ mod tests {
                 .result()
                 .is_some()
             );
-        });
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn authenticated_mailbox_mark_read_preserves_ack_and_recipient_scope() {
-        let (_setup_cx, pool, _dir) = setup_test_pool("authenticated-mailbox-mark-read.db");
-        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let cx = Cx::current().expect("consumer-owned runtime context");
-            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-mark-read")
-                .await
-                .into_result()
-                .unwrap()
-                .id
-                .unwrap();
-            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
-            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "recipient").await;
-            let outsider =
-                mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "outsider").await;
-            let actor_id = actor.id.unwrap();
-            let proof = mailbox_test_proof(project_id, "RedFox", "recipient");
-            let message_id = create_message_with_recipients(
-                &cx,
-                &pool,
-                project_id,
-                sender.id.unwrap(),
-                "Read before acknowledging",
-                "Reading this request does not complete it.",
-                None,
-                "normal",
-                true,
-                "[]",
-                &[(actor_id, "to")],
-            )
-            .await
-            .into_result()
-            .unwrap()
-            .id
-            .unwrap();
-
-            for (viewer_id, rejected_proof) in [
-                (
-                    actor_id,
-                    mailbox_test_proof(project_id, "RedFox", "wrong-token"),
-                ),
-                (
-                    actor_id,
-                    mailbox_test_proof(project_id + 1, "RedFox", "recipient"),
-                ),
-                (
-                    outsider.id.unwrap(),
-                    mailbox_test_proof(project_id, "GreenStone", "outsider"),
-                ),
-                (
-                    sender.id.unwrap(),
-                    mailbox_test_proof(project_id, "BlueLake", "sender"),
-                ),
-            ] {
-                assert!(matches!(
-                    mark_message_read_with_actor_proof(
-                        &cx,
-                        &pool,
-                        viewer_id,
-                        message_id,
-                        rejected_proof,
-                    )
-                    .await,
-                    Outcome::Err(_)
-                ));
-            }
-            let unread = fetch_inbox_with_actor_proof(
-                &cx, &pool, project_id, actor_id, None, 10, true, proof,
-            )
-            .await
-            .into_result()
-            .unwrap();
-            assert_eq!(unread.len(), 1);
-            assert_eq!((unread[0].read_ts, unread[0].ack_ts), (None, None));
-
-            let first = mark_message_read_with_actor_proof(&cx, &pool, actor_id, message_id, proof)
-                .await
-                .into_result()
-                .unwrap();
-            assert!(first > 0);
-            assert_eq!(
-                mark_message_read_with_actor_proof(&cx, &pool, actor_id, message_id, proof,)
-                    .await
-                    .into_result()
-                    .unwrap(),
-                first,
-                "read retries must preserve the first timestamp without a key"
-            );
-            let inbox = fetch_inbox_with_actor_proof(
-                &cx, &pool, project_id, actor_id, None, 10, true, proof,
-            )
-            .await
-            .into_result()
-            .unwrap();
-            assert_eq!((inbox[0].read_ts, inbox[0].ack_ts), (Some(first), None));
-            let stats = get_inbox_stats(&cx, &pool, actor_id)
-                .await
-                .into_result()
-                .unwrap()
-                .unwrap();
-            assert_eq!(stats.unread_count, 0);
-            assert_eq!(stats.ack_pending_count, 1);
-            let mut archived = Vec::new();
-            crate::recovery_state::visit_records(pool.storage_root(), |record| {
-                archived.push(record);
-                Ok(())
-            })
-            .unwrap();
-            assert!(
-                archived.iter().any(|record| matches!(record,
-                    crate::recovery_state::RecoveryRecord::Receipt(receipt)
-                        if receipt.message_id == message_id && receipt.agent.id == actor_id
-                            && receipt.read_ts == Some(first) && receipt.ack_ts.is_none()
-                )),
-                "the independent recovery record must retain read without ACK"
-            );
-
-            let ack =
-                acknowledge_message_with_actor_proof(&cx, &pool, actor_id, message_id, proof, None)
-                    .await
-                    .into_result()
-                    .unwrap();
-            let timestamps = *ack.result().unwrap();
-            assert_eq!(timestamps.0, first);
-            assert!(timestamps.1 > 0);
-            assert_eq!(
-                mark_message_read_with_actor_proof(&cx, &pool, actor_id, message_id, proof,)
-                    .await
-                    .into_result()
-                    .unwrap(),
-                first
-            );
-            let inbox = fetch_inbox_with_actor_proof(
-                &cx, &pool, project_id, actor_id, None, 10, true, proof,
-            )
-            .await
-            .into_result()
-            .unwrap();
-            assert_eq!(
-                (inbox[0].read_ts, inbox[0].ack_ts),
-                (Some(first), Some(timestamps.1)),
-                "reading an acknowledged delivery must not replace either timestamp"
-            );
-        });
-    }
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn authenticated_mailbox_mark_read_rechecks_rotation_and_terminal_lifecycle() {
-        let (_setup_cx, pool, _dir) = setup_test_pool("authenticated-mailbox-read-authority.db");
-        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
-            .build()
-            .unwrap();
-        runtime.block_on(async {
-            let cx = Cx::current().expect("consumer-owned runtime context");
-            let project_id =
-                ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-read-authority")
-                    .await
-                    .into_result()
-                    .unwrap()
-                    .id
-                    .unwrap();
-            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
-            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "old-token").await;
-            let actor_id = actor.id.unwrap();
-            let old = mailbox_test_proof(project_id, "RedFox", "old-token");
-            let mut ids = Vec::new();
-            for subject in ["Already read", "Must stay unread"] {
-                let message = create_message_with_recipients(
-                    &cx,
-                    &pool,
-                    project_id,
-                    sender.id.unwrap(),
-                    subject,
-                    "Only a current active recipient may consume this delivery.",
-                    None,
-                    "normal",
-                    true,
-                    "[]",
-                    &[(actor_id, "to")],
-                )
-                .await
-                .into_result()
-                .unwrap();
-                ids.push(message.id.unwrap());
-            }
-            let read_ts = mark_message_read_with_actor_proof(&cx, &pool, actor_id, ids[0], old)
-                .await
-                .into_result()
-                .unwrap();
-            update_agent_registration_token(&cx, &pool, actor_id, "current-token")
-                .await
-                .into_result()
-                .unwrap();
-            for &message_id in &ids {
-                assert!(matches!(
-                    mark_message_read_with_actor_proof(&cx, &pool, actor_id, message_id, old,)
-                        .await,
-                    Outcome::Err(_)
-                ));
-            }
-            let current = mailbox_test_proof(project_id, "RedFox", "current-token");
-            let session = MessageSenderProof::Session {
-                project_id,
-                agent_name: "RedFox",
-                inception_ts: actor.inception_ts,
-            };
-            for proof in [current, session] {
-                assert_eq!(
-                    mark_message_read_with_actor_proof(&cx, &pool, actor_id, ids[0], proof,)
-                        .await
-                        .into_result()
-                        .unwrap(),
-                    read_ts
-                );
-            }
-            let replacement = MessageSenderProof::Session {
-                project_id,
-                agent_name: "RedFox",
-                inception_ts: actor.inception_ts.saturating_add(1),
-            };
-            assert!(matches!(
-                mark_message_read_with_actor_proof(&cx, &pool, actor_id, ids[1], replacement,)
-                    .await,
-                Outcome::Err(_)
-            ));
-            set_agent_retired_at(&cx, &pool, actor_id, Some(now_micros()))
-                .await
-                .into_result()
-                .unwrap();
-            for proof in [current, session] {
-                for &message_id in &ids {
-                    assert!(matches!(
-                        mark_message_read_with_actor_proof(
-                            &cx, &pool, actor_id, message_id, proof,
-                        ).await,
-                        Outcome::Err(_)
-                    ));
-                }
-            }
-            set_agent_retired_at(&cx, &pool, actor_id, None)
-                .await
-                .into_result()
-                .unwrap();
-            deregister_agent(&cx, &pool, actor_id, now_micros())
-                .await
-                .into_result()
-                .unwrap();
-            for proof in [current, session] {
-                for &message_id in &ids {
-                    assert!(matches!(
-                        mark_message_read_with_actor_proof(
-                            &cx, &pool, actor_id, message_id, proof,
-                        ).await,
-                        Outcome::Err(_)
-                    ));
-                }
-            }
-            let conn = pool.acquire(&cx).await.into_result().unwrap();
-            let rows = conn
-                .query_sync(
-                    "SELECT message_id, read_ts, ack_ts FROM message_recipients \
-                 WHERE agent_id = ? ORDER BY message_id",
-                    &[Value::BigInt(actor_id)],
-                )
-                .unwrap();
-            assert_eq!(rows.len(), 2);
-            for (row, expected_read) in rows.iter().zip([Some(read_ts), None]) {
-                assert_eq!(
-                    row.get_named::<Option<i64>>("read_ts").unwrap(),
-                    expected_read
-                );
-                assert_eq!(row.get_named::<Option<i64>>("ack_ts").unwrap(), None);
-            }
         });
     }
 
