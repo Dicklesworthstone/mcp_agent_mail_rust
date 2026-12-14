@@ -13,6 +13,7 @@
 //! can be developed and tested independently of `tui_app.rs`.
 
 use ftui::layout::Rect;
+use ftui::render::drawing::Draw;
 use ftui::{Cell, Frame, KeyCode, KeyEvent, KeyEventKind, Modifiers, PackedRgba};
 
 use crate::tui_bridge::TuiSharedState;
@@ -269,13 +270,13 @@ pub struct ComposeState {
     pub recipient_filter: String,
     /// Subject line.
     pub subject: String,
-    /// Subject cursor position.
+    /// Subject cursor position in Unicode scalars, at a grapheme boundary.
     pub subject_cursor: usize,
     /// Body text (multi-line).
     pub body: String,
     /// Body cursor line.
     pub body_cursor_line: usize,
-    /// Body cursor column.
+    /// Body cursor column in Unicode scalars, at a grapheme boundary.
     pub body_cursor_col: usize,
     /// Body scroll offset (first visible line).
     pub body_scroll: usize,
@@ -283,7 +284,7 @@ pub struct ComposeState {
     pub importance: Importance,
     /// Optional thread ID for replying.
     pub thread_id: String,
-    /// Thread ID cursor position.
+    /// Thread ID cursor position in Unicode scalars, at a grapheme boundary.
     pub thread_id_cursor: usize,
     /// Request an explicit acknowledgement from each recipient.
     pub ack_required: bool,
@@ -649,12 +650,12 @@ impl ComposeState {
         let line_count = self.body.split('\n').count();
         let last_line = line_count.saturating_sub(1);
         self.body_cursor_line = self.body_cursor_line.min(last_line);
-        let line_len = self
+        let line = self
             .body
             .split('\n')
             .nth(self.body_cursor_line)
-            .map_or(0, char_count);
-        self.body_cursor_col = self.body_cursor_col.min(line_len);
+            .unwrap_or("");
+        clamp_text_cursor(line, &mut self.body_cursor_col);
     }
 
     /// Handle a key event. Returns a [`ComposeAction`] describing what happened.
@@ -764,7 +765,12 @@ impl ComposeState {
                 self.clear_all_recipients();
             }
             KeyCode::Backspace => {
-                self.recipient_filter.pop();
+                let cursor = previous_grapheme_cursor(
+                    &self.recipient_filter,
+                    char_count(&self.recipient_filter),
+                );
+                let byte_idx = byte_index_from_char_index(&self.recipient_filter, cursor);
+                self.recipient_filter.truncate(byte_idx);
                 self.recipient_cursor = 0;
             }
             KeyCode::Char(c) if !key.modifiers.contains(Modifiers::CTRL) => {
@@ -785,12 +791,10 @@ impl ComposeState {
 
         match key.code {
             KeyCode::Left => {
-                *cursor = cursor.saturating_sub(1);
+                *cursor = previous_grapheme_cursor(text, *cursor);
             }
             KeyCode::Right => {
-                if *cursor < char_count(text) {
-                    *cursor += 1;
-                }
+                *cursor = next_grapheme_cursor(text, *cursor);
             }
             KeyCode::Home => {
                 *cursor = 0;
@@ -800,16 +804,19 @@ impl ComposeState {
             }
             KeyCode::Backspace => {
                 if *cursor > 0 {
-                    let byte_idx = byte_index_from_char_index(text, *cursor - 1);
-                    text.remove(byte_idx);
-                    *cursor -= 1;
+                    let previous = previous_grapheme_cursor(text, *cursor);
+                    let start = byte_index_from_char_index(text, previous);
+                    let end = byte_index_from_char_index(text, *cursor);
+                    text.replace_range(start..end, "");
+                    *cursor = previous;
                     self.dirty = true;
                 }
             }
             KeyCode::Delete => {
                 if *cursor < char_count(text) {
-                    let byte_idx = byte_index_from_char_index(text, *cursor);
-                    text.remove(byte_idx);
+                    let start = byte_index_from_char_index(text, *cursor);
+                    let end = byte_index_from_char_index(text, next_grapheme_cursor(text, *cursor));
+                    text.replace_range(start..end, "");
                     self.dirty = true;
                 }
             }
@@ -821,13 +828,45 @@ impl ComposeState {
                 if char_count(text) < max {
                     let byte_idx = byte_index_from_char_index(text, *cursor);
                     text.insert(byte_idx, c);
-                    *cursor += 1;
+                    // An inserted mark or ZWJ can merge with either neighbor.
+                    // Move past the resulting cluster, not into its interior.
+                    *cursor = next_grapheme_cursor(text, *cursor);
                     self.dirty = true;
                 }
             }
             _ => return ComposeAction::Ignored,
         }
+        clamp_text_cursor(text, cursor);
         ComposeAction::Consumed
+    }
+
+    fn current_body_line(&self) -> &str {
+        self.body
+            .split('\n')
+            .nth(self.body_cursor_line)
+            .unwrap_or("")
+    }
+
+    fn delete_body_forward(&mut self) {
+        let offset = self.body_offset();
+        if offset >= self.body.len() {
+            return;
+        }
+        let line = self
+            .body
+            .split('\n')
+            .nth(self.body_cursor_line)
+            .unwrap_or("");
+        let next = next_grapheme_cursor(line, self.body_cursor_col);
+        let end = if next > self.body_cursor_col {
+            offset - byte_index_from_char_index(line, self.body_cursor_col)
+                + byte_index_from_char_index(line, next)
+        } else {
+            // At a line's end, Delete joins the following line.
+            offset + 1
+        };
+        self.body.replace_range(offset..end, "");
+        self.dirty = true;
     }
 
     fn handle_body_key(&mut self, key: &KeyEvent) -> ComposeAction {
@@ -846,22 +885,14 @@ impl ComposeState {
                 let offset = self.body_offset();
                 if offset > 0 {
                     if self.body_cursor_col > 0 {
-                        // Remove char before cursor on current line
-                        // body_offset points to char *at* cursor, so we need char *before*
-                        // But finding byte index of char before is hard from global offset without scanning back.
-                        // Easier: use line-local logic.
-                        let lines: Vec<&str> = self.body.split('\n').collect();
-                        if let Some(line) = lines.get(self.body_cursor_line) {
-                            let byte_in_line =
-                                byte_index_from_char_index(line, self.body_cursor_col - 1);
-                            // Global offset of that char
-                            let line_start = self.body_offset()
-                                - byte_index_from_char_index(line, self.body_cursor_col);
-                            self.body.remove(line_start + byte_in_line);
-                            self.body_cursor_col -= 1;
-                        }
+                        let line = self.current_body_line();
+                        let previous = previous_grapheme_cursor(line, self.body_cursor_col);
+                        let line_start =
+                            offset - byte_index_from_char_index(line, self.body_cursor_col);
+                        let start = line_start + byte_index_from_char_index(line, previous);
+                        self.body.replace_range(start..offset, "");
+                        self.body_cursor_col = previous;
                     } else if self.body_cursor_line > 0 {
-                        // Joining lines: capture prev line length *before* removal.
                         let prev_line_len = self
                             .body
                             .split('\n')
@@ -870,68 +901,66 @@ impl ComposeState {
                         self.body.remove(offset - 1);
                         self.body_cursor_line -= 1;
                         self.body_cursor_col = prev_line_len;
-                    } else {
-                        // Start of body, nothing before it (offset > 0 check handles empty body)
-                        self.body.remove(offset - 1);
                     }
                     self.dirty = true;
                 }
             }
+            KeyCode::Delete => {
+                self.delete_body_forward();
+            }
             KeyCode::Left => {
                 if self.body_cursor_col > 0 {
-                    self.body_cursor_col -= 1;
+                    let line = self.current_body_line();
+                    self.body_cursor_col = previous_grapheme_cursor(line, self.body_cursor_col);
                 } else if self.body_cursor_line > 0 {
                     self.body_cursor_line -= 1;
-                    let lines = self.body_lines();
-                    self.body_cursor_col = lines
-                        .get(self.body_cursor_line)
-                        .map_or(0, |l| char_count(l));
+                    self.body_cursor_col = self
+                        .body
+                        .split('\n')
+                        .nth(self.body_cursor_line)
+                        .map_or(0, char_count);
                 }
             }
             KeyCode::Right => {
                 let lines = self.body_lines();
-                let line_len = lines
-                    .get(self.body_cursor_line)
-                    .map_or(0, |l| char_count(l));
-                if self.body_cursor_col < line_len {
-                    self.body_cursor_col += 1;
+                let line = lines[self.body_cursor_line];
+                if self.body_cursor_col < char_count(line) {
+                    self.body_cursor_col = next_grapheme_cursor(line, self.body_cursor_col);
                 } else if self.body_cursor_line + 1 < lines.len() {
                     self.body_cursor_line += 1;
                     self.body_cursor_col = 0;
                 }
             }
-            KeyCode::Up => {
-                if self.body_cursor_line > 0 {
-                    self.body_cursor_line -= 1;
-                    let lines = self.body_lines();
-                    let line_len = lines
-                        .get(self.body_cursor_line)
-                        .map_or(0, |l| char_count(l));
-                    self.body_cursor_col = self.body_cursor_col.min(line_len);
-                }
-            }
-            KeyCode::Down => {
-                let line_count = self.body.split('\n').count();
-                if self.body_cursor_line + 1 < line_count {
-                    self.body_cursor_line += 1;
-                    let line_len = self
-                        .body
-                        .split('\n')
-                        .nth(self.body_cursor_line)
-                        .map_or(0, char_count);
-                    self.body_cursor_col = self.body_cursor_col.min(line_len);
+            KeyCode::Up | KeyCode::Down => {
+                let lines = self.body_lines();
+                let next_line = if key.code == KeyCode::Up {
+                    self.body_cursor_line.saturating_sub(1)
+                } else {
+                    (self.body_cursor_line + 1).min(lines.len() - 1)
+                };
+                if next_line != self.body_cursor_line {
+                    let display_col = display_width_up_to_char_index(
+                        lines[self.body_cursor_line],
+                        self.body_cursor_col,
+                    );
+                    let next_col = char_index_at_display_column(lines[next_line], display_col);
+                    self.body_cursor_line = next_line;
+                    self.body_cursor_col = next_col;
                 }
             }
             KeyCode::Char(c) if !key.modifiers.contains(Modifiers::CTRL) => {
                 if self.body_has_capacity_for(c.len_utf8()) {
                     let offset = self.body_offset();
                     self.body.insert(offset, c);
-                    self.body_cursor_col += 1;
+                    let line = self.current_body_line();
+                    self.body_cursor_col = next_grapheme_cursor(line, self.body_cursor_col);
                     self.dirty = true;
                 }
             }
             _ => return ComposeAction::Ignored,
         }
+        // Deleting a separator can also merge the surrounding graphemes.
+        self.clamp_body_cursor();
         ComposeAction::Consumed
     }
 
@@ -993,34 +1022,58 @@ fn char_count(s: &str) -> usize {
     s.chars().count()
 }
 
-fn char_display_width(ch: char) -> usize {
-    ftui::core::text_width::char_width(ch).max(1)
-}
-
 fn display_width(s: &str) -> usize {
-    s.chars().map(char_display_width).sum()
+    ftui::text::display_width(s)
 }
 
 fn display_width_up_to_char_index(s: &str, char_idx: usize) -> usize {
-    s.chars().take(char_idx).map(char_display_width).sum()
+    let mut cursor = char_idx;
+    clamp_text_cursor(s, &mut cursor);
+    display_width(&s[..byte_index_from_char_index(s, cursor)])
 }
 
 fn truncate_to_display_width(s: &str, max_width: usize) -> String {
-    let mut rendered_width = 0_usize;
-    let mut truncated = String::new();
-    for ch in s.chars() {
-        let ch_width = char_display_width(ch);
-        if rendered_width + ch_width > max_width {
-            break;
+    ftui::text::truncate_to_width(s, max_width)
+}
+
+/// Scalar offsets bounding the grapheme at the cursor. Keeping scalar offsets
+/// preserves the compose state and length limits while editing whole glyphs.
+fn grapheme_cursor_bounds(text: &str, cursor: usize) -> (usize, usize) {
+    let mut start = 0;
+    for grapheme in ftui::text::graphemes(text) {
+        let end = start + char_count(grapheme);
+        if cursor < end {
+            return (start, end);
         }
-        truncated.push(ch);
-        rendered_width += ch_width;
+        start = end;
     }
-    truncated
+    (start, start)
+}
+
+fn previous_grapheme_cursor(text: &str, cursor: usize) -> usize {
+    grapheme_cursor_bounds(text, cursor.saturating_sub(1)).0
+}
+
+fn next_grapheme_cursor(text: &str, cursor: usize) -> usize {
+    grapheme_cursor_bounds(text, cursor).1
 }
 
 fn clamp_text_cursor(text: &str, cursor: &mut usize) {
-    *cursor = (*cursor).min(char_count(text));
+    *cursor = grapheme_cursor_bounds(text, *cursor).0;
+}
+
+fn char_index_at_display_column(text: &str, column: usize) -> usize {
+    let mut width = 0;
+    let mut char_idx = 0;
+    for grapheme in ftui::text::graphemes(text) {
+        let next_width = width + display_width(grapheme);
+        if next_width > column {
+            break;
+        }
+        width = next_width;
+        char_idx += char_count(grapheme);
+    }
+    char_idx
 }
 
 fn byte_index_from_char_index(s: &str, char_idx: usize) -> usize {
@@ -1928,24 +1981,13 @@ impl<'a> ComposePanel<'a> {
         max_x: u16,
         frame: &mut Frame<'_>,
     ) {
-        let mut col = x;
-        for ch in text.chars() {
-            let w = char_display_width(ch) as u16;
-            if col.saturating_add(w) > max_x || frame.buffer.get(col, y).is_none() {
-                break;
-            }
-            let mut cell = Cell::from_char(ch);
-            cell.fg = fg;
-            cell.bg = bg;
-            frame.buffer.set_fast(col, y, cell);
-            for fill_col in 1..w {
-                let mut continuation = Cell::from_char(' ');
-                continuation.fg = fg;
-                continuation.bg = bg;
-                frame.buffer.set_fast(col + fill_col, y, continuation);
-            }
-            col += w;
-        }
+        let mut cell = Cell::from_char(' ');
+        cell.fg = fg;
+        cell.bg = bg;
+        // Frame owns the grapheme pool and emits proper wide-cell tails.
+        // Writing spaces over those tails would erase the glyph's lead cell.
+        let max_x = max_x.min(frame.width());
+        frame.print_text_clipped(x, y, text, cell, max_x);
     }
 
     #[allow(
@@ -2048,6 +2090,190 @@ mod tests {
             slug: format!("project-{id}"),
             human_key: format!("/workspace/project-{id}"),
         }
+    }
+
+    fn unicode_compose_state(field: ComposeField, text: &str, cursor: usize) -> ComposeState {
+        let mut state = ComposeState::new();
+        state.active_field = field;
+        match field {
+            ComposeField::Subject => {
+                state.subject = text.to_string();
+                state.subject_cursor = cursor;
+            }
+            ComposeField::ThreadId => {
+                state.thread_id = text.to_string();
+                state.thread_id_cursor = cursor;
+            }
+            ComposeField::Body => {
+                state.body = text.to_string();
+                state.body_cursor_col = cursor;
+            }
+            _ => panic!("text field required"),
+        }
+        state
+    }
+
+    fn unicode_compose_text_and_cursor(state: &ComposeState) -> (&str, usize) {
+        match state.active_field {
+            ComposeField::Subject => (&state.subject, state.subject_cursor),
+            ComposeField::ThreadId => (&state.thread_id, state.thread_id_cursor),
+            ComposeField::Body => (&state.body, state.body_cursor_col),
+            _ => panic!("text field required"),
+        }
+    }
+
+    #[test]
+    fn unicode_compose_moves_and_deletes_whole_graphemes() {
+        for field in [
+            ComposeField::Subject,
+            ComposeField::ThreadId,
+            ComposeField::Body,
+        ] {
+            for cluster in ["e\u{0301}", "👩\u{200d}💻", "🇺🇸", "👍🏽", "界"] {
+                let text = format!("A{cluster}B");
+                let after_cluster = 1 + cluster.chars().count();
+                let mut state = unicode_compose_state(field, &text, 1);
+                state.handle_key(&make_key(KeyCode::Right));
+                assert_eq!(unicode_compose_text_and_cursor(&state), (text.as_str(), after_cluster));
+                state.handle_key(&make_key(KeyCode::Left));
+                assert_eq!(unicode_compose_text_and_cursor(&state), (text.as_str(), 1));
+                assert_eq!(
+                    state.handle_key(&make_key(KeyCode::Delete)),
+                    ComposeAction::Consumed
+                );
+                assert_eq!(unicode_compose_text_and_cursor(&state), ("AB", 1));
+                assert!(state.dirty);
+
+                let mut state = unicode_compose_state(field, &text, after_cluster);
+                state.handle_key(&make_key(KeyCode::Backspace));
+                assert_eq!(unicode_compose_text_and_cursor(&state), ("AB", 1));
+                assert!(state.dirty);
+            }
+        }
+    }
+
+    #[test]
+    fn unicode_compose_insertions_and_stale_cursors_stay_on_boundaries() {
+        for field in [
+            ComposeField::Subject,
+            ComposeField::ThreadId,
+            ComposeField::Body,
+        ] {
+            let mut state = unicode_compose_state(field, "e!", 1);
+            state.handle_key(&make_key(KeyCode::Char('\u{0301}')));
+            assert_eq!(unicode_compose_text_and_cursor(&state), ("e\u{0301}!", 2));
+            state.handle_key(&make_key(KeyCode::Left));
+            assert_eq!(unicode_compose_text_and_cursor(&state).1, 0);
+            state.handle_key(&make_key(KeyCode::Right));
+            state.handle_key(&make_key(KeyCode::Backspace));
+            assert_eq!(unicode_compose_text_and_cursor(&state), ("!", 0));
+
+            let mut state = unicode_compose_state(field, "👩💻!", 1);
+            state.handle_key(&make_key(KeyCode::Char('\u{200d}')));
+            assert_eq!(unicode_compose_text_and_cursor(&state), ("👩\u{200d}💻!", 3));
+            state.handle_key(&make_key(KeyCode::Backspace));
+            assert_eq!(unicode_compose_text_and_cursor(&state), ("!", 0));
+
+            // A stale externally supplied scalar offset can point inside a
+            // cluster; normalize it before deleting, leaving no orphan mark.
+            let mut state = unicode_compose_state(field, "Ae\u{0301}B", 2);
+            state.handle_key(&make_key(KeyCode::Delete));
+            assert_eq!(unicode_compose_text_and_cursor(&state), ("AB", 1));
+        }
+    }
+
+    #[test]
+    fn unicode_compose_body_delete_joins_lines_and_backspace_preserves_clusters() {
+        let mut state = unicode_compose_state(ComposeField::Body, "e\u{0301}\n👩\u{200d}💻Z", 2);
+        state.handle_key(&make_key(KeyCode::Delete));
+        assert_eq!(state.body, "e\u{0301}👩\u{200d}💻Z");
+        assert_eq!((state.body_cursor_line, state.body_cursor_col), (0, 2));
+        state.handle_key(&make_key(KeyCode::Delete));
+        assert_eq!(state.body, "e\u{0301}Z");
+        state.handle_key(&make_key(KeyCode::Backspace));
+        assert_eq!(state.body, "Z");
+        assert_eq!(state.body_cursor_col, 0);
+
+        let mut state = unicode_compose_state(ComposeField::Body, "e\u{0301}\n界", 0);
+        state.body_cursor_line = 1;
+        state.handle_key(&make_key(KeyCode::Backspace));
+        assert_eq!(state.body, "e\u{0301}界");
+        assert_eq!((state.body_cursor_line, state.body_cursor_col), (0, 2));
+        state.handle_key(&make_key(KeyCode::Backspace));
+        assert_eq!(state.body, "界");
+        assert_eq!(state.body_cursor_col, 0);
+    }
+
+    #[test]
+    fn unicode_compose_vertical_navigation_uses_display_columns() {
+        let mut state = unicode_compose_state(ComposeField::Body, "A界e\u{0301}Z\nabcdef", 4);
+        state.handle_key(&make_key(KeyCode::Down));
+        assert_eq!((state.body_cursor_line, state.body_cursor_col), (1, 4));
+        state.handle_key(&make_key(KeyCode::Up));
+        assert_eq!((state.body_cursor_line, state.body_cursor_col), (0, 4));
+
+        state.body_cursor_line = 1;
+        state.body_cursor_col = 2;
+        state.handle_key(&make_key(KeyCode::Up));
+        // Column two falls inside the CJK glyph: stop before it, not in its
+        // continuation cell or in the following combining sequence.
+        assert_eq!((state.body_cursor_line, state.body_cursor_col), (0, 1));
+    }
+
+    #[test]
+    fn unicode_compose_recipient_backspace_and_subject_limit_remain_correct() {
+        let mut state = ComposeState::new();
+        state.active_field = ComposeField::Recipients;
+        state.recipient_filter = "Ae\u{0301}".to_string();
+        state.handle_key(&make_key(KeyCode::Backspace));
+        assert_eq!(state.recipient_filter, "A");
+
+        let subject = format!("{}e", "a".repeat(MAX_SUBJECT_LEN - 1));
+        let mut state = unicode_compose_state(ComposeField::Subject, &subject, MAX_SUBJECT_LEN);
+        state.handle_key(&make_key(KeyCode::Char('\u{0301}')));
+        assert_eq!(state.subject, subject);
+        assert_eq!(state.subject_cursor, MAX_SUBJECT_LEN);
+        assert!(!state.dirty, "grapheme editing must retain the scalar length limit");
+    }
+
+    #[test]
+    fn unicode_compose_measurement_and_clipping_preserve_clusters() {
+        let text = "Ae\u{0301}👩\u{200d}💻界Z";
+        assert_eq!(display_width(text), 7);
+        assert_eq!(display_width_up_to_char_index(text, 2), 1);
+        assert_eq!(display_width_up_to_char_index(text, 3), 2);
+        assert_eq!(display_width_up_to_char_index(text, 6), 4);
+        assert_eq!(truncate_to_display_width(text, 2), "Ae\u{0301}");
+        assert_eq!(truncate_to_display_width(text, 3), "Ae\u{0301}");
+        assert_eq!(truncate_to_display_width(text, 4), "Ae\u{0301}👩\u{200d}💻");
+        assert_eq!(truncate_to_display_width(text, 5), "Ae\u{0301}👩\u{200d}💻");
+        assert_eq!(truncate_to_display_width(text, 6), "Ae\u{0301}👩\u{200d}💻界");
+    }
+
+    #[test]
+    fn unicode_compose_rendering_keeps_graphemes_and_wide_cell_tails() {
+        let state = ComposeState::new();
+        let panel = ComposePanel::new(&state);
+        let cp = compose_palette();
+        let mut pool = ftui::GraphemePool::new();
+        let mut frame = ftui::Frame::new(8, 2, &mut pool);
+        let text = "Ae\u{0301}👩\u{200d}💻界Z";
+        panel.draw_text(0, 0, text, cp.value_fg, cp.bg, 8, &mut frame);
+        for (column, cluster) in [(1, "e\u{0301}"), (2, "👩\u{200d}💻"), (4, "界")] {
+            let id = frame.buffer.get(column, 0).unwrap().content.grapheme_id().unwrap();
+            assert_eq!(frame.pool.get(id), Some(cluster));
+        }
+        assert!(frame.buffer.get(3, 0).unwrap().is_continuation());
+        assert!(frame.buffer.get(5, 0).unwrap().is_continuation());
+        assert_eq!(frame.buffer.get(6, 0).unwrap().content.as_char(), Some('Z'));
+
+        panel.set_cursor_cell(2, 0, &cp, &mut frame);
+        assert!(frame.buffer.get(3, 0).unwrap().is_continuation());
+
+        panel.draw_text(0, 1, text, cp.value_fg, cp.bg, 3, &mut frame);
+        let accent = frame.buffer.get(1, 1).unwrap().content.grapheme_id().unwrap();
+        assert_eq!(frame.pool.get(accent), Some("e\u{0301}"));
+        assert!(frame.buffer.get(2, 1).unwrap().content.is_empty());
     }
 
     #[test]
