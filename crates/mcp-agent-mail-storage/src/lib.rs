@@ -1941,7 +1941,7 @@ fn admit_direct_publication(
 /// defers the git commit to the async commit coalescer, so a reservation grant
 /// can never be coupled to another agent's archive-drain latency.
 ///
-/// `cancelled` is checked while waiting for the publication fence. Prepared
+/// `cancelled` is checked while waiting for the publication fence. Direct
 /// reservation writes also check it while waiting for the project lock and
 /// immediately before publishing staged artifacts. Supply the request's full
 /// liveness check when its transport cancellation is independent of its
@@ -1958,18 +1958,24 @@ pub fn write_op_sync_direct_with_cancel(
         project_slug,
         config,
         reservations,
-    } = op
-        && reservation_archive_prepared(config, project_slug)
-    {
+    } = op {
         if direct_write_skipped_for_disk_pressure() {
             return DirectArchiveWrite::SkippedDiskCritical;
         }
-        // A reservation stages and syncs its artifacts outside the fence and
-        // holds it only to publish (sh27). Holding it across the fsyncs and
-        // the project-lock retries made direct writes about a fifth of all
-        // fence time at swarm load (kp50). A project's first write creates
-        // directories under the blocking fence, so it keeps the bounded
-        // window of the path below.
+        // A cold project needs a bounded mutation window for initialization.
+        // Never wrap the WBQ retry loop in that window: its sleeps, staging
+        // and fsyncs would exclude every other publisher. Both admissions
+        // share one request budget, including time spent preparing the repo.
+        let prepared = reservation_archive_prepared(config, project_slug);
+        let deadline = Instant::now() + DIRECT_FENCE_ADMISSION_BUDGET;
+        let setup = if prepared {
+            None
+        } else {
+            match admit_direct_publication(&config.storage_root, deadline, &mut cancelled) {
+                Ok(guard) => Some(guard),
+                Err(error) => return DirectArchiveWrite::Failed(error),
+            }
+        };
         let started = Instant::now();
         let mut cancellation_observed = false;
         let mut observe_cancellation = || {
@@ -1978,10 +1984,19 @@ pub fn write_op_sync_direct_with_cancel(
             stopped
         };
         let mut admission = ReservationAdmission::Direct {
-            deadline: started + DIRECT_FENCE_ADMISSION_BUDGET,
+            deadline,
             cancelled: &mut observe_cancellation,
         };
         let result = (|| {
+            if let Some(_setup) = setup {
+                let archive = ensure_archive(config, project_slug)?;
+                if !reservations.is_empty() {
+                    let project = archive_project_root_checked(&archive)?;
+                    ensure_dir(&project.join("file_reservations"))?;
+                }
+            }
+            // Reopen after releasing setup. The same read-only checks apply
+            // if a prepared directory or repository moved in the meantime.
             admission.check_cancelled()?;
             let archive = open_prepared_reservation_archive(config, project_slug)?;
             write_file_reservation_records_admitted(&archive, config, reservations, &mut admission)
@@ -24794,13 +24809,115 @@ mod tests {
     }
 
     #[test]
+    fn cold_direct_reservation_releases_setup_before_staging_and_honors_cancellation() {
+        if !isolated_coalescer_regression(
+            "tests::cold_direct_reservation_releases_setup_before_staging_and_honors_cancellation",
+        ) {
+            return;
+        }
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let slug = "cold-reservation";
+        let record = publication_test_reservation(12, "aabbccdd");
+        let op = WriteOp::FileReservation {
+            config: config.clone(),
+            project_slug: slug.to_string(),
+            reservations: vec![record.clone()],
+        };
+        let metrics = &mcp_agent_mail_core::global_metrics().storage;
+        let before = metrics.archive_direct_writes_total.load();
+        let errors = metrics.archive_direct_write_errors_total.load();
+        assert!(matches!(
+            write_op_sync_direct_with_cancel(&op, || true),
+            DirectArchiveWrite::Failed(StorageError::Io(error))
+                if error.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert!(!tmp.path().join(".git").exists());
+        assert_eq!(metrics.archive_direct_writes_total.load(), before);
+
+        let dir = tmp
+            .path()
+            .join("projects")
+            .join(slug)
+            .join("file_reservations");
+        let mut holder = None;
+        let mut staged = 0;
+        let cancelled = write_op_sync_direct_with_cancel(&op, || {
+            if !dir.is_dir() {
+                return false;
+            }
+            // A real competing publisher takes the fence between setup and
+            // staging. Both files must sync before admission is tried again.
+            if holder.is_none() {
+                assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                holder = Some(hold_publication_fence());
+            }
+            staged = staged_temp_files(&dir).len();
+            staged == 2
+        });
+        let (release, owner) = holder.expect("cold setup must release the fence before staging");
+        release.send(()).unwrap();
+        owner.join().unwrap();
+        assert_eq!(staged, 2);
+        assert!(matches!(
+            cancelled,
+            DirectArchiveWrite::Failed(StorageError::Io(error))
+                if error.kind() == std::io::ErrorKind::Interrupted
+        ));
+        assert_eq!(metrics.archive_direct_writes_total.load(), before + 1);
+        assert_eq!(metrics.archive_direct_write_errors_total.load(), errors + 1);
+        let archive = open_prepared_reservation_archive(&config, slug).unwrap();
+        let (stable, alias) = publication_test_paths(&archive, &record);
+        assert!(!stable.exists() && !alias.exists());
+        assert!(staged_temp_files(&dir).is_empty());
+        assert!(matches!(
+            write_op_sync_direct(&op),
+            DirectArchiveWrite::Written
+        ));
+        flush_async_commits();
+        for path in [stable, alias] {
+            let bytes = fs::read(path).unwrap();
+            let published: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(published, record);
+        }
+    }
+
+    #[test]
+    fn empty_cold_direct_reservation_does_not_need_an_artifact_directory() {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let slug = "empty-cold-reservation";
+        let op = WriteOp::FileReservation {
+            config: config.clone(),
+            project_slug: slug.to_string(),
+            reservations: Vec::new(),
+        };
+        assert!(matches!(
+            write_op_sync_direct(&op),
+            DirectArchiveWrite::Written
+        ));
+        let archive = open_archive(&config, slug).unwrap().unwrap();
+        assert!(!archive.root.join("file_reservations").exists());
+    }
+
+    #[test]
     fn direct_reservation_cancellation_ends_the_project_lock_wait() {
+        for prepared in [true, false] {
+            exercise_direct_reservation_cancelled_wait(prepared);
+        }
+    }
+
+    fn exercise_direct_reservation_cancelled_wait(prepared: bool) {
         let _pressure = DiskPressureReset::set(0);
         let tmp = TempDir::new().unwrap();
         let config = test_config(tmp.path());
         let archive = ensure_archive(&config, "cancelled-project-wait").unwrap();
         let reservation_dir = archive.root.join("file_reservations");
-        ensure_dir(&reservation_dir).unwrap();
+        if prepared {
+            ensure_dir(&reservation_dir).unwrap();
+        }
         let process_lock = archive_process_lock(&archive).unwrap();
         let owner = process_lock.lock().unwrap();
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
