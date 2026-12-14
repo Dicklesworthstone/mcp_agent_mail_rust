@@ -552,6 +552,7 @@ fn run_with_state(
         cursor.priority = ScanPosition::default();
         cursor.history = ScanPosition::default();
         cursor.retries.pending.clear();
+        cursor.retries.fence_blocked = false;
         state.store = None;
         state.memory_only = false;
     }

@@ -27,6 +27,9 @@ struct DeferredRelease {
 #[derive(Debug, Default)]
 pub(super) struct RetryQueue {
     pending: VecDeque<DeferredRelease>,
+    // The publication fence is process-local. Only the IDs and scan positions
+    // need to survive a restart, never an observation of a previous holder.
+    fence_blocked: bool,
     checkpoint: checkpoint::State,
 }
 
@@ -367,6 +370,14 @@ fn record_result(
                     report.budget_exhausted = true;
                     return false;
                 }
+                if error.publication_fence_busy {
+                    queue.fence_blocked = true;
+                    report.publication_fence_busy = true;
+                    tracing::debug!(target: "maintenance", event = "reservation_release_reconcile_fence_busy",
+                        reservation_id = id, reason = %error, retry_len = queue.pending.len(),
+                        "retained release and paused reconciliation at the shared publication fence");
+                    return true;
+                }
             } else {
                 queue.forget(id);
             }
@@ -451,6 +462,21 @@ fn run_batch(
     expected_generation: Option<Option<&str>>,
 ) -> Result<ReservationReconcileReport, String> {
     let mut report = ReservationReconcileReport::default();
+    if cursor.retries.fence_blocked {
+        // GH#428: one stalled publisher blocks *all* releases. Do not rotate
+        // through the FIFO or discover more debt while it still owns the
+        // fence. This probe grants no authority: publish_release must still
+        // acquire the real guard and revalidate the live source.
+        if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
+            report.interrupted = true;
+            return Ok(finish(report, &cursor.retries));
+        }
+        if !crate::publication_fence_available_for_repair_turn() {
+            report.publication_fence_busy = true;
+            return Ok(finish(report, &cursor.retries));
+        }
+        cursor.retries.fence_blocked = false;
+    }
     let source_identity = cursor.source_identity.clone();
     let mut verification = PassVerification::for_batch();
     let mut control = PassControl {
@@ -489,6 +515,9 @@ fn run_batch(
             Err(error) => {
                 return refused_pass(error, report, &cursor.retries, discovery_progress);
             }
+        }
+        if report.publication_fence_busy {
+            return Ok(finish(report, &cursor.retries));
         }
         seen.insert(id);
     }
@@ -568,6 +597,9 @@ fn run_batch(
             seen.insert(id);
             advance(position, id);
             report.scan_advanced = true;
+            if report.publication_fence_busy {
+                return Ok(finish(report, &cursor.retries));
+            }
         }
     }
     // Consuming a healthy page is discovery progress, not proof that the
@@ -2058,6 +2090,75 @@ mod tests {
     }
 
     #[test]
+    fn busy_fence_stops_at_one_due_retry_and_preserves_the_rest_of_the_queue() {
+        super::super::tests::fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+            for id in 402..=403 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                     VALUES({id}, 71, 81, 'retry/{id}.rs', 1, 'released', 1000000, {future}, 5000000)"
+                )).unwrap();
+            }
+            drop(conn);
+            let mut cursor = ReservationReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                ..Default::default()
+            };
+            for id in [401, 402] {
+                assert!(cursor.retries.defer(id, Instant::now()));
+            }
+            let stop = AtomicBool::new(false);
+            let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let owner = std::thread::spawn(move || {
+                crate::with_archive_snapshot_publication_fence(|| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(20))
+                })
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert!(first.publication_fence_busy);
+            assert_eq!(
+                (first.scanned, first.deferred_transient, first.retry_len),
+                (1, 1, 2)
+            );
+            assert!(!first.scan_advanced);
+            let pending = |cursor: &ReservationReconcileCursor| {
+                cursor
+                    .retries
+                    .pending
+                    .iter()
+                    .map(|item| (item.id, item.attempts, item.ready_at))
+                    .collect::<Vec<_>>()
+            };
+            let before = pending(&cursor);
+            assert_eq!((before[0].0, before[0].1), (402, 0));
+            assert_eq!((before[1].0, before[1].1), (401, 1));
+            let blocked = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert!(blocked.publication_fence_busy);
+            assert_eq!(
+                (blocked.scanned, blocked.deferred, blocked.retry_len),
+                (0, 0, 2)
+            );
+            assert_eq!(pending(&cursor), before);
+            assert!(!blocked.scan_advanced);
+            release_tx.send(()).unwrap();
+            owner.join().unwrap().unwrap();
+
+            // Expire the individual cooldown without relying on wall time.
+            cursor.retries.pending.back_mut().unwrap().ready_at = Instant::now();
+            let resumed = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert!(!resumed.publication_fence_busy);
+            assert_eq!(
+                (resumed.repaired, resumed.deferred, resumed.retry_len),
+                (3, 0, 0)
+            );
+        });
+    }
+
+    #[test]
     fn busy_release_is_repaired_before_history_wrap_with_current_live_metadata() {
         super::super::tests::fixture(|cx, pool, config| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
@@ -2074,6 +2175,7 @@ mod tests {
             let stop = AtomicBool::new(false);
             let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
             assert_eq!(first.scanned, 32);
+            assert!(!first.publication_fence_busy, "project contention is local");
             assert_eq!(first.deferred_transient, 1);
             assert_eq!(first.retry_len, 1);
             assert_eq!(first.repaired, 0);

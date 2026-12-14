@@ -92,6 +92,9 @@ pub struct ReservationReconcileReport {
     pub deferred_transient: usize,
     /// Pending IDs, including those whose per-ID cooldown has not elapsed.
     pub retry_len: usize,
+    /// Shared publication admission blocked the entire lane. A busy follow-up
+    /// probe can set this without scanning or deferring another reservation.
+    pub publication_fence_busy: bool,
     pub scan_advanced: bool,
     pub interrupted: bool,
     pub budget_exhausted: bool,
@@ -171,13 +174,24 @@ struct ReleaseSource {
 struct ReleaseFailure {
     detail: String,
     transient: bool,
+    publication_fence_busy: bool,
 }
 
 impl ReleaseFailure {
+    fn publication_admission(error: StorageError) -> Self {
+        // Only contention at this boundary is shared across all projects.
+        // Project locks can return the same error variant after admission.
+        Self {
+            publication_fence_busy: matches!(error, StorageError::LockContention { .. }),
+            ..Self::from(error)
+        }
+    }
+
     fn source_unavailable(error: impl std::fmt::Display) -> Self {
         Self {
             detail: source_error(error),
             transient: true,
+            publication_fence_busy: false,
         }
     }
 }
@@ -187,6 +201,7 @@ impl From<String> for ReleaseFailure {
         Self {
             detail,
             transient: false,
+            publication_fence_busy: false,
         }
     }
 }
@@ -202,6 +217,7 @@ impl From<StorageError> for ReleaseFailure {
         Self {
             transient: retry::transient(&error),
             detail: error.to_string(),
+            publication_fence_busy: false,
         }
     }
 }
@@ -1022,7 +1038,8 @@ fn publish_release(
     let mut conn = Some(conn);
     // Keep typed admission failures until the scheduler has distinguished
     // retryable contention from conflicting source/archive evidence.
-    let mutation = repair_lock::try_begin_at(cx, &config.storage_root)?;
+    let mutation = repair_lock::try_begin_at(cx, &config.storage_root)
+        .map_err(ReleaseFailure::publication_admission)?;
     let archive = crate::ensure_archive(config, &original.project_slug)?;
     let mut source_transient = false;
     let result = repair_lock::with_repair_lock(cx, &archive, || {
@@ -1304,6 +1321,8 @@ fn log_release_decision(
 /// most eight selected IDs and two write attempts, leaving both scan lanes a
 /// write slot. With no retry work the original two-priority/two-history split
 /// remains. Duplicate scan IDs cannot bypass retry cooldown or publish twice.
+/// A busy global fence ends the pass after retaining the first blocked ID.
+/// Further passes probe that fence before revisiting any ID while it is held.
 ///
 /// A bounded FIFO retains transient archive failures until reread from live
 /// source; a full queue stops fresh scan advancement rather than evicting debt.
