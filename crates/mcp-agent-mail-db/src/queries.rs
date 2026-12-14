@@ -15763,6 +15763,37 @@ pub async fn mark_message_read_if_live(
     message_id: i64,
     request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<i64, DbError> {
+    mark_message_read_impl(cx, pool, agent_id, message_id, None, request_live).await
+}
+
+/// Mark an authenticated caller's eligible delivery read without acknowledging it.
+///
+/// Current credentials, active lifecycle and message scope are checked in the
+/// receipt transaction, including when the delivery is already read. Repeated
+/// calls preserve the original read timestamp and retry its recovery publication.
+pub async fn mark_message_read_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    message_id: i64,
+    proof: MessageSenderProof<'_>,
+) -> Outcome<i64, DbError> {
+    if let Err(error) =
+        validate_mailbox_actor_scope(actor_proof_project_id(proof), agent_id, proof)
+    {
+        return Outcome::Err(error);
+    }
+    mark_message_read_impl(cx, pool, agent_id, message_id, Some(proof), &|| true).await
+}
+
+async fn mark_message_read_impl(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    message_id: i64,
+    actor_proof: Option<MessageSenderProof<'_>>,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<i64, DbError> {
     let now = now_micros();
 
     run_with_mvcc_retry(cx, "mark_message_read", || async {
@@ -15786,6 +15817,34 @@ pub async fn mark_message_read_if_live(
 
     let tracked = tracked(&*conn);
         try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+
+        if let Some(proof) = actor_proof {
+            try_in_tx!(
+                cx,
+                &tracked,
+                ensure_mailbox_actor_in_tx(cx, &tracked, agent_id, proof).await
+            );
+            let message = try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(
+                    traw_query(
+                        cx,
+                        &tracked,
+                        "SELECT 1 FROM messages WHERE id = ? AND project_id = ? LIMIT 1",
+                        &[
+                            Value::BigInt(message_id),
+                            Value::BigInt(actor_proof_project_id(proof)),
+                        ],
+                    )
+                    .await,
+                )
+            );
+            if message.is_empty() {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(DbError::not_found("Message", message_id.to_string()));
+            }
+        }
 
         // Idempotent: set read_ts if NULL. Acknowledgements are intentionally
         // separate state; callers must use acknowledge_message to set ack_ts.
@@ -30132,6 +30191,265 @@ mod tests {
                 .result()
                 .is_some()
             );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_mark_read_preserves_ack_and_recipient_scope() {
+        let (_setup_cx, pool, _dir) = setup_test_pool("authenticated-mailbox-mark-read.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("consumer-owned runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-mark-read")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "recipient").await;
+            let outsider = mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "outsider").await;
+            let actor_id = actor.id.unwrap();
+            let proof = mailbox_test_proof(project_id, "RedFox", "recipient");
+            let message_id = create_message_with_recipients(
+                &cx,
+                &pool,
+                project_id,
+                sender.id.unwrap(),
+                "Read before acknowledging",
+                "Reading this request does not complete it.",
+                None,
+                "normal",
+                true,
+                "[]",
+                &[(actor_id, "to")],
+            )
+            .await
+            .into_result()
+            .unwrap()
+            .id
+            .unwrap();
+
+            for (viewer_id, rejected_proof) in [
+                (actor_id, mailbox_test_proof(project_id, "RedFox", "wrong-token")),
+                (actor_id, mailbox_test_proof(project_id + 1, "RedFox", "recipient")),
+                (outsider.id.unwrap(), mailbox_test_proof(project_id, "GreenStone", "outsider")),
+                (sender.id.unwrap(), mailbox_test_proof(project_id, "BlueLake", "sender")),
+            ] {
+                assert!(matches!(
+                    mark_message_read_with_actor_proof(
+                        &cx, &pool, viewer_id, message_id, rejected_proof,
+                    ).await,
+                    Outcome::Err(_)
+                ));
+            }
+            let unread = fetch_inbox_with_actor_proof(
+                &cx, &pool, project_id, actor_id, None, 10, true, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(unread.len(), 1);
+            assert_eq!((unread[0].read_ts, unread[0].ack_ts), (None, None));
+
+            let first = mark_message_read_with_actor_proof(
+                &cx, &pool, actor_id, message_id, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert!(first > 0);
+            assert_eq!(
+                mark_message_read_with_actor_proof(
+                    &cx, &pool, actor_id, message_id, proof,
+                )
+                .await
+                .into_result()
+                .unwrap(),
+                first,
+                "read retries must preserve the first timestamp without a key"
+            );
+            let inbox = fetch_inbox_with_actor_proof(
+                &cx, &pool, project_id, actor_id, None, 10, true, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!((inbox[0].read_ts, inbox[0].ack_ts), (Some(first), None));
+            let stats = get_inbox_stats(&cx, &pool, actor_id)
+                .await
+                .into_result()
+                .unwrap()
+                .unwrap();
+            assert_eq!(stats.unread_count, 0);
+            assert_eq!(stats.ack_pending_count, 1);
+            let mut archived = Vec::new();
+            crate::recovery_state::visit_records(pool.storage_root(), |record| {
+                archived.push(record);
+                Ok(())
+            })
+            .unwrap();
+            assert!(archived.iter().any(|record| matches!(record,
+                crate::recovery_state::RecoveryRecord::Receipt(receipt)
+                    if receipt.message_id == message_id && receipt.agent.id == actor_id
+                        && receipt.read_ts == Some(first) && receipt.ack_ts.is_none()
+            )), "the independent recovery record must retain read without ACK");
+
+            let ack = acknowledge_message_with_actor_proof(
+                &cx, &pool, actor_id, message_id, proof, None,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let timestamps = *ack.result().unwrap();
+            assert_eq!(timestamps.0, first);
+            assert!(timestamps.1 > 0);
+            assert_eq!(
+                mark_message_read_with_actor_proof(
+                    &cx, &pool, actor_id, message_id, proof,
+                )
+                .await
+                .into_result()
+                .unwrap(),
+                first
+            );
+            let inbox = fetch_inbox_with_actor_proof(
+                &cx, &pool, project_id, actor_id, None, 10, true, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(
+                (inbox[0].read_ts, inbox[0].ack_ts),
+                (Some(first), Some(timestamps.1)),
+                "reading an acknowledged delivery must not replace either timestamp"
+            );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_mark_read_rechecks_rotation_and_terminal_lifecycle() {
+        let (_setup_cx, pool, _dir) = setup_test_pool("authenticated-mailbox-read-authority.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let cx = Cx::current().expect("consumer-owned runtime context");
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-read-authority")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "old-token").await;
+            let actor_id = actor.id.unwrap();
+            let old = mailbox_test_proof(project_id, "RedFox", "old-token");
+            let mut ids = Vec::new();
+            for subject in ["Already read", "Must stay unread"] {
+                let message = create_message_with_recipients(
+                    &cx, &pool, project_id, sender.id.unwrap(), subject,
+                    "Only a current active recipient may consume this delivery.",
+                    None, "normal", true, "[]", &[(actor_id, "to")],
+                )
+                .await
+                .into_result()
+                .unwrap();
+                ids.push(message.id.unwrap());
+            }
+            let read_ts = mark_message_read_with_actor_proof(
+                &cx, &pool, actor_id, ids[0], old,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            update_agent_registration_token(&cx, &pool, actor_id, "current-token")
+                .await
+                .into_result()
+                .unwrap();
+            for &message_id in &ids {
+                assert!(matches!(
+                    mark_message_read_with_actor_proof(
+                        &cx, &pool, actor_id, message_id, old,
+                    ).await,
+                    Outcome::Err(_)
+                ));
+            }
+            let current = mailbox_test_proof(project_id, "RedFox", "current-token");
+            let session = MessageSenderProof::Session {
+                project_id,
+                agent_name: "RedFox",
+                inception_ts: actor.inception_ts,
+            };
+            for proof in [current, session] {
+                assert_eq!(
+                    mark_message_read_with_actor_proof(
+                        &cx, &pool, actor_id, ids[0], proof,
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+                    read_ts
+                );
+            }
+            let replacement = MessageSenderProof::Session {
+                project_id,
+                agent_name: "RedFox",
+                inception_ts: actor.inception_ts.saturating_add(1),
+            };
+            assert!(matches!(
+                mark_message_read_with_actor_proof(
+                    &cx, &pool, actor_id, ids[1], replacement,
+                ).await,
+                Outcome::Err(_)
+            ));
+            set_agent_retired_at(&cx, &pool, actor_id, Some(now_micros()))
+                .await
+                .into_result()
+                .unwrap();
+            for proof in [current, session] {
+                for &message_id in &ids {
+                    assert!(matches!(
+                        mark_message_read_with_actor_proof(
+                            &cx, &pool, actor_id, message_id, proof,
+                        ).await,
+                        Outcome::Err(_)
+                    ));
+                }
+            }
+            set_agent_retired_at(&cx, &pool, actor_id, None)
+                .await
+                .into_result()
+                .unwrap();
+            deregister_agent(&cx, &pool, actor_id, now_micros())
+                .await
+                .into_result()
+                .unwrap();
+            for proof in [current, session] {
+                for &message_id in &ids {
+                    assert!(matches!(
+                        mark_message_read_with_actor_proof(
+                            &cx, &pool, actor_id, message_id, proof,
+                        ).await,
+                        Outcome::Err(_)
+                    ));
+                }
+            }
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn.query_sync(
+                "SELECT message_id, read_ts, ack_ts FROM message_recipients \
+                 WHERE agent_id = ? ORDER BY message_id",
+                &[Value::BigInt(actor_id)],
+            ).unwrap();
+            assert_eq!(rows.len(), 2);
+            for (row, expected_read) in rows.iter().zip([Some(read_ts), None]) {
+                assert_eq!(row.get_named::<Option<i64>>("read_ts").unwrap(), expected_read);
+                assert_eq!(row.get_named::<Option<i64>>("ack_ts").unwrap(), None);
+            }
         });
     }
 

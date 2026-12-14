@@ -83,6 +83,7 @@ database ID remapping does not change request identity.
 | --- | --- |
 | `send(cx, &SendRequest)` | Same-project delivery to explicit `To`, `Cc`, or `Bcc` agent IDs; Markdown body, optional thread label/topic, importance, ACK request, and optional retry key. |
 | `inbox(cx, since_ts, limit, include_bodies)` | Non-consuming private inbox read; it does not mark mail read or acknowledged. |
+| `mark_read(cx, message_id)` | Marks the caller's eligible delivery read, preserving the first read timestamp and leaving acknowledgement state unchanged. |
 | `thread(cx, thread_id, limit)` | Returns only messages visible to the caller. Visibility is applied before the limit; non-senders do not receive BCC lists. |
 | `acknowledge(cx, message_id, key)` | Acknowledges the caller's eligible delivery using the atomic receipt engine. |
 | `reserve(cx, &ReservationRequest)` | Acquires or renews relative path patterns with overlap checks, a TTL of 1–86400 seconds, exclusive/shared intent, reason, and optional retry key. |
@@ -97,6 +98,12 @@ explicitly stored and visible to the caller. Inbox and thread limits are at most
 holders conflict; inspect the returned rows before treating paths as acquired.
 
 ## Interpret both result layers
+
+`mark_read` returns the delivery's first read timestamp. It never sets `ack_ts`:
+reading a request and acknowledging it are separate operations. Repeating a read
+preserves that timestamp without needing an idempotency key, and still rechecks
+the current credential and active lifecycle. A receipt-sidecar error can follow
+the database commit; retry `mark_read` for the same message to finish publication.
 
 `send` and `reserve` return `Published<IdempotentOutcome<_>>`; `release` returns
 `Published<Vec<FileReservationRow>>`. `Fresh` and `Replayed` describe the database

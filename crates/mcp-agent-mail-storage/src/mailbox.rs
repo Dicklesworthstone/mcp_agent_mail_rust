@@ -421,6 +421,27 @@ impl<'a> Mailbox<'a> {
         .map_err(MailboxError::from)
     }
 
+    /// Mark this caller's delivery read without acknowledging it. Repeating
+    /// the operation preserves the original timestamp and retries recovery
+    /// publication; no idempotency key is necessary. A sidecar error can follow
+    /// DB commit, so retry the same message after a publication failure.
+    pub async fn mark_read(
+        &self,
+        cx: &Cx,
+        message_id: i64,
+    ) -> Outcome<i64, MailboxError> {
+        let _activity = mailbox_try!(self.admit(cx).await);
+        queries::mark_message_read_with_actor_proof(
+            cx,
+            self.pool,
+            self.agent_id,
+            message_id,
+            self.proof,
+        )
+        .await
+        .map_err(MailboxError::from)
+    }
+
     /// Acknowledge this caller's delivery through the normal atomic receipt
     /// engine. Its recovery sidecar is published by that engine; a sidecar
     /// failure can follow DB commit, so retain the same key when retrying.

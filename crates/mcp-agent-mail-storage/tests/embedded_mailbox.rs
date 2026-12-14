@@ -298,6 +298,7 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         let inbox = success(recipient.inbox(cx, None, 10, true).await);
         assert_eq!(inbox.len(), 1, "retry must not redeliver");
         assert_eq!(inbox[0].message.id, Some(first_id));
+        check_read_without_ack(cx, &recipient, &outsider, first_id).await;
         let conflict = success(
             sender
                 .send(
@@ -414,6 +415,31 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         initializing,
     )
     .await;
+}
+
+async fn check_read_without_ack(
+    cx: &Cx,
+    recipient: &Mailbox<'_>,
+    outsider: &Mailbox<'_>,
+    message_id: i64,
+) {
+    let unread = success(recipient.inbox(cx, None, 10, true).await);
+    assert_eq!(unread.len(), 1);
+    assert_eq!((unread[0].read_ts, unread[0].ack_ts), (None, None));
+    assert!(matches!(
+        outsider.mark_read(cx, message_id).await,
+        Outcome::Err(_)
+    ));
+    let read_ts = success(recipient.mark_read(cx, message_id).await);
+    assert!(read_ts > 0);
+    assert_eq!(success(recipient.mark_read(cx, message_id).await), read_ts);
+    let read = success(recipient.inbox(cx, None, 10, true).await);
+    assert_eq!(read[0].message.id, Some(message_id));
+    assert_eq!(
+        (read[0].read_ts, read[0].ack_ts),
+        (Some(read_ts), None),
+        "consuming the message must leave its acknowledgement pending"
+    );
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
