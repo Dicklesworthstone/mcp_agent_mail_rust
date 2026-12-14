@@ -3,8 +3,9 @@
 //! Terminal repair already holds a database write-activity lease. Waiting for
 //! an archive writer here would retain that lease behind an unrelated stalled
 //! publisher. Refuse contention before opening the archive or advancing either
-//! mutation epoch. Successful admission returns the ordinary guard, including
-//! its persisted epoch edges, reentrant depth, diagnostics and unwind cleanup.
+//! mutation epoch. An admitted release can verify an existing archive before
+//! opening a mutation window. Promotion transfers the same fence to the ordinary
+//! guard, including its persisted epoch edges, depth and unwind cleanup.
 //! Maintenance can request a short cancellable opening without holding a
 //! connection or database admission. Retained maintenance retries can request
 //! another bounded turn after source preparation. Fresh reservation discovery
@@ -77,12 +78,22 @@ pub(in crate::recovery::reservation_reconcile) fn wait_for_release_turn(
     None
 }
 
+#[cfg(test)]
 #[track_caller]
-pub(in crate::recovery::reservation_reconcile) fn try_begin_at(
-    cx: &Cx,
-    path: &Path,
-) -> Result<ArchiveMutationGuard> {
+fn try_begin_at(cx: &Cx, path: &Path) -> Result<ArchiveMutationGuard> {
     try_begin_checked(path, || cx.checkpoint().is_err())
+}
+
+/// The caller owns exclusion from other publishers, but has no permission to
+/// change archive contents until it consumes this admission with `begin`.
+pub(in crate::recovery::reservation_reconcile) struct RepairAdmission {
+    fence: Option<FenceLease>,
+    next_depth: u32,
+}
+
+#[track_caller]
+pub(in crate::recovery::reservation_reconcile) fn try_admit(cx: &Cx) -> Result<RepairAdmission> {
+    try_admit_checked(|| cx.checkpoint().is_err())
 }
 
 impl ArchiveMutationGuard {
@@ -99,21 +110,28 @@ impl ArchiveMutationGuard {
     /// or mutation epoch is held while waiting. Background and direct publishers
     /// observe the waiter and yield their usual bounded admission window.
     #[track_caller]
-    pub(crate) fn begin_repair(path: &Path, mut cancelled: impl FnMut() -> bool) -> Result<Self> {
-        let deadline = Instant::now() + REPAIR_WAIT_BUDGET;
-        let mut waiting = None;
-        loop {
-            let contention = match try_begin_checked(path, &mut cancelled) {
-                Err(error @ StorageError::LockContention { .. }) => error,
-                result => return result,
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(contention);
-            }
-            waiting.get_or_insert_with(crate::RepairFenceWaiter::register);
-            std::thread::sleep(remaining.min(REPAIR_WAIT_SLICE));
+    pub(crate) fn begin_repair(path: &Path, cancelled: impl FnMut() -> bool) -> Result<Self> {
+        admit_retry(cancelled)?.begin(path)
+    }
+}
+
+#[track_caller]
+pub(in crate::recovery::reservation_reconcile) fn admit_retry(
+    mut cancelled: impl FnMut() -> bool,
+) -> Result<RepairAdmission> {
+    let deadline = Instant::now() + REPAIR_WAIT_BUDGET;
+    let mut waiting = None;
+    loop {
+        let contention = match try_admit_checked(&mut cancelled) {
+            Err(error @ StorageError::LockContention { .. }) => error,
+            result => return result,
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(contention);
         }
+        waiting.get_or_insert_with(crate::RepairFenceWaiter::register);
+        std::thread::sleep(remaining.min(REPAIR_WAIT_SLICE));
     }
 }
 
@@ -135,10 +153,12 @@ fn check_cancelled(cancelled: &mut impl FnMut() -> bool) -> Result<()> {
 }
 
 #[track_caller]
-fn try_begin_checked(
-    path: &Path,
-    mut cancelled: impl FnMut() -> bool,
-) -> Result<ArchiveMutationGuard> {
+fn try_begin_checked(path: &Path, cancelled: impl FnMut() -> bool) -> Result<ArchiveMutationGuard> {
+    try_admit_checked(cancelled)?.begin(path)
+}
+
+#[track_caller]
+fn try_admit_checked(mut cancelled: impl FnMut() -> bool) -> Result<RepairAdmission> {
     check_cancelled(&mut cancelled)?;
     let depth = crate::ARCHIVE_MUTATION_DEPTH
         .try_with(std::cell::Cell::get)
@@ -146,9 +166,6 @@ fn try_begin_checked(
     let next_depth = depth
         .checked_add(1)
         .ok_or_else(|| unavailable("mutation nesting exhausted"))?;
-    // Allocate before changing the tracking state. Nested windows retain the
-    // enclosing window's persisted anchor, exactly as the ordinary entrypoint.
-    let epoch_anchor = (depth == 0).then(|| path.to_path_buf());
     let fence = if depth == 0 {
         let guard = match crate::ARCHIVE_PUBLICATION_FENCE.try_lock() {
             Ok(guard) => guard,
@@ -180,23 +197,40 @@ fn try_begin_checked(
     // A cancellation racing acquisition must not stamp an epoch or publish.
     // FenceLease performs the ordinary holder-clear-before-unlock cleanup.
     check_cancelled(&mut cancelled)?;
-    crate::ARCHIVE_MUTATION_DEPTH
-        .try_with(|depth| depth.set(next_depth))
-        .map_err(|_| unavailable("mutation tracking disappeared"))?;
-    crate::ARCHIVE_MUTATIONS_ACTIVE.fetch_add(1, Ordering::AcqRel);
-    crate::ARCHIVE_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel);
-    // Construct before the filesystem work: an unwinding entry must run the
-    // same exit protocol as every other admitted physical mutation window.
-    let window = ArchiveMutationGuard {
-        fence,
-        epoch_anchor,
-    };
-    if let Some(anchor) = window.epoch_anchor.as_deref()
-        && let Some(git_dir) = crate::resolve_archive_epoch_git_dir(anchor)
-    {
-        crate::rewrite_archive_epoch_file(&git_dir);
+    Ok(RepairAdmission { fence, next_depth })
+}
+
+impl RepairAdmission {
+    pub(in crate::recovery::reservation_reconcile) fn begin(
+        self,
+        path: &Path,
+    ) -> Result<ArchiveMutationGuard> {
+        // Allocate before changing tracking. Nested windows retain the
+        // enclosing window's anchor, exactly as the ordinary entrypoint.
+        let epoch_anchor = self.fence.is_some().then(|| path.to_path_buf());
+        crate::ARCHIVE_MUTATION_DEPTH
+            .try_with(|depth| {
+                if depth.get().checked_add(1) != Some(self.next_depth) {
+                    return Err(unavailable("mutation nesting changed"));
+                }
+                depth.set(self.next_depth);
+                Ok(())
+            })
+            .map_err(|_| unavailable("mutation tracking disappeared"))??;
+        crate::ARCHIVE_MUTATIONS_ACTIVE.fetch_add(1, Ordering::AcqRel);
+        crate::ARCHIVE_MUTATION_EPOCH.fetch_add(1, Ordering::AcqRel);
+        // Construct before the filesystem work so unwind runs the usual exit.
+        let window = ArchiveMutationGuard {
+            fence: self.fence,
+            epoch_anchor,
+        };
+        if let Some(anchor) = window.epoch_anchor.as_deref()
+            && let Some(git_dir) = crate::resolve_archive_epoch_git_dir(anchor)
+        {
+            crate::rewrite_archive_epoch_file(&git_dir);
+        }
+        Ok(window)
     }
-    Ok(window)
 }
 
 #[cfg(test)]
@@ -295,6 +329,43 @@ mod tests {
         assert_eq!(tracking().0, 1, "refusal did not leak a reentrant depth");
         drop(window);
         assert_eq!(tracking().0, 0);
+    }
+
+    #[test]
+    fn release_verification_excludes_publishers_without_advancing_epochs_until_promotion() {
+        if isolated() {
+            return;
+        }
+        let root = archive_root();
+        let cx = Cx::for_testing();
+        let before = tracking();
+        let stamp = token(root.path());
+        let verification = try_admit(&cx).unwrap();
+        assert_eq!(tracking(), before);
+        assert_eq!(token(root.path()), stamp);
+        assert!(crate::ARCHIVE_PUBLICATION_FENCE.try_lock().is_err());
+        assert!(try_admit(&cx).is_err());
+        drop(verification);
+        assert_eq!(tracking(), before);
+        assert_eq!(token(root.path()), stamp);
+        assert!(crate::archive_publication_fence_holder().is_none());
+
+        let retry = admit_retry(|| false).unwrap();
+        let holder = crate::archive_publication_fence_holder().unwrap();
+        assert_eq!(tracking(), before);
+        let mutation = retry.begin(root.path()).unwrap();
+        assert_eq!(tracking(), (1, 1, before.2 + 1));
+        assert_eq!(
+            crate::archive_publication_fence_holder().unwrap().site,
+            holder.site
+        );
+        assert!(crate::ARCHIVE_PUBLICATION_FENCE.try_lock().is_err());
+        let entry = token(root.path());
+        assert_ne!(entry, stamp);
+        drop(mutation);
+        assert_ne!(token(root.path()), entry);
+        assert_eq!(tracking(), (0, 0, before.2 + 2));
+        assert!(crate::ARCHIVE_PUBLICATION_FENCE.try_lock().is_ok());
     }
 
     #[test]

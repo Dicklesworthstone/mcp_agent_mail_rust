@@ -1047,23 +1047,40 @@ fn publish_release(
     let mut conn = Some(conn);
     // Keep typed admission failures until the scheduler has distinguished
     // retryable contention from conflicting source/archive evidence.
-    let mutation = match admission {
-        ReleaseAdmission::Immediate => repair_lock::try_begin_at(cx, &config.storage_root),
+    let fence = match admission {
+        ReleaseAdmission::Immediate => repair_lock::try_admit(cx),
         // Only retained debt requests a cooperative turn. Ordinary discovery
         // and request-path closeout still refuse a busy fence immediately.
         // Preserve checkout-before-fence ordering; this source connection is
         // retained for at most the bounded admission wait, never an unbounded
         // fence lock. The live release is reread after admission below.
         ReleaseAdmission::RetainedRetry(stop) => {
-            crate::ArchiveMutationGuard::begin_repair(&config.storage_root, || {
-                stop.load(Ordering::Acquire) || cx.checkpoint().is_err()
-            })
+            repair_lock::admit_retry(|| stop.load(Ordering::Acquire) || cx.checkpoint().is_err())
         }
     }
     .map_err(ReleaseFailure::publication_admission)?;
-    let archive = crate::ensure_archive(config, &original.project_slug)?;
+    // A verified release must not look like a physical mutation to readers
+    // of the archive epoch. Retain exclusion continuously, but stamp the two
+    // epoch edges only for cold setup or an actual publication. The prepared
+    // open never creates paths, even if the project moved under us.
+    let mut verification_fence = Some(fence);
+    let mut mutation = None;
+    let mut begin_mutation = || -> crate::Result<()> {
+        if let Some(held) = verification_fence.take() {
+            mutation = Some(held.begin(&config.storage_root)?);
+        }
+        Ok(())
+    };
+    let archive = match crate::open_prepared_reservation_archive(config, &original.project_slug) {
+        Ok(archive) => archive,
+        Err(StorageError::LockContention { .. }) => {
+            begin_mutation()?;
+            crate::ensure_archive(config, &original.project_slug)?
+        }
+        Err(error) => return Err(error.into()),
+    };
     let mut source_transient = false;
-    let result = repair_lock::with_repair_lock(cx, &archive, || {
+    let result = repair_lock::with_release_verification_lock(cx, &archive, || {
         // A source captured before checkout or lock admission is not enough:
         // re-read the current generation and release under the archive locks.
         let source = read_source_connection(
@@ -1162,6 +1179,9 @@ fn publish_release(
                 ));
             }
         }
+        // Transfer the already-held fence to the native mutation guard. Never
+        // unlock, reacquire, or wait for a publisher while holding the project.
+        begin_mutation()?;
         *attempted = true;
         for target in &targets {
             if target
@@ -1201,6 +1221,7 @@ fn publish_release(
         Ok(true)
     });
     drop(mutation);
+    drop(verification_fence);
     if source_transient {
         // Both archive locks are released before closing a failed reader.
         // Healthy readers (including source conflicts) remain reusable.
@@ -2092,6 +2113,9 @@ mod tests {
             assert_eq!(value["operator_note"], "preserve this note");
             let repo = Repository::open(&config.storage_root).unwrap();
             let head = repo.head().unwrap().target().unwrap();
+            let epoch_path = repo.path().join(crate::ARCHIVE_EPOCH_FILE_NAME);
+            let before = crate::archive_mutation_epoch();
+            let token = fs::read(&epoch_path).unwrap();
             let again = reconcile_reservation_releases(
                 cx,
                 pool,
@@ -2104,6 +2128,24 @@ mod tests {
             assert_eq!(again.verified_releases, 1);
             assert_eq!(again.repaired, 0);
             assert_eq!(repo.head().unwrap().target().unwrap(), head);
+            assert_eq!(crate::archive_mutation_epoch(), before);
+            assert_eq!(fs::read(&epoch_path).unwrap(), token);
+
+            // A later pass must still promote its verification fence when
+            // the working artifact disappears underneath the same HEAD.
+            fs::rename(&path, path.with_extension("held")).unwrap();
+            let restored = reconcile_reservation_releases(
+                cx,
+                pool,
+                config,
+                &mut cursor,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            assert_eq!((restored.repaired, restored.verified_releases), (1, 0));
+            assert_eq!(read_artifact(&path).unwrap().unwrap().value, value);
+            assert!(crate::archive_mutation_epoch() > before);
+            assert_ne!(fs::read(&epoch_path).unwrap(), token);
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
             let rows = conn
                 .query_sync(
