@@ -88,7 +88,7 @@ database ID remapping does not change request identity.
 | `acknowledge(cx, message_id, key)` | Acknowledges the caller's eligible delivery using the atomic receipt engine. |
 | `reserve(cx, &ReservationRequest)` | Acquires or renews relative path patterns with overlap checks, a TTL of 1–86400 seconds, exclusive/shared intent, reason, and optional retry key. |
 | `release(cx, paths, ids)` | Releases the caller's selected leases. `None, None` releases all of that caller's leases; explicitly empty filters are rejected. |
-| `repair(cx, &mut cursor, &stop)` | Runs bounded agent-lifecycle, message, active-reservation, and terminal-release reconciliation for the injected store. |
+| `repair(cx, &mut cursor, &stop)` | Runs agent-lifecycle, message, active-reservation, terminal-release, and receipt/contact/product recovery for the injected store, with separate bounded progress reports. |
 
 This facade does not register agents, broadcast, resolve cross-project names,
 process attachments, or infer immediate reply parents. Thread labels group
@@ -131,10 +131,23 @@ when retrying, even though `acknowledge` does not return `Published`.
 Keep a `MailboxRecoveryCursor` and call `repair` during normal operation and
 after restart. `MailboxRecoveryCursor::settled_before(started_at_micros)` lets
 the message engine prioritize rows predating the host's startup. Inspect all
-four fields of `MailboxRecoveryReport`; one successful pass does not prove the
+five fields of `MailboxRecoveryReport`; one successful pass does not prove the
 backlog is empty. These scans cover the injected store, not only the handle's
-caller. The facade starts no recovery service; existing archive writers may
-start their shared Git commit workers.
+caller. The facade starts no recovery service; repair starts the shared Git
+commit workers when this store has pending recovery publication.
+
+The `recovery_state` lane finishes committed read/ACK, contact and product
+snapshots whose foreground archive publication failed, including work left by
+an earlier process. It retires at most 32 outbox snapshots per pass, honors the
+caller's cancellation and stop flag, and retains work while the state lock is
+busy or disk pressure is critical. Files are sealed before the corresponding
+database outbox versions are retired. Hosts can repair a committed ACK without
+asking the caller to repeat it; the original timestamps remain intact.
+`recovery_state.published` counts outbox snapshots whose recovery publication
+was confirmed before retiring their exact database versions. Git publication
+runs through the shared coalescer, including previously sealed work on a quiet
+restart. A host needing to confirm Git durability before exit can call
+`flush_async_commits_with_timeout` and require `AsyncCommitFlushStatus::Drained`.
 
 Readable-source database salvage retains the authenticated send and reservation
 claims. It verifies actor identity, remaps the actor prefix and saved row IDs,
@@ -156,6 +169,10 @@ processes plus an intentionally wrong visibility control that must fail. The
 fixture checks a committed send with deferred publication, successful repair on
 retry, send/ACK/reservation replay after restart, private thread/BCC reads,
 credential rejection, reservation conflicts, and ownership-limited release.
+Three additional processes exercise an ACK that commits before its archive
+publication fails, repair after restart without another ACK, and reconstruction
+from a fresh Git checkout after a second restart. They verify outbox retirement,
+preserved timestamps, cancellation, and absence of duplicate delivery.
 The script requires both the successful parent test summary and its verified
 process-results marker. It prints the source revision, Cargo target selection,
 compiler host, default feature selection, fixture/lockfile SHA-256, output log

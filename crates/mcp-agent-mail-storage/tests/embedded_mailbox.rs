@@ -106,6 +106,21 @@ fn consumer_boundary_survives_process_restart_and_rejects_bad_control() {
         );
         print!("{}", String::from_utf8_lossy(&output.stdout));
     }
+    let recovery_root = dir.path().join("receipt-recovery");
+    std::fs::create_dir_all(recovery_root.join("project")).unwrap();
+    for phase in ["receipt-failure", "receipt-repair", "receipt-restart"] {
+        let output = run_child(&recovery_root, phase);
+        assert!(
+            output.status.success(),
+            "{phase} consumer failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        print!("{}", String::from_utf8_lossy(&output.stdout));
+    }
+    println!(
+        "EMBEDDED_MAILBOX_RECOVERY_RESULT {{\"passed_phases\":3,\"process_restarts\":2,\"ack_retries\":0}}"
+    );
     let control = run_child(dir.path(), "bad-visibility-control");
     assert!(
         !control.status.success(),
@@ -148,7 +163,11 @@ fn consumer_process_fixture() {
     let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
         .build()
         .expect("consumer-owned runtime");
-    runtime.block_on(consumer_phase(&cx, &config, &pool, root, &phase));
+    if phase.starts_with("receipt-") {
+        runtime.block_on(receipt_recovery_phase(&cx, &config, &pool, root, &phase));
+    } else {
+        runtime.block_on(consumer_phase(&cx, &config, &pool, root, &phase));
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -541,6 +560,7 @@ async fn check_history_and_leases(
             "{:?}",
             report.released_reservations
         );
+        assert!(report.recovery_state.is_ok(), "{:?}", report.recovery_state);
     }
     println!(
         "EMBEDDED_MAILBOX_PHASE {}",
@@ -550,4 +570,282 @@ async fn check_history_and_leases(
             "ack_replayed": ack.is_replayed(),
         })
     );
+}
+
+async fn pending_receipt_count(cx: &Cx, pool: &DbPool) -> i64 {
+    let conn = success(pool.acquire(cx).await);
+    conn.query_sync("SELECT COUNT(*) AS n FROM recovery_receipt_outbox", &[])
+        .unwrap()[0]
+        .get_named("n")
+        .unwrap()
+}
+
+fn wait_for_recovery_git(root: &Path) {
+    let revision_path = Path::new("recovery-state/read-revision.json");
+    let expected = std::fs::read(root.join(revision_path)).unwrap();
+    let repo = git2::Repository::open(root).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let published = repo
+            .head()
+            .and_then(|head| head.peel_to_commit())
+            .and_then(|commit| commit.tree())
+            .and_then(|tree| tree.get_path(revision_path))
+            .and_then(|entry| repo.find_blob(entry.id()))
+            .is_ok_and(|blob| blob.content() == expected.as_slice());
+        if published {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "a quiet embedded repair must start Git publication without an explicit flush"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn archived_receipt(
+    root: &Path,
+    message_id: i64,
+    agent_id: i64,
+) -> Option<(Option<i64>, Option<i64>)> {
+    let mut result = None;
+    mcp_agent_mail_db::recovery_state::visit_records(root, |record| {
+        if let mcp_agent_mail_db::recovery_state::RecoveryRecord::Receipt(receipt) = record
+            && receipt.message_id == message_id
+            && receipt.agent.id == agent_id
+        {
+            result = Some((receipt.read_ts, receipt.ack_ts));
+        }
+        Ok(())
+    })
+    .unwrap()
+    .expect("completed recovery baseline");
+    result
+}
+
+#[allow(clippy::too_many_lines)]
+async fn receipt_recovery_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, phase: &str) {
+    let checkpoint_path = root.join("failed-ack-receipt.json");
+    if phase == "receipt-failure" {
+        let human_key = root.join("project").to_string_lossy().into_owned();
+        let project = success(queries::ensure_project(cx, pool, &human_key).await);
+        let project_id = project.id.unwrap();
+        actor(cx, pool, project_id, "BlueLake", "sender-token").await;
+        actor(cx, pool, project_id, "RedFox", "recipient-token").await;
+        let sender_id = success(queries::get_agent(cx, pool, project_id, "BlueLake").await)
+            .id
+            .unwrap();
+        let recipient_id = success(queries::get_agent(cx, pool, project_id, "RedFox").await)
+            .id
+            .unwrap();
+        let sender = success(
+            Mailbox::open(
+                cx,
+                config,
+                pool,
+                project_id,
+                sender_id,
+                proof(project_id, "BlueLake", "sender-token"),
+            )
+            .await,
+        );
+        let recipient = success(
+            Mailbox::open(
+                cx,
+                config,
+                pool,
+                project_id,
+                recipient_id,
+                proof(project_id, "RedFox", "recipient-token"),
+            )
+            .await,
+        );
+        let recipients = [Recipient {
+            agent_id: recipient_id,
+            kind: RecipientKind::To,
+        }];
+        let sent = success(
+            sender
+                .send(
+                    cx,
+                    &SendRequest {
+                        subject: "Recover a committed ACK",
+                        body_md: "The host must repair this without repeating the ACK.",
+                        recipients: &recipients,
+                        thread_id: Some("receipt-recovery"),
+                        topic: None,
+                        importance: "normal",
+                        ack_required: true,
+                        idempotency_key: Some("recovery-send"),
+                    },
+                )
+                .await,
+        );
+        assert_eq!(sent.archive, ArchivePublication::Published);
+        let message_id = receipt(&sent.value).id.unwrap();
+        assert_eq!(
+            mcp_agent_mail_storage::flush_async_commits_with_timeout(Duration::from_secs(10)),
+            mcp_agent_mail_storage::AsyncCommitFlushStatus::Drained
+        );
+        // A malformed manifest refuses publication before its revision can
+        // change. The normal public ACK still commits its SQL receipt and
+        // transaction-coupled outbox first; only that publication may fail.
+        let active_path = config.storage_root.join("recovery-state/active.json");
+        let manifest = std::fs::read(&active_path).unwrap();
+        std::fs::write(
+            &active_path,
+            b"intentional recovery publication obstruction",
+        )
+        .unwrap();
+        let failed = recipient
+            .acknowledge(cx, message_id, Some("recovery-ack"))
+            .await;
+        std::fs::write(&active_path, manifest).unwrap();
+        assert!(
+            matches!(failed, Outcome::Err(MailboxError::Database(ref error))
+                if mcp_agent_mail_db::recovery_state::is_publication_error(error)),
+            "expected a post-commit recovery publication error: {failed:?}"
+        );
+        let inbox = success(recipient.inbox(cx, None, 10, true).await);
+        assert_eq!(inbox.len(), 1);
+        let (Some(read_ts), Some(ack_ts)) = (inbox[0].read_ts, inbox[0].ack_ts) else {
+            panic!("the failed publisher must leave the committed ACK intact");
+        };
+        assert!(read_ts > 0 && ack_ts > 0);
+        assert_eq!(pending_receipt_count(cx, pool).await, 1);
+        assert_eq!(
+            archived_receipt(&config.storage_root, message_id, recipient_id),
+            None,
+            "the failure must leave real unpublished debt for the restarted host"
+        );
+        std::fs::write(
+            &checkpoint_path,
+            json!({
+                "project_id": project_id, "recipient_id": recipient_id,
+                "message_id": message_id, "read_ts": read_ts, "ack_ts": ack_ts,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        println!("EMBEDDED_MAILBOX_RECOVERY_PHASE receipt-failure");
+        return;
+    }
+
+    repair_saved_receipt(cx, config, pool, root, phase, &checkpoint_path).await;
+}
+
+#[allow(clippy::too_many_lines)]
+async fn repair_saved_receipt(
+    cx: &Cx,
+    config: &Config,
+    pool: &DbPool,
+    root: &Path,
+    phase: &str,
+    checkpoint_path: &Path,
+) {
+    let saved: Value = serde_json::from_slice(&std::fs::read(checkpoint_path).unwrap()).unwrap();
+    let project_id = saved["project_id"].as_i64().unwrap();
+    let recipient_id = saved["recipient_id"].as_i64().unwrap();
+    let message_id = saved["message_id"].as_i64().unwrap();
+    let expected = (
+        Some(saved["read_ts"].as_i64().unwrap()),
+        Some(saved["ack_ts"].as_i64().unwrap()),
+    );
+    let recipient = success(
+        Mailbox::open(
+            cx,
+            config,
+            pool,
+            project_id,
+            recipient_id,
+            proof(project_id, "RedFox", "recipient-token"),
+        )
+        .await,
+    );
+    if phase == "receipt-repair" {
+        assert_eq!(pending_receipt_count(cx, pool).await, 1);
+        assert_eq!(
+            archived_receipt(&config.storage_root, message_id, recipient_id),
+            None,
+            "startup alone must not erase the missing-publication control"
+        );
+        let mut cursor = MailboxRecoveryCursor::settled_before(mcp_agent_mail_db::now_micros());
+        let stopped = success(
+            recipient
+                .repair(cx, &mut cursor, &AtomicBool::new(true))
+                .await,
+        );
+        assert!(stopped.recovery_state.unwrap().interrupted);
+        assert_eq!(pending_receipt_count(cx, pool).await, 1);
+        let mut published = 0;
+        for _ in 0..8 {
+            let report = success(
+                recipient
+                    .repair(cx, &mut cursor, &AtomicBool::new(false))
+                    .await,
+            );
+            assert!(report.agents.is_ok(), "{:?}", report.agents);
+            assert!(report.messages.is_ok(), "{:?}", report.messages);
+            assert!(report.active_reservations.is_ok());
+            assert!(report.released_reservations.is_ok());
+            let state = report.recovery_state.expect("bounded recovery state pass");
+            assert!(state.attempted <= 32);
+            published += state.published;
+            if !state.more {
+                break;
+            }
+        }
+        assert_eq!(
+            published, 1,
+            "repair must retire the committed ACK exactly once"
+        );
+        assert_eq!(pending_receipt_count(cx, pool).await, 0);
+        // Observe publication without a flush call that could itself start
+        // the worker and hide a missing embedded scheduling step.
+        wait_for_recovery_git(&config.storage_root);
+    } else {
+        assert_eq!(phase, "receipt-restart");
+        assert_eq!(pending_receipt_count(cx, pool).await, 0);
+        // Recover from a fresh checkout of committed Git objects. No source
+        // database, untracked sidecar, runtime queue or process memory is used.
+        let checkout = root.join("committed-archive");
+        git2::Repository::clone(config.storage_root.to_str().unwrap(), &checkout)
+            .expect("fresh checkout of the committed mailbox archive");
+        let candidate = root.join("reconstructed-mailbox.db");
+        let stats = mcp_agent_mail_db::reconstruct::reconstruct_from_archive(&candidate, &checkout)
+            .expect("archive-only reconstruction after embedded repair");
+        assert_eq!(stats.messages, 1);
+        assert_eq!(stats.archived_receipts, 1);
+        assert!(stats.recovery_checkpoint_complete);
+        assert!(!stats.recovery_state_from_salvage);
+        let conn =
+            mcp_agent_mail_db::CanonicalDbConn::open_file(candidate.to_str().unwrap()).unwrap();
+        let rows = mcp_agent_mail_db::pool::SyncQuery::query_sync(
+            &conn,
+            &format!(
+                "SELECT read_ts, ack_ts FROM message_recipients \
+                 WHERE message_id = {message_id} AND agent_id = {recipient_id}"
+            ),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            (
+                rows[0].get_named::<Option<i64>>("read_ts").unwrap(),
+                rows[0].get_named::<Option<i64>>("ack_ts").unwrap(),
+            ),
+            expected,
+            "Git-only reconstruction must preserve the original committed ACK"
+        );
+    }
+    assert_eq!(
+        archived_receipt(&config.storage_root, message_id, recipient_id),
+        Some(expected)
+    );
+    let inbox = success(recipient.inbox(cx, None, 10, true).await);
+    assert_eq!(inbox.len(), 1, "repair must never redeliver the message");
+    assert_eq!((inbox[0].read_ts, inbox[0].ack_ts), expected);
+    println!("EMBEDDED_MAILBOX_RECOVERY_PHASE {phase}");
 }

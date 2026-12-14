@@ -21,12 +21,15 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use asupersync::{Cx, Outcome};
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::idempotency::{IdempotencyClaim, IdempotentOutcome};
 use mcp_agent_mail_db::queries::{self, InboxRow, MessageSenderProof, ThreadMessageRow};
+use mcp_agent_mail_db::recovery_state::{
+    PendingStateCursor, PendingStateReport, try_reconcile_pending_state_for_pool,
+};
 use mcp_agent_mail_db::{AgentRow, DbError, DbPool, FileReservationRow, MessageRow, ProjectRow};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -168,6 +171,8 @@ pub struct MailboxRecoveryCursor {
     pub messages: ReconcileCursor,
     pub active_reservations: ActiveReservationCursor,
     pub released_reservations: ReservationReconcileCursor,
+    pub recovery_state: PendingStateCursor,
+    recovery_state_source_identity: String,
 }
 
 impl MailboxRecoveryCursor {
@@ -190,6 +195,9 @@ pub struct MailboxRecoveryReport {
     pub messages: Result<ReconcileReport, String>,
     pub active_reservations: Result<ActiveReservationReport, String>,
     pub released_reservations: Result<ReservationReconcileReport, String>,
+    /// Outbox snapshots whose recovery publication was confirmed and retired
+    /// in this pass. Git publication uses the shared coalescer separately.
+    pub recovery_state: Result<PendingStateReport, String>,
 }
 
 /// A borrowed live mailbox binding. Intentionally does not implement `Debug`:
@@ -425,11 +433,7 @@ impl<'a> Mailbox<'a> {
     /// the operation preserves the original timestamp and retries recovery
     /// publication; no idempotency key is necessary. A sidecar error can follow
     /// DB commit, so retry the same message after a publication failure.
-    pub async fn mark_read(
-        &self,
-        cx: &Cx,
-        message_id: i64,
-    ) -> Outcome<i64, MailboxError> {
+    pub async fn mark_read(&self, cx: &Cx, message_id: i64) -> Outcome<i64, MailboxError> {
         let _activity = mailbox_try!(self.admit(cx).await);
         queries::mark_message_read_with_actor_proof(
             cx,
@@ -612,7 +616,119 @@ impl<'a> Mailbox<'a> {
                 &mut cursor.released_reservations,
                 stop,
             ),
+            recovery_state: self.repair_recovery_state(cx, cursor, stop).await,
         })
+    }
+
+    async fn repair_recovery_state(
+        &self,
+        cx: &Cx,
+        cursor: &mut MailboxRecoveryCursor,
+        stop: &AtomicBool,
+    ) -> Result<PendingStateReport, String> {
+        let resources_available = || {
+            mcp_agent_mail_core::global_metrics()
+                .system
+                .disk_pressure_level
+                .load()
+                < mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64()
+        };
+        if !resources_available() {
+            return Err("recovery state publication deferred by critical disk pressure".into());
+        }
+        if mcp_agent_mail_db::corruption_circuit_breaker().is_tripped() {
+            return Err(
+                "recovery state publication refused: source corruption breaker is open".into(),
+            );
+        }
+        let should_continue = || {
+            !stop.load(Ordering::Acquire)
+                && cx.checkpoint().is_ok()
+                && resources_available()
+                && !mcp_agent_mail_db::corruption_circuit_breaker().is_tripped()
+        };
+        if !should_continue() {
+            return Ok(PendingStateReport {
+                interrupted: true,
+                more: true,
+                ..PendingStateReport::default()
+            });
+        }
+        let conn = match self.pool.acquire(cx).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => {
+                return Err(format!("recovery state acquisition failed: {error}"));
+            }
+            Outcome::Cancelled(_) => return Err("recovery state acquisition cancelled".into()),
+            Outcome::Panicked(_) => return Err("recovery state acquisition panicked".into()),
+        };
+        let identity = self.pool.sqlite_identity_key();
+        if cursor.recovery_state_source_identity != identity {
+            cursor.recovery_state_source_identity = identity;
+            cursor.recovery_state = PendingStateCursor::default();
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // This exact connection must support retirement of the versions
+            // whose snapshots are published. Do not publish from a reader and
+            // discover only afterward that its durable debt cannot be cleared.
+            let rows = conn
+                .query_sync("PRAGMA query_only", &[])
+                .map_err(|error| DbError::Sqlite(error.to_string()))?;
+            let row = rows
+                .first()
+                .ok_or_else(|| DbError::Internal("missing source query_only state".into()))?;
+            if row
+                .get_as::<i64>(0)
+                .map_err(|error| DbError::Sqlite(error.to_string()))?
+                != 0
+            {
+                return Err(DbError::Internal(
+                    "recovery state source is query-only".into(),
+                ));
+            }
+            // The pool wrapper checks retirement, source/root authority and
+            // generation under nonblocking recovery admission. The publisher
+            // seals files before acknowledging exact outbox versions, and
+            // finishes that seal if cancellation arrives after a write.
+            try_reconcile_pending_state_for_pool(
+                self.pool,
+                &conn,
+                &mut cursor.recovery_state,
+                32,
+                &should_continue,
+            )
+        }))
+        .unwrap_or_else(|_| {
+            Err(DbError::Internal(
+                "recovery state publication panicked".into(),
+            ))
+        });
+        if result.is_err() {
+            // An interrupted transaction or pager must not return to the
+            // caller's pool, including a pool containing just one connection.
+            mcp_agent_mail_db::close_db_conn(conn.detach(), "failed embedded recovery publication");
+        } else {
+            drop(conn);
+        }
+        match result {
+            Ok(report) => {
+                // Quiet restarted hosts may have no ordinary message writer
+                // to start the Git worker. Also resume already sealed debt:
+                // an empty SQL outbox does not prove the archive reached HEAD.
+                if !report.interrupted
+                    && mcp_agent_mail_db::recovery_state::pending_archive_roots(false)
+                        .iter()
+                        .any(|root| root.as_path() == self.pool.storage_root())
+                {
+                    let _ = crate::get_commit_coalescer();
+                }
+                Ok(report)
+            }
+            Err(error) => {
+                mcp_agent_mail_db::corruption_circuit_breaker().observe_error(&error);
+                Err(format!("recovery state reconciliation failed: {error}"))
+            }
+        }
     }
 
     async fn generation(&self, cx: &Cx) -> Outcome<String, MailboxError> {

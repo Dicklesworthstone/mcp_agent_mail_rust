@@ -64,4 +64,8 @@ if ! grep -Fq 'EMBEDDED_MAILBOX_RESULT {"passed_phases":2,"rejected_controls":1,
     printf 'embedded_mailbox missing_verified_process_results\n' >&2
     exit 1
 fi
+if ! grep -Fq 'EMBEDDED_MAILBOX_RECOVERY_RESULT {"passed_phases":3,"process_restarts":2,"ack_retries":0}' "${MAILBOX_LOG}"; then
+    printf 'embedded_mailbox missing_verified_recovery_results\n' >&2
+    exit 1
+fi
 MAILBOX_OUTCOME='passed'
