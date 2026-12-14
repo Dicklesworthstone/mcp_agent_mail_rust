@@ -149,13 +149,21 @@ runs through the shared coalescer, including previously sealed work on a quiet
 restart. A host needing to confirm Git durability before exit can call
 `flush_async_commits_with_timeout` and require `AsyncCommitFlushStatus::Drained`.
 
-Readable-source database salvage retains the authenticated send and reservation
-claims. It verifies actor identity, remaps the actor prefix and saved row IDs,
-preserves fingerprints and historical results, and refuses malformed claims or
-collisions. Canonical Git archives do **not** contain these idempotency claims:
-archive-only reconstruction does not restore their retry protection. Claims also
-have finite retention, so callers must not assume a key prevents duplicates
-forever.
+Readable-source database salvage retains authenticated send and reservation
+claims and versioned authenticated ACK claims. It proves the caller's project,
+identity and incarnation before remapping actor-key prefixes, and preserves
+opaque fingerprints and original results. An ACK claim also requires the same
+immutable message, exact direct or shared delivery, and original read and ACK
+timestamps. Its numeric message ID must remain unchanged because the request
+fingerprint includes that ID. Malformed evidence or claim collisions refuse
+reconstruction.
+
+Earlier ACK claims stored only a timestamp tuple. They remain replayable in
+the original database, but an unexpired tuple refuses reconstruction because
+it cannot identify the acknowledged message. Expired claims need no recovery.
+Canonical Git archives do **not** contain these idempotency claims: archive-only
+reconstruction does not restore their retry protection. Claims have finite
+retention, so callers must not assume a key prevents duplicates forever.
 
 ## Run the real consumer fixture
 
@@ -167,8 +175,9 @@ The runner invokes the exact `embedded_mailbox` parent in the storage crate's
 `it` test binary. That parent launches disposable initialization and restart
 processes plus an intentionally wrong visibility control that must fail. The
 fixture checks a committed send with deferred publication, successful repair on
-retry, send/ACK/reservation replay after restart, private thread/BCC reads,
-credential rejection, reservation conflicts, and ownership-limited release.
+retry, send/ACK/reservation replay after restart, independent read and ACK state
+across restart, private thread/BCC reads, rotated-credential and hidden-delivery
+read refusal, reservation conflicts, and ownership-limited release.
 Three additional processes exercise an ACK that commits before its archive
 publication fails, repair after restart without another ACK, and reconstruction
 from a fresh Git checkout after a second restart. They verify outbox retirement,

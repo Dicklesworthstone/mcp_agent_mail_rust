@@ -218,6 +218,17 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         )
         .await,
     );
+    let blind = success(
+        Mailbox::open(
+            cx,
+            config,
+            pool,
+            project_id,
+            blind_id,
+            proof(project_id, "GreenStone", "blind-token"),
+        )
+        .await,
+    );
     let outsider = success(
         Mailbox::open(
             cx,
@@ -288,6 +299,8 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
     let checkpoint_path = root.join("committed-receipts.json");
     let first_id;
     let lease_id;
+    let private_id;
+    let private_read_ts;
     let expected_ack;
     if initializing {
         // Retain the committed receipt across failed archive publication.
@@ -317,7 +330,7 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         let inbox = success(recipient.inbox(cx, None, 10, true).await);
         assert_eq!(inbox.len(), 1, "retry must not redeliver");
         assert_eq!(inbox[0].message.id, Some(first_id));
-        check_read_without_ack(cx, &recipient, &outsider, first_id).await;
+        let first_read = check_read_without_ack(cx, &recipient, &outsider, first_id).await;
         let conflict = success(
             sender
                 .send(
@@ -334,6 +347,10 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         let ack = success(recipient.acknowledge(cx, first_id, Some("ack-v1")).await);
         expected_ack = *receipt(&ack);
         assert!(expected_ack.0 > 0 && expected_ack.1 > 0);
+        assert_eq!(
+            expected_ack.0, first_read,
+            "ACK must preserve the original read time"
+        );
         let reply_to = [Recipient {
             agent_id: sender_id,
             kind: RecipientKind::To,
@@ -378,16 +395,19 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
                 .await,
         );
         assert_eq!(private.archive, ArchivePublication::Published);
+        private_id = receipt(&private.value).id.unwrap();
         assert!(matches!(
             recipient
-                .acknowledge(
-                    cx,
-                    receipt(&private.value).id.unwrap(),
-                    Some("forbidden-ack")
-                )
+                .acknowledge(cx, private_id, Some("forbidden-ack"))
                 .await,
             Outcome::Err(_)
         ));
+        assert!(matches!(
+            recipient.mark_read(cx, private_id).await,
+            Outcome::Err(_)
+        ));
+        private_read_ts = success(blind.mark_read(cx, private_id).await);
+        assert!(private_read_ts > 0);
         let grant = success(sender.reserve(cx, &grant_request).await);
         assert_eq!(grant.archive, ArchivePublication::Published);
         assert_eq!(receipt(&grant.value).len(), 1);
@@ -399,7 +419,8 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         std::fs::write(
             &checkpoint_path,
             json!({"first_id": first_id,
-            "lease_id": lease_id, "ack": expected_ack})
+            "lease_id": lease_id, "ack": expected_ack,
+            "private_id": private_id, "private_read_ts": private_read_ts})
             .to_string(),
         )
         .unwrap();
@@ -409,6 +430,8 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
             serde_json::from_slice(&std::fs::read(&checkpoint_path).unwrap()).unwrap();
         first_id = checkpoint["first_id"].as_i64().unwrap();
         lease_id = checkpoint["lease_id"].as_i64().unwrap();
+        private_id = checkpoint["private_id"].as_i64().unwrap();
+        private_read_ts = checkpoint["private_read_ts"].as_i64().unwrap();
         expected_ack = (
             checkpoint["ack"][0].as_i64().unwrap(),
             checkpoint["ack"][1].as_i64().unwrap(),
@@ -422,6 +445,45 @@ async fn consumer_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &Path, ph
         assert_eq!(receipt(&grant.value)[0].id, Some(lease_id));
         assert_eq!(grant.archive, ArchivePublication::Published);
     }
+    // Read-only receipt state must already survive the process restart before
+    // another receipt mutation is attempted. Reading one delivery cannot consume
+    // a different delivery, even for the same recipient.
+    let blind_inbox = success(blind.inbox(cx, None, 10, true).await);
+    assert_eq!(blind_inbox.len(), 2);
+    let private = blind_inbox
+        .iter()
+        .find(|row| row.message.id == Some(private_id))
+        .unwrap();
+    assert_eq!(private.read_ts, Some(private_read_ts));
+    assert_eq!(
+        private.ack_ts, None,
+        "unacknowledged mail stays unacknowledged"
+    );
+    let kickoff = blind_inbox
+        .iter()
+        .find(|row| row.message.id == Some(first_id))
+        .unwrap();
+    assert_eq!(kickoff.read_ts, None, "another recipient's read is private");
+    assert_eq!(kickoff.ack_ts, None);
+    assert_eq!(
+        success(blind.mark_read(cx, private_id).await),
+        private_read_ts
+    );
+
+    // Opening the handle did not freeze its authorization. A stale proof
+    // cannot use an otherwise eligible delivery after credential rotation.
+    success(
+        queries::update_agent_registration_token(cx, pool, blind_id, "rotated-blind-token").await,
+    );
+    assert!(matches!(
+        blind.mark_read(cx, private_id).await,
+        Outcome::Err(_)
+    ));
+    success(queries::update_agent_registration_token(cx, pool, blind_id, "blind-token").await);
+    assert_eq!(
+        success(blind.mark_read(cx, private_id).await),
+        private_read_ts
+    );
     check_history_and_leases(
         cx,
         &sender,
@@ -441,7 +503,7 @@ async fn check_read_without_ack(
     recipient: &Mailbox<'_>,
     outsider: &Mailbox<'_>,
     message_id: i64,
-) {
+) -> i64 {
     let unread = success(recipient.inbox(cx, None, 10, true).await);
     assert_eq!(unread.len(), 1);
     assert_eq!((unread[0].read_ts, unread[0].ack_ts), (None, None));
@@ -459,6 +521,7 @@ async fn check_read_without_ack(
         (Some(read_ts), None),
         "consuming the message must leave its acknowledgement pending"
     );
+    read_ts
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -501,13 +564,17 @@ async fn check_history_and_leases(
     );
     assert!(success(outsider.thread(cx, THREAD, 10).await).is_empty());
     assert!(success(outsider.inbox(cx, None, 10, true).await).is_empty());
-    let ack = success(recipient.acknowledge(cx, first_id, Some("ack-v1")).await);
-    assert!(ack.is_replayed());
-    assert_eq!(*receipt(&ack), expected_ack);
+    assert_eq!(
+        success(recipient.mark_read(cx, first_id).await),
+        expected_ack.0
+    );
     let inbox = success(recipient.inbox(cx, None, 10, true).await);
     assert_eq!(inbox.len(), 1);
     assert_eq!(inbox[0].read_ts, Some(expected_ack.0));
     assert_eq!(inbox[0].ack_ts, Some(expected_ack.1));
+    let ack = success(recipient.acknowledge(cx, first_id, Some("ack-v1")).await);
+    assert!(ack.is_replayed());
+    assert_eq!(*receipt(&ack), expected_ack);
     let overlapping = ReservationRequest {
         paths: &["src/lib.rs"],
         ttl_seconds: grant_request.ttl_seconds,
