@@ -8481,6 +8481,10 @@ thread_local! {
     /// Errors returned at the inventory boundary to exercise pre-init wiring.
     static SQLITE_INVENTORY_FAULTS: std::cell::RefCell<std::collections::VecDeque<SqlError>> =
         const { std::cell::RefCell::new(std::collections::VecDeque::new()) };
+    /// A real writer can commit between inventory queries. Keep the seam on
+    /// this thread so parallel fixtures cannot consume one another's writer.
+    static SQLITE_INVENTORY_AFTER_PROJECT_COUNT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
     /// Errors the next `run_sqlite_init_once` calls on this thread return
     /// before touching the file, oldest first.
     static SQLITE_INIT_FAULTS: std::cell::RefCell<std::collections::VecDeque<SqlError>> =
@@ -8666,6 +8670,12 @@ pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInve
     // restored, or reconstructed family (no namespace pair) as readily as a
     // live Franken-admitted one.
     let conn = open_guarded_read_only_sqlite_file(primary_path, "mailbox database inventory")?;
+    // Counts and project identities jointly decide whether archive recovery
+    // is needed. Without one read snapshot, a writer can commit between these
+    // queries and produce an inventory that never existed. This dedicated
+    // read-only connection owns the transaction; early errors also release it
+    // when the connection is dropped.
+    conn.execute_raw("BEGIN DEFERRED;")?;
     let present = conn
         .query_sync(
             "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",
@@ -8697,6 +8707,12 @@ pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInve
     } else {
         0
     };
+    #[cfg(test)]
+    if let Some(after_project_count) =
+        SQLITE_INVENTORY_AFTER_PROJECT_COUNT.with(|hook| hook.borrow_mut().take())
+    {
+        after_project_count();
+    }
     let agents = if present.contains("agents") {
         query_count("SELECT COUNT(*) AS agent_count FROM agents", "agent_count")?
     } else {
@@ -8727,6 +8743,7 @@ pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInve
     } else {
         BTreeSet::new()
     };
+    conn.execute_raw("ROLLBACK;")?;
 
     Ok(MailboxDbInventory {
         projects,
@@ -24974,6 +24991,82 @@ mod tests {
                 .any(|identity| identity.slug.as_deref() == Some("restored-project")),
             "project identities must come from the sidecar-less family: {:?}",
             inventory.project_identities
+        );
+    }
+
+    #[test]
+    fn mailbox_db_inventory_keeps_one_snapshot_across_concurrent_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("inventory-snapshot.sqlite3");
+        let writer = std::rc::Rc::new(crate::guard_db_conn(
+            DbConn::open_file(db_path.to_string_lossy().as_ref())
+                .expect("open runtime inventory writer"),
+            "inventory snapshot writer",
+        ));
+        writer
+            .execute_raw(
+                "PRAGMA journal_mode = WAL; \
+                 PRAGMA autocommit_retain = OFF; \
+                 CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT); \
+                 CREATE TABLE agents (id INTEGER PRIMARY KEY); \
+                 CREATE TABLE messages (id INTEGER PRIMARY KEY); \
+                 INSERT INTO projects VALUES (1, 'first', '/first'); \
+                 INSERT INTO agents VALUES (1); \
+                 INSERT INTO messages VALUES (1);",
+            )
+            .expect("seed the first complete mailbox state");
+
+        let committed = Arc::new(AtomicBool::new(false));
+        let committed_in_hook = Arc::clone(&committed);
+        // Keep the writer alive until both inventories finish. Closing it in
+        // the hook would exercise checkpoint/teardown while the read snapshot
+        // is still open, obscuring the concurrent-commit behavior under test.
+        let writer_in_hook = std::rc::Rc::clone(&writer);
+        SQLITE_INVENTORY_AFTER_PROJECT_COUNT.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                writer_in_hook
+                    .execute_raw(
+                        "BEGIN IMMEDIATE; \
+                         INSERT INTO projects VALUES (2, 'second', '/second'); \
+                         INSERT INTO agents VALUES (2); \
+                         INSERT INTO messages VALUES (73); \
+                         COMMIT;",
+                    )
+                    .expect("a live writer must commit while the inventory snapshot is open");
+                committed_in_hook.store(true, Ordering::Release);
+            }));
+        });
+
+        let before = inspect_mailbox_db_inventory(&db_path)
+            .expect("inventory must retain its original read snapshot");
+        assert!(
+            committed.load(Ordering::Acquire),
+            "the competing commit must execute between inventory queries"
+        );
+        assert_eq!(before.projects, 1);
+        assert_eq!(before.agents, 1);
+        assert_eq!(before.messages, 1);
+        assert_eq!(before.max_message_id, 1);
+        assert_eq!(before.project_identities.len(), 1);
+        assert!(
+            before
+                .project_identities
+                .iter()
+                .all(|identity| identity.slug.as_deref() == Some("first"))
+        );
+
+        let after = inspect_mailbox_db_inventory(&db_path)
+            .expect("the next inventory must observe the committed mailbox state");
+        assert_eq!(after.projects, 2);
+        assert_eq!(after.agents, 2);
+        assert_eq!(after.messages, 2);
+        assert_eq!(after.max_message_id, 73);
+        assert_eq!(after.project_identities.len(), 2);
+        assert!(
+            after
+                .project_identities
+                .iter()
+                .any(|identity| identity.slug.as_deref() == Some("second"))
         );
     }
 
