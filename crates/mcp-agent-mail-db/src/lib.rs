@@ -64,7 +64,9 @@
 //! original database result, not renewed authority to publish an old lease.
 //! When reconstruction has a readable source database, it preserves live
 //! `mailbox/send_message` and `mailbox/file_reservation_paths` receipts, proving
-//! actor ownership and remapping both result identities and actor-key prefixes.
+//! actor ownership and incarnation while remapping result identities and
+//! actor-key prefixes. Opaque client suffixes and fingerprints are preserved,
+//! including empty values already accepted by these database entry points.
 //! Fingerprints must use stable request identities, not database row IDs.
 //! Archive-only reconstruction cannot recover these retry receipts, and
 //! acknowledgement retry receipts are not salvaged by this recovery path.

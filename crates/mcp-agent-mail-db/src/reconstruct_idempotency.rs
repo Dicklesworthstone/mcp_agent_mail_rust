@@ -254,7 +254,8 @@ fn verify_sender(
 }
 
 /// Actor-scoped keys contain a database identity, unlike opaque tool keys.
-/// Translate that identity only after proving the same project/name mapping.
+/// Translate that identity only after proving the same project/name mapping
+/// and actor incarnation, including when an empty grant contains no holder.
 /// The client suffix stays opaque, including slashes, Unicode and an empty key.
 fn mapped_mailbox_claim_key(
     source: &impl SyncQuery,
@@ -286,6 +287,21 @@ fn mapped_mailbox_claim_key(
         source_scope,
         target_scope,
     )?;
+    let sql =
+        "SELECT inception_ts, typeof(inception_ts) AS inception_type FROM agents WHERE id = ?";
+    let before = query(source, sql, &[Value::BigInt(source_actor)])?;
+    let after = query(target, sql, &[Value::BigInt(target_actor)])?;
+    let before = one(&before, "source mailbox actor")?;
+    let after = one(&after, "target mailbox actor")?;
+    if field!(before, "inception_type", String) != "integer"
+        || field!(after, "inception_type", String) != "integer"
+        || field!(before, "inception_ts", i64) != field!(after, "inception_ts", i64)
+    {
+        return Err(refusal(
+            "mailbox claim actor",
+            "authenticated actor incarnation differs",
+        ));
+    }
     let target_key = format!("mailbox/v1/{target_actor}/{suffix}");
     if i64::try_from(target_key.len()).unwrap_or(i64::MAX) > MAX_CLAIM_METADATA_BYTES {
         return Err(refusal(
@@ -896,8 +912,19 @@ pub fn salvage_send_claims(
             break;
         }
         for row in &rows {
+            let tool = field!(row, "tool", String);
+            let mailbox_claim =
+                matches!(tool.as_str(), MAILBOX_SEND_TOOL | MAILBOX_RESERVATION_TOOL);
+            // The proof-bearing DB entrypoints already accept empty opaque
+            // fingerprints. Preserve those claims without relaxing ordinary
+            // tool validation or the bounded metadata projection.
+            let min_fingerprint_bytes = i64::from(!mailbox_claim);
             if !(1..=MAX_CLAIM_METADATA_BYTES).contains(&field!(row, "key_bytes", i64))
-                || !(1..=MAX_CLAIM_METADATA_BYTES).contains(&field!(row, "fingerprint_bytes", i64))
+                || !(min_fingerprint_bytes..=MAX_CLAIM_METADATA_BYTES).contains(&field!(
+                    row,
+                    "fingerprint_bytes",
+                    i64
+                ))
             {
                 return Err(refusal(
                     "claim metadata",
@@ -905,7 +932,6 @@ pub fn salvage_send_claims(
                 ));
             }
             let source_scope = field!(row, "project_id", i64);
-            let tool = field!(row, "tool", String);
             if !matches!(
                 tool.as_str(),
                 "send_message"
@@ -931,7 +957,7 @@ pub fn salvage_send_claims(
             if field!(row, "created_type", String) != "integer"
                 || created > expires
                 || key.trim().is_empty()
-                || fingerprint.is_empty()
+                || (!mailbox_claim && fingerprint.is_empty())
             {
                 return Err(refusal("claim metadata", "invalid live claim"));
             }
@@ -1331,7 +1357,7 @@ mod tests {
         // Empty grants need identity authority, but neither messages nor leases.
         conn.execute_raw(
             "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT); \
-             CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT); \
+             CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, inception_ts INTEGER); \
              CREATE TABLE idempotency_keys \
              (project_id INTEGER, tool TEXT, idempotency_key TEXT, payload_fingerprint TEXT, \
               result_json TEXT, created_ts INTEGER, expires_ts INTEGER, \
@@ -1345,7 +1371,7 @@ mod tests {
         .unwrap();
         for (id, name) in [(actor, "RedFox"), (peer, "BlueLake")] {
             conn.execute_sync(
-                "INSERT INTO agents VALUES (?, ?, ?)",
+                "INSERT INTO agents VALUES (?, ?, ?, 1)",
                 &[
                     Value::BigInt(id),
                     Value::BigInt(project),
@@ -1355,6 +1381,114 @@ mod tests {
             .unwrap();
         }
         conn
+    }
+
+    #[test]
+    fn mailbox_claim_recovery_preserves_empty_fingerprints_and_opaque_keys() {
+        for tool in [MAILBOX_RESERVATION_TOOL, MAILBOX_SEND_TOOL] {
+            for client_key in ["", " ", "/a/b/雪"] {
+                let (source, target, _) = reservation_mailboxes();
+                let raw = if tool == MAILBOX_SEND_TOOL {
+                    serde_json::to_string(&parent_message(&source, 104, true).unwrap()).unwrap()
+                } else {
+                    "[]".to_string()
+                };
+                record_mailbox_claim(
+                    &source,
+                    tool,
+                    &format!("mailbox/v1/102/{client_key}"),
+                    &raw,
+                    i64::MAX,
+                );
+                source
+                    .execute_raw("UPDATE idempotency_keys SET payload_fingerprint = ''")
+                    .unwrap();
+                restore_reservations(&source, &target, &HashMap::new(), &HashSet::new()).unwrap();
+                let rows = target
+                    .query_sync(
+                        "SELECT idempotency_key, result_json, payload_fingerprint FROM idempotency_keys",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].get_as::<String>(0).unwrap(),
+                    format!("mailbox/v1/2/{client_key}")
+                );
+                let mut expected: JsonValue = serde_json::from_str(&raw).unwrap();
+                if tool == MAILBOX_SEND_TOOL {
+                    expected["id"] = JsonValue::from(4);
+                    expected["project_id"] = JsonValue::from(1);
+                    expected["sender_id"] = JsonValue::from(2);
+                }
+                assert_eq!(
+                    serde_json::from_str::<JsonValue>(&rows[0].get_as::<String>(1).unwrap())
+                        .unwrap(),
+                    expected
+                );
+                assert_eq!(rows[0].get_as::<String>(2).unwrap(), "");
+            }
+        }
+        let (source, target, _) = reservation_mailboxes();
+        record_reservation(&source, "[]", "ordinary-key", i64::MAX);
+        source
+            .execute_raw("UPDATE idempotency_keys SET payload_fingerprint = ''")
+            .unwrap();
+        let error =
+            restore_reservations(&source, &target, &HashMap::new(), &HashSet::new()).unwrap_err();
+        assert!(is_refusal(&error));
+        assert!(
+            target
+                .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                .unwrap()
+                .is_empty(),
+            "accepted mailbox fingerprints must not relax ordinary tool validation"
+        );
+    }
+
+    #[test]
+    fn mailbox_claim_recovery_requires_the_same_actor_incarnation() {
+        for tool in [MAILBOX_RESERVATION_TOOL, MAILBOX_SEND_TOOL] {
+            for (change_source, mutation) in [
+                (
+                    true,
+                    "UPDATE agents SET inception_ts = inception_ts + 1 WHERE id = 102",
+                ),
+                (
+                    false,
+                    "UPDATE agents SET inception_ts = inception_ts + 1 WHERE id = 2",
+                ),
+                (
+                    true,
+                    "UPDATE agents SET inception_ts = 'unknown' WHERE id = 102",
+                ),
+                (
+                    false,
+                    "UPDATE agents SET inception_ts = 'unknown' WHERE id = 2",
+                ),
+            ] {
+                let (source, target, _) = reservation_mailboxes();
+                let raw = if tool == MAILBOX_SEND_TOOL {
+                    serde_json::to_string(&parent_message(&source, 104, true).unwrap()).unwrap()
+                } else {
+                    "[]".to_string()
+                };
+                record_mailbox_claim(&source, tool, "mailbox/v1/102/incarnation", &raw, i64::MAX);
+                let changed = if change_source { &source } else { &target };
+                changed.execute_raw(mutation).unwrap();
+                let error =
+                    restore_reservations(&source, &target, &HashMap::new(), &HashSet::new())
+                        .unwrap_err();
+                assert!(is_refusal(&error), "{tool}, {mutation}: {error}");
+                assert!(error.to_string().contains("actor incarnation"), "{error}");
+                assert!(
+                    target
+                        .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                        .unwrap()
+                        .is_empty()
+                );
+            }
+        }
     }
 
     #[test]
