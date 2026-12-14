@@ -890,6 +890,7 @@ mod tests {
             // Production still uses its unchanged 250ms overall budget.
             let result = super::super::with_budget(
                 &archive,
+                super::super::RepairPurpose::ReservationsOnly,
                 Duration::from_secs(30),
                 || {
                     if !announced {

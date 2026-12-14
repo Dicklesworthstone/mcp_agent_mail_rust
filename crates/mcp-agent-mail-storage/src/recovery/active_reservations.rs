@@ -731,7 +731,7 @@ fn repair_one(
         }
         Ok(true)
     };
-    let result = archive.with_repair_lock(
+    let result = archive.with_reservation_repair_lock(
         || stop.load(Ordering::Acquire) || cx.checkpoint().is_err(),
         publish,
     );
