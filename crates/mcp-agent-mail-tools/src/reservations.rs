@@ -1433,8 +1433,8 @@ fn mcp_error_supports_release_intent(error: &McpError) -> bool {
 /// identities, or persist a voluntary-release intent on failure. The caller
 /// supplies the last activity actually seen by its liveness decision. Newer
 /// durable activity invalidates that decision even when it predates dispatch.
-/// Exact observed leases, heartbeat, mail activity and reaper exemption are
-/// checked again inside the authoritative writer transaction.
+/// Project and holder identity, newer grants, exact observed leases, heartbeat,
+/// mail activity and reaper exemption are checked again in the writer.
 #[allow(clippy::too_many_lines)]
 pub async fn release_reservations_for_inactive_agent(
     ctx: &McpContext,
@@ -1521,18 +1521,17 @@ pub async fn release_reservations_for_inactive_agent(
     #[cfg(test)]
     tests::after_automatic_release_snapshot().await;
     ensure_request_live(ctx)?;
-    // ATC has already evaluated inactivity using its current calibrated policy.
-    // Zero thresholds preserve that policy's timing while the original proposal
-    // timestamp and exact observations prohibit newer database activity.
+    // Bind the writer to this exact target and the original inference cutoff.
+    // The durable heartbeat alone can predate an imported grant.
     let released_ids = db_outcome_to_mcp_result(
-        queries::release_stale_reservations_if_live(
+        queries::release_atc_reservations_if_live(
             ctx.cx(),
             &pool,
-            project_id,
+            &project,
+            &holder,
             &candidates,
             decision_timestamp_micros,
-            0,
-            0,
+            last_observed_activity_micros,
             &|| ctx.ensure_live().is_ok(),
         )
         .await,
@@ -11211,6 +11210,33 @@ mod tests {
                     true,
                 )
                 .await;
+                // A newer grant belonging to a peer, an expired row and a
+                // ledger-only closeout are not evidence of newer active work.
+                {
+                    let conn = pool
+                        .acquire(&cx)
+                        .await
+                        .into_result()
+                        .expect("history writer");
+                    conn.execute_sync(
+                        "INSERT INTO file_reservations(project_id, agent_id, path_pattern, created_ts, expires_ts) \
+                         VALUES(?, ?, 'expired.rs', 2, 3), (?, ?, 'settled.rs', 2, ?)",
+                        &[
+                            SqlValue::BigInt(project_id),
+                            SqlValue::BigInt(holder_id),
+                            SqlValue::BigInt(project_id),
+                            SqlValue::BigInt(holder_id),
+                            SqlValue::BigInt(fixture.reservation.expires_ts),
+                        ],
+                    )
+                    .expect("newer historical leases");
+                    conn.execute_sync(
+                        "INSERT INTO file_reservation_releases(reservation_id, released_ts) \
+                         SELECT id, 3 FROM file_reservations WHERE project_id = ? AND agent_id = ? AND path_pattern = 'settled.rs'",
+                        &[SqlValue::BigInt(project_id), SqlValue::BigInt(holder_id)],
+                    )
+                    .expect("legacy ledger-only release");
+                }
                 let outcome = release_reservations_for_inactive_agent(
                     &McpContext::new(cx.clone(), 1),
                     &fixture.project.human_key,
@@ -11373,6 +11399,120 @@ mod tests {
                     });
                 },
             );
+        }
+    }
+
+    fn change_automatic_release_evidence(
+        conn: &mcp_agent_mail_db::DbConn,
+        change: &str,
+        project_id: i64,
+        holder_id: i64,
+        proposed_at: i64,
+    ) {
+        let project = SqlValue::BigInt(project_id);
+        let holder = SqlValue::BigInt(holder_id);
+        let (sql, params) = match change {
+            "project_key" => (
+                "UPDATE projects SET human_key = '/tmp/rebound' WHERE id = ?",
+                vec![project],
+            ),
+            "project_slug" => (
+                "UPDATE projects SET slug = 'rebound' WHERE id = ?",
+                vec![project],
+            ),
+            "project_created" => (
+                "UPDATE projects SET created_at = created_at + 1 WHERE id = ?",
+                vec![project],
+            ),
+            "holder_name" => (
+                "UPDATE agents SET name = 'GreenField' WHERE id = ?",
+                vec![holder],
+            ),
+            "holder_inception" => (
+                "UPDATE agents SET inception_ts = inception_ts + 1 WHERE id = ?",
+                vec![holder],
+            ),
+            // A legacy grant can be newer than the last observation but
+            // older than the decision, without touching the heartbeat.
+            "legacy_grant" => (
+                "INSERT INTO file_reservations(project_id, agent_id, path_pattern, created_ts, expires_ts) \
+                 VALUES(?, ?, 'legacy.rs', 2, ?)",
+                vec![
+                    project,
+                    holder,
+                    SqlValue::BigInt(proposed_at + 3_600_000_000),
+                ],
+            ),
+            _ => unreachable!("known change"),
+        };
+        assert_eq!(
+            conn.execute_sync(sql, &params)
+                .expect("commit new evidence"),
+            1
+        );
+    }
+
+    #[test]
+    fn automatic_release_rechecks_identity_and_legacy_grants_in_writer() {
+        for change in [
+            "project_key",
+            "project_slug",
+            "project_created",
+            "holder_name",
+            "holder_inception",
+            "legacy_grant",
+        ] {
+            with_serialized_reservations(|| {
+                run_async(|cx| async move {
+                    let pool = get_db_pool().expect("db pool");
+                    let key = format!("/tmp/automatic-target-{}", unique_suffix());
+                    let fixture =
+                        inactive_automatic_release_fixture(&cx, &pool, &key, "held.rs").await;
+                    let project_id = fixture.project.id.unwrap();
+                    let holder_id = fixture.holder.id.unwrap();
+                    let id = fixture.reservation.id.unwrap();
+                    let proposed_at = mcp_agent_mail_db::now_micros();
+                    let writer = get_db_pool().expect("competing pool");
+                    let competing_cx = cx.clone();
+                    AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(|hook| {
+                        *hook = Some(Box::pin(async move {
+                            let conn = writer.acquire(&competing_cx).await.into_result().unwrap();
+                            change_automatic_release_evidence(
+                                &conn,
+                                change,
+                                project_id,
+                                holder_id,
+                                proposed_at,
+                            );
+                        }));
+                    });
+                    let outcome = release_reservations_for_inactive_agent(
+                        &McpContext::new(cx.clone(), 1),
+                        &fixture.project.human_key,
+                        &fixture.holder.name,
+                        proposed_at,
+                        fixture.holder.last_active_ts,
+                    )
+                    .await
+                    .expect("guarded suppression");
+                    assert!(AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow(Option::is_none));
+                    assert_eq!(
+                        outcome,
+                        AutomaticReservationRelease::Suppressed("release_evidence_changed"),
+                        "{change}"
+                    );
+                    assert_force_release_preserves_claim(&cx, &pool, id).await;
+                    if change == "legacy_grant" {
+                        let active = queries::get_active_reservations_for_agent(
+                            &cx, &pool, project_id, holder_id,
+                        )
+                        .await
+                        .into_result()
+                        .unwrap();
+                        assert_eq!(active.len(), 2);
+                    }
+                });
+            });
         }
     }
 

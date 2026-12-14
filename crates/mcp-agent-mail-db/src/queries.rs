@@ -18650,12 +18650,23 @@ pub struct StaleReservationCandidate {
     pub last_mail_activity_ts: Option<i64>,
 }
 
+#[derive(Clone, Copy)]
+enum StaleReleasePolicy<'a> {
+    Cleanup,
+    Force,
+    Atc {
+        project: &'a ProjectRow,
+        holder: &'a AgentRow,
+        last_observed_activity: i64,
+    },
+}
+
 struct StaleReservationReleaseGuard<'a> {
     candidates: HashMap<i64, &'a StaleReservationCandidate>,
     observed_at: i64,
     inactivity_us: i64,
     grace_us: i64,
-    respect_reaper_exemption: bool,
+    policy: StaleReleasePolicy<'a>,
     request_live: Option<&'a (dyn Fn() -> bool + Sync)>,
 }
 
@@ -19093,6 +19104,22 @@ async fn release_reservations_by_ids_with_constraints(
             return Outcome::Cancelled(reason);
         }
 
+        // ATC inferred inactivity for one named holder. Validate that whole
+        // target once per writer attempt, before any candidate can be released.
+        if let Some(StaleReleasePolicy::Atc { project, holder, last_observed_activity }) =
+            stale_guard.map(|guard| guard.policy)
+            && !try_in_tx!(
+                cx,
+                &tracked,
+                atc_release_target_still_matches(
+                    cx, &tracked, project, holder, last_observed_activity,
+                ).await
+            )
+        {
+            try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+            return Outcome::Ok(Vec::new());
+        }
+
         if let Some(scope) = scope
             && let Some(cutoff) = scope.agent_last_active_at_or_before
         {
@@ -19286,6 +19313,55 @@ async fn release_reservations_by_ids_with_constraints(
     .await
 }
 
+/// Recheck the identity and chronology behind an ATC decision in the writer.
+///
+/// A numeric ID and an unchanged heartbeat alone cannot identify a replacement
+/// project or holder. A legacy grant may also have committed without a touch.
+async fn atc_release_target_still_matches(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project: &ProjectRow,
+    holder: &AgentRow,
+    last_observed_activity: i64,
+) -> Outcome<bool, DbError> {
+    let Some(agent_id) = holder.id else {
+        return Outcome::Ok(false);
+    };
+    let identity = "SELECT 1 FROM projects p JOIN agents a ON a.project_id = p.id \
+                    WHERE p.id = ? AND p.slug = ? AND p.human_key = ? AND p.created_at = ? \
+                    AND a.id = ? AND a.name = ? AND a.inception_ts = ? LIMIT 1";
+    let params = [
+        Value::BigInt(holder.project_id),
+        Value::Text(project.slug.clone()),
+        Value::Text(project.human_key.clone()),
+        Value::BigInt(project.created_at),
+        Value::BigInt(agent_id),
+        Value::Text(holder.name.clone()),
+        Value::BigInt(holder.inception_ts),
+    ];
+    match map_sql_outcome(traw_query(cx, tracked, identity, &params).await) {
+        Outcome::Ok(rows) if rows.is_empty() => return Outcome::Ok(false),
+        Outcome::Ok(_) => {}
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    }
+
+    // Use the same active-lease semantics as the candidate snapshot, including
+    // ledger-only releases. No lease payloads or unrelated holders are loaded.
+    let newer = format!(
+        "SELECT 1 FROM file_reservations WHERE project_id = ? AND agent_id = ? \
+         AND created_ts > ? AND expires_ts > ? AND ({ACTIVE_RESERVATION_PREDICATE}) LIMIT 1"
+    );
+    let params = [
+        Value::BigInt(holder.project_id),
+        Value::BigInt(agent_id),
+        Value::BigInt(last_observed_activity),
+        Value::BigInt(now_micros()),
+    ];
+    map_sql_outcome(traw_query(cx, tracked, &newer, &params).await).map(|rows| rows.is_empty())
+}
+
 /// Revalidate only database evidence while holding the release transaction.
 /// Filesystem and git probes belong outside the writer lock; their negative
 /// observations do not authorize ignoring later committed database activity.
@@ -19330,7 +19406,7 @@ async fn stale_reservation_activity_still_matches(
         Err(error) => return Outcome::Err(error),
     };
     if project_id != candidate.reservation.project_id
-        || (guard.respect_reaper_exemption && reaper_exempt != 0)
+        || (!matches!(guard.policy, StaleReleasePolicy::Force) && reaper_exempt != 0)
         || last_active_ts != candidate.agent_last_active_ts
         || guard.observed_at.saturating_sub(last_active_ts) <= guard.inactivity_us
     {
@@ -19383,7 +19459,7 @@ pub async fn release_stale_reservations(
         observed_at,
         inactivity_us,
         grace_us,
-        true,
+        StaleReleasePolicy::Cleanup,
         None,
     )
     .await
@@ -19416,7 +19492,61 @@ pub async fn release_stale_reservations_if_live(
         observed_at,
         inactivity_us,
         grace_us,
-        true,
+        StaleReleasePolicy::Cleanup,
+        Some(request_live),
+    )
+    .await
+}
+
+/// Apply an ATC proposal only to its observed project, holder and leases.
+///
+/// ATC supplies its own inactivity decision. The writer rechecks its identity,
+/// absence of newer active grants and all ordinary stale-release evidence on
+/// every retry, with the same cancellation and rollback rules.
+#[allow(clippy::too_many_arguments)]
+pub async fn release_atc_reservations_if_live(
+    cx: &Cx,
+    pool: &DbPool,
+    project: &ProjectRow,
+    holder: &AgentRow,
+    candidates: &[StaleReservationCandidate],
+    observed_at: i64,
+    last_observed_activity: i64,
+    request_live: &(dyn Fn() -> bool + Sync),
+) -> Outcome<Vec<i64>, DbError> {
+    if holder.project_id <= 0
+        || project.id != Some(holder.project_id)
+        || project.created_at > observed_at
+        || holder.id.is_none_or(|id| id <= 0)
+        || holder.inception_ts > observed_at
+        || holder.last_active_ts <= 0
+        || holder.last_active_ts > last_observed_activity
+        || last_observed_activity >= observed_at
+        || candidates.iter().any(|candidate| {
+            Some(candidate.reservation.agent_id) != holder.id
+                || candidate.agent_last_active_ts != holder.last_active_ts
+                || candidate
+                    .last_mail_activity_ts
+                    .is_some_and(|ts| ts > last_observed_activity)
+                || candidate.reservation.created_ts <= 0
+                || candidate.reservation.created_ts > last_observed_activity
+        })
+    {
+        return Outcome::Ok(Vec::new());
+    }
+    release_observed_stale_reservations(
+        cx,
+        pool,
+        holder.project_id,
+        candidates,
+        observed_at,
+        0,
+        0,
+        StaleReleasePolicy::Atc {
+            project,
+            holder,
+            last_observed_activity,
+        },
         Some(request_live),
     )
     .await
@@ -19444,7 +19574,7 @@ pub async fn force_release_stale_reservation(
         observed_at,
         inactivity_us,
         grace_us,
-        false,
+        StaleReleasePolicy::Force,
         None,
     )
     .await
@@ -19465,7 +19595,7 @@ async fn release_observed_stale_reservations(
     observed_at: i64,
     inactivity_us: i64,
     grace_us: i64,
-    respect_reaper_exemption: bool,
+    policy: StaleReleasePolicy<'_>,
     request_live: Option<&(dyn Fn() -> bool + Sync)>,
 ) -> Outcome<Vec<i64>, DbError> {
     if inactivity_us < 0 || grace_us < 0 {
@@ -19479,7 +19609,7 @@ async fn release_observed_stale_reservations(
         observed_at,
         inactivity_us,
         grace_us,
-        respect_reaper_exemption,
+        policy,
         request_live,
     };
     let mut ids = Vec::with_capacity(candidates.len());
