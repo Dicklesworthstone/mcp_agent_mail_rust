@@ -349,6 +349,9 @@ struct Store {
     path: PathBuf,
     lock_path: PathBuf,
     lock: File,
+    // Only a successful save by this owner can make a subsequent blocked
+    // probe a no-op. Never infer this from the presence of a checkpoint.
+    saved_fence: Option<Vec<u8>>,
 }
 
 impl Store {
@@ -378,6 +381,7 @@ impl Store {
             path,
             lock_path,
             lock,
+            saved_fence: None,
         };
         store.check_owner()?;
         FileExt::try_lock_exclusive(&store.lock)?;
@@ -411,15 +415,20 @@ impl Store {
         Ok(())
     }
 
-    fn load(&self) -> io::Result<Option<Snapshot>> {
+    fn read_bytes(&self) -> io::Result<Option<Vec<u8>>> {
         self.check_owner()?;
         check_sidecar(&self.path)?;
-        let bytes = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
-            &self.path, MAX_BYTES,
-        ) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error),
+        match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(&self.path, MAX_BYTES)
+        {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn load(&self) -> io::Result<Option<Snapshot>> {
+        let Some(bytes) = self.read_bytes()? else {
+            return Ok(None);
         };
         let snapshot: Snapshot =
             serde_json::from_slice(&bytes).map_err(|error| invalid(&error.to_string()))?;
@@ -429,7 +438,7 @@ impl Store {
 
     #[cfg(test)]
     fn save(&self, cursor: &ReservationReconcileCursor) -> io::Result<()> {
-        self.save_with(cursor, || Ok(()))
+        self.save_with(cursor, || Ok(())).map(drop)
     }
 
     /// Stage durable bytes before reacquiring source authority. The returned
@@ -439,7 +448,7 @@ impl Store {
         &self,
         cursor: &ReservationReconcileCursor,
         before_publish: impl FnOnce() -> io::Result<T>,
-    ) -> io::Result<()> {
+    ) -> io::Result<Vec<u8>> {
         self.check_owner()?;
         let current = Binding::at(
             &self.binding.database,
@@ -500,7 +509,7 @@ impl Store {
         // new generation. Retain our independent checkpoint flock throughout.
         #[cfg(unix)]
         File::open(parent)?.sync_all()?;
-        Ok(())
+        Ok(bytes)
     }
 }
 
@@ -599,22 +608,30 @@ fn run_with_state(
         stop,
         Some(binding.generation.as_deref()),
     );
-    let saved = if corruption_circuit_breaker().is_tripped() {
-        false
-    } else if let Some(store) = &state.store {
-        match save_current(cx, pool, config, cursor, stop, store) {
-            Ok(()) => true,
-            Err(error) => {
-                warn_unavailable(&error);
-                false
+    let mut saved = false;
+    let mut reused = false;
+    if let Some(store) = &mut state.store {
+        let probe = result.as_ref().is_ok_and(|report| {
+            report.publication_fence_busy
+                && report.scanned == 0
+                && !report.scan_advanced
+                && !report.interrupted
+        });
+        if corruption_circuit_breaker().is_tripped() {
+            store.saved_fence = None;
+        } else {
+            match save_current(cx, pool, config, cursor, stop, store, probe) {
+                Ok(written) => {
+                    saved = written;
+                    reused = !written;
+                }
+                Err(error) => warn_unavailable(&error),
             }
         }
-    } else {
-        false
-    };
+    }
     tracing::debug!(
         target: "maintenance", event = "reservation_archive_checkpoint",
-        restored, saved, retry_len = cursor.retries.pending.len(),
+        restored, saved, reused, retry_len = cursor.retries.pending.len(),
         "reservation scan positions and retry debt checkpointed together"
     );
     result
@@ -623,15 +640,19 @@ fn run_with_state(
 /// Stage without database activity, then bind the short rename window to a
 /// fresh live-source observation. Failed admission preserves the old snapshot
 /// and all in-memory debt; the independent flock prevents a competing writer
-/// from replacing it while this cursor retries.
+/// from replacing it while this cursor retries. A successful result is false
+/// only when an unchanged fence probe reused this owner's durable snapshot.
 fn save_current(
     cx: &Cx,
     pool: &DbPool,
     config: &Config,
     cursor: &mut ReservationReconcileCursor,
     stop: &AtomicBool,
-    store: &Store,
-) -> io::Result<()> {
+    store: &mut Store,
+    probe: bool,
+) -> io::Result<bool> {
+    // Any failed save, including a failure after rename, must be retried.
+    let previous = store.saved_fence.take();
     let check_live = || {
         if stop.load(Ordering::Acquire)
             || cx.checkpoint().is_err()
@@ -648,7 +669,7 @@ fn save_current(
     check_live()?;
     let source_identity = cursor.source_identity.clone();
     let mut changed = false;
-    let result = store.save_with(cursor, || {
+    let mut admit = || {
         check_live()?;
         let admission =
             super::admit_source(pool, config, Some(&source_identity)).map_err(io::Error::other)?;
@@ -660,13 +681,33 @@ fn save_current(
         }
         check_live()?;
         Ok(admission)
+    };
+    // No ID or scan position changed on a blocked probe. The saved wall
+    // timestamp already accounts for elapsed cooldown on restart. Compare
+    // exact bounded bytes so a missing or replaced sidecar gets republished.
+    // Even on reuse, validate the live binding again after the fence wait.
+    let reuse = previous.filter(|bytes| {
+        probe
+            && store
+                .read_bytes()
+                .is_ok_and(|current| current.as_ref() == Some(bytes))
     });
+    let written = reuse.is_none();
+    let result = if let Some(bytes) = reuse {
+        admit().map(|_admission| bytes)
+    } else {
+        store.save_with(cursor, admit)
+    };
     if changed {
         // A subsequent pass must discard this binding's in-memory positions
         // as well as refusing its staged durable snapshot.
         cursor.source_identity.clear();
     }
-    result
+    let bytes = result?;
+    if cursor.retries.fence_blocked {
+        store.saved_fence = Some(bytes);
+    }
+    Ok(written)
 }
 
 #[cfg(test)]
@@ -759,6 +800,97 @@ mod tests {
         });
     }
 
+    #[test]
+    fn blocked_probes_reuse_only_a_successfully_saved_and_unchanged_checkpoint() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::sync::mpsc;
+
+        release_tests::fixture(|cx, pool, config| {
+            let binding = Binding::capture(cx, pool, config).unwrap();
+            let path = binding.path().unwrap();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let owner = std::thread::spawn(move || {
+                crate::with_archive_snapshot_publication_fence(|| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(20))
+                })
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let stages = Rc::new(Cell::new(0));
+            let observed = Rc::clone(&stages);
+            let observer = ObserveBoundary::new(move |stage| {
+                if stage == Boundary::Staged {
+                    observed.set(observed.get() + 1);
+                }
+            });
+            let stop = AtomicBool::new(false);
+            let mut cursor = ReservationReconcileCursor::default();
+            let first = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert!(first.publication_fence_busy);
+            assert_eq!((first.scanned, first.retry_len, stages.get()), (1, 1, 1));
+            let original = std::fs::read(&path).unwrap();
+            let probe = |cursor: &mut ReservationReconcileCursor| {
+                let report = cursor
+                    .reconcile_checkpointed(cx, pool, config, &stop)
+                    .unwrap();
+                assert!(report.publication_fence_busy);
+                assert_eq!(
+                    (report.scanned, report.deferred, report.retry_len),
+                    (0, 0, 1)
+                );
+                assert_eq!(cursor.retries.pending[0].id, 401);
+            };
+            probe(&mut cursor);
+            assert_eq!(stages.get(), 1);
+            assert_eq!(std::fs::read(&path).unwrap(), original);
+            assert!(Store::open(binding.clone()).is_err_and(|error| contended(&error)));
+
+            // A missing checkpoint or even a valid replacement with a
+            // different retry must be repaired from retained live hints.
+            std::fs::rename(&path, path.with_extension("original")).unwrap();
+            probe(&mut cursor);
+            assert_eq!(stages.get(), 2);
+            let mut other: Snapshot =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            other.retries[0].id = 402;
+            other.validate(&binding).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&other).unwrap()).unwrap();
+            probe(&mut cursor);
+            assert_eq!(stages.get(), 3);
+            let restored = std::fs::read(&path).unwrap();
+            let saved: Snapshot = serde_json::from_slice(&restored).unwrap();
+            saved.validate(&binding).unwrap();
+            assert_eq!(saved.retries[0].id, 401);
+
+            // A failed save invalidates reuse even if exactly the old bytes
+            // reappear before the next pass.
+            let held = path.with_extension("held");
+            std::fs::rename(&path, &held).unwrap();
+            std::fs::create_dir(&path).unwrap();
+            probe(&mut cursor);
+            assert_eq!(stages.get(), 3);
+            std::fs::rename(&path, path.with_extension("obstruction")).unwrap();
+            std::fs::rename(&held, &path).unwrap();
+            probe(&mut cursor);
+            assert_eq!(stages.get(), 4);
+            probe(&mut cursor);
+            assert_eq!(stages.get(), 4);
+            drop(observer);
+            drop(cursor);
+            release_tx.send(()).unwrap();
+            owner.join().unwrap().unwrap();
+            let mut restarted = ReservationReconcileCursor::default();
+            let report = restarted
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!((report.repaired, report.retry_len), (1, 0));
+        });
+    }
+
     fn persisted_retry(
         cx: &Cx,
         pool: &DbPool,
@@ -784,17 +916,18 @@ mod tests {
         cursor: &mut ReservationReconcileCursor,
         stop: &AtomicBool,
     ) -> io::Result<()> {
-        let state = std::mem::take(&mut cursor.retries.checkpoint);
+        let mut state = std::mem::take(&mut cursor.retries.checkpoint);
         let result = save_current(
             cx,
             pool,
             config,
             cursor,
             stop,
-            state.store.as_ref().unwrap(),
+            state.store.as_mut().unwrap(),
+            false,
         );
         cursor.retries.checkpoint = state;
-        result
+        result.map(|_| ())
     }
 
     fn uncached_pool(config: &Config) -> DbPool {
