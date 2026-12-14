@@ -462,6 +462,7 @@ fn run_batch(
     expected_generation: Option<Option<&str>>,
 ) -> Result<ReservationReconcileReport, String> {
     let mut report = ReservationReconcileReport::default();
+    let mut release_turn = None;
     if cursor.retries.fence_blocked {
         // GH#428: one stalled publisher blocks *all* releases. Do not rotate
         // through the FIFO or discover more debt while it still owns the
@@ -471,8 +472,24 @@ fn run_batch(
             report.interrupted = true;
             return Ok(finish(report, &cursor.retries));
         }
-        if !crate::publication_fence_available_for_repair_turn() {
-            report.publication_fence_busy = true;
+        // The checkpointed worker owns no DB lease or reader here. Ask
+        // back-to-back publishers for an opening instead of sampling a
+        // saturated fence once per minute. One-shot callers never wait.
+        let available = if expected_generation.is_some()
+            && cursor
+                .next_retry_at()
+                .is_some_and(|at| at <= Instant::now())
+        {
+            release_turn = repair_lock::wait_for_release_turn(|| {
+                report.interrupted = stop.load(Ordering::Acquire) || cx.checkpoint().is_err();
+                report.interrupted
+            });
+            release_turn.is_some()
+        } else {
+            crate::publication_fence_available_for_repair_turn()
+        };
+        if !available {
+            report.publication_fence_busy = !report.interrupted;
             return Ok(finish(report, &cursor.retries));
         }
         cursor.retries.fence_blocked = false;
@@ -501,7 +518,7 @@ fn run_batch(
         if corruption_circuit_breaker().is_tripped() {
             return Err("reservation reconciliation stopped: source corruption observed".into());
         }
-        match attempt(
+        let result = attempt(
             cx,
             pool,
             config,
@@ -509,7 +526,9 @@ fn run_batch(
             id,
             &mut cursor.retries,
             &mut report,
-        ) {
+        );
+        drop(release_turn.take());
+        match result {
             Ok(true) => {}
             Ok(false) => return Ok(finish(report, &cursor.retries)),
             Err(error) => {

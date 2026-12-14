@@ -612,7 +612,7 @@ fn publish_oldest_fence_wait(waits: &BTreeMap<u64, u64>) {
 /// (see [`admit_direct_publication`]).
 static DIRECT_FENCE_WAITERS: AtomicUsize = AtomicUsize::new(0);
 
-/// Bounded message-repair admissions use the same give-way window as direct
+/// Bounded archive-repair admissions use the same give-way window as direct
 /// requests. A single unsuccessful try on each worker tick otherwise lets
 /// continuously reacquiring background writers starve deferred repair forever.
 static REPAIR_FENCE_WAITERS: AtomicUsize = AtomicUsize::new(0);
@@ -665,10 +665,8 @@ impl Drop for DirectFenceWaiter {
 /// The pause is bounded even if requests or repairs keep arriving; it grants
 /// an execution opportunity without reserving the fence or a project lock.
 fn give_way_to_direct_writers() {
-    let waiting = || {
-        DIRECT_FENCE_WAITERS.load(Ordering::Acquire) != 0
-            || REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
-    };
+    let waiting =
+        || DIRECT_FENCE_WAITERS.load(Ordering::Acquire) != 0 || RepairFenceWaiter::pending();
     if !waiting() {
         return;
     }
@@ -1857,7 +1855,7 @@ fn publication_fence_available_for_repair_turn() -> bool {
 /// after the write began); every attempt checks `cancelled` first, and any
 /// other error returns at once. While it retries, the writer is registered so
 /// blocking acquirers give way to it ([`give_way_to_direct_writers`]).
-/// A waiting message repair also receives one short opening per direct
+/// A waiting archive repair also receives one short opening per direct
 /// admission. Without it, back-to-back direct requests can take every release
 /// gap even when background publishers yield to the repair.
 fn admit_direct_publication(
@@ -1870,7 +1868,7 @@ fn admit_direct_publication(
     let mut repair_turn_given = false;
     loop {
         let repair_turn_pending = !repair_turn_given
-            && REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
+            && RepairFenceWaiter::pending()
             && ARCHIVE_MUTATION_DEPTH
                 .try_with(std::cell::Cell::get)
                 .is_ok_and(|depth| depth == 0);
@@ -1879,7 +1877,7 @@ fn admit_direct_publication(
         if repair_turn_pending && !fence_busy_before_repair_turn {
             repair_turn_given = true;
             let turn_deadline = deadline.min(Instant::now() + DIRECT_WAITER_GIVE_WAY);
-            while REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0 {
+            while RepairFenceWaiter::pending() {
                 if cancelled() {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::Interrupted,

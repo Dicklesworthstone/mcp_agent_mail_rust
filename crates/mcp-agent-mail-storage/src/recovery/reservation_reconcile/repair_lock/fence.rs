@@ -5,18 +5,76 @@
 //! publisher. Refuse contention before opening the archive or advancing either
 //! mutation epoch. Successful admission returns the ordinary guard, including
 //! its persisted epoch edges, reentrant depth, diagnostics and unwind cleanup.
-//! Message maintenance additionally has a short cancellable polling admission;
-//! it retains no fence or project lock while allowing background publishers to
-//! give it an execution turn. Terminal reservation repair remains nonblocking.
+//! Maintenance can request a short cancellable opening without holding a
+//! connection or database admission. Actual terminal publication still uses
+//! one nonblocking attempt after reading the source.
 
 use std::path::Path;
-use std::sync::TryLockError;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, TryLockError};
 use std::time::{Duration, Instant};
 
 use asupersync::Cx;
 
 use crate::{ArchiveMutationGuard, FenceHolderRecord, FenceLease, Result, StorageError};
+
+const REPAIR_WAIT_BUDGET: Duration = Duration::from_millis(50);
+const REPAIR_WAIT_SLICE: Duration = Duration::from_millis(1);
+
+// A release worker must read the live row and obtain a publication reader
+// between observing a free fence and trying to acquire it. Keep the ordinary
+// writer give-way signal alive for at most one opening across those checkouts.
+// A slow database cannot cause subsequent writers to keep yielding.
+static TURN_CLOCK: LazyLock<Instant> = LazyLock::new(Instant::now);
+static RELEASE_TURN_UNTIL_US: AtomicU64 = AtomicU64::new(0);
+
+impl crate::RepairFenceWaiter {
+    pub(crate) fn pending() -> bool {
+        if crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0 {
+            return true;
+        }
+        let until = RELEASE_TURN_UNTIL_US.load(Ordering::Acquire);
+        until != 0 && crate::instant_elapsed_micros_u64(*TURN_CLOCK) < until
+    }
+}
+
+/// Advisory only. Never holds a fence, publishes an epoch or grants ownership.
+pub(in crate::recovery::reservation_reconcile) struct ReleaseTurn(u64);
+
+impl Drop for ReleaseTurn {
+    fn drop(&mut self) {
+        // A different mailbox may already have requested a later opening.
+        let _ =
+            RELEASE_TURN_UNTIL_US.compare_exchange(self.0, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// Only the maintenance owner waits, once per previously blocked turn, before
+/// entering any per-ID source scope. On timeout the FIFO remains untouched.
+pub(in crate::recovery::reservation_reconcile) fn wait_for_release_turn(
+    mut cancelled: impl FnMut() -> bool,
+) -> Option<ReleaseTurn> {
+    let deadline = Instant::now() + REPAIR_WAIT_BUDGET;
+    let mut waiting = None;
+    while !cancelled() {
+        if crate::publication_fence_available_for_repair_turn() {
+            if cancelled() {
+                return None;
+            }
+            let until = crate::instant_elapsed_micros_u64(*TURN_CLOCK)
+                .saturating_add(crate::duration_as_micros_u64(crate::DIRECT_WAITER_GIVE_WAY));
+            RELEASE_TURN_UNTIL_US.fetch_max(until, Ordering::AcqRel);
+            return Some(ReleaseTurn(until));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        waiting.get_or_insert_with(crate::RepairFenceWaiter::register);
+        std::thread::sleep(remaining.min(REPAIR_WAIT_SLICE));
+    }
+    None
+}
 
 #[track_caller]
 pub(in crate::recovery::reservation_reconcile) fn try_begin_at(
@@ -44,9 +102,7 @@ impl ArchiveMutationGuard {
         path: &Path,
         mut cancelled: impl FnMut() -> bool,
     ) -> Result<Self> {
-        const BUDGET: Duration = Duration::from_millis(50);
-        const PAUSE: Duration = Duration::from_millis(1);
-        let deadline = Instant::now() + BUDGET;
+        let deadline = Instant::now() + REPAIR_WAIT_BUDGET;
         let mut waiting = None;
         loop {
             let contention = match try_begin_checked(path, &mut cancelled) {
@@ -58,7 +114,7 @@ impl ArchiveMutationGuard {
                 return Err(contention);
             }
             waiting.get_or_insert_with(crate::RepairFenceWaiter::register);
-            std::thread::sleep(remaining.min(PAUSE));
+            std::thread::sleep(remaining.min(REPAIR_WAIT_SLICE));
         }
     }
 }
@@ -241,6 +297,68 @@ mod tests {
         assert_eq!(tracking().0, 1, "refusal did not leak a reentrant depth");
         drop(window);
         assert_eq!(tracking().0, 0);
+    }
+
+    #[test]
+    fn release_turn_yields_to_shutdown_and_expires_even_if_checkout_stalls() {
+        if isolated() {
+            return;
+        }
+        let before = tracking();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            crate::with_archive_snapshot_publication_fence(|| {
+                ready_tx.send(()).unwrap();
+                release_rx.recv_timeout(Duration::from_secs(5))
+            })
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // Stop during the wait, after the writer can see the request.
+        let mut stopped = false;
+        assert!(
+            wait_for_release_turn(|| {
+                stopped = crate::RepairFenceWaiter::pending();
+                stopped
+            })
+            .is_none()
+        );
+        assert!(stopped);
+        assert!(!crate::RepairFenceWaiter::pending());
+        assert_eq!(tracking(), before);
+
+        // A real holder only gives up its fence after seeing a waiter.
+        let mut owner = Some(owner);
+        let turn = wait_for_release_turn(|| {
+            if crate::RepairFenceWaiter::pending()
+                && let Some(writer) = owner.take()
+            {
+                release_tx.send(()).unwrap();
+                writer.join().unwrap().unwrap();
+            }
+            false
+        })
+        .expect("observe the publisher's opening");
+        assert!(owner.is_none());
+        assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+        assert_eq!(RELEASE_TURN_UNTIL_US.load(Ordering::Acquire), turn.0);
+        assert!(crate::publication_fence_available_for_repair_turn());
+        assert_eq!(
+            tracking(),
+            before,
+            "a scheduling hint cannot advance epochs"
+        );
+
+        // The DB checkout could take much longer than the writer's give-way
+        // window. A live turn must not make later writers wait indefinitely.
+        std::thread::sleep(crate::DIRECT_WAITER_GIVE_WAY + REPAIR_WAIT_SLICE);
+        assert!(!crate::RepairFenceWaiter::pending());
+        let newer = wait_for_release_turn(|| false).unwrap();
+        drop(turn);
+        assert_eq!(RELEASE_TURN_UNTIL_US.load(Ordering::Acquire), newer.0);
+        drop(newer);
+        assert_eq!(RELEASE_TURN_UNTIL_US.load(Ordering::Acquire), 0);
     }
 
     #[test]

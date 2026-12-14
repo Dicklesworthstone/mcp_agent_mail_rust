@@ -18,7 +18,7 @@ use asupersync::Cx;
 use crate::{FileLock, ProjectArchive, Result, StorageError};
 
 mod fence;
-pub(super) use fence::try_begin_at;
+pub(super) use fence::{try_begin_at, wait_for_release_turn};
 
 const REPAIR_LOCK_BUDGET: Duration = Duration::from_millis(250);
 const WAIT_SLICE: Duration = Duration::from_millis(10);
