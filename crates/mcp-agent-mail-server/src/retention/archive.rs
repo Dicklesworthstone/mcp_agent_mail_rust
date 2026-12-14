@@ -481,6 +481,7 @@ fn retention_loop(config: &Config, settled_before_us: i64, last_report: &mut Opt
                                 scanned = report.scanned, unchanged = report.unchanged,
                                 attempted = report.attempted, repaired = report.repaired, deferred = report.deferred,
                                 deferred_transient = report.deferred_transient, retry_len = report.retry_len,
+                                publication_fence_busy = report.publication_fence_busy,
                                 interrupted = report.interrupted, budget_exhausted = report.budget_exhausted,
                                 "bounded terminal reservation release reconciliation pass completed");
                         }
