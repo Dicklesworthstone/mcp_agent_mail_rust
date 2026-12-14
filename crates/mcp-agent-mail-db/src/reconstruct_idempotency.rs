@@ -6,6 +6,7 @@
 //! project, agent, message, recipient and reservation identities have settled.
 
 use crate::error::{DbError, DbResult};
+use crate::idempotency::{MailboxAcknowledgementDelivery, MailboxAcknowledgementReceipt};
 use crate::models::{FileReservationRow, MessageRow};
 use crate::pool::SyncQuery;
 use serde::Deserialize;
@@ -17,6 +18,7 @@ const ERROR_PREFIX: &str = "send idempotency recovery refused: ";
 const METADATA_BATCH_ROWS: usize = 128;
 const MAILBOX_SEND_TOOL: &str = "mailbox/send_message";
 const MAILBOX_RESERVATION_TOOL: &str = "mailbox/file_reservation_paths";
+const MAILBOX_ACKNOWLEDGEMENT_TOOL: &str = "mailbox/acknowledge_message";
 // Public keys allow 255 Unicode characters (up to 1020 UTF-8 bytes). The DB
 // accepts opaque fingerprints, so leave room beyond the usual 64 hex bytes.
 const MAX_CLAIM_METADATA_BYTES: i64 = 4096;
@@ -128,7 +130,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
         source,
         "SELECT 1 AS invalid FROM idempotency_keys \
          WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
-                        'mailbox/send_message', 'mailbox/file_reservation_paths') \
+                        'mailbox/send_message', 'mailbox/file_reservation_paths', \
+                        'mailbox/acknowledge_message') \
            AND typeof(expires_ts) <> 'integer' LIMIT 1",
         &[],
     )?
@@ -140,7 +143,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
         source,
         "SELECT 1 AS live FROM idempotency_keys \
          WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
-                        'mailbox/send_message', 'mailbox/file_reservation_paths') \
+                        'mailbox/send_message', 'mailbox/file_reservation_paths', \
+                        'mailbox/acknowledge_message') \
            AND expires_ts >= ? LIMIT 1",
         &[Value::BigInt(cutoff)],
     )?
@@ -154,7 +158,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     if query(
         source,
         "SELECT 1 AS live FROM idempotency_keys \
-         WHERE tool IN ('send_message', 'reply_message', 'mailbox/send_message') \
+         WHERE tool IN ('send_message', 'reply_message', 'mailbox/send_message', \
+                        'mailbox/acknowledge_message') \
            AND expires_ts >= ? LIMIT 1",
         &[Value::BigInt(cutoff)],
     )?
@@ -559,7 +564,7 @@ fn reply_parent(conn: &impl SyncQuery, message_id: i64) -> DbResult<i64> {
     Ok(lineage.reply_to)
 }
 
-fn parent_message(
+fn stored_message(
     source: &impl SyncQuery,
     message_id: i64,
     has_topic: bool,
@@ -582,12 +587,12 @@ fn parent_message(
             ),
         ],
     )?;
-    let row = one(&rows, "reply parent missing or beyond archive size limit")?;
+    let row = one(&rows, "message missing or beyond archive size limit")?;
     Ok(MessageRow {
         id: Some(message_id),
         project_id: field!(row, "project_id", i64),
         sender_id: field!(row, "sender_id", i64),
-        // Thread assignment is mutable and is not the parent's identity.
+        // Thread assignment is mutable and is not the message's identity.
         thread_id: None,
         topic: field!(row, "topic", Option<String>),
         subject: field!(row, "subject", String),
@@ -628,7 +633,7 @@ fn verify_reply_parent(
     // The numeric id alone is not authority: reconstruction can retain a row
     // at that number while the old content belongs elsewhere. Prove the same
     // bounded immutable parent and its stable project/sender/deliveries too.
-    let mut parent = parent_message(source, parent_id, has_topic)?;
+    let mut parent = stored_message(source, parent_id, has_topic)?;
     let target_project = mapped_id(project_ids, parent.project_id, "reply parent project")?;
     verify_project(source, target, parent.project_id, target_project)?;
     let sender_rows = query(
@@ -656,6 +661,221 @@ fn verify_reply_parent(
     parent.project_id = target_project;
     parent.sender_id = target_sender;
     verify_message(target, &parent, true, true)
+}
+
+fn verify_acknowledgement_state(
+    conn: &impl SyncQuery,
+    receipt: &MailboxAcknowledgementReceipt,
+    project_id: i64,
+) -> DbResult<()> {
+    let identities = query(
+        conn,
+        "SELECT a.project_id AS actor_project, \
+         CASE WHEN typeof(a.inception_ts) = 'integer' THEN a.inception_ts END AS inception_ts, \
+         typeof(a.inception_ts) AS inception_type, m.project_id AS message_project, m.sender_id, \
+         CASE WHEN typeof(m.created_ts) = 'integer' THEN m.created_ts END AS created_ts, \
+         typeof(m.created_ts) AS created_type \
+         FROM agents a JOIN messages m ON m.id = ? WHERE a.id = ?",
+        &[
+            Value::BigInt(receipt.message_id),
+            Value::BigInt(receipt.agent_id),
+        ],
+    )?;
+    let identity = one(&identities, "acknowledgement identity")?;
+    if field!(identity, "actor_project", i64) != project_id
+        || field!(identity, "message_project", i64) != project_id
+        || field!(identity, "inception_type", String) != "integer"
+        || field!(identity, "created_type", String) != "integer"
+        || field!(identity, "inception_ts", i64) != receipt.agent_inception_ts
+        || field!(identity, "created_ts", i64) != receipt.message_created_ts
+    {
+        return Err(refusal(
+            "acknowledgement identity",
+            "recorded actor incarnation, message identity or project differs",
+        ));
+    }
+
+    let direct = query(
+        conn,
+        "SELECT CASE WHEN length(CAST(kind AS BLOB)) <= 3 THEN kind END AS kind, \
+         CASE WHEN typeof(read_ts) = 'integer' THEN read_ts END AS read_ts, \
+         CASE WHEN typeof(ack_ts) = 'integer' THEN ack_ts END AS ack_ts, \
+         typeof(read_ts) AS read_type, \
+         typeof(ack_ts) AS ack_type FROM message_recipients \
+         WHERE message_id = ? AND agent_id = ? LIMIT 2",
+        &[
+            Value::BigInt(receipt.message_id),
+            Value::BigInt(receipt.agent_id),
+        ],
+    )?;
+    let shared;
+    let delivery = match receipt.delivery {
+        MailboxAcknowledgementDelivery::Direct => one(&direct, "direct acknowledgement")?,
+        MailboxAcknowledgementDelivery::Project => {
+            if receipt.agent_inception_ts > receipt.message_created_ts
+                || field!(identity, "sender_id", i64) == receipt.agent_id
+            {
+                return Err(refusal(
+                    "shared acknowledgement",
+                    "the actor was not an eligible original shared recipient",
+                ));
+            }
+            // A direct delivery takes precedence at ACK time. Do not migrate
+            // a shared receipt onto a direct recipient, even if timestamps agree.
+            if !direct.is_empty() {
+                return Err(refusal(
+                    "shared acknowledgement",
+                    "a direct delivery now takes precedence",
+                ));
+            }
+            shared = query(
+                conn,
+                "SELECT CASE WHEN length(CAST(d.kind AS BLOB)) <= 3 THEN d.kind END AS kind, \
+                 CASE WHEN typeof(r.read_ts) = 'integer' THEN r.read_ts END AS read_ts, \
+                 CASE WHEN typeof(r.ack_ts) = 'integer' THEN r.ack_ts END AS ack_ts, \
+                 typeof(r.read_ts) AS read_type, typeof(r.ack_ts) AS ack_type \
+                 FROM project_mailbox_deliveries d \
+                 JOIN project_mailbox_receipts r ON r.message_id = d.message_id \
+                 WHERE d.message_id = ? AND d.project_id = ? AND r.agent_id = ? LIMIT 2",
+                &[
+                    Value::BigInt(receipt.message_id),
+                    Value::BigInt(project_id),
+                    Value::BigInt(receipt.agent_id),
+                ],
+            )?;
+            one(&shared, "shared acknowledgement")?
+        }
+    };
+    if field!(delivery, "kind", String) != receipt.delivery_kind
+        || field!(delivery, "read_type", String) != "integer"
+        || field!(delivery, "ack_type", String) != "integer"
+        || field!(delivery, "read_ts", i64) != receipt.read_ts
+        || field!(delivery, "ack_ts", i64) != receipt.ack_ts
+    {
+        return Err(refusal(
+            "acknowledgement delivery",
+            "recorded delivery role or receipt timestamps differ",
+        ));
+    }
+    Ok(())
+}
+
+fn acknowledgement_message_metadata(
+    conn: &impl SyncQuery,
+    message_id: i64,
+) -> DbResult<Option<JsonValue>> {
+    let rows = query(
+        conn,
+        "SELECT archive_metadata_json FROM messages WHERE id = ? \
+         AND (archive_metadata_json IS NULL OR length(CAST(archive_metadata_json AS BLOB)) <= ?)",
+        &[
+            Value::BigInt(message_id),
+            Value::BigInt(
+                i64::try_from(crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES).unwrap_or(i64::MAX),
+            ),
+        ],
+    )?;
+    let raw = field!(
+        one(
+            &rows,
+            "acknowledged metadata missing or beyond archive size limit"
+        )?,
+        "archive_metadata_json",
+        Option<String>
+    );
+    raw.map(|raw| {
+        serde_json::from_str(&raw).map_err(|error| refusal("acknowledged message metadata", error))
+    })
+    .transpose()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mapped_acknowledgement_result(
+    source: &impl SyncQuery,
+    target: &impl SyncQuery,
+    raw: &str,
+    source_scope: i64,
+    target_scope: i64,
+    source_actor: i64,
+    project_ids: &HashMap<i64, i64>,
+    agent_ids: &HashMap<i64, i64>,
+    message_ids: &HashMap<i64, i64>,
+    source_has_topic: bool,
+) -> DbResult<JsonValue> {
+    if !raw.trim_start().starts_with('{') {
+        return Err(refusal(
+            "acknowledgement result",
+            "legacy timestamps do not identify the acknowledged message",
+        ));
+    }
+    let mut receipt: MailboxAcknowledgementReceipt =
+        serde_json::from_str(raw).map_err(|error| refusal("acknowledgement result", error))?;
+    receipt
+        .validate()
+        .map_err(|error| refusal("acknowledgement result", error))?;
+    if receipt.agent_id != source_actor {
+        return Err(refusal(
+            "acknowledgement actor",
+            "recorded recipient differs from the actor-scoped key",
+        ));
+    }
+    let message_id = receipt.message_id;
+    if mapped_id(message_ids, message_id, "acknowledged message")? != message_id {
+        return Err(refusal(
+            "acknowledged message mapping",
+            "numeric request identity changed; the original fingerprint cannot be retargeted",
+        ));
+    }
+    verify_acknowledgement_state(source, &receipt, source_scope)?;
+
+    // Timestamps and numeric IDs alone cannot prove that a surviving row is
+    // the acknowledged message. Compare its bounded immutable content, stable
+    // sender identity and all deliveries against the reconstructed candidate.
+    let mut message = stored_message(source, message_id, source_has_topic)?;
+    let target_project = mapped_id(project_ids, message.project_id, "acknowledged project")?;
+    verify_project(source, target, message.project_id, target_project)?;
+    let sender_rows = query(
+        source,
+        "SELECT project_id FROM agents WHERE id = ?",
+        &[Value::BigInt(message.sender_id)],
+    )?;
+    let sender_scope = field!(one(&sender_rows, "acknowledged sender")?, "project_id", i64);
+    let target_sender_scope = mapped_id(project_ids, sender_scope, "acknowledged sender project")?;
+    let target_sender = mapped_id(agent_ids, message.sender_id, "acknowledged sender")?;
+    verify_project(source, target, sender_scope, target_sender_scope)?;
+    verify_sender(
+        source,
+        target,
+        message.sender_id,
+        target_sender,
+        sender_scope,
+        target_sender_scope,
+    )?;
+    verify_deliveries(
+        source,
+        target,
+        message_id,
+        message_id,
+        project_ids,
+        agent_ids,
+    )?;
+    message.project_id = target_project;
+    message.sender_id = target_sender;
+    verify_message(target, &message, true, true)?;
+    if acknowledgement_message_metadata(source, message_id)?
+        != acknowledgement_message_metadata(target, message_id)?
+    {
+        return Err(refusal(
+            "acknowledged message metadata",
+            "immutable archive metadata differs",
+        ));
+    }
+
+    // The actor key and result translate together. Neither the message ID,
+    // accepted timestamps, nor the caller's opaque fingerprint may change.
+    receipt.agent_id = mapped_id(agent_ids, source_actor, "acknowledgement actor")?;
+    verify_acknowledgement_state(target, &receipt, target_scope)?;
+    serde_json::to_value(receipt).map_err(|error| refusal("encode acknowledgement result", error))
 }
 
 fn reservation_schema(conn: &impl SyncQuery) -> DbResult<(bool, bool)> {
@@ -837,7 +1057,9 @@ fn mapped_reservation_result(
 /// A reply additionally requires its exact numeric parent to retain the same
 /// identity. Its opaque fingerprint is never rewritten during an id remap.
 /// Authenticated mailbox claims also remap their actor-key prefix and bind the
-/// recorded message sender or every grant holder to that verified actor.
+/// recorded message sender, acknowledgement recipient or every grant holder
+/// to that verified actor. Acknowledgements require versioned identity evidence
+/// and an unchanged numeric message ID; timestamps alone are not authority.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn salvage_send_claims(
     source: &impl SyncQuery,
@@ -901,7 +1123,8 @@ pub fn salvage_send_claims(
                  length(CAST(result_json AS BLOB)) AS result_bytes \
                  FROM idempotency_keys \
                  WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
-                                'mailbox/send_message', 'mailbox/file_reservation_paths') \
+                                'mailbox/send_message', 'mailbox/file_reservation_paths', \
+                                'mailbox/acknowledge_message') \
                    AND expires_ts >= ?{continuation} \
                  ORDER BY idempotency_keys.project_id, idempotency_keys.tool, idempotency_keys.idempotency_key \
                  LIMIT {METADATA_BATCH_ROWS}"
@@ -913,8 +1136,10 @@ pub fn salvage_send_claims(
         }
         for row in &rows {
             let tool = field!(row, "tool", String);
-            let mailbox_claim =
-                matches!(tool.as_str(), MAILBOX_SEND_TOOL | MAILBOX_RESERVATION_TOOL);
+            let mailbox_claim = matches!(
+                tool.as_str(),
+                MAILBOX_SEND_TOOL | MAILBOX_RESERVATION_TOOL | MAILBOX_ACKNOWLEDGEMENT_TOOL
+            );
             // The proof-bearing DB entrypoints already accept empty opaque
             // fingerprints. Preserve those claims without relaxing ordinary
             // tool validation or the bounded metadata projection.
@@ -939,6 +1164,7 @@ pub fn salvage_send_claims(
                     | "file_reservation_paths"
                     | MAILBOX_SEND_TOOL
                     | MAILBOX_RESERVATION_TOOL
+                    | MAILBOX_ACKNOWLEDGEMENT_TOOL
             ) {
                 return Err(refusal("claim metadata", "unexpected mutation tool"));
             }
@@ -961,10 +1187,12 @@ pub fn salvage_send_claims(
             {
                 return Err(refusal("claim metadata", "invalid live claim"));
             }
-            if result_bytes < 0
-                || u64::try_from(result_bytes).unwrap_or(u64::MAX)
-                    > crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES
-            {
+            let result_limit = if tool == MAILBOX_ACKNOWLEDGEMENT_TOOL {
+                u64::try_from(MAX_CLAIM_METADATA_BYTES).unwrap_or(u64::MAX)
+            } else {
+                crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES
+            };
+            if result_bytes < 0 || u64::try_from(result_bytes).unwrap_or(u64::MAX) > result_limit {
                 return Err(refusal("recorded result", "exceeds archive size limit"));
             }
 
@@ -977,32 +1205,42 @@ pub fn salvage_send_claims(
                     Value::BigInt(source_scope),
                     Value::Text(tool.clone()),
                     Value::Text(key.clone()),
-                    Value::BigInt(
-                        i64::try_from(crate::reconstruct::MAX_ARCHIVE_ARTIFACT_BYTES)
-                            .unwrap_or(i64::MAX),
-                    ),
+                    Value::BigInt(i64::try_from(result_limit).unwrap_or(i64::MAX)),
                 ],
             )?;
             let raw = field!(one(&original, "recorded result")?, "result_json", String);
             let target_scope = mapped_id(project_ids, source_scope, "claim project")?;
             verify_project(source, target, source_scope, target_scope)?;
-            let (source_actor, target_key) =
-                if matches!(tool.as_str(), MAILBOX_SEND_TOOL | MAILBOX_RESERVATION_TOOL) {
-                    let (actor, mapped_key) = mapped_mailbox_claim_key(
-                        source,
-                        target,
-                        &key,
-                        source_scope,
-                        target_scope,
-                        agent_ids,
-                    )?;
-                    (Some(actor), mapped_key)
-                } else {
-                    (None, key.clone())
-                };
+            let (source_actor, target_key) = if mailbox_claim {
+                let (actor, mapped_key) = mapped_mailbox_claim_key(
+                    source,
+                    target,
+                    &key,
+                    source_scope,
+                    target_scope,
+                    agent_ids,
+                )?;
+                (Some(actor), mapped_key)
+            } else {
+                (None, key.clone())
+            };
             // `after` retains the original source key: translating its actor
             // prefix must not skip or repeat source rows on the next page.
-            let result = if matches!(
+            let result = if tool == MAILBOX_ACKNOWLEDGEMENT_TOOL {
+                mapped_acknowledgement_result(
+                    source,
+                    target,
+                    &raw,
+                    source_scope,
+                    target_scope,
+                    source_actor
+                        .ok_or_else(|| refusal("acknowledgement actor", "missing actor key"))?,
+                    project_ids,
+                    agent_ids,
+                    message_ids,
+                    recovery.source_has_topic,
+                )?
+            } else if matches!(
                 tool.as_str(),
                 "file_reservation_paths" | MAILBOX_RESERVATION_TOOL
             ) {
@@ -1383,13 +1621,539 @@ mod tests {
         conn
     }
 
+    fn acknowledgement_mailboxes(
+        shared: bool,
+        read_ts: i64,
+        ack_ts: i64,
+    ) -> (
+        CanonicalDbConn,
+        CanonicalDbConn,
+        MailboxAcknowledgementReceipt,
+    ) {
+        let (source, _) = mailbox(100, true);
+        let (target, _) = mailbox(0, true);
+        // A message ID is part of the original authenticated ACK request.
+        // Its project, sender and recipient may remap; this number must survive.
+        target
+            .execute_raw(
+                "INSERT INTO messages \
+                 (id, project_id, sender_id, thread_id, topic, subject, body_md, importance, \
+                  ack_required, created_ts, recipients_json, attachments, archive_metadata_json) \
+                 SELECT 104, project_id, sender_id, thread_id, topic, subject, body_md, importance, \
+                        ack_required, created_ts, recipients_json, attachments, archive_metadata_json \
+                 FROM messages WHERE id = 4; \
+                 UPDATE message_recipients SET message_id = 104 WHERE message_id = 4;",
+            )
+            .unwrap();
+        for (conn, project_id, actor_id) in [(&source, 101, 103), (&target, 1, 3)] {
+            if shared {
+                conn.execute_raw(
+                    "DELETE FROM message_recipients WHERE message_id = 104; \
+                     UPDATE messages SET recipients_json = \
+                     '{\"to\":[],\"cc\":[\"project:mailbox\"],\"bcc\":[]}' WHERE id = 104;",
+                )
+                .unwrap();
+                conn.execute_sync(
+                    "INSERT INTO project_mailbox_deliveries \
+                     (message_id, project_id, kind, delivered_ts) VALUES (104, ?, 'cc', 42)",
+                    &[Value::BigInt(project_id)],
+                )
+                .unwrap();
+                conn.execute_sync(
+                    "INSERT INTO project_mailbox_receipts \
+                     (message_id, agent_id, read_ts, ack_ts) VALUES (104, ?, ?, ?)",
+                    &[
+                        Value::BigInt(actor_id),
+                        Value::BigInt(read_ts),
+                        Value::BigInt(ack_ts),
+                    ],
+                )
+                .unwrap();
+            } else {
+                conn.execute_sync(
+                    "UPDATE message_recipients SET read_ts = ?, ack_ts = ? \
+                     WHERE message_id = 104 AND agent_id = ?",
+                    &[
+                        Value::BigInt(read_ts),
+                        Value::BigInt(ack_ts),
+                        Value::BigInt(actor_id),
+                    ],
+                )
+                .unwrap();
+            }
+        }
+        let receipt = MailboxAcknowledgementReceipt {
+            version: 1,
+            agent_id: 103,
+            agent_inception_ts: 1,
+            message_id: 104,
+            message_created_ts: 42,
+            delivery: if shared {
+                MailboxAcknowledgementDelivery::Project
+            } else {
+                MailboxAcknowledgementDelivery::Direct
+            },
+            delivery_kind: if shared { "cc" } else { "to" }.to_string(),
+            read_ts,
+            ack_ts,
+        };
+        (source, target, receipt)
+    }
+
+    fn restore_acknowledgements(
+        source: &CanonicalDbConn,
+        target: &CanonicalDbConn,
+    ) -> DbResult<()> {
+        let recovery = inspect_source(source)?;
+        salvage_send_claims(
+            source,
+            target,
+            &HashMap::from([(101, 1), (111, 11)]),
+            &HashMap::from([(102, 2), (103, 3)]),
+            &HashMap::from([(104, 104)]),
+            &HashMap::new(),
+            &HashSet::new(),
+            &recovery,
+        )
+    }
+
+    fn record_acknowledgement(
+        source: &CanonicalDbConn,
+        receipt: &MailboxAcknowledgementReceipt,
+        key: &str,
+    ) {
+        record_mailbox_claim(
+            source,
+            MAILBOX_ACKNOWLEDGEMENT_TOOL,
+            key,
+            &serde_json::to_string(receipt).unwrap(),
+            i64::MAX,
+        );
+    }
+
+    #[test]
+    fn mailbox_acknowledgement_recovery_preserves_direct_and_shared_retry_identity() {
+        for (shared, read_ts, ack_ts) in [(false, -17, 0), (true, 61, 73)] {
+            let (source, target, mut receipt) = acknowledgement_mailboxes(shared, read_ts, ack_ts);
+            record_acknowledgement(&source, &receipt, "mailbox/v1/103/retry/雪");
+            source
+                .execute_raw("UPDATE idempotency_keys SET payload_fingerprint = ''")
+                .unwrap();
+            // Thread assignment and later shared-mail contact preferences do
+            // not change the historical acknowledgement's identity.
+            target
+                .execute_raw(
+                    "UPDATE messages SET thread_id = 'reassigned', body_md = 'original body\n' \
+                     WHERE id = 104; \
+                     UPDATE agents SET contact_policy = 'block_all' WHERE id = 3;",
+                )
+                .unwrap();
+            restore_acknowledgements(&source, &target).unwrap();
+            let rows = target
+                .query_sync(
+                    "SELECT idempotency_key, payload_fingerprint, result_json, created_ts, expires_ts \
+                     FROM idempotency_keys WHERE tool = 'mailbox/acknowledge_message'",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(
+                rows[0].get_named::<String>("idempotency_key").unwrap(),
+                "mailbox/v1/3/retry/雪"
+            );
+            assert_eq!(
+                rows[0].get_named::<String>("payload_fingerprint").unwrap(),
+                ""
+            );
+            let restored: MailboxAcknowledgementReceipt =
+                serde_json::from_str(&rows[0].get_named::<String>("result_json").unwrap()).unwrap();
+            receipt.agent_id = 3;
+            assert_eq!(restored, receipt);
+            assert_eq!(restored.result(), (read_ts, ack_ts));
+            assert_eq!(rows[0].get_named::<i64>("created_ts").unwrap(), 1);
+            assert_eq!(rows[0].get_named::<i64>("expires_ts").unwrap(), i64::MAX);
+            let original = source
+                .query_sync("SELECT result_json FROM idempotency_keys", &[])
+                .unwrap();
+            let original: MailboxAcknowledgementReceipt =
+                serde_json::from_str(&original[0].get_as::<String>(0).unwrap()).unwrap();
+            assert_eq!(original.agent_id, 103);
+            assert_eq!(original.message_id, 104);
+            assert_eq!(original.result(), (read_ts, ack_ts));
+        }
+    }
+
+    #[test]
+    fn mailbox_acknowledgement_recovery_accepts_a_sender_from_another_project() {
+        for shared in [false, true] {
+            let (source, target, receipt) = acknowledgement_mailboxes(shared, 61, 73);
+            for (conn, project, sender) in [(&source, 111, 102), (&target, 11, 2)] {
+                conn.execute_sync(
+                    "INSERT INTO projects (id, slug, human_key, created_at) \
+                     VALUES (?, 'upstream', '/upstream', 1)",
+                    &[Value::BigInt(project)],
+                )
+                .unwrap();
+                conn.execute_sync(
+                    "UPDATE agents SET project_id = ? WHERE id = ?",
+                    &[Value::BigInt(project), Value::BigInt(sender)],
+                )
+                .unwrap();
+                conn.execute_raw(
+                    "UPDATE messages SET archive_metadata_json = '{\"reply_to\":7}' \
+                     WHERE id = 104;",
+                )
+                .unwrap();
+            }
+            record_acknowledgement(&source, &receipt, "mailbox/v1/103/cross-project");
+            restore_acknowledgements(&source, &target).unwrap();
+            let claims = target
+                .query_sync(
+                    "SELECT project_id, payload_fingerprint, result_json FROM idempotency_keys",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(claims.len(), 1);
+            assert_eq!(claims[0].get_named::<i64>("project_id").unwrap(), 1);
+            assert_eq!(
+                claims[0]
+                    .get_named::<String>("payload_fingerprint")
+                    .unwrap(),
+                "mailbox-fingerprint"
+            );
+            let restored: MailboxAcknowledgementReceipt =
+                serde_json::from_str(&claims[0].get_named::<String>("result_json").unwrap())
+                    .unwrap();
+            assert_eq!(restored.agent_id, 3);
+            assert_eq!(restored.message_id, 104);
+            assert_eq!(restored.delivery, receipt.delivery);
+            assert_eq!(restored.result(), (61, 73));
+        }
+    }
+
+    #[test]
+    fn mailbox_acknowledgement_recovery_refuses_changed_message_or_actor_identity() {
+        for shared in [false, true] {
+            for (change_source, mutation) in [
+                (true, "UPDATE agents SET inception_ts = 2 WHERE id = 103"),
+                (false, "UPDATE agents SET inception_ts = 2 WHERE id = 3"),
+                (
+                    true,
+                    "UPDATE agents SET inception_ts = 'unknown' WHERE id = 103",
+                ),
+                (false, "UPDATE agents SET name = 'OtherAgent' WHERE id = 3"),
+                (false, "UPDATE agents SET name = 'OtherSender' WHERE id = 2"),
+                (true, "UPDATE messages SET created_ts = 43 WHERE id = 104"),
+                (false, "UPDATE messages SET created_ts = 43 WHERE id = 104"),
+                (
+                    true,
+                    "UPDATE messages SET created_ts = 'unknown' WHERE id = 104",
+                ),
+                (
+                    false,
+                    "UPDATE messages SET subject = 'different message' WHERE id = 104",
+                ),
+                (
+                    false,
+                    "UPDATE messages SET body_md = 'different body' WHERE id = 104",
+                ),
+                (
+                    false,
+                    "UPDATE messages SET topic = 'different-topic' WHERE id = 104",
+                ),
+                (
+                    false,
+                    "UPDATE messages SET importance = 'urgent' WHERE id = 104",
+                ),
+                (false, "UPDATE messages SET ack_required = 0 WHERE id = 104"),
+                (
+                    false,
+                    "UPDATE messages SET attachments = '[]' WHERE id = 104",
+                ),
+                (
+                    false,
+                    "UPDATE messages SET recipients_json = '{}' WHERE id = 104",
+                ),
+                (
+                    false,
+                    "UPDATE messages SET archive_metadata_json = '{\"reply_to\":7}' WHERE id = 104",
+                ),
+            ] {
+                let (source, target, receipt) = acknowledgement_mailboxes(shared, 61, 73);
+                record_acknowledgement(&source, &receipt, "mailbox/v1/103/identity");
+                let changed = if change_source { &source } else { &target };
+                changed.execute_raw(mutation).unwrap();
+                let error = restore_acknowledgements(&source, &target).unwrap_err();
+                assert!(is_refusal(&error), "shared={shared}, {mutation}: {error}");
+                assert!(
+                    target
+                        .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                        .unwrap()
+                        .is_empty(),
+                    "a refused receipt must not appear in the candidate"
+                );
+            }
+
+            // Equal new incarnations in both databases are still not the
+            // incarnation frozen in the committed acknowledgement receipt.
+            let (source, target, receipt) = acknowledgement_mailboxes(shared, 61, 73);
+            record_acknowledgement(&source, &receipt, "mailbox/v1/103/replaced");
+            source
+                .execute_raw("UPDATE agents SET inception_ts = 2 WHERE id = 103")
+                .unwrap();
+            target
+                .execute_raw("UPDATE agents SET inception_ts = 2 WHERE id = 3")
+                .unwrap();
+            let error = restore_acknowledgements(&source, &target).unwrap_err();
+            assert!(is_refusal(&error));
+            assert!(error.to_string().contains("actor incarnation"), "{error}");
+        }
+    }
+
+    #[test]
+    fn mailbox_acknowledgement_recovery_requires_exact_delivery_and_integer_receipts() {
+        for shared in [false, true] {
+            let receipt_table = if shared {
+                "project_mailbox_receipts"
+            } else {
+                "message_recipients"
+            };
+            for change_source in [false, true] {
+                for assignment in [
+                    "read_ts = NULL",
+                    "ack_ts = NULL",
+                    "read_ts = 62",
+                    "ack_ts = 74",
+                    "read_ts = 'invalid'",
+                    "ack_ts = 73.5",
+                ] {
+                    let (source, target, receipt) = acknowledgement_mailboxes(shared, 61, 73);
+                    record_acknowledgement(&source, &receipt, "mailbox/v1/103/receipt");
+                    let changed = if change_source { &source } else { &target };
+                    changed
+                        .execute_raw(&format!(
+                            "UPDATE {receipt_table} SET {assignment} WHERE message_id = 104"
+                        ))
+                        .unwrap();
+                    let error = restore_acknowledgements(&source, &target).unwrap_err();
+                    assert!(
+                        is_refusal(&error),
+                        "shared={shared}, source={change_source}, {assignment}: {error}"
+                    );
+                }
+            }
+            let (source, target, receipt) = acknowledgement_mailboxes(shared, 61, 73);
+            record_acknowledgement(&source, &receipt, "mailbox/v1/103/role");
+            let delivery_table = if shared {
+                "project_mailbox_deliveries"
+            } else {
+                "message_recipients"
+            };
+            // Even when source and candidate agree, a different role cannot
+            // impersonate the delivery frozen in the original retry result.
+            for conn in [&source, &target] {
+                conn.execute_raw(&format!(
+                    "UPDATE {delivery_table} SET kind = 'bcc' WHERE message_id = 104"
+                ))
+                .unwrap();
+            }
+            assert!(is_refusal(
+                &restore_acknowledgements(&source, &target).unwrap_err()
+            ));
+        }
+
+        let (source, target, receipt) = acknowledgement_mailboxes(true, 61, 73);
+        record_acknowledgement(&source, &receipt, "mailbox/v1/103/precedence");
+        for (conn, actor) in [(&source, 103), (&target, 3)] {
+            conn.execute_sync(
+                "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) \
+                 VALUES (104, ?, 'cc', 61, 73)",
+                &[Value::BigInt(actor)],
+            )
+            .unwrap();
+        }
+        let error = restore_acknowledgements(&source, &target).unwrap_err();
+        assert!(is_refusal(&error));
+        assert!(error.to_string().contains("takes precedence"), "{error}");
+
+        for after_message in [false, true] {
+            let (source, target, mut receipt) = acknowledgement_mailboxes(true, 61, 73);
+            if after_message {
+                receipt.agent_inception_ts = 43;
+                for (conn, actor) in [(&source, 103), (&target, 3)] {
+                    conn.execute_sync(
+                        "UPDATE agents SET inception_ts = 43 WHERE id = ?",
+                        &[Value::BigInt(actor)],
+                    )
+                    .unwrap();
+                }
+            } else {
+                for (conn, actor) in [(&source, 103), (&target, 3)] {
+                    conn.execute_sync(
+                        "UPDATE messages SET sender_id = ? WHERE id = 104",
+                        &[Value::BigInt(actor)],
+                    )
+                    .unwrap();
+                }
+            }
+            record_acknowledgement(&source, &receipt, "mailbox/v1/103/shared-viewer");
+            let error = restore_acknowledgements(&source, &target).unwrap_err();
+            assert!(is_refusal(&error));
+            assert!(
+                error
+                    .to_string()
+                    .contains("eligible original shared recipient"),
+                "{error}"
+            );
+        }
+    }
+
+    #[test]
+    fn mailbox_acknowledgement_recovery_refuses_unbound_legacy_and_malformed_results() {
+        let (_, _, receipt) = acknowledgement_mailboxes(false, 61, 73);
+        let valid = serde_json::to_string(&receipt).unwrap();
+        let mut results = vec![
+            "[61,73]".to_string(),
+            "null".to_string(),
+            valid.replacen(
+                "\"message_id\":104",
+                "\"message_id\":104,\"message_id\":104",
+                1,
+            ),
+            format!("{{\"padding\":\"{}\"}}", "x".repeat(4096)),
+        ];
+        for (field, value) in [
+            ("version", serde_json::json!(2)),
+            ("agent_id", serde_json::json!(102)),
+            ("agent_inception_ts", serde_json::json!(2)),
+            ("message_id", serde_json::json!(0)),
+            ("message_created_ts", serde_json::json!(43)),
+            ("delivery", serde_json::json!("project")),
+            ("delivery_kind", serde_json::json!("other")),
+            ("read_ts", serde_json::json!(61.5)),
+            ("ack_ts", serde_json::json!("73")),
+            ("future_identity", serde_json::json!(104)),
+        ] {
+            let mut changed = serde_json::to_value(&receipt).unwrap();
+            changed[field] = value;
+            results.push(changed.to_string());
+        }
+        let mut missing = serde_json::to_value(&receipt).unwrap();
+        missing.as_object_mut().unwrap().remove("message_id");
+        results.push(missing.to_string());
+        for raw in results {
+            let (source, target, _) = acknowledgement_mailboxes(false, 61, 73);
+            record_mailbox_claim(
+                &source,
+                MAILBOX_ACKNOWLEDGEMENT_TOOL,
+                "mailbox/v1/103/invalid",
+                &raw,
+                i64::MAX,
+            );
+            let recovery = inspect_source(&source).unwrap();
+            assert!(recovery.has_live_claims);
+            let error = restore_acknowledgements(&source, &target).unwrap_err();
+            assert!(is_refusal(&error), "{raw}: {error}");
+            assert!(
+                target
+                    .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn mailbox_acknowledgement_recovery_never_retargets_the_numeric_request_identity() {
+        let (source, target, receipt) = acknowledgement_mailboxes(false, 61, 73);
+        record_acknowledgement(&source, &receipt, "mailbox/v1/103/remapped");
+        let recovery = inspect_source(&source).unwrap();
+        let error = salvage_send_claims(
+            &source,
+            &target,
+            &HashMap::from([(101, 1)]),
+            &HashMap::from([(102, 2), (103, 3)]),
+            &HashMap::from([(104, 4)]),
+            &HashMap::new(),
+            &HashSet::new(),
+            &recovery,
+        )
+        .unwrap_err();
+        assert!(is_refusal(&error));
+        assert!(
+            error
+                .to_string()
+                .contains("numeric request identity changed"),
+            "{error}"
+        );
+        assert!(
+            target
+                .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn mailbox_acknowledgement_recovery_preserves_retention_and_merge_atomicity() {
+        let (source, target, receipt) = acknowledgement_mailboxes(false, 61, 73);
+        record_acknowledgement(&source, &receipt, "mailbox/v1/103/a-valid");
+        record_mailbox_claim(
+            &source,
+            MAILBOX_ACKNOWLEDGEMENT_TOOL,
+            "mailbox/v1/103/z-legacy",
+            "[61,73]",
+            i64::MAX,
+        );
+        target.execute_raw("BEGIN IMMEDIATE").unwrap();
+        let error = restore_acknowledgements(&source, &target).unwrap_err();
+        assert!(is_refusal(&error));
+        assert_eq!(
+            target
+                .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                .unwrap()
+                .len(),
+            1,
+            "the first claim was staged before the later unprovable receipt"
+        );
+        target.execute_raw("ROLLBACK").unwrap();
+        assert!(
+            target
+                .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                .unwrap()
+                .is_empty(),
+            "the caller-owned merge rolls back the complete candidate"
+        );
+
+        let (source, target, _) = acknowledgement_mailboxes(false, 61, 73);
+        record_mailbox_claim(
+            &source,
+            MAILBOX_ACKNOWLEDGEMENT_TOOL,
+            "mailbox/v1/103/expired",
+            "[61,73]",
+            1,
+        );
+        assert!(!inspect_source(&source).unwrap().has_live_claims);
+        restore_acknowledgements(&source, &target).unwrap();
+        assert!(
+            target
+                .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                .unwrap()
+                .is_empty()
+        );
+        source
+            .execute_raw("UPDATE idempotency_keys SET expires_ts = 'unknown'")
+            .unwrap();
+        assert!(is_refusal(&inspect_source(&source).err().unwrap()));
+    }
+
     #[test]
     fn mailbox_claim_recovery_preserves_empty_fingerprints_and_opaque_keys() {
         for tool in [MAILBOX_RESERVATION_TOOL, MAILBOX_SEND_TOOL] {
             for client_key in ["", " ", "/a/b/雪"] {
                 let (source, target, _) = reservation_mailboxes();
                 let raw = if tool == MAILBOX_SEND_TOOL {
-                    serde_json::to_string(&parent_message(&source, 104, true).unwrap()).unwrap()
+                    serde_json::to_string(&stored_message(&source, 104, true).unwrap()).unwrap()
                 } else {
                     "[]".to_string()
                 };
@@ -1469,7 +2233,7 @@ mod tests {
             ] {
                 let (source, target, _) = reservation_mailboxes();
                 let raw = if tool == MAILBOX_SEND_TOOL {
-                    serde_json::to_string(&parent_message(&source, 104, true).unwrap()).unwrap()
+                    serde_json::to_string(&stored_message(&source, 104, true).unwrap()).unwrap()
                 } else {
                     "[]".to_string()
                 };
@@ -1633,7 +2397,7 @@ mod tests {
             ] {
                 let (source, target, reservation) = reservation_mailboxes();
                 let raw = if tool == MAILBOX_SEND_TOOL {
-                    serde_json::to_string(&parent_message(&source, 104, true).unwrap()).unwrap()
+                    serde_json::to_string(&stored_message(&source, 104, true).unwrap()).unwrap()
                 } else {
                     serde_json::json!([reservation]).to_string()
                 };
@@ -1862,7 +2626,7 @@ mod tests {
         record_reservation(&source, &expected.to_string(), "same-key", i64::MAX);
         record(
             &source,
-            &parent_message(&source, 104, true).unwrap(),
+            &stored_message(&source, 104, true).unwrap(),
             "same-key",
             i64::MAX,
         );
@@ -2329,7 +3093,7 @@ mod tests {
     fn reply_receipts_preserve_parent_identity_and_separate_send_key_namespace() {
         let (source, target, original) = reply_mailboxes();
         record_tool(&source, &original, "reply_message", "same-key", i64::MAX);
-        let mut parent = parent_message(&source, 7, true).unwrap();
+        let mut parent = stored_message(&source, 7, true).unwrap();
         parent.thread_id = Some("parent-thread".to_string());
         record(&source, &parent, "same-key", i64::MAX);
 
@@ -2499,7 +3263,7 @@ mod tests {
     #[test]
     fn message_claim_pagination_keeps_both_tool_namespaces() {
         let (source, target, original) = reply_mailboxes();
-        let mut parent = parent_message(&source, 7, true).unwrap();
+        let mut parent = stored_message(&source, 7, true).unwrap();
         parent.thread_id = Some("parent-thread".to_string());
         // More than one scanner page per tool, with keys shared across tools.
         for index in 0..130 {

@@ -63,13 +63,17 @@
 //! keys by actor and from ordinary tool requests. A replay describes the
 //! original database result, not renewed authority to publish an old lease.
 //! When reconstruction has a readable source database, it preserves live
-//! `mailbox/send_message` and `mailbox/file_reservation_paths` receipts, proving
-//! actor ownership and incarnation while remapping result identities and
-//! actor-key prefixes. Opaque client suffixes and fingerprints are preserved,
-//! including empty values already accepted by these database entry points.
-//! Fingerprints must use stable request identities, not database row IDs.
-//! Archive-only reconstruction cannot recover these retry receipts, and
-//! acknowledgement retry receipts are not salvaged by this recovery path.
+//! `mailbox/send_message`, `mailbox/file_reservation_paths` and versioned
+//! `mailbox/acknowledge_message` receipts. It proves actor ownership and
+//! incarnation while remapping actor-key prefixes and result identities.
+//! Opaque client suffixes and fingerprints are preserved, including empty
+//! values already accepted by these database entry points. Send and reservation
+//! fingerprints must use request identities that survive database row remapping.
+//! Acknowledgements also prove the same immutable message and exact direct or
+//! shared delivery receipt; their numeric request message ID must stay unchanged.
+//! Earlier acknowledgement tuples contain only timestamps and cannot prove that
+//! identity, so a live tuple refuses reconstruction instead of losing its retry
+//! protection. Archive-only reconstruction cannot recover these retry receipts.
 //!
 //! These are database operations. Applications that promise archive-backed
 //! durability must also integrate the `mcp-agent-mail-storage` publication and
