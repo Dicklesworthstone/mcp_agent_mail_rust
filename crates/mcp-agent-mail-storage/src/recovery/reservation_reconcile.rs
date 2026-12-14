@@ -84,6 +84,9 @@ struct ScanPosition {
 pub struct ReservationReconcileReport {
     pub scanned: usize,
     pub unchanged: usize,
+    /// Subset of `unchanged` verified as current terminal releases under
+    /// the publication fence. Active and missing rows do not enter the fence.
+    pub verified_releases: usize,
     /// Publication attempts, including writes followed by a failed Git commit.
     pub attempted: usize,
     pub repaired: usize,
@@ -2083,6 +2086,7 @@ mod tests {
             .unwrap();
             assert_eq!(report.repaired, 1);
             assert_eq!(report.deferred, 0);
+            assert_eq!(report.verified_releases, 0);
             let value: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
             assert_eq!(value["released_ts"], source.artifact["released_ts"]);
             assert_eq!(value["operator_note"], "preserve this note");
@@ -2097,6 +2101,7 @@ mod tests {
             )
             .unwrap();
             assert_eq!(again.unchanged, 1);
+            assert_eq!(again.verified_releases, 1);
             assert_eq!(again.repaired, 0);
             assert_eq!(repo.head().unwrap().target().unwrap(), head);
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
@@ -2131,6 +2136,7 @@ mod tests {
             .unwrap();
             assert_eq!(report.deferred, 1);
             assert_eq!(report.repaired, 0);
+            assert_eq!(report.verified_releases, 0);
             assert_eq!(fs::read(&foreign).unwrap(), foreign_bytes);
             assert_eq!(fs::read(&current).unwrap(), conflict_bytes);
             fs::rename(&current, current.with_extension("held")).unwrap();
@@ -2366,6 +2372,7 @@ mod tests {
             .unwrap();
             assert_eq!(first.scanned, 32);
             assert_eq!(first.unchanged, 32);
+            assert_eq!(first.verified_releases, 0);
             assert_eq!(first.repaired, 0);
             assert_eq!(cursor.history.after, 32);
             assert!(

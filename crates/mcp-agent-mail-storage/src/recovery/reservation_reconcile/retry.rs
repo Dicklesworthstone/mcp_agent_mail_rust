@@ -326,8 +326,8 @@ fn attempt(
         });
         tests::observe_boundary(tests::Boundary::Attempt(id));
     }
-    if let Some(source) = source {
-        log_release_decision(&source, &archive_state, &result);
+    if let Some(source) = &source {
+        log_release_decision(source, &archive_state, &result);
     } else {
         super::super::log_reservation_source_decision(
             id,
@@ -344,6 +344,11 @@ fn attempt(
     if control.stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
         report.interrupted = true;
         return Ok(false);
+    }
+    // Only a terminal source reached publish_release. Active rows also
+    // return Ok(false), but their scan says nothing about fence availability.
+    if source.is_some() && matches!(&result, Ok(false)) {
+        report.verified_releases += 1;
     }
     Ok(record_result(id, result, queue, report, Instant::now()))
 }
@@ -744,6 +749,59 @@ mod tests {
         )
         .unwrap();
         paths
+    }
+
+    #[test]
+    fn gh428_verifying_a_current_release_counts_before_the_next_fence_refusal() {
+        super::super::tests::fixture(|cx, pool, config| {
+            seed_healthy_releases(cx, pool, config, 2);
+            // Close the fence after 401 has returned its guard, before 402.
+            let mut owner = None;
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) {
+                    assert!(owner.is_none());
+                    owner = crate::FenceLease::try_acquire();
+                    assert!(owner.is_some());
+                }
+            });
+            let mut cursor = ReservationReconcileCursor::default();
+            let report = run(cx, pool, config, &mut cursor, &AtomicBool::new(false)).unwrap();
+            drop(observer);
+            assert!(report.publication_fence_busy);
+            assert_eq!(
+                (report.scanned, report.unchanged, report.verified_releases),
+                (2, 1, 1)
+            );
+            assert_eq!((report.attempted, report.repaired), (0, 0));
+            assert_eq!((report.deferred_transient, report.retry_len), (1, 1));
+            assert!(cursor.retries.contains(402));
+            assert!(!cursor.retries.contains(401));
+        });
+    }
+
+    #[test]
+    fn cancelled_verification_does_not_count_as_completed_progress() {
+        use std::rc::Rc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            seed_healthy_releases(cx, pool, config, 2);
+            let stop = Rc::new(AtomicBool::new(false));
+            let cancel = Rc::clone(&stop);
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::Attempt(401) {
+                    cancel.store(true, Ordering::Release);
+                }
+            });
+            let mut cursor = ReservationReconcileCursor::default();
+            let report = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            drop(observer);
+            assert!(report.interrupted);
+            assert_eq!(
+                (report.scanned, report.unchanged, report.verified_releases),
+                (0, 0, 0)
+            );
+            assert_eq!(cursor.history.after, 0);
+        });
     }
 
     #[cfg(unix)]
@@ -1985,6 +2043,7 @@ mod tests {
             for after in [432, 464] {
                 let page = run(cx, pool, config, &mut cursor, &stop).unwrap();
                 assert_eq!((page.scanned, page.unchanged, page.repaired), (32, 32, 0));
+                assert_eq!(page.verified_releases, usize::from(after == 432));
                 assert_eq!((page.attempted, page.deferred, page.retry_len), (0, 0, 0));
                 assert!(
                     page.budget_exhausted,

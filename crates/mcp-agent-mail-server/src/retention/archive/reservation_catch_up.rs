@@ -26,6 +26,28 @@ const MAX_BATCHES_PER_TURN: usize = 8;
 const MAX_TURN_ACTIVE_TIME: Duration = ACTIVE_QUANTUM;
 const DISK_PRESSURE_DEFERRED: &str = "reservation reconciliation deferred: critical disk pressure";
 
+#[derive(Default)]
+struct PublicationProgress {
+    completed: bool,
+    fence_busy: bool,
+}
+
+impl PublicationProgress {
+    fn observe(&mut self, report: &ReservationReconcileReport) {
+        // GH#428: a narrow opening may let us verify a current release before
+        // the next ID hits the fence. Keep that progress across batches in
+        // this turn. Active rows and scan movement never prove admission.
+        self.completed |= report.repaired > 0 || report.verified_releases > 0;
+        self.fence_busy = report.publication_fence_busy;
+    }
+
+    fn contention_hint(&self) -> Option<WorkHint> {
+        self.fence_busy.then_some(WorkHint::Contended {
+            progressed: self.completed,
+        })
+    }
+}
+
 /// Run existing bounded storage passes, retaining their individual reports.
 /// Each pass admits at most 32 source candidates and attempts four releases.
 /// Priority metadata discovery has a separate bounded primary-key page.
@@ -44,8 +66,7 @@ pub(super) fn run(
     let mut blocked = None;
     let mut scan_pending = false;
     let mut progressed = false;
-    let mut repaired = false;
-    let mut fence_busy = false;
+    let mut publication = PublicationProgress::default();
     let follow_up = run_with(
         || {
             let result = with_disk_admission(
@@ -70,8 +91,7 @@ pub(super) fn run(
         |report| {
             scan_pending = report.budget_exhausted;
             progressed |= report.repaired > 0 || report.unchanged > 0 || report.scan_advanced;
-            repaired |= report.repaired > 0;
-            fence_busy = report.publication_fence_busy;
+            publication.observe(report);
             observe(report);
         },
         || turn.elapsed(Instant::now()),
@@ -80,13 +100,8 @@ pub(super) fn run(
     if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
         return Ok(WorkHint::Interrupted);
     }
-    if fence_busy {
-        // GH#428: even a ready ID needs the same global fence. Only a
-        // completed repair can reset this streak: moving a scan cursor past
-        // a retained ID or reading active rows says nothing about admission.
-        return Ok(WorkHint::Contended {
-            progressed: repaired,
-        });
+    if let Some(hint) = publication.contention_hint() {
+        return Ok(hint);
     }
     if let Some(hint) = blocked {
         return Ok(match hint {
@@ -484,6 +499,53 @@ mod tests {
             .unwrap();
             assert!(backlog);
             assert_eq!(calls.get(), 1);
+        }
+    }
+
+    #[test]
+    fn gh428_only_completed_releases_reset_fence_backoff_across_batches() {
+        for (first, current, progressed) in [
+            (healthy_page(), 0, false),
+            (healthy_page(), 1, true),
+            (
+                ReservationReconcileReport {
+                    verified_releases: 1,
+                    ..healthy_page()
+                },
+                0,
+                true,
+            ),
+            (busy_report(), 0, true),
+        ] {
+            let mut pending = VecDeque::from([
+                first,
+                ReservationReconcileReport {
+                    scanned: 2,
+                    unchanged: 1,
+                    verified_releases: current,
+                    scan_advanced: true,
+                    deferred: 1,
+                    deferred_transient: 1,
+                    retry_len: 1,
+                    publication_fence_busy: true,
+                    ..Default::default()
+                },
+            ]);
+            let mut publication = PublicationProgress::default();
+            assert!(
+                run_with(
+                    || Ok(pending.pop_front().expect("yield at the fence")),
+                    |report| publication.observe(report),
+                    || Duration::ZERO,
+                    || false,
+                )
+                .unwrap()
+            );
+            assert!(pending.is_empty());
+            assert_eq!(
+                publication.contention_hint(),
+                Some(WorkHint::Contended { progressed })
+            );
         }
     }
 
