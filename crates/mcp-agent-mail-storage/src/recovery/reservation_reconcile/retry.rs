@@ -88,14 +88,21 @@ pub(super) fn transient(error: &StorageError) -> bool {
     // A failed write/fsync under resource pressure is not contrary release
     // evidence. Retain only its ID: the next pass must reread the live source
     // and revalidate every archive target, including partially written work.
-    // Do not classify by error text, broaden permission/path failures, or
-    // turn cancellation into another scheduled publication.
+    // Git reference contention and allocation failures can occur after the
+    // working file changed but before its release reached HEAD. Their typed
+    // errors retain the same bounded debt; neither proves that the native
+    // publication fence is busy or grants authority over conflicting bytes.
+    // Do not classify by error text, broaden ordinary permission/path
+    // failures, or turn cancellation into another scheduled publication.
     matches!(
         error,
         StorageError::LockContention { .. }
             | StorageError::LockTimeout(_)
             | StorageError::GitIndexLock { .. }
-    ) || matches!(error, StorageError::Io(error)
+    ) || matches!(error, StorageError::Git(error)
+        if error.code() == git2::ErrorCode::Locked
+            || error.class() == git2::ErrorClass::NoMemory)
+        || matches!(error, StorageError::Io(error)
         if matches!(error.kind(),
             ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::ResourceBusy
                 | ErrorKind::StorageFull | ErrorKind::QuotaExceeded | ErrorKind::OutOfMemory)
@@ -1443,6 +1450,48 @@ mod tests {
         assert!(!transient(&StorageError::Git(git2::Error::from_str(
             "disk full"
         ))));
+    }
+
+    #[test]
+    fn git_lock_and_allocation_errors_retain_debt_without_claiming_fence_contention() {
+        for (code, class) in [
+            (git2::ErrorCode::Locked, git2::ErrorClass::Reference),
+            (git2::ErrorCode::Locked, git2::ErrorClass::Os),
+            (git2::ErrorCode::GenericError, git2::ErrorClass::NoMemory),
+        ] {
+            let error = StorageError::Git(git2::Error::new(code, class, "opaque Git failure"));
+            let failure = ReleaseFailure::from(error);
+            assert!(failure.transient, "{code:?}/{class:?}");
+            assert!(!failure.publication_fence_busy);
+            let now = Instant::now();
+            let mut queue = RetryQueue::default();
+            let mut report = ReservationReconcileReport::default();
+            assert!(record_result(
+                401,
+                Err(failure),
+                &mut queue,
+                &mut report,
+                now
+            ));
+            assert_eq!((report.deferred, report.deferred_transient), (1, 1));
+            assert_eq!(queue.due(now), [401]);
+            assert!(!report.publication_fence_busy);
+            assert!(!queue.fence_blocked);
+        }
+        // Neither a repository error class nor a message mentioning locks or
+        // memory proves transient contention. Preserve ordinary refusals.
+        for (code, class) in [
+            (git2::ErrorCode::GenericError, git2::ErrorClass::Os),
+            (git2::ErrorCode::GenericError, git2::ErrorClass::Reference),
+            (git2::ErrorCode::NotFound, git2::ErrorClass::Odb),
+            (git2::ErrorCode::Modified, git2::ErrorClass::Reference),
+        ] {
+            assert!(!transient(&StorageError::Git(git2::Error::new(
+                code,
+                class,
+                "reference locked; out of memory",
+            ))));
+        }
     }
 
     #[test]

@@ -1968,6 +1968,120 @@ mod tests {
     }
 
     #[test]
+    fn git_reference_contention_retains_release_across_restart_before_history_wrap() {
+        release_tests::fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            let rows = (402..482)
+                .map(|id| format!("({id},71,81,'history/{id}.rs',1,'active',1000000,9000000,NULL)"))
+                .collect::<Vec<_>>()
+                .join(",");
+            conn.execute_raw(&format!("INSERT INTO file_reservations(id,project_id,agent_id,path_pattern,\"exclusive\",reason,created_ts,expires_ts,released_ts) VALUES {rows}")).unwrap();
+            drop(conn);
+            let source = super::super::super::read_source(cx, pool, 401)
+                .unwrap()
+                .unwrap();
+            let (artifact_path, active_bytes) =
+                release_tests::seed_artifact(config, &source, "aabb", false);
+            let relative = "projects/project/file_reservations/id-401-gaabb.json";
+            crate::commit_paths_with_retry(
+                &config.storage_root,
+                config,
+                "test: active reservation before release publication",
+                &[relative],
+            )
+            .unwrap();
+            let repo = git2::Repository::open(&config.storage_root).unwrap();
+            let committed = || {
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                let entry = tree.get_path(Path::new(relative)).unwrap();
+                repo.find_blob(entry.id()).unwrap().content().to_vec()
+            };
+            assert_eq!(committed(), active_bytes);
+            let head_before = repo.head().unwrap().target();
+            let refname = repo.head().unwrap().name().unwrap().to_string();
+            let lock_path = repo.path().join(format!("{refname}.lock"));
+            let mut owner = repo.transaction().unwrap();
+            owner.lock_ref(&refname).unwrap();
+            let held_bytes = std::fs::read(&lock_path).unwrap();
+
+            // Exercise libgit2's actual typed error, independently of the
+            // commit helper's legacy index-lock message classification.
+            let mut contender = repo.transaction().unwrap();
+            let locked = contender.lock_ref(&refname).unwrap_err();
+            assert_eq!(locked.code(), git2::ErrorCode::Locked);
+            assert!(super::super::transient(&crate::StorageError::Git(locked)));
+            drop(contender);
+
+            let stop = AtomicBool::new(false);
+            let mut cursor = ReservationReconcileCursor::default();
+            let blocked = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!(
+                (
+                    blocked.attempted,
+                    blocked.repaired,
+                    blocked.deferred_transient,
+                    blocked.retry_len,
+                ),
+                (1, 0, 1, 1)
+            );
+            assert!(!blocked.publication_fence_busy);
+            assert!(!cursor.retries.fence_blocked);
+            assert_eq!(
+                (cursor.history.after, cursor.history.ceiling),
+                (432, Some(481))
+            );
+            let terminal_bytes = std::fs::read(&artifact_path).unwrap();
+            let terminal: serde_json::Value = serde_json::from_slice(&terminal_bytes).unwrap();
+            assert_eq!(terminal["released_ts"], source.artifact["released_ts"]);
+            assert_eq!(terminal["operator_note"], "preserve this note");
+            assert_eq!(repo.head().unwrap().target(), head_before);
+            assert_eq!(committed(), active_bytes);
+            assert_eq!(std::fs::read(&lock_path).unwrap(), held_bytes);
+            assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+            assert_eq!(crate::archive_mutations_active(), 0);
+
+            let binding = Binding::capture(cx, pool, config).unwrap();
+            let checkpoint_path = binding.path().unwrap();
+            let snapshot: Snapshot =
+                serde_json::from_slice(&std::fs::read(&checkpoint_path).unwrap()).unwrap();
+            snapshot.validate(&binding).unwrap();
+            assert_eq!(
+                (snapshot.history.after, snapshot.history.ceiling),
+                (432, Some(481))
+            );
+            assert_eq!(snapshot.retries.len(), 1);
+            assert_eq!(snapshot.retries[0].id, 401);
+            assert_eq!(snapshot.retries[0].wait_us, 0);
+            drop(cursor);
+            drop(owner);
+            assert!(!lock_path.exists());
+
+            // Only the durable retry can select 401: it is expired, so the
+            // priority lane excludes it, and history cannot wrap this pass.
+            let mut restarted = ReservationReconcileCursor::default();
+            let resumed = restarted
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
+            assert_eq!(
+                (resumed.attempted, resumed.repaired, resumed.retry_len),
+                (1, 1, 0)
+            );
+            assert_eq!(resumed.deferred, 0);
+            assert!(restarted.history.after > 432 && restarted.history.after < 481);
+            assert_eq!(restarted.history.ceiling, Some(481));
+            assert_eq!(std::fs::read(&artifact_path).unwrap(), terminal_bytes);
+            assert_eq!(committed(), terminal_bytes);
+            assert_ne!(repo.head().unwrap().target(), head_before);
+            let saved: Snapshot =
+                serde_json::from_slice(&std::fs::read(&checkpoint_path).unwrap()).unwrap();
+            assert!(saved.retries.is_empty());
+            assert_eq!(saved.history.after, restarted.history.after);
+        });
+    }
+
+    #[test]
     fn recreated_worker_resumes_history_and_repairs_retained_release_from_current_source() {
         super::super::super::tests::fixture(|cx, pool, config| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
