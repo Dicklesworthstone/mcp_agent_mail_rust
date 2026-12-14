@@ -17,7 +17,6 @@ use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use asupersync::Cx;
-use fastmcp_core::block_on;
 use mcp_agent_mail_core::Config;
 use mcp_agent_mail_db::{DbPool, corruption_circuit_breaker};
 use serde_json::Value;
@@ -25,7 +24,8 @@ use sha2::{Digest, Sha256};
 
 use super::{
     MAX_DB_PAYLOAD_BYTES, MAX_RETRIES_PER_PASS, MAX_RETRY_IDS, PreparedMessage, ReconcileCursor,
-    outcome, prepare_message_classified, source_error, validate_pool_binding,
+    ReconcileFailure, prepare_message_classified, source::with_source_connection,
+    validate_pool_binding,
 };
 use crate::WriteOp;
 
@@ -476,14 +476,26 @@ fn check_source(cx: &Cx, pool: &DbPool, config: &Config, ticket: &Ticket) -> Res
     if Scope::capture(config).as_ref() != Some(&ticket.witness.scope) {
         return Err("failed-message source identity changed; operator review required".into());
     }
-    let conn = outcome(block_on(pool.acquire(cx)))?;
-    let rows = conn
-        .query_sync("PRAGMA query_only", &[])
-        .map_err(source_error)?;
-    if rows.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
-        return Err("query-only snapshots cannot discharge a WBQ durability refusal".into());
-    }
-    Ok(())
+    // Confirmation uses the same one-slot maintenance pool as discovery and
+    // payload reads. A failed probe must retire its uncertain handle, and a
+    // driver panic must retain the failure obligation instead of escaping the
+    // worker. A valid query-only refusal still preserves the healthy handle.
+    with_source_connection(cx, pool, |conn| {
+        #[cfg(test)]
+        tests::confirmation_read_fault(conn)?;
+        let rows = conn
+            .query_sync("PRAGMA query_only", &[])
+            .map_err(ReconcileFailure::source_unavailable)?;
+        if rows.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
+            return Err(
+                "query-only snapshots cannot discharge a WBQ durability refusal"
+                    .to_string()
+                    .into(),
+            );
+        }
+        Ok(())
+    })
+    .map_err(|error| error.detail)
 }
 
 fn disk_is_critical() -> bool {
@@ -650,7 +662,37 @@ pub(super) fn confirm_repaired(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fastmcp_core::block_on;
     use serde_json::json;
+
+    use super::super::outcome;
+
+    std::thread_local! {
+        static CONFIRMATION_READ_FAULT: std::cell::Cell<Option<bool>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    // Fail only the final source probe, after real DB/Git reconciliation has
+    // succeeded. The connection-local marker identifies a returned handle;
+    // the next ordinary pass must acquire a fresh writable connection.
+    pub(super) fn confirmation_read_fault(
+        conn: &mcp_agent_mail_db::DbConn,
+    ) -> Result<(), ReconcileFailure> {
+        let Some(panic) = CONFIRMATION_READ_FAULT.with(std::cell::Cell::take) else {
+            return Ok(());
+        };
+        conn.execute_raw("PRAGMA query_only = ON").unwrap();
+        assert_eq!(
+            conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap(),
+            1
+        );
+        assert!(!panic, "private-confirmation-source-panic-payload");
+        conn.query_sync("SELECT * FROM missing_message_confirmation_probe", &[])
+            .map(|_| ())
+            .map_err(ReconcileFailure::source_unavailable)
+    }
 
     #[test]
     fn collection_releases_the_mutex_without_allowing_an_old_proof_to_clear() {
@@ -1309,6 +1351,100 @@ mod tests {
             }
             assert_eq!(message, expected, "{}", path.display());
         }
+    }
+
+    fn exercise_failed_confirmation(panic: bool) {
+        super::super::tests::retention_fixture(1, |cx, pool, config| {
+            clear_by_operator();
+            let before = super::super::admission_tests::database_evidence(cx, pool);
+            let prepared = prepare_message_classified(cx, pool, 901).unwrap();
+            record_failures(std::iter::once(&op(config, &prepared)));
+            CONFIRMATION_READ_FAULT.with(|slot| slot.set(Some(panic)));
+
+            let repaired = drive(cx, pool, config, &AtomicBool::new(false)).unwrap();
+            assert!(CONFIRMATION_READ_FAULT.with(|slot| slot.get().is_none()));
+            assert_eq!(repaired.repaired, 1, "{repaired:?}");
+            assert_eq!(repaired.files_created, 4, "{repaired:?}");
+            assert_eq!(repaired.deferred, 0, "{repaired:?}");
+            assert!(
+                crate::durability_degraded(),
+                "archive publication alone cannot forgive the failed source confirmation"
+            );
+            assert_eq!(ledger().entries.len(), 1);
+            assert_committed(config, &prepared);
+
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            assert_eq!(
+                conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                0,
+                "the failed confirmation handle returned to the one-slot maintenance pool"
+            );
+            drop(conn);
+            assert_eq!(
+                super::super::admission_tests::database_evidence(cx, pool),
+                before
+            );
+
+            // No operator clear, fresh source injection, or mailbox mutation:
+            // a later ordinary pass must verify every committed copy again.
+            let verified = drive(cx, pool, config, &AtomicBool::new(false)).unwrap();
+            assert_eq!(verified.unchanged, 1, "{verified:?}");
+            assert_eq!(verified.repaired, 0, "{verified:?}");
+            assert_eq!(verified.deferred, 0, "{verified:?}");
+            assert!(!crate::durability_degraded());
+            assert!(ledger().entries.is_empty());
+            assert_committed(config, &prepared);
+            assert_eq!(
+                super::super::admission_tests::database_evidence(cx, pool),
+                before
+            );
+        });
+    }
+
+    #[test]
+    fn failed_confirmation_query_retires_reader_and_later_verified_repair_clears_refusal() {
+        exercise_failed_confirmation(false);
+    }
+
+    #[test]
+    fn confirmation_panic_retires_reader_and_later_verified_repair_clears_refusal() {
+        exercise_failed_confirmation(true);
+    }
+
+    #[test]
+    fn confirmation_query_only_refusal_preserves_the_healthy_reader_and_failure() {
+        super::super::tests::retention_fixture(1, |cx, pool, config| {
+            clear_by_operator();
+            let prepared = prepare_message_classified(cx, pool, 901).unwrap();
+            record_failures(std::iter::once(&op(config, &prepared)));
+            let ticket = ticket_for(config, &prepared).unwrap();
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("PRAGMA query_only = ON").unwrap();
+            drop(conn);
+
+            let error = check_source(cx, pool, config, &ticket).unwrap_err();
+            assert!(error.contains("query-only"), "{error}");
+            assert!(crate::durability_degraded());
+            assert_eq!(ledger().entries.len(), 1);
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            assert_eq!(
+                conn.query_sync("PRAGMA query_only", &[]).unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                1,
+                "valid read-only evidence must not be replaced by a writable connection"
+            );
+            conn.execute_raw("PRAGMA query_only = OFF").unwrap();
+            drop(conn);
+
+            let repaired = drive(cx, pool, config, &AtomicBool::new(false)).unwrap();
+            assert_eq!(repaired.repaired, 1, "{repaired:?}");
+            assert!(!crate::durability_degraded());
+            assert!(ledger().entries.is_empty());
+            assert_committed(config, &prepared);
+        });
     }
 
     #[test]
