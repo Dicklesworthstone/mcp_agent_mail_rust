@@ -4021,7 +4021,7 @@ pub struct ArchiveLagSnapshot {
     #[serde(default)]
     pub wbq_depth: u64,
     /// Age (microseconds) of the oldest op in the current WBQ publication
-    /// group, 0 when idle. Completed groups from the same dequeue are excluded.
+    /// group or retained pending work, 0 when idle. Completed groups are excluded.
     #[serde(default)]
     pub wbq_inflight_oldest_age_us: u64,
     /// How long (microseconds) the drain has spent on its current publication
@@ -4080,6 +4080,23 @@ fn wbq_mark_batch_in_flight(batch: &[WbqOpEnvelope]) {
     let now_us = now_micros_u64();
     WBQ_INFLIGHT_OLDEST_ENQUEUED_US.store(now_us.saturating_sub(oldest_age_us), Ordering::Relaxed);
     WBQ_INFLIGHT_SINCE_US.store(now_us.max(1), Ordering::Relaxed);
+}
+
+/// Keep deferred predecessors visible even while another project's group
+/// executes. Its I/O can also wait, so an end-of-pass correction is too late.
+fn wbq_mark_pending_in_flight(
+    pending: &[WbqOpEnvelope],
+    deferred_since: &HashMap<(PathBuf, String), Instant>,
+) {
+    wbq_mark_batch_in_flight(pending);
+    if let Some(since) = deferred_since.values().min() {
+        WBQ_INFLIGHT_SINCE_US.store(
+            now_micros_u64()
+                .saturating_sub(duration_as_micros_u64(since.elapsed()))
+                .max(1),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// Record that the drain finished its in-flight batch.
@@ -5016,12 +5033,15 @@ mod wbq_circuit_breaker_tests {
 }
 
 /// One pass over the channel while holding the receiver-slot lock.
+#[derive(Clone, Copy)]
 enum WbqRecvPass {
     /// At least one message was received; the batch/waiter state was updated.
     Work,
-    /// recv timed out with nothing pending — ack waiters and idle onward.
+    /// No new channel entry was available; retry pending admissions or idle.
     Tick,
-    /// All senders are gone; exit and run the final drain.
+    /// Pending work or a flush boundary prevented another channel read.
+    Retained,
+    /// All senders are gone; finish the retained operations before exiting.
     Disconnected,
     /// A respawn took the receiver out from under this (stale) thread — exit
     /// immediately without touching the slot again, it belongs to a successor.
@@ -5034,23 +5054,58 @@ fn wbq_drain_loop(
     channel_capacity: usize,
     drain_batch_cap: usize,
 ) {
+    wbq_drain_loop_with_profile_budget(
+        receiver_slot,
+        op_depth,
+        channel_capacity,
+        drain_batch_cap,
+        FILE_LOCK_DEFAULT_TIMEOUT,
+    );
+}
+
+fn wbq_drain_loop_with_profile_budget(
+    receiver_slot: Arc<Mutex<Option<std::sync::mpsc::Receiver<WbqMsg>>>>,
+    op_depth: Arc<AtomicU64>,
+    channel_capacity: usize,
+    drain_batch_cap: usize,
+    profile_admission_budget: Duration,
+) {
     let flush_interval = Duration::from_millis(Config::get().wbq_flush_interval_ms);
+    let drain_batch_cap = drain_batch_cap.max(1);
     let mut shutting_down = false;
+    let mut disconnected = false;
+    // A contended profile retains its original position. Later operations in
+    // that project wait behind it while other projects may use the remaining
+    // bounded slots. Deferred operations remain in queue-depth accounting;
+    // contention is neither a successful drain nor a persistence failure.
+    let mut batch: Vec<WbqOpEnvelope> = Vec::new();
+    let mut flush_waiter = None;
+    let mut deferred_since: HashMap<(PathBuf, String), Instant> = HashMap::new();
 
     loop {
-        let mut batch: Vec<WbqOpEnvelope> = Vec::new();
-        let mut flush_waiter = None;
-
         // Receive under the slot lock but execute outside it (br-b9x63): if an
         // op panics this thread, the receiver survives in the slot and the
         // respawn salvages whatever is still buffered.
-        let pass = {
+        let pass = if flush_waiter.is_some() || batch.len() >= drain_batch_cap || disconnected {
+            WbqRecvPass::Retained
+        } else {
             let guard = receiver_slot
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match guard.as_ref() {
                 None => WbqRecvPass::Stolen,
-                Some(rx) => match rx.recv_timeout(flush_interval) {
+                Some(rx) => match if batch.is_empty() && !shutting_down {
+                    rx.recv_timeout(flush_interval)
+                } else {
+                    rx.try_recv().map_err(|error| match error {
+                        std::sync::mpsc::TryRecvError::Empty => {
+                            std::sync::mpsc::RecvTimeoutError::Timeout
+                        }
+                        std::sync::mpsc::TryRecvError::Disconnected => {
+                            std::sync::mpsc::RecvTimeoutError::Disconnected
+                        }
+                    })
+                } {
                     Ok(first) => {
                         match first {
                             WbqMsg::Op(op) => batch.push(op),
@@ -5078,44 +5133,54 @@ fn wbq_drain_loop(
             }
         };
         match pass {
-            WbqRecvPass::Work => {}
-            WbqRecvPass::Tick => continue,
-            WbqRecvPass::Disconnected => break,
+            WbqRecvPass::Work | WbqRecvPass::Tick | WbqRecvPass::Retained => {}
+            WbqRecvPass::Disconnected => disconnected = true,
             WbqRecvPass::Stolen => return,
         }
 
-        let drained = batch.len();
-        let drained_u64 = u64::try_from(drained).unwrap_or(u64::MAX);
-
-        let depth_after = op_depth
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                Some(cur.saturating_sub(drained_u64))
-            })
-            .unwrap_or(0)
-            .saturating_sub(drained_u64);
-
         let metrics = mcp_agent_mail_core::global_metrics();
-        // GH#225: commuting delta, never `set(computed)` (see enqueue path).
-        metrics.storage.wbq_depth.sub_saturating(drained_u64);
-        let cap = u64::try_from(channel_capacity).unwrap_or(u64::MAX);
-        let threshold = cap.saturating_mul(80).saturating_div(100);
-        if threshold > 0 && depth_after >= threshold {
-            if metrics.storage.wbq_over_80_since_us.load() == 0 {
-                metrics.storage.wbq_over_80_since_us.set(now_micros_u64());
-            }
-        } else {
-            metrics.storage.wbq_over_80_since_us.set(0);
-        }
-
+        let mut blocked_projects = HashSet::new();
         let mut idx = 0usize;
+        let mut attempted_group = false;
+        let mut made_progress = false;
         while idx < batch.len() {
             let end = wbq_message_bundle_batch_end(&batch, idx);
+            let (root, project) = write_op_archive_identity(batch[idx].op.as_ref());
+            let project_key = (root, project.to_string());
+            if blocked_projects.contains(&project_key) {
+                idx = end;
+                continue;
+            }
             let envelopes = &batch[idx..end];
-            wbq_mark_batch_in_flight(envelopes);
-            if idx != 0 {
+            wbq_mark_pending_in_flight(&batch, &deferred_since);
+            let completed = u64::try_from(envelopes.len()).unwrap_or(u64::MAX);
+            let _ = op_depth.try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_sub(completed))
+            });
+            metrics.storage.wbq_depth.sub_saturating(completed);
+            if attempted_group {
                 wbq_yield_between_groups();
             }
-            let result = wbq_execute_envelopes(envelopes);
+            attempted_group = true;
+            let (result, deferred) = wbq_execute_envelopes_admitted(envelopes, true);
+            if deferred {
+                let since = deferred_since
+                    .entry(project_key.clone())
+                    .or_insert_with(Instant::now);
+                if since.elapsed() < profile_admission_budget {
+                    // No publication began. Restore queue ownership without
+                    // counting another enqueue or a completed drain.
+                    op_depth.fetch_add(completed, Ordering::Relaxed);
+                    metrics.storage.wbq_depth.add(completed);
+                    blocked_projects.insert(project_key);
+                    idx = end;
+                    continue;
+                }
+                // Admission has exhausted the same budget as a standalone
+                // profile write. Report its real refusal through the ordinary
+                // durability path, without silently dropping accepted work.
+            }
+            deferred_since.remove(&project_key);
             let group_failed = result.is_err();
             let reservation_version_refused = matches!(
                 &result,
@@ -5174,89 +5239,39 @@ fn wbq_drain_loop(
                 .storage
                 .wbq_drained_total
                 .add(u64::try_from(envelopes.len()).unwrap_or(u64::MAX));
-            wbq_note_drain_progress(op_depth.load(Ordering::Relaxed));
-            idx = end;
-        }
-
-        wbq_clear_batch_in_flight();
-
-        if let Some(waiter) = flush_waiter {
-            let _ = waiter.try_send(wbq_persistence_status());
-        }
-
-        if shutting_down {
-            break;
-        }
-    }
-
-    // Drain any remaining messages after the loop exits, one at a time so the
-    // slot lock is never held across op execution.
-    loop {
-        let msg = {
-            let guard = receiver_slot
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match guard.as_ref() {
-                None => return,
-                Some(rx) => match rx.try_recv() {
-                    Ok(msg) => msg,
-                    Err(_) => break,
-                },
-            }
-        };
-        match msg {
-            WbqMsg::Op(envelope) => {
-                let depth_after = op_depth
-                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-                        Some(cur.saturating_sub(1))
-                    })
-                    .unwrap_or(0)
-                    .saturating_sub(1);
-                let metrics = mcp_agent_mail_core::global_metrics();
-                // GH#225: commuting delta, never `set(computed)`.
-                metrics.storage.wbq_depth.sub_saturating(1);
-                let cap = u64::try_from(channel_capacity).unwrap_or(u64::MAX);
-                let threshold = cap.saturating_mul(80).saturating_div(100);
-                if threshold > 0 && depth_after >= threshold {
-                    if metrics.storage.wbq_over_80_since_us.load() == 0 {
-                        metrics.storage.wbq_over_80_since_us.set(now_micros_u64());
-                    }
-                } else {
-                    metrics.storage.wbq_over_80_since_us.set(0);
+            let depth_after = op_depth.load(Ordering::Relaxed);
+            let cap = u64::try_from(channel_capacity).unwrap_or(u64::MAX);
+            let threshold = cap.saturating_mul(80).saturating_div(100);
+            if threshold > 0 && depth_after >= threshold {
+                if metrics.storage.wbq_over_80_since_us.load() == 0 {
+                    metrics.storage.wbq_over_80_since_us.set(now_micros_u64());
                 }
+            } else {
+                metrics.storage.wbq_over_80_since_us.set(0);
+            }
+            wbq_note_drain_progress(depth_after);
+            batch.drain(idx..end);
+            made_progress = true;
+        }
 
-                wbq_mark_batch_in_flight(std::slice::from_ref(&envelope));
-                let r = wbq_execute_envelopes(std::slice::from_ref(&envelope));
-                let latency_us = u64::try_from(
-                    envelope
-                        .enqueued_at
-                        .elapsed()
-                        .as_micros()
-                        .min(u128::from(u64::MAX)),
-                )
-                .unwrap_or(u64::MAX);
-                metrics.storage.wbq_queue_latency_us.record(latency_us);
-                metrics.storage.wbq_drained_total.inc();
-                wbq_clear_batch_in_flight();
-                wbq_note_drain_progress(op_depth.load(Ordering::Relaxed));
-                if let Err(error) = r {
-                    // Same exhausted-retry semantics as the main drain
-                    // branch — failures here are also rows the API
-                    // accepted but never persisted. #122.
-                    metrics.storage.wbq_errors_total.inc();
-                    metrics.storage.wbq_unrecoverable_errors_total.inc();
-                    recovery::message_reconcile::database::durability::record_failures(
-                        std::iter::once(envelope.op.as_ref()),
-                    );
-                    tracing::error!(
-                        "[wbq-drain post-shutdown] op failed after retries: {error} — row will not persist"
-                    );
-                }
+        if batch.is_empty() {
+            wbq_clear_batch_in_flight();
+            if let Some(waiter) = flush_waiter.take() {
+                let _ = waiter.try_send(wbq_persistence_status());
             }
-            WbqMsg::Flush(done_tx) => {
-                let _ = done_tx.try_send(wbq_persistence_status());
+            // Shutdown drains everything already buffered, including writes
+            // beyond a flush. Do not wait for new arrivals once it is empty.
+            if disconnected || (shutting_down && matches!(pass, WbqRecvPass::Tick)) {
+                break;
             }
-            WbqMsg::Shutdown => {} // already shutting down
+        } else {
+            // Other projects may keep advancing while this profile remains
+            // blocked. Retain its age in health instead of letting unrelated
+            // progress hide the outstanding materialization debt.
+            wbq_mark_pending_in_flight(&batch, &deferred_since);
+            if !made_progress {
+                std::thread::sleep(Duration::from_millis(25));
+            }
         }
     }
 }
@@ -5387,23 +5402,46 @@ fn wbq_yield_between_groups() {
 }
 
 /// Keep an archive-writer panic inside its group, after mutation and project
-/// guards have unwound. A dequeued batch is no longer in the receiver slot or
-/// queue-depth count, so respawning a dead drain cannot salvage it. Returning
+/// guards have unwound. A dequeued batch is no longer in the receiver slot,
+/// so respawning a dead drain cannot salvage it. Returning
 /// an error instead sends EVERY op in the possibly partially written group
 /// through the normal durability ledger while later groups keep draining.
 /// Panics are not retried here; deterministic failures must not spin forever.
+#[cfg(test)]
 fn wbq_execute_envelopes(envelopes: &[WbqOpEnvelope]) -> Result<()> {
-    std::panic::catch_unwind(|| match envelopes {
-        [] => Ok(()),
-        [envelope] => wbq_execute_op(&envelope.op, "wbq-drain"),
-        _ => wbq_execute_message_bundle_batch(envelopes),
+    wbq_execute_envelopes_admitted(envelopes, false).0
+}
+
+/// A profile refusal is deferrable only before publication starts. The marker
+/// is set by project admission itself, never inferred from an arbitrary write
+/// error that may follow a partially published profile.
+fn wbq_execute_envelopes_admitted(
+    envelopes: &[WbqOpEnvelope],
+    defer_profiles: bool,
+) -> (Result<()>, bool) {
+    std::panic::catch_unwind(|| {
+        let mut deferred = false;
+        let result = match envelopes {
+            [] => Ok(()),
+            [envelope] if defer_profiles => wbq_execute_op_admitted(
+                &envelope.op,
+                "wbq-drain",
+                &mut ProfileAdmission::Defer(&mut deferred),
+            ),
+            [envelope] => wbq_execute_op(&envelope.op, "wbq-drain"),
+            _ => wbq_execute_message_bundle_batch(envelopes),
+        };
+        (result, deferred)
     })
     .unwrap_or_else(|_| {
         // The panic hook already records the panic. Do not copy an arbitrary
         // payload (which may contain message content) into storage diagnostics.
-        Err(StorageError::Io(std::io::Error::other(
-            "archive write panicked; the affected operations require reconciliation",
-        )))
+        (
+            Err(StorageError::Io(std::io::Error::other(
+                "archive write panicked; the affected operations require reconciliation",
+            ))),
+            false,
+        )
     })
 }
 
@@ -5494,6 +5532,14 @@ fn wbq_execute_message_bundle_batch_inner(envelopes: &[WbqOpEnvelope]) -> Result
 }
 
 fn wbq_execute_op(op: &WriteOp, log_context: &'static str) -> Result<()> {
+    wbq_execute_op_admitted(op, log_context, &mut ProfileAdmission::Wait)
+}
+
+fn wbq_execute_op_admitted(
+    op: &WriteOp,
+    log_context: &'static str,
+    profile_admission: &mut ProfileAdmission<'_>,
+) -> Result<()> {
     // Blocking admission always takes the publication fence before project
     // locks. Immutable message writers may prepare under the project locks
     // first, but only TRY the fence there: on contention they release both
@@ -5520,7 +5566,7 @@ fn wbq_execute_op(op: &WriteOp, log_context: &'static str) -> Result<()> {
     };
     let mut attempts = 0;
     loop {
-        let result = wbq_execute_op_inner(op, &mut mutation);
+        let result = wbq_execute_op_inner_admitted(op, &mut mutation, profile_admission);
         match result {
             Ok(()) => return Ok(()),
             Err(e) => {
@@ -5555,7 +5601,16 @@ fn wbq_execute_op(op: &WriteOp, log_context: &'static str) -> Result<()> {
     }
 }
 
+#[cfg(test)]
 fn wbq_execute_op_inner(op: &WriteOp, mutation: &mut Option<ArchiveMutationGuard>) -> Result<()> {
+    wbq_execute_op_inner_admitted(op, mutation, &mut ProfileAdmission::Wait)
+}
+
+fn wbq_execute_op_inner_admitted(
+    op: &WriteOp,
+    mutation: &mut Option<ArchiveMutationGuard>,
+    profile_admission: &mut ProfileAdmission<'_>,
+) -> Result<()> {
     #[cfg(test)]
     wbq_run_before_execute_test_hook();
 
@@ -5587,7 +5642,13 @@ fn wbq_execute_op_inner(op: &WriteOp, mutation: &mut Option<ArchiveMutationGuard
             agent_json,
         } => {
             let archive = ensure_archive(config, project_slug)?;
-            write_agent_profile_admitted(&archive, config, agent_json, mutation)
+            write_agent_profile_admitted(
+                &archive,
+                config,
+                agent_json,
+                mutation,
+                profile_admission,
+            )
         }
         WriteOp::FileReservation {
             project_slug,
@@ -6186,6 +6247,8 @@ impl Drop for ActiveProjectLockGenerationGuard {
     }
 }
 
+const FILE_LOCK_DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Per-project advisory file lock with stale detection.
 ///
 /// Mirrors the Python `AsyncFileLock` semantics:
@@ -6220,7 +6283,7 @@ impl FileLock {
         Self {
             path,
             metadata_path,
-            timeout: Duration::from_secs(60),
+            timeout: FILE_LOCK_DEFAULT_TIMEOUT,
             stale_timeout: Duration::from_secs(180),
             max_retries: 5,
             held: false,
@@ -12682,6 +12745,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+enum ProfileAdmission<'a> {
+    Wait,
+    /// The WBQ retains this operation and its FIFO predecessors on refusal.
+    /// Only a refusal before publication may set the supplied marker.
+    Defer(&'a mut bool),
+}
+
 /// Never sleep on a project's mutex or advisory lock under the global fence.
 /// An enclosing writer cannot give back its own window, so it must defer on
 /// contention. An ordinary writer may wait outside, then acquire both locks
@@ -12689,6 +12759,7 @@ thread_local! {
 fn with_profile_publication<T>(
     archive: &ProjectArchive,
     retained: &mut Option<ArchiveMutationGuard>,
+    admission: &mut ProfileAdmission<'_>,
     publish: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
     let nested = ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get) != 0;
@@ -12696,7 +12767,50 @@ fn with_profile_publication<T>(
     let process_lock = archive_process_lock(archive)?;
     let path = archive_project_root_checked(archive)?.join(".archive.lock");
     let started = Instant::now();
-    let deadline = started + FileLock::new(path.clone()).timeout;
+    let deadline = started + FILE_LOCK_DEFAULT_TIMEOUT;
+    if !nested && let ProfileAdmission::Defer(deferred) = admission {
+        // No blocking acquisition follows project ownership on this path.
+        // Try the native fence only after both project locks are ours, so a
+        // busy profile neither parks the sole drain nor churns mutation epochs.
+        let result = (|| {
+            let _process = match process_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(StorageError::LockContention {
+                        message: "agent profile project lock busy".to_string(),
+                    });
+                }
+            };
+            let mut lock = FileLock::new(path.clone())
+                .without_message_tree_mutation()
+                .with_timeout(Duration::ZERO)
+                .with_max_retries(0);
+            lock.acquire_existing_parent()?;
+            let mutation = ArchiveMutationGuard::try_begin_repair(repo_root, || false)?;
+            mcp_agent_mail_core::global_metrics()
+                .storage
+                .archive_lock_wait_us
+                .record(duration_as_micros_u64(started.elapsed()));
+            *retained = Some(mutation);
+            let result = publish();
+            lock.release()?;
+            result
+        })();
+        if retained.is_none()
+            && matches!(
+                &result,
+                Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
+            )
+        {
+            **deferred = true;
+            #[cfg(test)]
+            if let Some(hook) = PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
+        }
+        return result;
+    }
     loop {
         let mutation = ArchiveMutationGuard::begin_at(repo_root);
         let mut lock = FileLock::new(path.clone())
@@ -12773,7 +12887,13 @@ pub fn write_agent_profile_with_config(
     config: &Config,
     agent: &serde_json::Value,
 ) -> Result<()> {
-    write_agent_profile_admitted(archive, config, agent, &mut None)
+    write_agent_profile_admitted(
+        archive,
+        config,
+        agent,
+        &mut None,
+        &mut ProfileAdmission::Wait,
+    )
 }
 
 fn write_agent_profile_admitted(
@@ -12781,6 +12901,7 @@ fn write_agent_profile_admitted(
     config: &Config,
     agent: &serde_json::Value,
     retained: &mut Option<ArchiveMutationGuard>,
+    admission: &mut ProfileAdmission<'_>,
 ) -> Result<()> {
     let name = agent
         .get("name")
@@ -12792,7 +12913,7 @@ fn write_agent_profile_admitted(
     // Keep ordinary profile writes in the same cross-process critical section
     // as lifecycle reconciliation. The publication fence precedes the project
     // lock, matching every other archive writer's lock order.
-    let rel = with_profile_publication(archive, retained, || {
+    let rel = with_profile_publication(archive, retained, admission, || {
         let project_root = archive_project_root_checked(archive)?;
         let profile_dir = project_root.join("agents").join(name);
         let profile_path = profile_dir.join("profile.json");
@@ -12848,7 +12969,8 @@ fn write_agent_reaper_exemption_with_config(
 
     let repo_root = archive_repo_root_checked(archive)?;
     let mut retained = None;
-    let changed_path = with_profile_publication(archive, &mut retained, || {
+    let mut admission = ProfileAdmission::Wait;
+    let changed_path = with_profile_publication(archive, &mut retained, &mut admission, || {
         let project_root = archive_project_root_checked(archive)?;
         let profile_dir = project_root.join("agents").join(name);
         // ensure_dir's fast cache is not authority for a subsequent read.
@@ -32057,6 +32179,280 @@ mod tests {
         assert_eq!(depth.load(Ordering::Relaxed), 0);
         assert_eq!(wbq_stats().drained, 3);
         assert_eq!(wbq_stats().unrecoverable_errors, 1);
+        flush_async_commits();
+    }
+
+    #[test]
+    fn wbq_deferred_profile_mutex_preserves_project_order_and_flush_boundaries() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_deferred_profile_mutex_preserves_project_order_and_flush_boundaries",
+        ) {
+            return;
+        }
+        exercise_wbq_deferred_profile_queue(false);
+    }
+
+    #[test]
+    fn wbq_deferred_profile_advisory_lock_preserves_project_order_and_flush_boundaries() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_deferred_profile_advisory_lock_preserves_project_order_and_flush_boundaries",
+        ) {
+            return;
+        }
+        exercise_wbq_deferred_profile_queue(true);
+    }
+
+    fn exercise_wbq_deferred_profile_queue(foreign: bool) {
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let busy = ensure_archive(&config, "deferred-profile").unwrap();
+        let peer = ensure_archive(&config, "profile-peer").unwrap();
+        let later = ensure_archive(&config, "profile-later-failure").unwrap();
+        let broken = later.root.join("agents/BrokenAgent/profile.json");
+        fs::create_dir_all(&broken).unwrap();
+        let process = archive_process_lock(&busy).unwrap();
+        let process_owner = (!foreign).then(|| process.lock().unwrap());
+        let file_owner = foreign.then(|| {
+            let mut lock = FileLock::new(busy.lock_path.clone()).without_message_tree_mutation();
+            lock.acquire().unwrap();
+            lock
+        });
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let depth = Arc::new(AtomicU64::new(0));
+        let enqueue = |op| {
+            assert_eq!(
+                wbq_enqueue_with_sender(&sender, &depth, op),
+                WbqEnqueueResult::Enqueued,
+            );
+        };
+        enqueue(WriteOp::AgentProfile {
+            project_slug: busy.slug.clone(),
+            config: config.clone(),
+            agent_json: publication_agent_profile(),
+        });
+        let worker_depth = Arc::clone(&depth);
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    assert_eq!(ARCHIVE_MUTATION_DEPTH.with(std::cell::Cell::get), 0);
+                    busy_tx.send(()).unwrap();
+                }));
+            });
+            wbq_drain_loop(Arc::new(Mutex::new(Some(receiver))), worker_depth, 8, 3);
+        });
+        busy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // This successor needs no project lock of its own. It must still
+        // remain behind the deferred profile from that project.
+        enqueue(WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: busy.slug.clone(),
+            agent_name: "BlueLake".to_string(),
+            metadata: None,
+        });
+        for name in ["FirstPeer", "SecondPeer"] {
+            // Both arrive AFTER the real refusal. The second also needs the
+            // bounded pending buffer to refill after the first has completed.
+            enqueue(WriteOp::AgentProfile {
+                project_slug: peer.slug.clone(),
+                config: config.clone(),
+                agent_json: serde_json::json!({"name": name, "program": "test", "model": "test"}),
+            });
+            let path = peer.root.join("agents").join(name).join("profile.json");
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !path.is_file() {
+                assert!(Instant::now() < deadline, "another project did not publish");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            assert_eq!(value["name"], name);
+        }
+        let (before_tx, before_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(before_tx)).unwrap();
+        enqueue(WriteOp::AgentProfile {
+            project_slug: later.slug.clone(),
+            config: config.clone(),
+            agent_json: serde_json::json!({"name": "BrokenAgent", "program": "test", "model": "test"}),
+        });
+        let (after_tx, after_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(after_tx)).unwrap();
+        sender.send(WbqMsg::Shutdown).unwrap();
+
+        assert_eq!(
+            before_rx.recv_timeout(Duration::from_millis(100)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a flush cannot acknowledge an unmaterialized predecessor",
+        );
+        let signal = config
+            .notifications_signals_dir
+            .join("projects/deferred-profile/agents/BlueLake.signal");
+        assert!(!signal.exists(), "the same-project successor overtook its profile");
+        assert!(!busy.root.join("agents/BlueLake/profile.json").exists());
+        assert!((2..=3).contains(&depth.load(Ordering::Relaxed)));
+        assert_eq!(wbq_stats().drained, 2);
+        assert_eq!(wbq_stats().unrecoverable_errors, 0);
+        let lag = archive_lag_snapshot();
+        assert!((2..=3).contains(&lag.wbq_depth));
+        assert!(lag.wbq_inflight_oldest_age_us > 0, "{lag:?}");
+
+        drop(process_owner);
+        drop(file_owner);
+        assert_eq!(
+            before_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WbqFlushOutcome::Drained,
+            "a later failure must not contaminate this flush",
+        );
+        assert_eq!(
+            after_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WbqFlushOutcome::PersistenceFailed,
+        );
+        worker.join().unwrap();
+        assert!(signal.is_file());
+        assert!(broken.is_dir(), "the actual failed artifact remains unrepaired");
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(wbq_stats().drained, 5);
+        assert_eq!(wbq_stats().unrecoverable_errors, 1);
+        flush_async_commits();
+        let committed: serde_json::Value =
+            serde_json::from_slice(&committed_publication_profile(&busy)).unwrap();
+        assert_eq!(committed, publication_agent_profile());
+    }
+
+    #[test]
+    fn wbq_deferred_profile_deadline_reports_persistence_failure() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_deferred_profile_deadline_reports_persistence_failure",
+        ) {
+            return;
+        }
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "profile-deadline").unwrap();
+        let process = archive_process_lock(&archive).unwrap();
+        let _owner = process.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4);
+        let depth = Arc::new(AtomicU64::new(0));
+        assert_eq!(
+            wbq_enqueue_with_sender(
+                &sender,
+                &depth,
+                WriteOp::AgentProfile {
+                    project_slug: archive.slug.clone(),
+                    config,
+                    agent_json: publication_agent_profile(),
+                },
+            ),
+            WbqEnqueueResult::Enqueued,
+        );
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(done_tx)).unwrap();
+        sender.send(WbqMsg::Shutdown).unwrap();
+        // Exercise the real lock refusal and retained retry lane with a short
+        // test budget. A new turn must not restart the first refusal's clock.
+        let worker_depth = Arc::clone(&depth);
+        let worker = std::thread::spawn(move || {
+            wbq_drain_loop_with_profile_budget(
+                Arc::new(Mutex::new(Some(receiver))),
+                worker_depth,
+                4,
+                4,
+                Duration::from_millis(35),
+            );
+        });
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WbqFlushOutcome::PersistenceFailed,
+        );
+        worker.join().unwrap();
+        assert!(!archive.root.join("agents/BlueLake/profile.json").exists());
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(wbq_stats().drained, 1);
+        assert_eq!(wbq_stats().unrecoverable_errors, 1);
+        assert!(durability_degraded());
+    }
+
+    #[test]
+    fn wbq_shutdown_drains_after_a_full_deferred_profile_batch() {
+        if !isolated_coalescer_regression(
+            "tests::wbq_shutdown_drains_after_a_full_deferred_profile_batch",
+        ) {
+            return;
+        }
+        let _pressure = DiskPressureReset::set(0);
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let busy = ensure_archive(&config, "shutdown-busy-profile").unwrap();
+        let peer = ensure_archive(&config, "shutdown-profile-peer").unwrap();
+        let process = archive_process_lock(&busy).unwrap();
+        let owner = process.lock().unwrap();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(6);
+        let depth = Arc::new(AtomicU64::new(0));
+        for (index, op) in [
+            WriteOp::AgentProfile {
+                project_slug: busy.slug.clone(),
+                config: config.clone(),
+                agent_json: publication_agent_profile(),
+            },
+            WriteOp::NotificationSignal {
+                config: config.clone(),
+                project_slug: busy.slug.clone(),
+                agent_name: "BlueLake".to_string(),
+                metadata: None,
+            },
+            WriteOp::AgentProfile {
+                project_slug: peer.slug.clone(),
+                config: config.clone(),
+                agent_json: publication_agent_profile(),
+            },
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                wbq_enqueue_with_sender(&sender, &depth, op),
+                WbqEnqueueResult::Enqueued,
+            );
+            if index == 0 {
+                sender.send(WbqMsg::Shutdown).unwrap();
+            }
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(done_tx)).unwrap();
+        let (busy_tx, busy_rx) = std::sync::mpsc::channel();
+        let worker_depth = Arc::clone(&depth);
+        let worker = std::thread::spawn(move || {
+            PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || busy_tx.send(()).unwrap()));
+            });
+            // The first receive sees Shutdown but fills both pending slots
+            // with the blocked project. Its next retry cannot read the channel.
+            wbq_drain_loop(Arc::new(Mutex::new(Some(receiver))), worker_depth, 6, 2);
+        });
+        busy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        drop(owner);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            WbqFlushOutcome::Drained,
+            "finishing a retained batch is not proof the shutdown channel is empty",
+        );
+        worker.join().unwrap();
+        assert!(peer.root.join("agents/BlueLake/profile.json").is_file());
+        assert!(
+            config
+                .notifications_signals_dir
+                .join("projects/shutdown-busy-profile/agents/BlueLake.signal")
+                .is_file()
+        );
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(wbq_stats().drained, 3);
+        assert_eq!(wbq_stats().unrecoverable_errors, 0);
         flush_async_commits();
     }
 
