@@ -1,0 +1,160 @@
+# Embedded mailbox
+
+`mcp_agent_mail_storage::mailbox::Mailbox` exposes authenticated mail and file
+reservations to a Rust host without starting an MCP server. The host supplies its
+Asupersync `Cx`, an explicit `Config`, and a `DbPool`. The configured SQLite file
+and archive root must match the injected pool; the mailbox requires a writable,
+file-backed database. Opening a handle also verifies the caller's existing,
+active registration.
+
+The host owns runtime scheduling, identity registration, configuration, and
+recovery scheduling. Use `MessageSenderProof::Token(AgentCredentialProof { .. })`
+for a registration credential. `MessageSenderProof::Session` is for a session
+the host has already authenticated; its identity fields are not credentials an
+untrusted caller can assert. Operations recheck live authority, so an open handle
+does not bypass token rotation, retirement, or deregistration.
+
+## Send with an injected store
+
+This function uses the public API and returns both the committed receipt and
+the archive status to its caller. It constructs no runtime and reads no global
+configuration. The sender and recipient must already belong to `project_id`.
+
+```rust
+use asupersync::{Cx, Outcome};
+use mcp_agent_mail_core::Config;
+use mcp_agent_mail_db::{DbPool, MessageRow};
+use mcp_agent_mail_db::idempotency::IdempotentOutcome;
+use mcp_agent_mail_db::queries::{AgentCredentialProof, MessageSenderProof};
+use mcp_agent_mail_storage::mailbox::{
+    Mailbox, MailboxError, Published, Recipient, RecipientKind, SendRequest,
+};
+
+pub async fn send_build_result(
+    cx: &Cx,
+    config: &Config,
+    pool: &DbPool,
+    project_id: i64,
+    sender_id: i64,
+    sender_name: &str,
+    registration_token: &str,
+    recipient_id: i64,
+) -> Outcome<Published<IdempotentOutcome<MessageRow>>, MailboxError> {
+    let proof = MessageSenderProof::Token(AgentCredentialProof {
+        project_id,
+        agent_name: sender_name,
+        registration_token,
+    });
+    let mailbox = match Mailbox::open(
+        cx, config, pool, project_id, sender_id, proof,
+    ).await {
+        Outcome::Ok(mailbox) => mailbox,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let recipients = [Recipient {
+        agent_id: recipient_id,
+        kind: RecipientKind::To,
+    }];
+    let request = SendRequest {
+        subject: "Build 42 completed",
+        body_md: "The build succeeded. Review the generated artifacts.",
+        recipients: &recipients,
+        thread_id: Some("build-42"),
+        topic: Some("build"),
+        importance: "normal",
+        ack_required: true,
+        idempotency_key: Some("build-42-result"),
+    };
+    mailbox.send(cx, &request).await
+}
+```
+
+Reuse the same key and request when retrying this logical send. Choose a new key
+for another build. Keys are isolated by actor and operation. A reused key with
+a different request returns `IdempotentOutcome::Conflict`; it does not send a
+second message. Fingerprints use stable project and agent identities so ordinary
+database ID remapping does not change request identity.
+
+## Operations and scope
+
+| Method | Behavior |
+| --- | --- |
+| `send(cx, &SendRequest)` | Same-project delivery to explicit `To`, `Cc`, or `Bcc` agent IDs; Markdown body, optional thread label/topic, importance, ACK request, and optional retry key. |
+| `inbox(cx, since_ts, limit, include_bodies)` | Non-consuming private inbox read; it does not mark mail read or acknowledged. |
+| `thread(cx, thread_id, limit)` | Returns only messages visible to the caller. Visibility is applied before the limit; non-senders do not receive BCC lists. |
+| `acknowledge(cx, message_id, key)` | Acknowledges the caller's eligible delivery using the atomic receipt engine. |
+| `reserve(cx, &ReservationRequest)` | Acquires or renews relative path patterns with overlap checks, a TTL of 1–86400 seconds, exclusive/shared intent, reason, and optional retry key. |
+| `release(cx, paths, ids)` | Releases the caller's selected leases. `None, None` releases all of that caller's leases; explicitly empty filters are rejected. |
+| `repair(cx, &mut cursor, &stop)` | Runs bounded agent-lifecycle, message, active-reservation, and terminal-release reconciliation for the injected store. |
+
+This facade does not register agents, broadcast, resolve cross-project names,
+process attachments, or infer immediate reply parents. Thread labels group
+messages; they are not reply lineage. Numeric thread labels must already be
+explicitly stored and visible to the caller. Inbox and thread limits are at most
+1000. A reservation result can contain fewer grants than requested when other
+holders conflict; inspect the returned rows before treating paths as acquired.
+
+## Interpret both result layers
+
+`send` and `reserve` return `Published<IdempotentOutcome<_>>`; `release` returns
+`Published<Vec<FileReservationRow>>`. `Fresh` and `Replayed` describe the database
+receipt. A replay preserves the original result and does not renew or reacquire
+a historical reservation. Inspect `Published::archive` separately:
+
+| Archive status | Meaning |
+| --- | --- |
+| `Published` | Required message/reservation artifacts passed native checks and Git HEAD verification. Profile commits use the existing commit coalescer. |
+| `Deferred { reason }` | The database result committed, but archive or guard coverage is unproven. Retain the receipt and retry key, schedule repair, and do not report a durable file grant yet. |
+| `NotRequired` | This result requires no active publication, for example an idempotency conflict, empty release, or released/expired reservation replay. It does not certify that the store has no other recovery work. |
+
+Fresh and replayed reservations publish from current database authority under
+the native archive locks, not from the saved grant payload. A concurrent release
+or renewal therefore cannot be overwritten by replaying that historical receipt.
+Message retries likewise reread authoritative routing and metadata before repair.
+
+`Outcome::Err`, `Cancelled`, and `Panicked` remain distinct. Cancellation is
+cooperative; filesystem/Git work is synchronous and is not a hard I/O deadline.
+An ACK sidecar error can occur after its database commit: keep the same ACK key
+when retrying, even though `acknowledge` does not return `Published`.
+
+## Restart and recovery
+
+Keep a `MailboxRecoveryCursor` and call `repair` during normal operation and
+after restart. `MailboxRecoveryCursor::settled_before(started_at_micros)` lets
+the message engine prioritize rows predating the host's startup. Inspect all
+four fields of `MailboxRecoveryReport`; one successful pass does not prove the
+backlog is empty. These scans cover the injected store, not only the handle's
+caller. The facade starts no recovery service; existing archive writers may
+start their shared Git commit workers.
+
+Readable-source database salvage retains the authenticated send and reservation
+claims. It verifies actor identity, remaps the actor prefix and saved row IDs,
+preserves fingerprints and historical results, and refuses malformed claims or
+collisions. Canonical Git archives do **not** contain these idempotency claims:
+archive-only reconstruction does not restore their retry protection. Claims also
+have finite retention, so callers must not assume a key prevents duplicates
+forever.
+
+## Run the real consumer fixture
+
+```bash
+bash scripts/e2e_embedded_mailbox.sh
+```
+
+The runner invokes the exact `embedded_mailbox` parent in the storage crate's
+`it` test binary. That parent launches disposable initialization and restart
+processes plus an intentionally wrong visibility control that must fail. The
+fixture checks a committed send with deferred publication, successful repair on
+retry, send/ACK/reservation replay after restart, private thread/BCC reads,
+credential rejection, reservation conflicts, and ownership-limited release.
+The script requires both the successful parent test summary and its verified
+process-results marker. It prints the source revision, Cargo target selection,
+compiler host, default feature selection, fixture/lockfile SHA-256, output log
+path, and actual exit status. A zero-test match or failed build is not a passing
+result.
+
+The executable fixture is
+[`tests/embedded_mailbox.rs`](../crates/mcp-agent-mail-storage/tests/embedded_mailbox.rs).
+It uses temporary database/archive roots and does not need a live mail server.

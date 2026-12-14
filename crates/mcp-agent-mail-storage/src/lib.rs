@@ -12,6 +12,7 @@
 //! - Notification signals
 
 pub mod boot_check;
+pub mod mailbox;
 pub mod recovery;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};

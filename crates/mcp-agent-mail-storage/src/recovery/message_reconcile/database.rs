@@ -427,7 +427,7 @@ fn source_error(error: impl std::fmt::Display) -> String {
     format!("message reconciliation source query failed: {error}")
 }
 
-fn validate_pool_binding(pool: &DbPool, config: &Config) -> Result<(), String> {
+pub(crate) fn validate_pool_binding(pool: &DbPool, config: &Config) -> Result<(), String> {
     let selected =
         mcp_agent_mail_core::disk::sqlite_file_path_from_database_url(&config.database_url)
             .ok_or_else(|| "message reconciliation requires a file-backed source".to_string())?;
@@ -444,6 +444,124 @@ fn validate_pool_binding(pool: &DbPool, config: &Config) -> Result<(), String> {
         return Err("message reconciliation pool and archive roots do not match".to_string());
     }
     Ok(())
+}
+
+/// The facade warms the pool before entering recovery admission. Use the same
+/// guarded observation for its writable-source probe and targeted publication:
+/// a failed or panicked pager must not return to a one-connection live pool.
+pub(crate) fn ensure_mailbox_pool_writable(cx: &Cx, pool: &DbPool) -> Result<(), String> {
+    source::with_source_connection(cx, pool, |conn| {
+        let mode = conn
+            .query_sync("PRAGMA query_only", &[])
+            .map_err(ReconcileFailure::source_unavailable)?;
+        if mode.first().and_then(|row| row.get_as::<i64>(0).ok()) != Some(0) {
+            return Err(
+                "query-only snapshots cannot authorize embedded mailbox activity"
+                    .to_string()
+                    .into(),
+            );
+        }
+        Ok(())
+    })
+    .map_err(|error| error.detail)
+}
+
+/// Preserve conflicting project evidence before an embedded sender writes the
+/// metadata needed for archive-only reconstruction. Use the same bounded
+/// working/HEAD readers and publication locks as lifecycle recovery.
+pub(crate) fn publish_mailbox_project_metadata(
+    cx: &Cx,
+    archive: &ProjectArchive,
+    config: &Config,
+    project: &mcp_agent_mail_db::ProjectRow,
+) -> crate::Result<()> {
+    use super::super::agent_reconcile::{committed_artifact, head_tree, read_artifact};
+
+    let stop = AtomicBool::new(false);
+    let control = RepairControl { cx, stop: &stop };
+    control.checkpoint()?;
+    let _mutation = crate::ArchiveMutationGuard::try_begin_repair(&config.storage_root, || {
+        control.cancelled()
+    })?;
+    archive.with_reservation_repair_lock(
+        || control.cancelled(),
+        || {
+            let root = crate::archive_project_root_checked(archive)?;
+            let repo = git2::Repository::open(crate::archive_repo_root_checked(archive)?)?;
+            let tree = head_tree(&repo)?;
+            let path = root.join("project.json");
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
+            for metadata in [
+                read_artifact(&path)?,
+                committed_artifact(&repo, tree.as_ref(), &relative)?,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if metadata.value["slug"].as_str() != Some(project.slug.as_str())
+                    || metadata.value["human_key"].as_str() != Some(project.human_key.as_str())
+                {
+                    return Err(super::invalid(
+                        "embedded project metadata conflicts; archive preserved",
+                    ));
+                }
+            }
+            control.checkpoint()?;
+            crate::write_project_metadata_with_config(
+                archive,
+                config,
+                &project.human_key,
+                project
+                    .id
+                    .ok_or_else(|| super::invalid("project has no archive identity"))?,
+                project.created_at,
+            )
+        },
+    )
+}
+
+/// Publish one authenticated embedded send from a new live-source observation.
+/// The caller holds write admission across its DB mutation and this call. The
+/// saved idempotency result supplies only the ID; it never supplies archive
+/// bytes, routing, optional metadata, or permission to overwrite evidence.
+pub(crate) fn reconcile_mailbox_message(
+    cx: &Cx,
+    pool: &DbPool,
+    config: &Config,
+    id: i64,
+    project_slug: &str,
+    sender: &str,
+) -> Result<ReconcileResult, String> {
+    let stop = AtomicBool::new(false);
+    let control = RepairControl { cx, stop: &stop };
+    control.checkpoint().map_err(|error| error.to_string())?;
+    if id <= 0 || corruption_circuit_breaker().is_tripped() {
+        return Err("embedded message publication requires a healthy live source".into());
+    }
+    if mcp_agent_mail_core::global_metrics()
+        .system
+        .disk_pressure_level
+        .load()
+        >= mcp_agent_mail_core::disk::DiskPressure::Critical.as_u64()
+    {
+        return Err("critical disk pressure prevented message artifact publication".into());
+    }
+    let _activity = mcp_agent_mail_db::write_barrier::try_begin_write_activity()
+        .ok_or("embedded message publication deferred by recovery promotion")?;
+    validate_pool_binding(pool, config)?;
+    // A query-only snapshot is not publication authority even when it names
+    // the configured source. The pool has already been warmed by the facade.
+    ensure_mailbox_pool_writable(cx, pool)?;
+    let prepared = prepare_message_classified(cx, pool, id).map_err(|error| error.detail)?;
+    if prepared.project_slug != project_slug || prepared.sender != sender {
+        return Err("embedded message publication identity changed; archive preserved".into());
+    }
+    if prepared.payload_bytes > MAX_BATCH_PAYLOAD_BYTES {
+        return Err("embedded message exceeds the bounded archive payload limit".into());
+    }
+    // Reuse canonical ordering, reply/topic metadata, BCC projections, collision
+    // checks and independently verified Git durability from normal recovery.
+    reconcile_prepared_inner(config, &prepared, Some(control), true).map_err(|error| error.detail)
 }
 
 fn interleave_ids(tail: &[i64], history: &[i64], history_first: bool) -> Vec<(i64, bool)> {
