@@ -6,6 +6,70 @@
 //! - Schema migrations
 //! - Search V3 retrieval integration (frankensearch lexical/semantic/hybrid)
 //!
+//! # Embedded access for an authenticated actor
+//!
+//! A host can supply its own [`DbPool`] and `asupersync::Cx` without starting
+//! an MCP server. Use the proof-bearing operations when acting for an agent:
+//!
+//! - [`queries::authenticate_mailbox_actor`] validates the current identity.
+//! - [`queries::fetch_inbox_with_actor_proof`] reads that agent's inbox.
+//! - [`queries::list_thread_messages_with_actor_proof`] reads visible thread
+//!   messages, applying visibility before the result limit.
+//! - [`queries::acknowledge_message_with_actor_proof`] acknowledges delivery.
+//! - [`queries::create_file_reservations_with_actor_proof`] and
+//!   [`queries::release_reservations_with_actor_proof`] operate on its leases.
+//!
+//! Each operation rechecks the proof and active lifecycle in the transaction
+//! that reads or changes the data, including before an idempotent replay.
+//! An earlier successful authentication is never a cached authorization.
+//! Inbox and thread reads remove blind-copy metadata for non-senders.
+//!
+//! Use [`queries::MessageSenderProof::Token`] for a registration credential.
+//! Its `Session` variant is for an identity already authenticated by the host;
+//! accepting arbitrary client-provided session fields would defeat that trust
+//! boundary. Existing query entry points without a proof remain trusted host
+//! primitives.
+//!
+//! ```no_run
+//! use asupersync::{Cx, Outcome};
+//! use mcp_agent_mail_db::{DbError, DbPool, queries};
+//!
+//! async fn read_agent_inbox(
+//!     cx: &Cx,
+//!     pool: &DbPool,
+//!     project_id: i64,
+//!     agent_id: i64,
+//!     agent_name: &str,
+//!     registration_token: &str,
+//! ) -> Outcome<Vec<queries::InboxRow>, DbError> {
+//!     let proof = queries::MessageSenderProof::Token(queries::AgentCredentialProof {
+//!         project_id,
+//!         agent_name,
+//!         registration_token,
+//!     });
+//!     queries::fetch_inbox_with_actor_proof(
+//!         cx, pool, project_id, agent_id, None, 50, true, proof,
+//!     )
+//!     .await
+//! }
+//! ```
+//!
+//! For keyed acknowledgement and reservation requests, the host supplies an
+//! [`IdempotencyClaim`] whose fingerprint covers the normalized arguments.
+//! Use the canonical tool name (`acknowledge_message` or
+//! `file_reservation_paths`); the authenticated entry point isolates its stored
+//! keys by actor and from ordinary tool requests. A replay describes the
+//! original database result, not renewed authority to publish an old lease.
+//! The current archive reconstruction flow does not restore these
+//! `mailbox/*` idempotency namespaces. Preserving their retry guarantees through
+//! archive reconstruction requires further recovery integration by the host.
+//!
+//! These are database operations. Applications that promise archive-backed
+//! durability must also integrate the `mcp-agent-mail-storage` publication and
+//! recovery paths; a committed reservation row alone does not prove that the
+//! pre-commit guard can see its archive artifact.
+//!
+//!
 //! # Timestamp Convention
 //!
 //! All timestamps are stored as `i64` (microseconds since Unix epoch) internally.

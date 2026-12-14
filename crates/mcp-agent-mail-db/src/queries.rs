@@ -10068,6 +10068,11 @@ pub struct AgentCredentialProof<'a> {
 /// Session ownership survives token rotation, but never an agent replacement
 /// that happens to reuse the same numeric id and name. Keep the two proof
 /// kinds distinct, and recheck either on the snapshot that uses it.
+///
+/// `Session` is reserved for a host that already authenticated session ownership.
+/// Its public identity fields are not a bearer credential; never construct it
+/// directly from an untrusted client's asserted identity. Use `Token` for that
+/// client's registration credential.
 #[derive(Clone, Copy)]
 pub enum MessageSenderProof<'a> {
     Token(AgentCredentialProof<'a>),
@@ -10076,6 +10081,126 @@ pub enum MessageSenderProof<'a> {
         agent_name: &'a str,
         inception_ts: i64,
     },
+}
+
+fn actor_proof_project_id(proof: MessageSenderProof<'_>) -> i64 {
+    match proof {
+        MessageSenderProof::Token(credential) => credential.project_id,
+        MessageSenderProof::Session { project_id, .. } => project_id,
+    }
+}
+
+fn validate_mailbox_actor_scope(
+    project_id: i64,
+    agent_id: i64,
+    proof: MessageSenderProof<'_>,
+) -> std::result::Result<(), DbError> {
+    if project_id <= 0 || agent_id <= 0 || actor_proof_project_id(proof) != project_id {
+        return Err(DbError::invalid(
+            "actor_scope",
+            "The caller proof must identify this agent in this project.",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_actor_idempotency_scope(
+    project_id: i64,
+    tool: &str,
+    claim: Option<IdempotencyClaim<'_>>,
+) -> std::result::Result<(), DbError> {
+    if let Some(claim) = claim
+        && (claim.project_id != project_id || claim.tool != tool)
+    {
+        return Err(DbError::invalid(
+            "idempotency_scope",
+            "The idempotency claim must match this operation and the caller's project.",
+        ));
+    }
+    Ok(())
+}
+
+fn restore_mailbox_idempotency_scope<T>(
+    outcome: IdempotentOutcome<T>,
+    public_claim: Option<IdempotencyClaim<'_>>,
+) -> IdempotentOutcome<T> {
+    match (outcome, public_claim) {
+        (IdempotentOutcome::Conflict(mut conflict), Some(claim)) => {
+            conflict.tool = claim.tool.to_string();
+            conflict.key = claim.key.to_string();
+            IdempotentOutcome::Conflict(conflict)
+        }
+        (outcome, _) => outcome,
+    }
+}
+
+async fn ensure_mailbox_actor_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    agent_id: i64,
+    proof: MessageSenderProof<'_>,
+) -> Outcome<(), DbError> {
+    match ensure_message_sender_in_tx(cx, tracked, agent_id, proof).await {
+        Outcome::Ok(()) => {}
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    }
+    ensure_agents_active_in_tx(cx, tracked, &[agent_id], Some(actor_proof_project_id(proof)))
+        .await
+        .map(|_| ())
+}
+
+/// Check a caller's current credential and lifecycle in one database snapshot.
+///
+/// This is useful when opening an injected mailbox handle. Every authenticated
+/// operation still rechecks the proof in its own transaction; this check never
+/// grants a cached permission that survives token rotation or deregistration.
+pub async fn authenticate_mailbox_actor(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+    proof: MessageSenderProof<'_>,
+) -> Outcome<(), DbError> {
+    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof) {
+        return Outcome::Err(error);
+    }
+    run_read_with_mvcc_retry(cx, "authenticate_mailbox_actor", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        conn.retire_on_drop.store(true, Ordering::Release);
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_mailbox_actor_in_tx(cx, &tracked, agent_id, proof).await
+        );
+        try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+        conn.retire_on_drop.store(false, Ordering::Release);
+        Outcome::Ok(())
+    })
+    .await
+}
+
+/// Hide blind-copy recipients from every caller except the original sender.
+/// Reject malformed metadata instead of returning an unsanitized fallback.
+fn redact_mailbox_bcc(recipients: &mut String) -> std::result::Result<(), DbError> {
+    let mut value: serde_json::Value = serde_json::from_str(recipients)
+        .map_err(|_| DbError::Schema("invalid message recipient metadata".to_string()))?;
+    let Some(object) = value.as_object_mut() else {
+        return Err(DbError::Schema(
+            "message recipient metadata must be an object".to_string(),
+        ));
+    };
+    object.remove("bcc");
+    *recipients = value.to_string();
+    Ok(())
 }
 
 async fn ensure_message_sender_in_tx(
@@ -12352,17 +12477,91 @@ pub async fn list_thread_messages(
     thread_id: &str,
     limit: Option<usize>,
 ) -> Outcome<Vec<ThreadMessageRow>, DbError> {
+    let conn = match acquire_conn(cx, pool).await {
+        Outcome::Ok(conn) => conn,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let tracked = tracked(&*conn);
+    list_thread_messages_in_snapshot(cx, &tracked, project_id, thread_id, limit, None).await
+}
+
+/// Read only messages sent by or delivered to the authenticated caller.
+///
+/// Caller validation, direct-recipient visibility and shared-mailbox
+/// eligibility use one snapshot. Visibility is applied before the newest
+/// window is selected, so another agent's replies cannot displace this
+/// caller's messages. Blind-copy recipients are visible only to the sender.
+pub async fn list_thread_messages_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+    thread_id: &str,
+    limit: usize,
+    proof: MessageSenderProof<'_>,
+) -> Outcome<Vec<ThreadMessageRow>, DbError> {
+    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof) {
+        return Outcome::Err(error);
+    }
+    if limit > 1_000 {
+        return Outcome::Err(DbError::invalid("limit", "limit must not exceed 1000"));
+    }
+    run_read_with_mvcc_retry(cx, "list_thread_messages_with_actor_proof", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        conn.retire_on_drop.store(true, Ordering::Release);
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_mailbox_actor_in_tx(cx, &tracked, agent_id, proof).await
+        );
+        let mut rows = try_in_tx!(
+            cx,
+            &tracked,
+            list_thread_messages_in_snapshot(
+                cx,
+                &tracked,
+                project_id,
+                thread_id,
+                Some(limit),
+                Some(agent_id),
+            )
+            .await
+        );
+        for row in &mut rows {
+            if row.sender_id != agent_id
+                && let Err(error) = redact_mailbox_bcc(&mut row.recipients)
+            {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
+        }
+        try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+        conn.retire_on_drop.store(false, Ordering::Release);
+        Outcome::Ok(rows)
+    })
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn list_thread_messages_in_snapshot(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    thread_id: &str,
+    limit: Option<usize>,
+    viewer_id: Option<i64>,
+) -> Outcome<Vec<ThreadMessageRow>, DbError> {
     const SEED_THREAD_SQL: &str =
         "SELECT s.thread_id FROM messages s WHERE s.id = ? AND s.project_id = ?";
-    let conn = match acquire_conn(cx, pool).await {
-        Outcome::Ok(c) => c,
-        Outcome::Err(e) => return Outcome::Err(e),
-        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-        Outcome::Panicked(p) => return Outcome::Panicked(p),
-    };
-
-    let tracked = tracked(&*conn);
-
     let mut params: Vec<Value> = vec![Value::BigInt(project_id)];
 
     let is_root = thread_id.parse::<i64>().is_ok();
@@ -12374,6 +12573,19 @@ pub async fn list_thread_messages(
         params.push(Value::BigInt(root_id));
         params.push(Value::BigInt(project_id));
     }
+
+    let visibility = viewer_id.map_or_else(String::new, |agent_id| {
+        params.extend(std::iter::repeat_n(Value::BigInt(agent_id), 3));
+        format!(
+            " AND (m.sender_id = ? \
+             OR EXISTS (SELECT 1 FROM message_recipients r \
+                        WHERE r.message_id = m.id AND r.agent_id = ?) \
+             OR EXISTS (SELECT 1 FROM project_mailbox_deliveries d \
+                        JOIN agents viewer ON viewer.id = ? \
+                        WHERE d.message_id = m.id AND {}))",
+            crate::project_mailbox::visible_to_viewer_sql!()
+        )
+    });
 
     let (sql, reverse_to_chronological) = match (is_root, limit) {
         (true, Some(lim)) => {
@@ -12391,7 +12603,7 @@ pub async fn list_thread_messages(
                             COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
                      FROM messages m \
                      LEFT JOIN agents a ON a.id = m.sender_id \
-                     WHERE m.project_id = ? AND (m.id = ? OR m.thread_id = ? OR m.thread_id = ({SEED_THREAD_SQL})) \
+                     WHERE m.project_id = ? AND (m.id = ? OR m.thread_id = ? OR m.thread_id = ({SEED_THREAD_SQL})){visibility} \
                      ORDER BY created_ts DESC, id DESC \
                      LIMIT ?"
                 ),
@@ -12408,7 +12620,7 @@ pub async fn list_thread_messages(
                         COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
                  FROM messages m \
                  LEFT JOIN agents a ON a.id = m.sender_id \
-                 WHERE m.project_id = ? AND (m.id = ? OR m.thread_id = ? OR m.thread_id = ({SEED_THREAD_SQL})) \
+                 WHERE m.project_id = ? AND (m.id = ? OR m.thread_id = ? OR m.thread_id = ({SEED_THREAD_SQL})){visibility} \
                  ORDER BY created_ts ASC, id ASC"
             ),
             false,
@@ -12428,7 +12640,7 @@ pub async fn list_thread_messages(
                             COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
                      FROM messages m \
                      LEFT JOIN agents a ON a.id = m.sender_id \
-                     WHERE m.project_id = ? AND m.thread_id = ? \
+                     WHERE m.project_id = ? AND m.thread_id = ?{visibility} \
                      ORDER BY created_ts DESC, id DESC \
                      LIMIT ?"
                 ),
@@ -12445,14 +12657,14 @@ pub async fn list_thread_messages(
                         COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
                  FROM messages m \
                  LEFT JOIN agents a ON a.id = m.sender_id \
-                 WHERE m.project_id = ? AND m.thread_id = ? \
+                 WHERE m.project_id = ? AND m.thread_id = ?{visibility} \
                  ORDER BY created_ts ASC, id ASC"
             ),
             false,
         ),
     };
 
-    let rows_out = map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await);
+    let rows_out = map_sql_outcome(traw_query(cx, tracked, &sql, &params).await);
     match rows_out {
         Outcome::Ok(rows) => {
             let mut out = Vec::with_capacity(rows.len());
@@ -13862,6 +14074,82 @@ pub async fn fetch_inbox_filtered(
             },
         },
     )
+    .await
+}
+
+/// Fetch the authenticated caller's inbox in the credential's snapshot.
+///
+/// Direct deliveries and eligible project-mailbox deliveries use the same
+/// query as ordinary inbox reads. Limits are bounded to 1000 rows; zero still
+/// validates the caller. Non-senders never receive blind-copy metadata.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_inbox_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+    since_ts: Option<i64>,
+    limit: usize,
+    include_bodies: bool,
+    proof: MessageSenderProof<'_>,
+) -> Outcome<Vec<InboxRow>, DbError> {
+    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof) {
+        return Outcome::Err(error);
+    }
+    if limit > 1_000 {
+        return Outcome::Err(DbError::invalid("limit", "limit must not exceed 1000"));
+    }
+    run_read_with_mvcc_retry(cx, "fetch_inbox_with_actor_proof", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(conn) => conn,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        conn.retire_on_drop.store(true, Ordering::Release);
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_mailbox_actor_in_tx(cx, &tracked, agent_id, proof).await
+        );
+        let mut rows = try_in_tx!(
+            cx,
+            &tracked,
+            crate::sync::fetch_inbox_filtered_rows_with_cx(
+                cx,
+                &**conn,
+                project_id,
+                agent_id,
+                since_ts,
+                limit,
+                crate::sync::InboxFetchOptions {
+                    urgent_only: false,
+                    unread_only: false,
+                    ack_required_only: false,
+                    ack_overdue_before: None,
+                    topic: None,
+                    body_policy: if include_bodies {
+                        crate::sync::InboxBodyPolicy::Full
+                    } else {
+                        crate::sync::InboxBodyPolicy::MetadataOnly
+                    },
+                },
+            )
+        );
+        for row in &mut rows {
+            if row.message.sender_id != agent_id
+                && let Err(error) = redact_mailbox_bcc(&mut row.message.recipients_json)
+            {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
+        }
+        try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+        conn.retire_on_drop.store(false, Ordering::Release);
+        Outcome::Ok(rows)
+    })
     .await
 }
 
@@ -16463,7 +16751,11 @@ pub async fn acknowledge_message_if_live(
     message_id: i64,
     request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<(i64, i64), DbError> {
-    match acknowledge_message_impl(cx, pool, agent_id, message_id, None, None, request_live).await {
+    match acknowledge_message_impl(
+        cx, pool, agent_id, message_id, None, None, None, request_live,
+    )
+    .await
+    {
         Outcome::Ok(IdempotentOutcome::Fresh(ts) | IdempotentOutcome::Replayed(ts)) => {
             Outcome::Ok(ts)
         }
@@ -16514,6 +16806,7 @@ pub async fn acknowledge_message_idempotent_if_live(
         agent_id,
         message_id,
         Some(claim),
+        None,
         None,
         request_live,
     )
@@ -16566,11 +16859,59 @@ pub async fn acknowledge_message_with_replay_cutoff_if_live(
         message_id,
         claim,
         Some(created_at_or_before),
+        None,
         request_live,
     )
     .await
 }
 
+/// Acknowledge an authenticated caller's delivery using the existing atomic
+/// receipt and idempotency transaction. Credentials and lifecycle are checked
+/// before an existing result may be replayed, as well as before a fresh write.
+///
+/// Claims use the canonical tool name `acknowledge_message`; this entrypoint
+/// isolates stored keys from ordinary tool clients and scopes them by actor.
+/// The caller must supply a stable fingerprint of the normalized arguments.
+pub async fn acknowledge_message_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    agent_id: i64,
+    message_id: i64,
+    proof: MessageSenderProof<'_>,
+    idempotency: Option<IdempotencyClaim<'_>>,
+) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
+    let project_id = actor_proof_project_id(proof);
+    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof)
+        .and_then(|()| {
+            validate_actor_idempotency_scope(project_id, "acknowledge_message", idempotency)
+        })
+    {
+        return Outcome::Err(error);
+    }
+    let public_claim = idempotency;
+    let scoped_key = idempotency.map(|claim| format!("mailbox/v1/{agent_id}/{}", claim.key));
+    let idempotency = idempotency.zip(scoped_key.as_deref()).map(|(claim, key)| {
+        IdempotencyClaim {
+            tool: "mailbox/acknowledge_message",
+            key,
+            ..claim
+        }
+    });
+    acknowledge_message_impl(
+        cx,
+        pool,
+        agent_id,
+        message_id,
+        idempotency,
+        None,
+        Some(proof),
+        &|| true,
+    )
+    .await
+    .map(|outcome| restore_mailbox_idempotency_scope(outcome, public_claim))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn acknowledge_message_impl(
     cx: &Cx,
     pool: &DbPool,
@@ -16578,6 +16919,7 @@ async fn acknowledge_message_impl(
     message_id: i64,
     idempotency: Option<IdempotencyClaim<'_>>,
     created_at_or_before: Option<i64>,
+    actor_proof: Option<MessageSenderProof<'_>>,
     request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
     let now = now_micros();
@@ -16605,6 +16947,34 @@ async fn acknowledge_message_impl(
 
     let tracked = tracked(&*conn);
         try_in_tx!(cx, &tracked, begin_concurrent_tx(cx, &tracked).await);
+
+        if let Some(proof) = actor_proof {
+            try_in_tx!(
+                cx,
+                &tracked,
+                ensure_mailbox_actor_in_tx(cx, &tracked, agent_id, proof).await
+            );
+            let message = try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(
+                    traw_query(
+                        cx,
+                        &tracked,
+                        "SELECT 1 FROM messages WHERE id = ? AND project_id = ? LIMIT 1",
+                        &[
+                            Value::BigInt(message_id),
+                            Value::BigInt(actor_proof_project_id(proof)),
+                        ],
+                    )
+                    .await,
+                )
+            );
+            if message.is_empty() {
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(DbError::not_found("Message", message_id.to_string()));
+            }
+        }
 
         // Idempotency key check (br-idempotency-keys-mutating-tools-h0x9k): a
         // matching prior key replays the stored (read_ts, ack_ts) without
@@ -17862,6 +18232,7 @@ pub async fn create_file_reservations(
         exclusive,
         reason,
         None,
+        None,
     )
     .await
     {
@@ -17910,8 +18281,61 @@ pub async fn create_file_reservations_idempotent(
         exclusive,
         reason,
         Some(claim),
+        None,
     )
     .await
+}
+
+/// Acquire or extend leases after authenticating the holder in the same writer
+/// transaction as overlap checks and idempotency. A revoked caller cannot replay
+/// an earlier grant. Existing holders keep the canonical lease id on renewal.
+///
+/// Claims use the canonical tool name `file_reservation_paths`; stored keys
+/// are isolated from ordinary tool clients and scoped by actor. The caller must
+/// supply a stable fingerprint of the normalized arguments.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_file_reservations_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+    paths: &[&str],
+    ttl_seconds: i64,
+    exclusive: bool,
+    reason: &str,
+    proof: MessageSenderProof<'_>,
+    idempotency: Option<IdempotencyClaim<'_>>,
+) -> Outcome<IdempotentOutcome<Vec<FileReservationRow>>, DbError> {
+    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof)
+        .and_then(|()| {
+            validate_actor_idempotency_scope(project_id, "file_reservation_paths", idempotency)
+        })
+    {
+        return Outcome::Err(error);
+    }
+    let public_claim = idempotency;
+    let scoped_key = idempotency.map(|claim| format!("mailbox/v1/{agent_id}/{}", claim.key));
+    let idempotency = idempotency.zip(scoped_key.as_deref()).map(|(claim, key)| {
+        IdempotencyClaim {
+            tool: "mailbox/file_reservation_paths",
+            key,
+            ..claim
+        }
+    });
+    create_file_reservations_impl(
+        cx,
+        pool,
+        project_id,
+        agent_id,
+        paths,
+        ttl_seconds,
+        exclusive,
+        reason,
+        idempotency,
+        Some(proof),
+    )
+    .await
+    .map(|outcome| restore_mailbox_idempotency_scope(outcome, public_claim))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17925,6 +18349,7 @@ async fn create_file_reservations_impl(
     exclusive: bool,
     reason: &str,
     idempotency: Option<IdempotencyClaim<'_>>,
+    actor_proof: Option<MessageSenderProof<'_>>,
 ) -> Outcome<IdempotentOutcome<Vec<FileReservationRow>>, DbError> {
     let lease_extension = ttl_seconds.saturating_mul(1_000_000);
 
@@ -17951,6 +18376,14 @@ async fn create_file_reservations_impl(
         let expires = now.saturating_add(lease_extension);
         let idempotency_expires_ts =
             now.saturating_add(idempotency_retention_secs().saturating_mul(1_000_000));
+
+        if let Some(proof) = actor_proof {
+            try_in_tx!(
+                cx,
+                &tracked,
+                ensure_mailbox_actor_in_tx(cx, &tracked, agent_id, proof).await
+            );
+        }
 
         // Idempotency key check (br-idempotency-keys-mutating-tools-h0x9k): a
         // matching prior key replays the original reservation rows without
@@ -18854,6 +19287,64 @@ pub fn release_reservations_with_replay_cutoffs<'a>(
 ) -> std::pin::Pin<
     Box<dyn std::future::Future<Output = Outcome<Vec<FileReservationRow>, DbError>> + Send + 'a>,
 > {
+    release_reservations_with_replay_cutoffs_and_actor(
+        cx,
+        pool,
+        project_id,
+        agent_id,
+        paths,
+        reservation_ids,
+        created_at_or_before,
+        agent_last_active_at_or_before,
+        None,
+    )
+}
+
+/// Release only the authenticated holder's selected active leases.
+///
+/// Both selection and final mutation recheck the caller. Token rotation between
+/// those transactions therefore cannot authorize the later write. Large filter
+/// sets retain the existing independently committed chunk behavior.
+pub async fn release_reservations_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    agent_id: i64,
+    paths: Option<&[&str]>,
+    reservation_ids: Option<&[i64]>,
+    proof: MessageSenderProof<'_>,
+) -> Outcome<Vec<FileReservationRow>, DbError> {
+    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof) {
+        return Outcome::Err(error);
+    }
+    release_reservations_with_replay_cutoffs_and_actor(
+        cx,
+        pool,
+        project_id,
+        agent_id,
+        paths,
+        reservation_ids,
+        None,
+        None,
+        Some(proof),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn release_reservations_with_replay_cutoffs_and_actor<'a>(
+    cx: &'a Cx,
+    pool: &'a DbPool,
+    project_id: i64,
+    agent_id: i64,
+    paths: Option<&'a [&'a str]>,
+    reservation_ids: Option<&'a [i64]>,
+    created_at_or_before: Option<i64>,
+    agent_last_active_at_or_before: Option<i64>,
+    actor_proof: Option<MessageSenderProof<'a>>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Outcome<Vec<FileReservationRow>, DbError>> + Send + 'a>,
+> {
     Box::pin(async move {
         // Avoid exceeding SQLite bind parameter limits by chunking very large filters.
         // Each chunk call uses the same logic below and commits independently.
@@ -18867,7 +19358,7 @@ pub fn release_reservations_with_replay_cutoffs<'a>(
                 ReleaseReservationChunkTarget::ReservationIds => {
                     if let Some(ids) = reservation_ids {
                         for chunk in ids.chunks(chunk_size) {
-                            let rows = match release_reservations_with_replay_cutoffs(
+                            let rows = match release_reservations_with_replay_cutoffs_and_actor(
                                 cx,
                                 pool,
                                 project_id,
@@ -18876,6 +19367,7 @@ pub fn release_reservations_with_replay_cutoffs<'a>(
                                 Some(chunk),
                                 created_at_or_before,
                                 agent_last_active_at_or_before,
+                                actor_proof,
                             )
                             .await
                             {
@@ -18891,7 +19383,7 @@ pub fn release_reservations_with_replay_cutoffs<'a>(
                 ReleaseReservationChunkTarget::Paths => {
                     if let Some(pats) = paths {
                         for chunk in pats.chunks(chunk_size) {
-                            let rows = match release_reservations_with_replay_cutoffs(
+                            let rows = match release_reservations_with_replay_cutoffs_and_actor(
                                 cx,
                                 pool,
                                 project_id,
@@ -18900,6 +19392,7 @@ pub fn release_reservations_with_replay_cutoffs<'a>(
                                 reservation_ids,
                                 created_at_or_before,
                                 agent_last_active_at_or_before,
+                                actor_proof,
                             )
                             .await
                             {
@@ -18932,6 +19425,13 @@ pub fn release_reservations_with_replay_cutoffs<'a>(
                 &tracked_conn,
                 begin_immediate_tx(cx, &tracked_conn).await
             );
+            if let Some(proof) = actor_proof {
+                try_in_tx!(
+                    cx,
+                    &tracked_conn,
+                    ensure_mailbox_actor_in_tx(cx, &tracked_conn, agent_id, proof).await
+                );
+            }
 
             let mut filter_sql = format!(
                 " WHERE project_id = ? AND agent_id = ? AND ({ACTIVE_RESERVATION_PREDICATE})"
@@ -19025,13 +19525,14 @@ pub fn release_reservations_with_replay_cutoffs<'a>(
             created_at_or_before,
             agent_last_active_at_or_before,
         };
-        let released_markers = match release_reservations_by_ids_with_constraints(
+        let released_markers = match release_reservations_by_ids_with_constraints_and_actor(
             cx,
             pool,
             &target_ids,
             ReleaseReservationExpiryConstraint::Any,
             Some(scope),
             None,
+            actor_proof.map(|proof| (agent_id, proof)),
         )
         .await
         {
@@ -19063,7 +19564,6 @@ async fn release_reservations_by_ids_matching_expiry(
 /// Internal release primitive that supports exact-match and cutoff-based
 /// expiry guards, plus transaction-time ownership/creation checks for scoped
 /// releases, durable release replay, and stale-cleanup evidence.
-#[allow(clippy::too_many_lines)]
 async fn release_reservations_by_ids_with_constraints(
     cx: &Cx,
     pool: &DbPool,
@@ -19071,6 +19571,28 @@ async fn release_reservations_by_ids_with_constraints(
     expiry_constraint: ReleaseReservationExpiryConstraint,
     scope: Option<ReleaseReservationScope>,
     stale_guard: Option<&StaleReservationReleaseGuard<'_>>,
+) -> Outcome<Vec<ReleasedReservationMarker>, DbError> {
+    release_reservations_by_ids_with_constraints_and_actor(
+        cx,
+        pool,
+        ids,
+        expiry_constraint,
+        scope,
+        stale_guard,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn release_reservations_by_ids_with_constraints_and_actor(
+    cx: &Cx,
+    pool: &DbPool,
+    ids: &[i64],
+    expiry_constraint: ReleaseReservationExpiryConstraint,
+    scope: Option<ReleaseReservationScope>,
+    stale_guard: Option<&StaleReservationReleaseGuard<'_>>,
+    actor: Option<(i64, MessageSenderProof<'_>)>,
 ) -> Outcome<Vec<ReleasedReservationMarker>, DbError> {
     if let Some(reason) = stale_release_request_cancellation(cx, stale_guard) {
         return Outcome::Cancelled(reason);
@@ -19099,6 +19621,13 @@ async fn release_reservations_by_ids_with_constraints(
         // v14), and every active-reservation read already depends on it, so
         // the release transaction runs no DDL of its own.
         try_in_tx!(cx, &tracked, begin_immediate_tx(cx, &tracked).await);
+        if let Some((agent_id, proof)) = actor {
+            try_in_tx!(
+                cx,
+                &tracked,
+                ensure_mailbox_actor_in_tx(cx, &tracked, agent_id, proof).await
+            );
+        }
         if let Some(reason) = stale_release_request_cancellation(cx, stale_guard) {
             rollback_tx(cx, &tracked).await;
             return Outcome::Cancelled(reason);
@@ -28432,6 +28961,484 @@ mod tests {
             Outcome::Panicked(payload) => std::panic::resume_unwind(Box::new(payload)),
         }
         (cx, pool, dir)
+    }
+
+    async fn mailbox_test_actor(
+        cx: &Cx,
+        pool: &DbPool,
+        project_id: i64,
+        name: &str,
+        token: &str,
+    ) -> AgentRow {
+        let agent = register_agent(
+            cx, pool, project_id, name, "codex-cli", "gpt-5", None, None, None,
+        )
+        .await
+        .into_result()
+        .unwrap();
+        update_agent_registration_token(cx, pool, agent.id.unwrap(), token)
+            .await
+            .into_result()
+            .unwrap();
+        agent
+    }
+
+    fn mailbox_test_proof<'a>(
+        project_id: i64,
+        name: &'a str,
+        token: &'a str,
+    ) -> MessageSenderProof<'a> {
+        MessageSenderProof::Token(AgentCredentialProof {
+            project_id,
+            agent_name: name,
+            registration_token: token,
+        })
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_reads_filter_before_limit_and_hide_bcc() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-reads.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-reads")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let recipient = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "recipient").await;
+            let blind = mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "blind").await;
+            let outsider = mailbox_test_actor(&cx, &pool, project_id, "CopperRidge", "outsider").await;
+            let sender_id = sender.id.unwrap();
+            let recipient_id = recipient.id.unwrap();
+            let proof = mailbox_test_proof(project_id, "RedFox", "recipient");
+            let first = create_message_with_recipients(
+                &cx, &pool, project_id, sender_id, "Visible", "visible body",
+                Some("conversation"), "normal", true, "[]",
+                &[(recipient_id, "to"), (blind.id.unwrap(), "bcc")],
+            )
+            .await
+            .into_result()
+            .unwrap();
+            create_message_with_recipients(
+                &cx, &pool, project_id, sender_id, "Private", "private body",
+                Some("conversation"), "normal", false, "[]", &[(outsider.id.unwrap(), "to")],
+            )
+            .await
+            .into_result()
+            .unwrap();
+
+            let inbox = fetch_inbox_with_actor_proof(
+                &cx, &pool, project_id, recipient_id, None, 10, true, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(inbox.len(), 1);
+            assert_eq!(inbox[0].message.id, first.id);
+            assert_eq!(inbox[0].message.body_md, "visible body");
+            let envelope: serde_json::Value =
+                serde_json::from_str(&inbox[0].message.recipients_json).unwrap();
+            assert!(envelope.get("bcc").is_none());
+            assert_eq!(envelope["to"], serde_json::json!(["RedFox"]));
+
+            for thread in ["conversation".to_string(), first.id.unwrap().to_string()] {
+                let rows = list_thread_messages_with_actor_proof(
+                    &cx, &pool, project_id, recipient_id, &thread, 1, proof,
+                )
+                .await
+                .into_result()
+                .unwrap();
+                assert_eq!(rows.len(), 1, "invisible newer mail cannot consume the limit");
+                assert_eq!(rows[0].id, first.id.unwrap());
+                let envelope: serde_json::Value =
+                    serde_json::from_str(&rows[0].recipients).unwrap();
+                assert!(envelope.get("bcc").is_none());
+            }
+            let sent = list_thread_messages_with_actor_proof(
+                &cx, &pool, project_id, sender_id, "conversation", 10,
+                mailbox_test_proof(project_id, "BlueLake", "sender"),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(sent.len(), 2);
+            let envelope: serde_json::Value = serde_json::from_str(&sent[0].recipients).unwrap();
+            assert_eq!(envelope["bcc"], serde_json::json!(["GreenStone"]));
+
+            let wrong = mailbox_test_proof(project_id, "RedFox", "wrong");
+            assert!(matches!(
+                fetch_inbox_with_actor_proof(
+                    &cx, &pool, project_id, recipient_id, None, 0, false, wrong,
+                ).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                list_thread_messages_with_actor_proof(
+                    &cx, &pool, project_id, recipient_id, "conversation", 10, wrong,
+                ).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                authenticate_mailbox_actor(&cx, &pool, project_id + 1, recipient_id, proof).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                authenticate_mailbox_actor(&cx, &pool, project_id, sender_id, proof).await,
+                Outcome::Err(_)
+            ));
+
+            let broadcast = create_message_with_recipients_topic(
+                &cx, &pool, project_id, sender_id, "Shared", "shared body",
+                Some("broadcast"), None, None, "normal", false, "[]", &[], Some("to"),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let shared = list_thread_messages_with_actor_proof(
+                &cx, &pool, project_id, recipient_id, "broadcast", 10, proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(shared.len(), 1);
+            assert_eq!(shared[0].id, broadcast.id.unwrap());
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_rechecks_rotation_and_lifecycle_before_ack_replay() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-ack.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-ack")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
+            let actor = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "old-token").await;
+            let actor_id = actor.id.unwrap();
+            let old = mailbox_test_proof(project_id, "RedFox", "old-token");
+            let message = create_message_with_recipients(
+                &cx, &pool, project_id, sender.id.unwrap(), "Receipt", "ack body",
+                None, "normal", true, "[]", &[(actor_id, "to")],
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let message_id = message.id.unwrap();
+            let claim = IdempotencyClaim {
+                project_id,
+                tool: "acknowledge_message",
+                key: "ack-once",
+                fingerprint: "ack-this-message",
+            };
+            authenticate_mailbox_actor(&cx, &pool, project_id, actor_id, old)
+                .await
+                .into_result()
+                .unwrap();
+            let first = acknowledge_message_with_actor_proof(
+                &cx, &pool, actor_id, message_id, old, Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let IdempotentOutcome::Fresh(timestamps) = first else {
+                panic!("the first acknowledgement must be fresh");
+            };
+            assert!(timestamps.0 > 0 && timestamps.1 > 0);
+            assert_eq!(
+                acknowledge_message_with_actor_proof(
+                    &cx, &pool, actor_id, message_id, old, Some(claim),
+                ).await.into_result().unwrap(),
+                IdempotentOutcome::Replayed(timestamps)
+            );
+
+            update_agent_registration_token(&cx, &pool, actor_id, "new-token")
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                acknowledge_message_with_actor_proof(
+                    &cx, &pool, actor_id, message_id, old, Some(claim),
+                ).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                fetch_inbox_with_actor_proof(
+                    &cx, &pool, project_id, actor_id, None, 10, true, old,
+                ).await,
+                Outcome::Err(_)
+            ));
+            let current = mailbox_test_proof(project_id, "RedFox", "new-token");
+            assert_eq!(
+                acknowledge_message_with_actor_proof(
+                    &cx, &pool, actor_id, message_id, current, Some(claim),
+                ).await.into_result().unwrap(),
+                IdempotentOutcome::Replayed(timestamps)
+            );
+            let inbox = fetch_inbox_with_actor_proof(
+                &cx, &pool, project_id, actor_id, None, 10, true, current,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(inbox[0].read_ts, Some(timestamps.0));
+            assert_eq!(inbox[0].ack_ts, Some(timestamps.1));
+            let session = MessageSenderProof::Session {
+                project_id,
+                agent_name: "RedFox",
+                inception_ts: actor.inception_ts,
+            };
+            authenticate_mailbox_actor(&cx, &pool, project_id, actor_id, session)
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                authenticate_mailbox_actor(
+                    &cx, &pool, project_id, actor_id,
+                    MessageSenderProof::Session {
+                        project_id,
+                        agent_name: "RedFox",
+                        inception_ts: actor.inception_ts.saturating_add(1),
+                    },
+                ).await,
+                Outcome::Err(_)
+            ));
+
+            set_agent_retired_at(&cx, &pool, actor_id, Some(now_micros()))
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                acknowledge_message_with_actor_proof(
+                    &cx, &pool, actor_id, message_id, current, Some(claim),
+                ).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                authenticate_mailbox_actor(&cx, &pool, project_id, actor_id, session).await,
+                Outcome::Err(_)
+            ));
+            set_agent_retired_at(&cx, &pool, actor_id, None)
+                .await
+                .into_result()
+                .unwrap();
+            deregister_agent(&cx, &pool, actor_id, now_micros())
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                authenticate_mailbox_actor(&cx, &pool, project_id, actor_id, current).await,
+                Outcome::Err(_)
+            ));
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_reservations_isolate_keys_and_recheck_release_authority() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-reservations.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-reservations")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let owner = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "old-owner").await;
+            let peer = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "peer").await;
+            let owner_id = owner.id.unwrap();
+            let peer_id = peer.id.unwrap();
+            let owner_proof = mailbox_test_proof(project_id, "BlueLake", "old-owner");
+            let peer_proof = mailbox_test_proof(project_id, "RedFox", "peer");
+            let claim = IdempotencyClaim {
+                project_id,
+                tool: "file_reservation_paths",
+                key: "same-client-key",
+                fingerprint: "same-fingerprint",
+            };
+            let first = create_file_reservations_with_actor_proof(
+                &cx, &pool, project_id, owner_id, &["src/**"], 3600, true, "owner",
+                owner_proof, Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let IdempotentOutcome::Fresh(first) = first else {
+                panic!("the first reservation must be fresh");
+            };
+            let owner_lease = first[0].id.unwrap();
+            let peer_rows = create_file_reservations_with_actor_proof(
+                &cx, &pool, project_id, peer_id, &["docs/**"], 3600, true, "peer",
+                peer_proof, Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let IdempotentOutcome::Fresh(peer_rows) = peer_rows else {
+                panic!("another actor's same raw key must create its own lease");
+            };
+            assert_eq!(peer_rows[0].agent_id, peer_id);
+            assert_ne!(peer_rows[0].id, Some(owner_lease));
+
+            let legacy_key = format!("mailbox/v1/{owner_id}/{}", claim.key);
+            let legacy = create_file_reservations_idempotent(
+                &cx, &pool, project_id, peer_id, &["legacy/**"], 3600, true, "legacy",
+                IdempotencyClaim { key: &legacy_key, ..claim },
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let IdempotentOutcome::Fresh(legacy) = legacy else {
+                panic!("legacy tools cannot collide with authenticated keys");
+            };
+            assert_eq!(legacy[0].agent_id, peer_id);
+            assert_eq!(legacy[0].path_pattern, "legacy/**");
+
+            let conflict = create_file_reservations_with_actor_proof(
+                &cx, &pool, project_id, owner_id, &["other/**"], 3600, true, "changed",
+                owner_proof, Some(IdempotencyClaim { fingerprint: "different", ..claim }),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let IdempotentOutcome::Conflict(conflict) = conflict else {
+                panic!("a changed request must conflict");
+            };
+            assert_eq!(conflict.tool, claim.tool);
+            assert_eq!(conflict.key, claim.key);
+            assert!(matches!(
+                create_file_reservations_with_actor_proof(
+                    &cx, &pool, project_id, peer_id, &["src/lib.rs"], 3600, true, "overlap",
+                    peer_proof, None,
+                ).await,
+                Outcome::Err(DbError::ResourceBusy(_))
+            ));
+            let foreign_release = release_reservations_with_actor_proof(
+                &cx, &pool, project_id, peer_id, None, Some(&[owner_lease]), peer_proof,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert!(foreign_release.is_empty());
+
+            update_agent_registration_token(&cx, &pool, owner_id, "new-owner")
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                create_file_reservations_with_actor_proof(
+                    &cx, &pool, project_id, owner_id, &["src/**"], 3600, true, "owner",
+                    owner_proof, Some(claim),
+                ).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                release_reservations_with_actor_proof(
+                    &cx, &pool, project_id, owner_id, None, Some(&[owner_lease]), owner_proof,
+                ).await,
+                Outcome::Err(_)
+            ));
+            // Simulate an already-selected id after credential rotation. The
+            // final per-id writer must independently reject stale authority.
+            assert!(matches!(
+                release_reservations_by_ids_with_constraints_and_actor(
+                    &cx,
+                    &pool,
+                    &[owner_lease],
+                    ReleaseReservationExpiryConstraint::Any,
+                    Some(ReleaseReservationScope {
+                        project_id,
+                        agent_id: owner_id,
+                        created_at_or_before: None,
+                        agent_last_active_at_or_before: None,
+                    }),
+                    None,
+                    Some((owner_id, owner_proof)),
+                ).await,
+                Outcome::Err(_)
+            ));
+            let active = list_file_reservations(&cx, &pool, project_id, true)
+                .await
+                .into_result()
+                .unwrap();
+            assert!(active.iter().any(|row| row.id == Some(owner_lease)));
+            let current = mailbox_test_proof(project_id, "BlueLake", "new-owner");
+            let replayed = create_file_reservations_with_actor_proof(
+                &cx, &pool, project_id, owner_id, &["src/**"], 3600, true, "owner",
+                current, Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let IdempotentOutcome::Replayed(replayed) = replayed else {
+                panic!("the current token may replay the original lease");
+            };
+            assert_eq!(replayed[0].id, Some(owner_lease));
+            set_agent_retired_at(&cx, &pool, owner_id, Some(now_micros()))
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                create_file_reservations_with_actor_proof(
+                    &cx, &pool, project_id, owner_id, &["src/**"], 3600, true, "owner",
+                    current, Some(claim),
+                ).await,
+                Outcome::Err(_)
+            ));
+            assert!(matches!(
+                release_reservations_with_actor_proof(
+                    &cx, &pool, project_id, owner_id, None, Some(&[owner_lease]), current,
+                ).await,
+                Outcome::Err(_)
+            ));
+            set_agent_retired_at(&cx, &pool, owner_id, None)
+                .await
+                .into_result()
+                .unwrap();
+            let released = release_reservations_with_actor_proof(
+                &cx, &pool, project_id, owner_id, None, Some(&[owner_lease]), current,
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].id, Some(owner_lease));
+            assert!(released[0].released_ts.is_some());
+            assert!(matches!(
+                create_file_reservations_with_actor_proof(
+                    &cx, &pool, project_id, peer_id, &["src/lib.rs"], 3600, true, "after release",
+                    peer_proof, None,
+                ).await,
+                Outcome::Ok(IdempotentOutcome::Fresh(_))
+            ));
+        });
+    }
+
+    #[test]
+    fn authenticated_mailbox_redaction_rejects_malformed_recipient_metadata() {
+        for malformed in ["not json", "[]", "null"] {
+            let mut recipients = malformed.to_string();
+            assert!(redact_mailbox_bcc(&mut recipients).is_err());
+        }
+        let mut recipients = r#"{"to":["RedFox"],"cc":[],"bcc":["GreenStone"]}"#.to_string();
+        redact_mailbox_bcc(&mut recipients).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&recipients).unwrap();
+        assert!(value.get("bcc").is_none());
+        assert_eq!(value["to"], serde_json::json!(["RedFox"]));
     }
 
     #[test]
