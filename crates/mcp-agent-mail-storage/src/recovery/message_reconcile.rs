@@ -75,7 +75,7 @@ impl RepairControl<'_> {
 
     #[track_caller]
     fn begin_at(self, path: &Path) -> crate::Result<crate::ArchiveMutationGuard> {
-        crate::ArchiveMutationGuard::begin_message_repair(path, || self.cancelled())
+        crate::ArchiveMutationGuard::begin_repair(path, || self.cancelled())
     }
 }
 

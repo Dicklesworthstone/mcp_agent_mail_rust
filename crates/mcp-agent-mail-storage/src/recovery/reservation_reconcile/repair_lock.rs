@@ -7,8 +7,9 @@
 //! Contention defers repair; it never authorizes breaking a live lock or
 //! publishing without ownership.
 //! Filesystem operations, registry access, and the admitted closure are not
-//! subject to a hard deadline. Repair callers first try the archive mutation
-//! fence with `try_begin_at`; the acquired native guard spans this lock scope.
+//! subject to a hard deadline. Repair callers admit the archive mutation fence
+//! before this scope: fresh reservation work uses `try_begin_at`, while retained
+//! retries request a bounded cooperative turn. The native guard spans this scope.
 
 use std::sync::TryLockError;
 use std::time::{Duration, Instant};

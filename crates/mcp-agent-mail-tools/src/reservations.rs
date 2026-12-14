@@ -4226,14 +4226,15 @@ mod tests {
             reservation_resolve_workspace_root(alias.to_str().expect("utf-8 path")),
             Some(std::fs::canonicalize(&real).expect("canonical root"))
         );
-        assert!(reservation_resolve_workspace_root(
-            scratch.join("missing").to_str().expect("utf-8 path")
-        ).is_none());
+        assert!(
+            reservation_resolve_workspace_root(
+                scratch.join("missing").to_str().expect("utf-8 path")
+            )
+            .is_none()
+        );
         let file = real.join("file.txt");
         std::fs::write(&file, b"not a workspace").expect("create file");
-        assert!(reservation_resolve_workspace_root(
-            file.to_str().expect("utf-8 path")
-        ).is_none());
+        assert!(reservation_resolve_workspace_root(file.to_str().expect("utf-8 path")).is_none());
 
         std::fs::remove_file(file).expect("remove test file");
         std::fs::remove_file(alias).expect("remove test symlink");

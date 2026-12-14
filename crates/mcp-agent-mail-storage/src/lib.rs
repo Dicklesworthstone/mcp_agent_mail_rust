@@ -10396,7 +10396,7 @@ fn publish_pending_recovery_state() -> bool {
         // Bounded, fair admission must not park the pool behind a checkpoint.
         // No paths have been claimed yet; a busy process-wide fence ends this
         // pass without consuming receipt/contact writers' lock budget.
-        let mutation = match ArchiveMutationGuard::begin_message_repair(&root, || false) {
+        let mutation = match ArchiveMutationGuard::begin_repair(&root, || false) {
             Ok(guard) => guard,
             Err(StorageError::LockContention { .. }) => return true,
             Err(error) => {

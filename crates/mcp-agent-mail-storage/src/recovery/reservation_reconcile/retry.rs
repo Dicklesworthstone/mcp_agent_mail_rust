@@ -13,7 +13,7 @@ mod checkpoint;
 
 const MAX_RETRY_IDS: usize = 1024;
 const RETRY_IDS_PER_BATCH: usize = 8;
-const RETRY_REPAIRS_PER_BATCH: usize = 2;
+const RETRY_ADMISSIONS_PER_BATCH: usize = 2;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const PRIORITY_ROWS_PER_PAGE: usize = 128;
 
@@ -166,6 +166,7 @@ struct PassControl<'a> {
     generation: Option<Option<&'a str>>,
     stop: &'a AtomicBool,
     verification: &'a mut PassVerification,
+    retry_admissions: usize,
 }
 
 // History already walks a bounded primary-key page. Priority must bound the
@@ -291,12 +292,19 @@ fn attempt(
                     "reservation reconciliation source generation changed; rescan required".into(),
                 ));
             }
+            let admission = if queue.contains(id) {
+                control.retry_admissions += 1;
+                ReleaseAdmission::RetainedRetry(control.stop)
+            } else {
+                ReleaseAdmission::Immediate
+            };
             let result = publish_release(
                 cx,
                 pool,
                 config,
                 &source,
                 ReleaseTargets::WithOwnedAliases,
+                admission,
                 &mut attempted,
                 &mut archive_state,
                 control.verification,
@@ -501,6 +509,7 @@ fn run_batch(
         generation: expected_generation,
         stop,
         verification: &mut verification,
+        retry_admissions: 0,
     };
     let due = cursor.retries.due(Instant::now());
     let mut selected_count = i64::try_from(due.len()).expect("bounded retry selection");
@@ -511,7 +520,10 @@ fn run_batch(
             report.interrupted = true;
             return Ok(finish(report, &cursor.retries));
         }
-        if report.attempted >= RETRY_REPAIRS_PER_BATCH {
+        // A busy fence refuses before a write is attempted. Bound admission
+        // waits independently, so contention cannot spend eight 50 ms waits
+        // in one pass or consume the fresh-discovery lanes' publication slots.
+        if control.retry_admissions >= RETRY_ADMISSIONS_PER_BATCH {
             report.budget_exhausted = true;
             break;
         }
@@ -1521,6 +1533,7 @@ mod tests {
                     config,
                     &source,
                     ReleaseTargets::WithOwnedAliases,
+                    ReleaseAdmission::Immediate,
                     &mut attempted,
                     &mut ReservationArchiveState::default(),
                     &mut PassVerification::default(),
@@ -1545,6 +1558,7 @@ mod tests {
                         &mut PassControl {
                             identity: &pool.sqlite_identity_key(),
                             generation: None,
+                            retry_admissions: 0,
                             stop: &AtomicBool::new(false),
                             verification: &mut PassVerification::default(),
                         },
@@ -1663,6 +1677,7 @@ mod tests {
                     &mut PassControl {
                         identity: &pool.sqlite_identity_key(),
                         generation: None,
+                        retry_admissions: 0,
                         stop: &AtomicBool::new(false),
                         verification: &mut PassVerification::default(),
                     },
@@ -2041,6 +2056,7 @@ mod tests {
                     config,
                     &source,
                     ReleaseTargets::WithOwnedAliases,
+                    ReleaseAdmission::Immediate,
                     &mut false,
                     &mut ReservationArchiveState::default(),
                     &mut PassVerification::default(),
@@ -2263,6 +2279,317 @@ mod tests {
                     .unwrap(),
                 81
             );
+        });
+    }
+
+    fn recurring_fence_contention_converges_before_the_next_publisher(direct: bool) {
+        use std::sync::{Arc, mpsc};
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            for id in 402..562 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES({id}, 71, 81, 'active/{id}.rs', 1, 'active', 1000000, 9000000, NULL)"
+                )).unwrap();
+            }
+            drop(conn);
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            let (path, before) = super::super::tests::seed_artifact(config, &source, "aabb", false);
+            let relative = "projects/project/file_reservations/id-401-gaabb.json";
+            crate::flush_async_commits();
+            crate::commit_paths_with_retry(
+                &config.storage_root,
+                config,
+                "test: stale reservation release",
+                &[relative],
+            )
+            .unwrap();
+            let repo = Repository::open(&config.storage_root).unwrap();
+            let head_before = repo.head().unwrap().target();
+
+            let writer_root = config.storage_root.clone();
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (opening_tx, opening_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let finished = Arc::new(AtomicBool::new(false));
+            let writer_finished = Arc::clone(&finished);
+            let writer = std::thread::spawn(move || {
+                let admit = || {
+                    if direct {
+                        crate::admit_direct_publication(
+                            &writer_root,
+                            Instant::now() + Duration::from_secs(1),
+                            &mut || false,
+                        )
+                        .unwrap()
+                    } else {
+                        crate::ArchiveMutationGuard::begin_at(&writer_root)
+                    }
+                };
+                let held = admit();
+                ready_tx.send(()).unwrap();
+                opening_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) == 0
+                    && !writer_finished.load(Ordering::Acquire)
+                    && Instant::now() < deadline
+                {
+                    std::thread::yield_now();
+                }
+                let registered = crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0;
+                drop(held);
+                if registered {
+                    // Exercise the real publisher's reacquisition, including
+                    // its bounded give-way window. If it barges ahead, retain
+                    // this second hold until the repair reports its outcome;
+                    // a later release cannot accidentally satisfy the test.
+                    let second = admit();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drop(second);
+                }
+                registered
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+            let stop = AtomicBool::new(false);
+            let mut cursor = ReservationReconcileCursor::default();
+            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (first.repaired, first.deferred_transient, first.retry_len),
+                (0, 1, 1)
+            );
+            let retry_started = Instant::now();
+            let repeated = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (
+                    repeated.repaired,
+                    repeated.deferred_transient,
+                    repeated.retry_len
+                ),
+                (0, 1, 1)
+            );
+            let retry = cursor.retries.pending.front().unwrap();
+            assert_eq!((retry.id, retry.attempts), (401, 1));
+            assert!(
+                retry.ready_at >= retry_started + Duration::from_secs(1),
+                "repeated pressure must back off"
+            );
+            assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+
+            // Make the not-yet-due observation independent of slow test hosts.
+            // The backoff formula itself is covered by the virtual-time tests.
+            cursor.retries.pending.front_mut().unwrap().ready_at = Instant::now() + MAX_BACKOFF;
+            let cooling = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (
+                    cooling.repaired,
+                    cooling.deferred_transient,
+                    cooling.retry_len
+                ),
+                (0, 0, 1)
+            );
+            assert_eq!(fs::read(&path).unwrap(), before);
+            assert_eq!(repo.head().unwrap().target(), head_before);
+            assert!(cursor.history.after > 401 && cursor.history.after < 561);
+
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw(
+                "UPDATE file_reservations SET reason='after repeated fence contention' WHERE id=401",
+            )
+            .unwrap();
+            drop(conn);
+            cursor.retries.pending.front_mut().unwrap().ready_at = Instant::now();
+            opening_tx.send(()).unwrap();
+            let resumed = run(cx, pool, config, &mut cursor, &stop);
+            finished.store(true, Ordering::Release);
+            let _ = release_tx.send(());
+            let registered = writer.join().unwrap();
+            assert!(
+                registered,
+                "the retained release must request a repair turn"
+            );
+            let resumed = resumed.unwrap();
+            assert_eq!(
+                (resumed.repaired, resumed.retry_len, resumed.deferred),
+                (1, 0, 0)
+            );
+            assert!(cursor.history.after > 401 && cursor.history.after < 561);
+            assert!(resumed.scanned <= usize::try_from(IDS_PER_BATCH).unwrap());
+            assert!(resumed.attempted <= MAX_REPAIRS_PER_BATCH);
+
+            let artifact = read_artifact(&path).unwrap().unwrap();
+            assert_eq!(artifact.value["reason"], "after repeated fence contention");
+            assert_eq!(artifact.value["operator_note"], "preserve this note");
+            assert_eq!(
+                artifact.value["released_ts"],
+                source.artifact["released_ts"]
+            );
+            let tree = head_tree(&repo).unwrap().unwrap();
+            assert_eq!(
+                committed_artifact(&repo, Some(&tree), relative)
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                artifact.bytes
+            );
+            let repaired_head = repo.head().unwrap().target();
+            assert_ne!(repaired_head, head_before);
+            let mut fresh = ReservationReconcileCursor::default();
+            let unchanged = run(cx, pool, config, &mut fresh, &stop).unwrap();
+            assert_eq!(
+                (unchanged.repaired, unchanged.retry_len, unchanged.deferred),
+                (0, 0, 0)
+            );
+            assert_eq!(fs::read(&path).unwrap(), artifact.bytes);
+            assert_eq!(repo.head().unwrap().target(), repaired_head);
+            assert_eq!(crate::archive_mutations_active(), 0);
+            assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+            assert_eq!(crate::DIRECT_FENCE_WAITERS.load(Ordering::Acquire), 0);
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            assert_eq!(
+                conn.query_sync(
+                    "SELECT released_ts FROM file_reservations WHERE id=401",
+                    &[]
+                )
+                .unwrap()[0]
+                    .get_as::<Option<i64>>(0)
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                conn.query_sync(
+                    "SELECT released_ts FROM file_reservation_releases WHERE reservation_id=401",
+                    &[]
+                )
+                .unwrap()[0]
+                    .get_as::<i64>(0)
+                    .unwrap(),
+                5_000_000
+            );
+        });
+    }
+
+    #[test]
+    fn recurring_release_contention_converges_before_background_reacquisition() {
+        recurring_fence_contention_converges_before_the_next_publisher(false);
+    }
+
+    #[test]
+    fn recurring_release_contention_converges_before_direct_reacquisition() {
+        recurring_fence_contention_converges_before_the_next_publisher(true);
+    }
+
+    #[test]
+    fn retained_release_admissions_are_bounded_before_any_publication_succeeds() {
+        use std::sync::mpsc;
+
+        super::super::tests::fixture(|cx, pool, config| {
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            for id in 402..404 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES({id}, 71, 81, 'released/{id}.rs', 1, 'released', 1000000, 9000000, 5000000)"
+                )).unwrap();
+            }
+            drop(conn);
+            crate::ensure_archive(config, "project").unwrap();
+            crate::flush_async_commits();
+            let mut cursor = ReservationReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                ..Default::default()
+            };
+            for id in 401..404 {
+                assert!(cursor.retries.defer(id, Instant::now()));
+            }
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let owner = std::thread::spawn(move || {
+                crate::with_archive_snapshot_publication_fence(|| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                });
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let stop = AtomicBool::new(false);
+            let blocked = run(cx, pool, config, &mut cursor, &stop);
+            release_tx.send(()).unwrap();
+            owner.join().unwrap();
+            let blocked = blocked.unwrap();
+            assert_eq!((blocked.scanned, blocked.deferred_transient), (2, 2));
+            assert_eq!(
+                (blocked.attempted, blocked.repaired, blocked.retry_len),
+                (0, 0, 3)
+            );
+            assert!(blocked.budget_exhausted);
+            assert_eq!(
+                cursor
+                    .retries
+                    .pending
+                    .iter()
+                    .map(|retry| (retry.id, retry.attempts))
+                    .collect::<Vec<_>>(),
+                [(403, 0), (401, 1), (402, 1)],
+                "unattempted work must retain its turn ahead of cooling retries"
+            );
+            let directory = config
+                .storage_root
+                .join("projects/project/file_reservations");
+            for id in 401..404 {
+                assert!(
+                    !directory
+                        .join(reservation_artifact_filename(Some("aabb"), id))
+                        .exists()
+                );
+            }
+            assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+            for retry in &mut cursor.retries.pending {
+                retry.ready_at = Instant::now();
+            }
+            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((first.repaired, first.deferred, first.retry_len), (2, 0, 1));
+            for (id, published) in [(403, true), (401, true), (402, false)] {
+                assert_eq!(
+                    directory
+                        .join(reservation_artifact_filename(Some("aabb"), id))
+                        .exists(),
+                    published,
+                    "the unattempted release must publish before cooling retries"
+                );
+            }
+            let second = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (second.repaired, second.deferred, second.retry_len),
+                (1, 0, 0)
+            );
+            let repo = Repository::open(&config.storage_root).unwrap();
+            let tree = head_tree(&repo).unwrap().unwrap();
+            for id in 401..404 {
+                let name = reservation_artifact_filename(Some("aabb"), id);
+                let artifact = read_artifact(&directory.join(&name)).unwrap().unwrap();
+                assert_eq!(artifact.value["id"], id);
+                assert_eq!(artifact.value["db_generation"], "aabb");
+                assert_eq!(timestamp(&artifact.value["released_ts"]), Some(5_000_000));
+                assert_eq!(
+                    committed_artifact(
+                        &repo,
+                        Some(&tree),
+                        &format!("projects/project/file_reservations/{name}")
+                    )
+                    .unwrap()
+                    .unwrap()
+                    .bytes,
+                    artifact.bytes
+                );
+            }
+            let repaired_head = repo.head().unwrap().target();
+            let mut fresh = ReservationReconcileCursor::default();
+            let idle = run(cx, pool, config, &mut fresh, &stop).unwrap();
+            assert_eq!(
+                (idle.attempted, idle.repaired, idle.deferred, idle.retry_len),
+                (0, 0, 0, 0)
+            );
+            assert_eq!(repo.head().unwrap().target(), repaired_head);
+            assert_eq!(crate::archive_mutations_active(), 0);
+            assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
         });
     }
 

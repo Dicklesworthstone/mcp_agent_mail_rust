@@ -1,4 +1,4 @@
-//! Nonblocking admission to the existing archive mutation protocol.
+//! Bounded admission to the existing archive mutation protocol.
 //!
 //! Terminal repair already holds a database write-activity lease. Waiting for
 //! an archive writer here would retain that lease behind an unrelated stalled
@@ -6,8 +6,9 @@
 //! mutation epoch. Successful admission returns the ordinary guard, including
 //! its persisted epoch edges, reentrant depth, diagnostics and unwind cleanup.
 //! Maintenance can request a short cancellable opening without holding a
-//! connection or database admission. Actual terminal publication still uses
-//! one nonblocking attempt after reading the source.
+//! connection or database admission. Retained maintenance retries can request
+//! another bounded turn after source preparation. Fresh reservation discovery
+//! and targeted closeout remain nonblocking.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -93,15 +94,12 @@ impl ArchiveMutationGuard {
         try_begin_checked(path, cancelled)
     }
 
-    /// Give a deferred message a short, cancellation-aware chance to enter the
-    /// native fence. Every attempt remains a try-lock; no project lock, fence,
-    /// epoch or SQLite connection is held while waiting. Background publishers
+    /// Give deferred repair a short, cancellation-aware chance to enter the
+    /// native fence. Every attempt remains a try-lock; no project lock, fence
+    /// or mutation epoch is held while waiting. Background and direct publishers
     /// observe the waiter and yield their usual bounded admission window.
     #[track_caller]
-    pub(crate) fn begin_message_repair(
-        path: &Path,
-        mut cancelled: impl FnMut() -> bool,
-    ) -> Result<Self> {
+    pub(crate) fn begin_repair(path: &Path, mut cancelled: impl FnMut() -> bool) -> Result<Self> {
         let deadline = Instant::now() + REPAIR_WAIT_BUDGET;
         let mut waiting = None;
         loop {
@@ -379,13 +377,13 @@ mod tests {
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let started = Instant::now();
-        let deferred = ArchiveMutationGuard::begin_message_repair(root.path(), || false);
+        let deferred = ArchiveMutationGuard::begin_repair(root.path(), || false);
         let waited = started.elapsed();
         assert!(matches!(deferred, Err(StorageError::LockContention { .. })));
         assert!(waited >= Duration::from_millis(50));
         assert!(waited < Duration::from_secs(1), "{waited:?}");
         assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
-        let cancelled = ArchiveMutationGuard::begin_message_repair(root.path(), || {
+        let cancelled = ArchiveMutationGuard::begin_repair(root.path(), || {
             crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
         });
         assert!(matches!(cancelled, Err(StorageError::Io(ref error))
@@ -396,7 +394,7 @@ mod tests {
         assert!(crate::archive_publication_fence_holder().is_some());
         release_tx.send(()).unwrap();
         owner.join().unwrap().unwrap();
-        drop(ArchiveMutationGuard::begin_message_repair(root.path(), || false).unwrap());
+        drop(ArchiveMutationGuard::begin_repair(root.path(), || false).unwrap());
         assert_eq!(tracking().0, 0);
         assert_eq!(crate::archive_mutations_active(), 0);
     }
@@ -428,7 +426,7 @@ mod tests {
             finished_tx.send(()).unwrap();
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let repair = ArchiveMutationGuard::begin_message_repair(root.path(), || false)
+        let repair = ArchiveMutationGuard::begin_repair(root.path(), || false)
             .expect("background reacquisition must admit bounded message repair");
         assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
         assert_eq!(tracking().0, 1);
@@ -478,7 +476,7 @@ mod tests {
             drop(second);
         });
         ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let repair = ArchiveMutationGuard::begin_message_repair(root.path(), || false);
+        let repair = ArchiveMutationGuard::begin_repair(root.path(), || false);
         let admitted = repair.is_ok();
         drop(repair);
         release_tx.send(()).unwrap();
@@ -522,7 +520,7 @@ mod tests {
         let repair_order = std::sync::Arc::clone(&order);
         let repair = std::thread::spawn(move || {
             let mut paused = false;
-            let admitted = ArchiveMutationGuard::begin_message_repair(&repair_root, || {
+            let admitted = ArchiveMutationGuard::begin_repair(&repair_root, || {
                 if !paused && crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0 {
                     paused = true;
                     repair_waiting_tx.send(()).unwrap();

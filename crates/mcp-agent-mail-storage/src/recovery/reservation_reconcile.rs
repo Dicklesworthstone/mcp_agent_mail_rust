@@ -679,6 +679,11 @@ enum ReleaseTargets {
     WithOwnedAliases,
 }
 
+enum ReleaseAdmission<'a> {
+    Immediate,
+    RetainedRetry(&'a AtomicBool),
+}
+
 /// Discovery and decoded project identity belong to one bounded batch, never
 /// to the scan cursor. Neither cached value authorizes an artifact write: the
 /// source, paths, HEAD, project bytes and target bytes are observed again under
@@ -1024,6 +1029,7 @@ fn publish_release(
     config: &Config,
     original: &ReleaseSource,
     targets: ReleaseTargets,
+    admission: ReleaseAdmission<'_>,
     attempted: &mut bool,
     archive_state: &mut ReservationArchiveState,
     verification: &mut PassVerification,
@@ -1038,8 +1044,20 @@ fn publish_release(
     let mut conn = Some(conn);
     // Keep typed admission failures until the scheduler has distinguished
     // retryable contention from conflicting source/archive evidence.
-    let mutation = repair_lock::try_begin_at(cx, &config.storage_root)
-        .map_err(ReleaseFailure::publication_admission)?;
+    let mutation = match admission {
+        ReleaseAdmission::Immediate => repair_lock::try_begin_at(cx, &config.storage_root),
+        // Only retained debt requests a cooperative turn. Ordinary discovery
+        // and request-path closeout still refuse a busy fence immediately.
+        // Preserve checkout-before-fence ordering; this source connection is
+        // retained for at most the bounded admission wait, never an unbounded
+        // fence lock. The live release is reread after admission below.
+        ReleaseAdmission::RetainedRetry(stop) => {
+            crate::ArchiveMutationGuard::begin_repair(&config.storage_root, || {
+                stop.load(Ordering::Acquire) || cx.checkpoint().is_err()
+            })
+        }
+    }
+    .map_err(ReleaseFailure::publication_admission)?;
     let archive = crate::ensure_archive(config, &original.project_slug)?;
     let mut source_transient = false;
     let result = repair_lock::with_repair_lock(cx, &archive, || {
@@ -1292,6 +1310,7 @@ pub fn reconcile_released_reservation(
         config,
         &source,
         ReleaseTargets::StableOnly,
+        ReleaseAdmission::Immediate,
         &mut false,
         &mut archive_state,
         &mut PassVerification::default(),
@@ -1318,9 +1337,12 @@ fn log_release_decision(
 ///
 /// A pass selects at most 32 IDs and attempts at most four publications across
 /// retained retries, unexpired releases and finite history. Retries consume at
-/// most eight selected IDs and two write attempts, leaving both scan lanes a
-/// write slot. With no retry work the original two-priority/two-history split
-/// remains. Duplicate scan IDs cannot bypass retry cooldown or publish twice.
+/// most eight selected IDs and two bounded fence admissions (50 ms each),
+/// leaving both scan lanes a write slot. With no retry work the original
+/// two-priority/two-history split remains. Duplicate scan IDs cannot bypass
+/// retry cooldown or publish twice. Retained retries register for the same
+/// cooperative execution opportunities as message repair; contention never
+/// authorizes breaking a live fence or discarding unrepaired release debt.
 /// A busy global fence ends the pass after retaining the first blocked ID.
 /// Further passes probe that fence before revisiting any ID while it is held.
 ///
@@ -1492,6 +1514,7 @@ mod tests {
                     &worker_config,
                     &source,
                     ReleaseTargets::WithOwnedAliases,
+                    ReleaseAdmission::Immediate,
                     &mut false,
                     &mut ReservationArchiveState::default(),
                     &mut PassVerification::default(),
@@ -2143,6 +2166,7 @@ mod tests {
                     config,
                     &source,
                     ReleaseTargets::WithOwnedAliases,
+                    ReleaseAdmission::Immediate,
                     &mut false,
                     &mut ReservationArchiveState::default(),
                     &mut PassVerification::default(),

@@ -27466,7 +27466,9 @@ mod tests {
 
         write_id_floor_canonical_message(&storage_root, "archived-project", 9001);
 
-        let (drift, advance) = pool.check_startup_archive().expect("inspect startup archive");
+        let (drift, advance) = pool
+            .check_startup_archive()
+            .expect("inspect startup archive");
         assert_eq!(drift.state, crate::MailboxArchiveDriftState::ArchiveAhead);
         assert_eq!(drift.archive_latest_message_id, Some(9001));
         assert_eq!(advance, None, "reconciliation must precede floor repair");
