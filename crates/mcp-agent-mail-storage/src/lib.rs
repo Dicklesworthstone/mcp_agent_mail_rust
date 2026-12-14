@@ -1956,7 +1956,8 @@ pub fn write_op_sync_direct_with_cancel(
         project_slug,
         config,
         reservations,
-    } = op {
+    } = op
+    {
         if direct_write_skipped_for_disk_pressure() {
             return DirectArchiveWrite::SkippedDiskCritical;
         }

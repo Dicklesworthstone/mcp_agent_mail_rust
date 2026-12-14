@@ -203,11 +203,11 @@ jobs:
           set -euo pipefail
           cargo test --locked -p mcp-agent-mail-storage --no-default-features --features portable --lib recovery::active_reservations::retry::checkpoint::tests:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/checkpoint-evidence/active-checkpoint.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/checkpoint-evidence/active-checkpoint.log"
-      - name: Test adjacent terminal reservation checkpoint lifecycle
+      - name: Test terminal reservation convergence and checkpoint lifecycle
         if: always()
         run: |
           set -euo pipefail
-          cargo test --locked -p mcp-agent-mail-storage --no-default-features --features portable --lib recovery::reservation_reconcile::retry::checkpoint::tests:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/checkpoint-evidence/reservation-checkpoint.log"
+          cargo test --locked -p mcp-agent-mail-storage --no-default-features --features portable --lib recovery::reservation_reconcile:: -- --nocapture 2>&1 | tee "$RUNNER_TEMP/checkpoint-evidence/reservation-checkpoint.log"
           grep -Eq 'test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored;' "$RUNNER_TEMP/checkpoint-evidence/reservation-checkpoint.log"
       - name: Verify qualification left the sources unchanged
         if: always()

@@ -13,6 +13,7 @@ mod checkpoint;
 
 const MAX_RETRY_IDS: usize = 1024;
 const RETRY_IDS_PER_BATCH: usize = 8;
+const RETRY_REPAIRS_PER_BATCH: usize = 2;
 const RETRY_ADMISSIONS_PER_BATCH: usize = 2;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const PRIORITY_ROWS_PER_PAGE: usize = 128;
@@ -292,7 +293,7 @@ fn attempt(
                     "reservation reconciliation source generation changed; rescan required".into(),
                 ));
             }
-            let admission = if queue.contains(id) {
+            let admission = if control.generation.is_some() && queue.contains(id) {
                 control.retry_admissions += 1;
                 ReleaseAdmission::RetainedRetry(control.stop)
             } else {
@@ -474,8 +475,10 @@ fn run_batch(
     if cursor.retries.fence_blocked {
         // GH#428: one stalled publisher blocks *all* releases. Do not rotate
         // through the FIFO or discover more debt while it still owns the
-        // fence. This probe grants no authority: publish_release must still
-        // acquire the real guard and revalidate the live source.
+        // fence. Request a bounded cooperative opening so back-to-back native
+        // publishers cannot starve this probe. It grants no authority, holds
+        // no source lease/connection, and stamps no mutation epoch; publication
+        // still acquires the real guard and revalidates the live source.
         if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
             report.interrupted = true;
             return Ok(finish(report, &cursor.retries));
@@ -501,6 +504,8 @@ fn run_batch(
             return Ok(finish(report, &cursor.retries));
         }
         cursor.retries.fence_blocked = false;
+        #[cfg(test)]
+        tests::observe_boundary(tests::Boundary::FenceReady);
     }
     let source_identity = cursor.source_identity.clone();
     let mut verification = PassVerification::for_batch();
@@ -523,7 +528,9 @@ fn run_batch(
         // A busy fence refuses before a write is attempted. Bound admission
         // waits independently, so contention cannot spend eight 50 ms waits
         // in one pass or consume the fresh-discovery lanes' publication slots.
-        if control.retry_admissions >= RETRY_ADMISSIONS_PER_BATCH {
+        if report.attempted >= RETRY_REPAIRS_PER_BATCH
+            || control.retry_admissions >= RETRY_ADMISSIONS_PER_BATCH
+        {
             report.budget_exhausted = true;
             break;
         }
@@ -657,6 +664,7 @@ mod tests {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Boundary {
+        FenceReady,
         Selection(bool),
         Attempt(i64),
         Verification {
@@ -2310,6 +2318,8 @@ mod tests {
             let writer_root = config.storage_root.clone();
             let (ready_tx, ready_rx) = mpsc::channel();
             let (opening_tx, opening_rx) = mpsc::channel();
+            let (observed_ready_tx, observed_ready_rx) = mpsc::channel();
+            let (second_ready_tx, second_ready_rx) = mpsc::channel();
             let (release_tx, release_rx) = mpsc::channel();
             let finished = Arc::new(AtomicBool::new(false));
             let writer_finished = Arc::clone(&finished);
@@ -2318,7 +2328,7 @@ mod tests {
                     if direct {
                         crate::admit_direct_publication(
                             &writer_root,
-                            Instant::now() + Duration::from_secs(1),
+                            Instant::now() + Duration::from_secs(5),
                             &mut || false,
                         )
                         .unwrap()
@@ -2329,68 +2339,102 @@ mod tests {
                 let held = admit();
                 ready_tx.send(()).unwrap();
                 opening_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) == 0
-                    && !writer_finished.load(Ordering::Acquire)
-                    && Instant::now() < deadline
-                {
-                    std::thread::yield_now();
-                }
-                let registered = crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0;
+                let wait_for_repair = || {
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) == 0
+                        && !writer_finished.load(Ordering::Acquire)
+                        && Instant::now() < deadline
+                    {
+                        std::thread::yield_now();
+                    }
+                    crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) != 0
+                };
+                let readiness_registered = wait_for_repair();
                 drop(held);
-                if registered {
-                    // Exercise the real publisher's reacquisition, including
-                    // its bounded give-way window. If it barges ahead, retain
-                    // this second hold until the repair reports its outcome;
-                    // a later release cannot accidentally satisfy the test.
-                    let second = admit();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                    drop(second);
+                if !readiness_registered {
+                    return (false, false);
                 }
-                registered
+                observed_ready_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+                // Consume the readiness opening before source preparation.
+                // That observation must not substitute for real admission.
+                let second = admit();
+                second_ready_tx.send(()).unwrap();
+                let publication_registered = wait_for_repair();
+                drop(second);
+                if publication_registered {
+                    // Exercise the native reacquisition after a second busy
+                    // window. If this publisher barges ahead of the actual
+                    // release, keep its third hold until the pass reports;
+                    // later cleanup cannot accidentally satisfy the test.
+                    let third = admit();
+                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                    drop(third);
+                }
+                (readiness_registered, publication_registered)
             });
             ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
             let stop = AtomicBool::new(false);
             let mut cursor = ReservationReconcileCursor::default();
-            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
-            assert_eq!(
-                (first.repaired, first.deferred_transient, first.retry_len),
-                (0, 1, 1)
-            );
-            let retry_started = Instant::now();
-            let repeated = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            let first = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
             assert_eq!(
                 (
-                    repeated.repaired,
-                    repeated.deferred_transient,
-                    repeated.retry_len
+                    first.scanned,
+                    first.repaired,
+                    first.deferred_transient,
+                    first.retry_len
                 ),
-                (0, 1, 1)
+                (1, 0, 1, 1)
             );
+            assert!(first.publication_fence_busy);
+            assert_eq!(cursor.history.after, 401);
             let retry = cursor.retries.pending.front().unwrap();
-            assert_eq!((retry.id, retry.attempts), (401, 1));
-            assert!(
-                retry.ready_at >= retry_started + Duration::from_secs(1),
-                "repeated pressure must back off"
-            );
-            assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
-
-            // Make the not-yet-due observation independent of slow test hosts.
-            // The backoff formula itself is covered by the virtual-time tests.
-            cursor.retries.pending.front_mut().unwrap().ready_at = Instant::now() + MAX_BACKOFF;
-            let cooling = run(cx, pool, config, &mut cursor, &stop).unwrap();
-            assert_eq!(
+            let pending_before = (retry.id, retry.attempts, retry.ready_at);
+            assert_eq!((retry.id, retry.attempts), (401, 0));
+            let positions = |cursor: &ReservationReconcileCursor| {
                 (
-                    cooling.repaired,
-                    cooling.deferred_transient,
-                    cooling.retry_len
-                ),
-                (0, 0, 1)
-            );
+                    cursor.priority.after,
+                    cursor.priority.ceiling,
+                    cursor.history.after,
+                    cursor.history.ceiling,
+                )
+            };
+            let positions_before = positions(&cursor);
+            let epoch_before = crate::archive_mutation_epoch();
+            let stamp_path = config
+                .storage_root
+                .join(".git")
+                .join(crate::ARCHIVE_EPOCH_FILE_NAME);
+            let stamp_before = fs::read(&stamp_path).unwrap();
+            for _ in 0..3 {
+                let repeated = cursor
+                    .reconcile_checkpointed(cx, pool, config, &stop)
+                    .unwrap();
+                assert!(repeated.publication_fence_busy);
+                assert_eq!(
+                    (
+                        repeated.scanned,
+                        repeated.attempted,
+                        repeated.repaired,
+                        repeated.deferred,
+                        repeated.retry_len
+                    ),
+                    (0, 0, 0, 0, 1)
+                );
+                assert!(!repeated.scan_advanced);
+                let retry = cursor.retries.pending.front().unwrap();
+                assert_eq!((retry.id, retry.attempts, retry.ready_at), pending_before);
+                assert_eq!(positions(&cursor), positions_before);
+                assert_eq!(crate::archive_mutation_epoch(), epoch_before);
+                assert_eq!(fs::read(&stamp_path).unwrap(), stamp_before);
+                assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+            }
             assert_eq!(fs::read(&path).unwrap(), before);
             assert_eq!(repo.head().unwrap().target(), head_before);
-            assert!(cursor.history.after > 401 && cursor.history.after < 561);
 
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
             conn.execute_raw(
@@ -2398,17 +2442,32 @@ mod tests {
             )
             .unwrap();
             drop(conn);
-            cursor.retries.pending.front_mut().unwrap().ready_at = Instant::now();
+            let readiness_observed = Arc::new(AtomicBool::new(false));
+            let observer_readiness = Arc::clone(&readiness_observed);
+            let observer = ObserveBoundary::new(move |boundary| {
+                if boundary == Boundary::FenceReady {
+                    assert!(!observer_readiness.swap(true, Ordering::AcqRel));
+                    assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+                    observed_ready_tx.send(()).unwrap();
+                    second_ready_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .unwrap();
+                }
+            });
             opening_tx.send(()).unwrap();
-            let resumed = run(cx, pool, config, &mut cursor, &stop);
+            let resumed = cursor.reconcile_checkpointed(cx, pool, config, &stop);
+            drop(observer);
             finished.store(true, Ordering::Release);
             let _ = release_tx.send(());
-            let registered = writer.join().unwrap();
-            assert!(
-                registered,
-                "the retained release must request a repair turn"
+            let registrations = writer.join().unwrap();
+            assert_eq!(
+                registrations,
+                (true, true),
+                "readiness and actual publication each need a cooperative turn"
             );
+            assert!(readiness_observed.load(Ordering::Acquire));
             let resumed = resumed.unwrap();
+            assert!(!resumed.publication_fence_busy);
             assert_eq!(
                 (resumed.repaired, resumed.retry_len, resumed.deferred),
                 (1, 0, 0)
@@ -2481,8 +2540,6 @@ mod tests {
 
     #[test]
     fn retained_release_admissions_are_bounded_before_any_publication_succeeds() {
-        use std::sync::mpsc;
-
         super::super::tests::fixture(|cx, pool, config| {
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
             for id in 402..404 {
@@ -2491,7 +2548,7 @@ mod tests {
                 )).unwrap();
             }
             drop(conn);
-            crate::ensure_archive(config, "project").unwrap();
+            let archive = crate::ensure_archive(config, "project").unwrap();
             crate::flush_async_commits();
             let mut cursor = ReservationReconcileCursor {
                 source_identity: pool.sqlite_identity_key(),
@@ -2500,20 +2557,19 @@ mod tests {
             for id in 401..404 {
                 assert!(cursor.retries.defer(id, Instant::now()));
             }
-            let (ready_tx, ready_rx) = mpsc::channel();
-            let (release_tx, release_rx) = mpsc::channel();
-            let owner = std::thread::spawn(move || {
-                crate::with_archive_snapshot_publication_fence(|| {
-                    ready_tx.send(()).unwrap();
-                    release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                });
-            });
-            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // Shared-fence refusal stops after one ID. Hold only this
+            // project's real mutex to exercise the separate two-admission
+            // budget while unrelated publication remains available.
+            let process = crate::archive_process_lock(&archive).unwrap();
+            let held = process.lock().unwrap();
             let stop = AtomicBool::new(false);
-            let blocked = run(cx, pool, config, &mut cursor, &stop);
-            release_tx.send(()).unwrap();
-            owner.join().unwrap();
+            let blocked = cursor.reconcile_checkpointed(cx, pool, config, &stop);
+            drop(held);
             let blocked = blocked.unwrap();
+            assert!(
+                !blocked.publication_fence_busy,
+                "project contention is local"
+            );
             assert_eq!((blocked.scanned, blocked.deferred_transient), (2, 2));
             assert_eq!(
                 (blocked.attempted, blocked.repaired, blocked.retry_len),
@@ -2544,7 +2600,9 @@ mod tests {
             for retry in &mut cursor.retries.pending {
                 retry.ready_at = Instant::now();
             }
-            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            let first = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
             assert_eq!((first.repaired, first.deferred, first.retry_len), (2, 0, 1));
             for (id, published) in [(403, true), (401, true), (402, false)] {
                 assert_eq!(
@@ -2555,7 +2613,9 @@ mod tests {
                     "the unattempted release must publish before cooling retries"
                 );
             }
-            let second = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            let second = cursor
+                .reconcile_checkpointed(cx, pool, config, &stop)
+                .unwrap();
             assert_eq!(
                 (second.repaired, second.deferred, second.retry_len),
                 (1, 0, 0)

@@ -1337,11 +1337,12 @@ fn log_release_decision(
 ///
 /// A pass selects at most 32 IDs and attempts at most four publications across
 /// retained retries, unexpired releases and finite history. Retries consume at
-/// most eight selected IDs and two bounded fence admissions (50 ms each),
+/// most eight selected IDs and two writes. The checkpointed maintenance owner
+/// also caps retained retries at two bounded fence admissions (50 ms each),
 /// leaving both scan lanes a write slot. With no retry work the original
 /// two-priority/two-history split remains. Duplicate scan IDs cannot bypass
-/// retry cooldown or publish twice. Retained retries register for the same
-/// cooperative execution opportunities as message repair; contention never
+/// retry cooldown or publish twice. Retained maintenance retries register for
+/// the same cooperative execution opportunities as message repair; contention never
 /// authorizes breaking a live fence or discarding unrepaired release debt.
 /// A busy global fence ends the pass after retaining the first blocked ID.
 /// Further passes probe that fence before revisiting any ID while it is held.
