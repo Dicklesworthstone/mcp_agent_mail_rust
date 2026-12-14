@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet};
 
 const ERROR_PREFIX: &str = "send idempotency recovery refused: ";
 const METADATA_BATCH_ROWS: usize = 128;
+const MAILBOX_SEND_TOOL: &str = "mailbox/send_message";
+const MAILBOX_RESERVATION_TOOL: &str = "mailbox/file_reservation_paths";
 // Public keys allow 255 Unicode characters (up to 1020 UTF-8 bytes). The DB
 // accepts opaque fingerprints, so leave room beyond the usual 64 hex bytes.
 const MAX_CLAIM_METADATA_BYTES: i64 = 4096;
@@ -125,7 +127,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     if !query(
         source,
         "SELECT 1 AS invalid FROM idempotency_keys \
-         WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths') \
+         WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
+                        'mailbox/send_message', 'mailbox/file_reservation_paths') \
            AND typeof(expires_ts) <> 'integer' LIMIT 1",
         &[],
     )?
@@ -136,7 +139,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     recovery.has_live_claims = !query(
         source,
         "SELECT 1 AS live FROM idempotency_keys \
-         WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths') \
+         WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
+                        'mailbox/send_message', 'mailbox/file_reservation_paths') \
            AND expires_ts >= ? LIMIT 1",
         &[Value::BigInt(cutoff)],
     )?
@@ -150,7 +154,8 @@ pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
     if query(
         source,
         "SELECT 1 AS live FROM idempotency_keys \
-         WHERE tool IN ('send_message', 'reply_message') AND expires_ts >= ? LIMIT 1",
+         WHERE tool IN ('send_message', 'reply_message', 'mailbox/send_message') \
+           AND expires_ts >= ? LIMIT 1",
         &[Value::BigInt(cutoff)],
     )?
     .is_empty()
@@ -246,6 +251,49 @@ fn verify_sender(
         ));
     }
     Ok(())
+}
+
+/// Actor-scoped keys contain a database identity, unlike opaque tool keys.
+/// Translate that identity only after proving the same project/name mapping.
+/// The client suffix stays opaque, including slashes, Unicode and an empty key.
+fn mapped_mailbox_claim_key(
+    source: &impl SyncQuery,
+    target: &impl SyncQuery,
+    key: &str,
+    source_scope: i64,
+    target_scope: i64,
+    agent_ids: &HashMap<i64, i64>,
+) -> DbResult<(i64, String)> {
+    let (actor, suffix) = key
+        .strip_prefix("mailbox/v1/")
+        .and_then(|key| key.split_once('/'))
+        .ok_or_else(|| refusal("mailbox actor key", "missing versioned actor prefix"))?;
+    let source_actor = actor
+        .parse::<i64>()
+        .map_err(|_| refusal("mailbox actor key", "actor is not a positive integer"))?;
+    if source_actor <= 0 || actor != source_actor.to_string() {
+        return Err(refusal(
+            "mailbox actor key",
+            "actor prefix is not a canonical positive identity",
+        ));
+    }
+    let target_actor = mapped_id(agent_ids, source_actor, "mailbox actor")?;
+    verify_sender(
+        source,
+        target,
+        source_actor,
+        target_actor,
+        source_scope,
+        target_scope,
+    )?;
+    let target_key = format!("mailbox/v1/{target_actor}/{suffix}");
+    if i64::try_from(target_key.len()).unwrap_or(i64::MAX) > MAX_CLAIM_METADATA_BYTES {
+        return Err(refusal(
+            "mailbox actor key",
+            "mapped key exceeds the recovery metadata bound",
+        ));
+    }
+    Ok((source_actor, target_key))
 }
 
 #[derive(Deserialize, PartialEq, Eq)]
@@ -696,6 +744,7 @@ fn mapped_reservation_result(
     raw: &str,
     source_scope: i64,
     target_scope: i64,
+    expected_source_owner: Option<i64>,
     agent_ids: &HashMap<i64, i64>,
     reservation_ids: &HashMap<i64, i64>,
     coalesced_reservation_targets: &HashSet<i64>,
@@ -711,13 +760,15 @@ fn mapped_reservation_result(
         .ok_or_else(|| refusal("reservation result", "expected a JSON array"))?;
     if receipts.is_empty() {
         // [] is a committed empty grant, not an absent claim. Retaining it needs
-        // only the verified project scope and prevents a retry from acquiring
-        // leases after the original request's conflicts have disappeared.
+        // only the verified project scope for ordinary tools. Actor-scoped
+        // claims also verify the key's holder before entering this helper.
+        // Neither may acquire leases on retry after old conflicts disappear.
         return Ok(result);
     }
     let source_schema = reservation_schema(source)?;
     let target_schema = reservation_schema(target)?;
-    let source_owner = receipts.first().map(|receipt| receipt.agent_id);
+    let source_owner =
+        expected_source_owner.or_else(|| receipts.first().map(|receipt| receipt.agent_id));
     for (mut receipt, object) in receipts.into_iter().zip(objects) {
         if receipt.project_id != source_scope || Some(receipt.agent_id) != source_owner {
             return Err(refusal(
@@ -769,6 +820,8 @@ fn mapped_reservation_result(
 /// Other tools have different recorded-result and request-identity contracts.
 /// A reply additionally requires its exact numeric parent to retain the same
 /// identity. Its opaque fingerprint is never rewritten during an id remap.
+/// Authenticated mailbox claims also remap their actor-key prefix and bind the
+/// recorded message sender or every grant holder to that verified actor.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn salvage_send_claims(
     source: &impl SyncQuery,
@@ -831,7 +884,8 @@ pub fn salvage_send_claims(
                  typeof(expires_ts) AS expires_type, typeof(created_ts) AS created_type, \
                  length(CAST(result_json AS BLOB)) AS result_bytes \
                  FROM idempotency_keys \
-                 WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths') \
+                 WHERE tool IN ('send_message', 'reply_message', 'file_reservation_paths', \
+                                'mailbox/send_message', 'mailbox/file_reservation_paths') \
                    AND expires_ts >= ?{continuation} \
                  ORDER BY idempotency_keys.project_id, idempotency_keys.tool, idempotency_keys.idempotency_key \
                  LIMIT {METADATA_BATCH_ROWS}"
@@ -854,7 +908,11 @@ pub fn salvage_send_claims(
             let tool = field!(row, "tool", String);
             if !matches!(
                 tool.as_str(),
-                "send_message" | "reply_message" | "file_reservation_paths"
+                "send_message"
+                    | "reply_message"
+                    | "file_reservation_paths"
+                    | MAILBOX_SEND_TOOL
+                    | MAILBOX_RESERVATION_TOOL
             ) {
                 return Err(refusal("claim metadata", "unexpected mutation tool"));
             }
@@ -902,13 +960,33 @@ pub fn salvage_send_claims(
             let raw = field!(one(&original, "recorded result")?, "result_json", String);
             let target_scope = mapped_id(project_ids, source_scope, "claim project")?;
             verify_project(source, target, source_scope, target_scope)?;
-            let result = if tool == "file_reservation_paths" {
+            let (source_actor, target_key) =
+                if matches!(tool.as_str(), MAILBOX_SEND_TOOL | MAILBOX_RESERVATION_TOOL) {
+                    let (actor, mapped_key) = mapped_mailbox_claim_key(
+                        source,
+                        target,
+                        &key,
+                        source_scope,
+                        target_scope,
+                        agent_ids,
+                    )?;
+                    (Some(actor), mapped_key)
+                } else {
+                    (None, key.clone())
+                };
+            // `after` retains the original source key: translating its actor
+            // prefix must not skip or repeat source rows on the next page.
+            let result = if matches!(
+                tool.as_str(),
+                "file_reservation_paths" | MAILBOX_RESERVATION_TOOL
+            ) {
                 mapped_reservation_result(
                     source,
                     target,
                     &raw,
                     source_scope,
                     target_scope,
+                    source_actor,
                     agent_ids,
                     reservation_ids,
                     &coalesced_reservation_targets,
@@ -918,6 +996,12 @@ pub fn salvage_send_claims(
                 // fields are rejected before building the editable JSON object.
                 let mut receipt: MessageRow = serde_json::from_str(&raw)
                     .map_err(|error| refusal("recorded result", error))?;
+                if source_actor.is_some_and(|actor| actor != receipt.sender_id) {
+                    return Err(refusal(
+                        "mailbox message actor",
+                        "recorded sender differs from the actor-scoped key",
+                    ));
+                }
                 verify_message(source, &receipt, false, recovery.source_has_topic)?;
 
                 let target_project =
@@ -985,7 +1069,7 @@ pub fn salvage_send_claims(
                     &[
                         Value::BigInt(target_scope),
                         Value::Text(tool),
-                        Value::Text(key),
+                        Value::Text(target_key),
                         Value::Text(fingerprint),
                         Value::Text(result),
                         Value::BigInt(created),
@@ -1219,6 +1303,421 @@ mod tests {
             coalesced,
             &recovery,
         )
+    }
+
+    fn record_mailbox_claim(
+        conn: &CanonicalDbConn,
+        tool: &str,
+        key: &str,
+        raw: &str,
+        expires: i64,
+    ) {
+        conn.execute_sync(
+            "INSERT INTO idempotency_keys \
+             (project_id, tool, idempotency_key, payload_fingerprint, result_json, created_ts, expires_ts) \
+             VALUES (101, ?, ?, 'mailbox-fingerprint', ?, 1, ?)",
+            &[
+                Value::Text(tool.to_string()),
+                Value::Text(key.to_string()),
+                Value::Text(raw.to_string()),
+                Value::BigInt(expires),
+            ],
+        )
+        .unwrap();
+    }
+
+    fn empty_grant_mailbox(project: i64, actor: i64, peer: i64) -> CanonicalDbConn {
+        let conn = CanonicalDbConn::open_memory().unwrap();
+        // Empty grants need identity authority, but neither messages nor leases.
+        conn.execute_raw(
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT, human_key TEXT); \
+             CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT); \
+             CREATE TABLE idempotency_keys \
+             (project_id INTEGER, tool TEXT, idempotency_key TEXT, payload_fingerprint TEXT, \
+              result_json TEXT, created_ts INTEGER, expires_ts INTEGER, \
+              PRIMARY KEY (project_id, tool, idempotency_key));",
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO projects VALUES (?, 'mailbox', '/mailbox')",
+            &[Value::BigInt(project)],
+        )
+        .unwrap();
+        for (id, name) in [(actor, "RedFox"), (peer, "BlueLake")] {
+            conn.execute_sync(
+                "INSERT INTO agents VALUES (?, ?, ?)",
+                &[
+                    Value::BigInt(id),
+                    Value::BigInt(project),
+                    Value::Text(name.to_string()),
+                ],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    #[test]
+    fn mailbox_reservation_receipt_remaps_actor_key_and_preserves_release_history() {
+        let (source, target, original) = reservation_mailboxes();
+        let key = "mailbox/v1/102/retry/界";
+        let mut expected = serde_json::json!([original]);
+        expected[0]["future_result_field"] = serde_json::json!({"preserve": [2, 1]});
+        record_mailbox_claim(
+            &source,
+            MAILBOX_RESERVATION_TOOL,
+            key,
+            &expected.to_string(),
+            i64::MAX,
+        );
+        assert!(inspect_source(&source).unwrap().has_live_claims);
+        // An ordinary client may use the same spelling as the mapped key.
+        // Its separate tool namespace and opaque key must stay untouched.
+        record_reservation(
+            &source,
+            &expected.to_string(),
+            "mailbox/v1/2/retry/界",
+            i64::MAX,
+        );
+        restore_reservations(
+            &source,
+            &target,
+            &HashMap::from([(105, 5)]),
+            &HashSet::new(),
+        )
+        .unwrap();
+        let rows = target
+            .query_sync(
+                "SELECT tool, idempotency_key, result_json, payload_fingerprint, created_ts, expires_ts \
+                 FROM idempotency_keys ORDER BY tool",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            rows[0].get_as::<String>(0).unwrap(),
+            "file_reservation_paths"
+        );
+        assert_eq!(
+            rows[1].get_as::<String>(0).unwrap(),
+            MAILBOX_RESERVATION_TOOL
+        );
+        for row in &rows {
+            assert_eq!(row.get_as::<String>(1).unwrap(), "mailbox/v1/2/retry/界");
+        }
+        expected[0]["id"] = JsonValue::from(5);
+        expected[0]["project_id"] = JsonValue::from(1);
+        expected[0]["agent_id"] = JsonValue::from(2);
+        assert_eq!(
+            serde_json::from_str::<JsonValue>(&rows[1].get_as::<String>(2).unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(rows[1].get_as::<String>(3).unwrap(), "mailbox-fingerprint");
+        assert_eq!(rows[1].get_as::<i64>(4).unwrap(), 1);
+        assert_eq!(rows[1].get_as::<i64>(5).unwrap(), i64::MAX);
+        let state = target
+            .query_sync(
+                "SELECT r.revision, r.reason, l.released_ts \
+                 FROM file_reservations r JOIN file_reservation_releases l ON l.reservation_id = r.id \
+                 WHERE r.id = 5",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(state[0].get_as::<i64>(0).unwrap(), 3);
+        assert_eq!(state[0].get_as::<String>(1).unwrap(), "newer intent");
+        assert_eq!(state[0].get_as::<i64>(2).unwrap(), 77);
+        assert_eq!(
+            source
+                .query_sync(
+                    "SELECT idempotency_key FROM idempotency_keys WHERE tool = ?",
+                    &[Value::Text(MAILBOX_RESERVATION_TOOL.to_string())],
+                )
+                .unwrap()[0]
+                .get_as::<String>(0)
+                .unwrap(),
+            key
+        );
+    }
+
+    #[test]
+    fn mailbox_send_receipt_remaps_actor_key_and_keeps_frozen_message() {
+        let (source, original) = mailbox(100, true);
+        let (target, _) = mailbox(0, true);
+        let mut expected = serde_json::to_value(&original).unwrap();
+        expected["future_result_field"] = serde_json::json!(["preserve", "order"]);
+        record_mailbox_claim(
+            &source,
+            MAILBOX_SEND_TOOL,
+            "mailbox/v1/102/message/é",
+            &expected.to_string(),
+            i64::MAX,
+        );
+        let recovery = inspect_source(&source).unwrap();
+        assert!(recovery.has_live_claims);
+        assert!(recovery.source_has_topic);
+        restore(&source, &target).unwrap();
+        let rows = target
+            .query_sync(
+                "SELECT tool, idempotency_key, result_json, payload_fingerprint, created_ts, expires_ts \
+                 FROM idempotency_keys",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get_as::<String>(0).unwrap(), MAILBOX_SEND_TOOL);
+        assert_eq!(
+            rows[0].get_as::<String>(1).unwrap(),
+            "mailbox/v1/2/message/é"
+        );
+        expected["id"] = JsonValue::from(4);
+        expected["project_id"] = JsonValue::from(1);
+        expected["sender_id"] = JsonValue::from(2);
+        assert_eq!(
+            serde_json::from_str::<JsonValue>(&rows[0].get_as::<String>(2).unwrap()).unwrap(),
+            expected
+        );
+        assert_eq!(rows[0].get_as::<String>(3).unwrap(), "mailbox-fingerprint");
+        assert_eq!(rows[0].get_as::<i64>(4).unwrap(), 1);
+        assert_eq!(rows[0].get_as::<i64>(5).unwrap(), i64::MAX);
+    }
+
+    #[test]
+    fn mailbox_claims_refuse_malformed_actor_keys_and_mismatched_result_owners() {
+        for tool in [MAILBOX_RESERVATION_TOOL, MAILBOX_SEND_TOOL] {
+            for key in [
+                "plain-key",
+                "mailbox/v2/102/key",
+                "mailbox/v1/0/key",
+                "mailbox/v1/-102/key",
+                "mailbox/v1/+102/key",
+                "mailbox/v1/0102/key",
+                "mailbox/v1/9223372036854775808/key",
+                "mailbox/v1/102",
+                "mailbox/v1//key",
+                "mailbox/v1/999/key",
+                "mailbox/v1/103/key",
+            ] {
+                let (source, target, reservation) = reservation_mailboxes();
+                let raw = if tool == MAILBOX_SEND_TOOL {
+                    serde_json::to_string(&parent_message(&source, 104, true).unwrap()).unwrap()
+                } else {
+                    serde_json::json!([reservation]).to_string()
+                };
+                record_mailbox_claim(&source, tool, key, &raw, i64::MAX);
+                let error = restore_reservations(
+                    &source,
+                    &target,
+                    &HashMap::from([(105, 5)]),
+                    &HashSet::new(),
+                )
+                .unwrap_err();
+                assert!(is_refusal(&error), "{tool}, {key}: {error}");
+                assert!(
+                    target
+                        .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                        .unwrap()
+                        .is_empty(),
+                    "refused authority must not create a retry key"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mailbox_empty_grants_require_proven_actor_identity() {
+        for damaged in [
+            "source_name",
+            "target_name",
+            "source_project",
+            "target_project",
+            "missing_source_actor",
+            "missing_target_actor",
+            "unmapped_actor",
+        ] {
+            let source = empty_grant_mailbox(101, 102, 103);
+            let target = empty_grant_mailbox(1, 2, 3);
+            let mut agent_ids = HashMap::from([(102, 2), (103, 3)]);
+            match damaged {
+                "source_name" => source
+                    .execute_raw("UPDATE agents SET name = 'OtherAgent' WHERE id = 102")
+                    .unwrap(),
+                "target_name" => target
+                    .execute_raw("UPDATE agents SET name = 'OtherAgent' WHERE id = 2")
+                    .unwrap(),
+                "source_project" => source
+                    .execute_raw("UPDATE agents SET project_id = 999 WHERE id = 102")
+                    .unwrap(),
+                "target_project" => target
+                    .execute_raw("UPDATE agents SET project_id = 999 WHERE id = 2")
+                    .unwrap(),
+                "missing_source_actor" => source
+                    .execute_raw("DELETE FROM agents WHERE id = 102")
+                    .unwrap(),
+                "missing_target_actor" => target
+                    .execute_raw("DELETE FROM agents WHERE id = 2")
+                    .unwrap(),
+                _ => {
+                    agent_ids.remove(&102);
+                }
+            }
+            record_mailbox_claim(
+                &source,
+                MAILBOX_RESERVATION_TOOL,
+                "mailbox/v1/102/empty",
+                "[]",
+                i64::MAX,
+            );
+            let recovery = inspect_source(&source).unwrap();
+            let error = salvage_send_claims(
+                &source,
+                &target,
+                &HashMap::from([(101, 1)]),
+                &agent_ids,
+                &HashMap::new(),
+                &HashMap::new(),
+                &HashSet::new(),
+                &recovery,
+            )
+            .unwrap_err();
+            assert!(is_refusal(&error), "{damaged}: {error}");
+            assert!(
+                target
+                    .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn mailbox_empty_grant_pagination_uses_source_keys_and_keeps_opaque_suffixes() {
+        let source = empty_grant_mailbox(101, 102, 103);
+        let target = empty_grant_mailbox(1, 2, 3);
+        for index in 0..=METADATA_BATCH_ROWS {
+            record_mailbox_claim(
+                &source,
+                MAILBOX_RESERVATION_TOOL,
+                &format!("mailbox/v1/102/page/{index:03}/é"),
+                "[]",
+                i64::MAX,
+            );
+        }
+        // The raw suffix is opaque; an empty suffix was accepted by the
+        // authenticated DB entrypoint and must not be discarded on recovery.
+        for key in ["mailbox/v1/102/", "mailbox/v1/103/page/000/é"] {
+            record_mailbox_claim(&source, MAILBOX_RESERVATION_TOOL, key, "[]", i64::MAX);
+        }
+        // Expired malformed authority must not hide valid live claims.
+        record_mailbox_claim(&source, MAILBOX_RESERVATION_TOOL, "expired", "not JSON", 1);
+        restore_reservations(&source, &target, &HashMap::new(), &HashSet::new()).unwrap();
+        let rows = target
+            .query_sync("SELECT idempotency_key, result_json FROM idempotency_keys ORDER BY idempotency_key", &[])
+            .unwrap();
+        let mut expected = vec!["mailbox/v1/2/".to_string()];
+        expected.extend(
+            (0..=METADATA_BATCH_ROWS).map(|index| format!("mailbox/v1/2/page/{index:03}/é")),
+        );
+        expected.push("mailbox/v1/3/page/000/é".to_string());
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.get_as::<String>(0).unwrap())
+                .collect::<Vec<_>>(),
+            expected,
+            "remapping 102 to 2 must not change the source's page boundary"
+        );
+        assert!(
+            rows.iter()
+                .all(|row| row.get_as::<String>(1).unwrap() == "[]")
+        );
+    }
+
+    #[test]
+    fn mailbox_claim_collisions_refuse_and_allow_the_merge_transaction_to_roll_back() {
+        let source = empty_grant_mailbox(101, 102, 103);
+        let target = empty_grant_mailbox(1, 2, 3);
+        for key in ["mailbox/v1/102/a-new", "mailbox/v1/102/z-collision"] {
+            record_mailbox_claim(&source, MAILBOX_RESERVATION_TOOL, key, "[]", i64::MAX);
+        }
+        target
+            .execute_sync(
+                "INSERT INTO idempotency_keys VALUES \
+                 (1, ?, 'mailbox/v1/2/z-collision', 'incumbent-fingerprint', '[]', 2, ?)",
+                &[
+                    Value::Text(MAILBOX_RESERVATION_TOOL.to_string()),
+                    Value::BigInt(i64::MAX),
+                ],
+            )
+            .unwrap();
+        let snapshot = || {
+            target
+                .query_sync(
+                    "SELECT * FROM idempotency_keys ORDER BY idempotency_key",
+                    &[],
+                )
+                .unwrap()
+                .into_iter()
+                .map(|row| row.values().cloned().collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let before = snapshot();
+        target.execute_raw("BEGIN").unwrap();
+        let error =
+            restore_reservations(&source, &target, &HashMap::new(), &HashSet::new()).unwrap_err();
+        assert!(is_refusal(&error));
+        assert!(error.to_string().contains("insert mapped claim"));
+        assert_eq!(
+            snapshot().len(),
+            2,
+            "the earlier claim reached this transaction"
+        );
+        target.execute_raw("ROLLBACK").unwrap();
+        assert_eq!(
+            snapshot(),
+            before,
+            "a collision must never overwrite or partially merge keys"
+        );
+    }
+
+    #[test]
+    fn mailbox_claims_reject_invalid_retention_and_mapped_key_growth() {
+        for tool in [MAILBOX_RESERVATION_TOOL, MAILBOX_SEND_TOOL] {
+            let source = empty_grant_mailbox(101, 102, 103);
+            record_mailbox_claim(&source, tool, "mailbox/v1/102/expiry", "[]", 1);
+            assert!(!inspect_source(&source).unwrap().has_live_claims);
+            source
+                .execute_raw("UPDATE idempotency_keys SET expires_ts = 'not-a-time'")
+                .unwrap();
+            let error = inspect_source(&source).err().expect("malformed expiry");
+            assert!(is_refusal(&error));
+            assert!(error.to_string().contains("retention"));
+        }
+
+        let source = empty_grant_mailbox(101, 102, 103);
+        let target = empty_grant_mailbox(1, i64::MAX, 3);
+        let prefix = "mailbox/v1/102/";
+        let max_bytes = usize::try_from(MAX_CLAIM_METADATA_BYTES).unwrap();
+        let key = format!("{prefix}{}", "x".repeat(max_bytes - prefix.len()));
+        record_mailbox_claim(&source, MAILBOX_RESERVATION_TOOL, &key, "[]", i64::MAX);
+        let recovery = inspect_source(&source).unwrap();
+        let error = salvage_send_claims(
+            &source,
+            &target,
+            &HashMap::from([(101, 1)]),
+            &HashMap::from([(102, i64::MAX)]),
+            &HashMap::new(),
+            &HashMap::new(),
+            &HashSet::new(),
+            &recovery,
+        )
+        .unwrap_err();
+        assert!(is_refusal(&error));
+        assert!(error.to_string().contains("mapped key exceeds"));
+        assert!(
+            target
+                .query_sync("SELECT 1 FROM idempotency_keys", &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

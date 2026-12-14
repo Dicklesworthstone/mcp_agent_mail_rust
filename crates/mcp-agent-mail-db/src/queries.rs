@@ -10146,9 +10146,14 @@ async fn ensure_mailbox_actor_in_tx(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     }
-    ensure_agents_active_in_tx(cx, tracked, &[agent_id], Some(actor_proof_project_id(proof)))
-        .await
-        .map(|_| ())
+    ensure_agents_active_in_tx(
+        cx,
+        tracked,
+        &[agent_id],
+        Some(actor_proof_project_id(proof)),
+    )
+    .await
+    .map(|_| ())
 }
 
 /// Check a caller's current credential and lifecycle in one database snapshot.
@@ -10432,6 +10437,126 @@ pub async fn create_message_with_recipients_with_sender_proof(
     project_mailbox: Option<&str>,
     contacts: Option<MessageContactScope>,
     sender_proof: Option<MessageSenderProof<'_>>,
+    idempotency: Option<IdempotencyClaim<'_>>,
+) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+    create_message_with_recipients_authorized_impl(
+        cx,
+        pool,
+        project_id,
+        sender_id,
+        subject,
+        body_md,
+        thread_id,
+        topic,
+        reply_to,
+        importance,
+        ack_required,
+        attachments,
+        recipients,
+        project_mailbox,
+        contacts,
+        sender_proof.map(MessageAdmissionProof::Sender),
+        idempotency,
+    )
+    .await
+}
+
+/// Send plain mail to named recipients in the authenticated caller's project.
+///
+/// Caller credentials and active lifecycle are checked before both insertion
+/// and idempotent replay. Fresh delivery enforces the same contact policy as
+/// ordinary local mail. Claims use the canonical `send_message` tool name;
+/// stored keys are isolated by actor and from ordinary tool clients. The host
+/// supplies the normalized request fingerprint and handles archive publication.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_message_with_recipients_with_actor_proof(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    sender_id: i64,
+    subject: &str,
+    body_md: &str,
+    thread_id: Option<&str>,
+    topic: Option<&str>,
+    importance: &str,
+    ack_required: bool,
+    recipients: &[(i64, &str)],
+    proof: MessageSenderProof<'_>,
+    idempotency: Option<IdempotencyClaim<'_>>,
+) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+    if let Err(error) = validate_mailbox_actor_scope(project_id, sender_id, proof)
+        .and_then(|()| validate_actor_idempotency_scope(project_id, "send_message", idempotency))
+    {
+        return Outcome::Err(error);
+    }
+    if recipients.is_empty()
+        || recipients
+            .iter()
+            .any(|(id, kind)| *id <= 0 || !matches!(*kind, "to" | "cc" | "bcc"))
+    {
+        return Outcome::Err(DbError::invalid(
+            "recipients",
+            "An authenticated send requires named to, cc, or bcc recipients.",
+        ));
+    }
+    let public_claim = idempotency;
+    let scoped_key = idempotency.map(|claim| format!("mailbox/v1/{sender_id}/{}", claim.key));
+    let idempotency = idempotency
+        .zip(scoped_key.as_deref())
+        .map(|(claim, key)| IdempotencyClaim {
+            tool: "mailbox/send_message",
+            key,
+            ..claim
+        });
+    create_message_with_recipients_authorized_impl(
+        cx,
+        pool,
+        project_id,
+        sender_id,
+        subject,
+        body_md,
+        thread_id,
+        topic,
+        None,
+        importance,
+        ack_required,
+        "[]",
+        recipients,
+        None,
+        Some(MessageContactScope::SameProject),
+        Some(MessageAdmissionProof::MailboxActor(proof)),
+        idempotency,
+    )
+    .await
+    .map(|outcome| restore_mailbox_idempotency_scope(outcome, public_claim))
+}
+
+/// Different callers share one write engine while retaining their admission
+/// contract. Embedded actors require active lifecycle even for a saved result.
+#[derive(Clone, Copy)]
+enum MessageAdmissionProof<'a> {
+    Sender(MessageSenderProof<'a>),
+    MailboxActor(MessageSenderProof<'a>),
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn create_message_with_recipients_authorized_impl(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    sender_id: i64,
+    subject: &str,
+    body_md: &str,
+    thread_id: Option<&str>,
+    topic: Option<&str>,
+    reply_to: Option<i64>,
+    importance: &str,
+    ack_required: bool,
+    attachments: &str,
+    recipients: &[(i64, &str)],
+    project_mailbox: Option<&str>,
+    contacts: Option<MessageContactScope>,
+    sender_proof: Option<MessageAdmissionProof<'_>>,
     idempotency: Option<IdempotencyClaim<'_>>,
 ) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
     if let Some(MessageContactScope::CrossProject(scope)) = contacts
@@ -11185,7 +11310,7 @@ async fn create_message_with_recipients_tx(
     recipients: &[(i64, &str)],
     project_mailbox: Option<&str>,
     contacts: Option<MessageContactScope>,
-    sender_proof: Option<MessageSenderProof<'_>>,
+    sender_proof: Option<MessageAdmissionProof<'_>>,
     now: i64,
     archive_seed: Option<i64>,
     idempotency: Option<IdempotencyClaim<'_>>,
@@ -11197,11 +11322,15 @@ async fn create_message_with_recipients_tx(
     // another message since preflight. Recheck in every MVCC attempt, before
     // even pruning idempotency records or replaying a committed result.
     if let Some(proof) = sender_proof {
-        try_in_tx!(
-            cx,
-            tracked,
-            ensure_message_sender_in_tx(cx, tracked, sender_id, proof).await
-        );
+        let admitted = match proof {
+            MessageAdmissionProof::Sender(proof) => {
+                ensure_message_sender_in_tx(cx, tracked, sender_id, proof).await
+            }
+            MessageAdmissionProof::MailboxActor(proof) => {
+                ensure_mailbox_actor_in_tx(cx, tracked, sender_id, proof).await
+            }
+        };
+        try_in_tx!(cx, tracked, admitted);
     }
 
     // Idempotency check (br-idempotency-keys-mutating-tools-h0x9k): if this call
@@ -16752,7 +16881,14 @@ pub async fn acknowledge_message_if_live(
     request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<(i64, i64), DbError> {
     match acknowledge_message_impl(
-        cx, pool, agent_id, message_id, None, None, None, request_live,
+        cx,
+        pool,
+        agent_id,
+        message_id,
+        None,
+        None,
+        None,
+        request_live,
     )
     .await
     {
@@ -16881,22 +17017,20 @@ pub async fn acknowledge_message_with_actor_proof(
     idempotency: Option<IdempotencyClaim<'_>>,
 ) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
     let project_id = actor_proof_project_id(proof);
-    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof)
-        .and_then(|()| {
-            validate_actor_idempotency_scope(project_id, "acknowledge_message", idempotency)
-        })
-    {
+    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof).and_then(|()| {
+        validate_actor_idempotency_scope(project_id, "acknowledge_message", idempotency)
+    }) {
         return Outcome::Err(error);
     }
     let public_claim = idempotency;
     let scoped_key = idempotency.map(|claim| format!("mailbox/v1/{agent_id}/{}", claim.key));
-    let idempotency = idempotency.zip(scoped_key.as_deref()).map(|(claim, key)| {
-        IdempotencyClaim {
+    let idempotency = idempotency
+        .zip(scoped_key.as_deref())
+        .map(|(claim, key)| IdempotencyClaim {
             tool: "mailbox/acknowledge_message",
             key,
             ..claim
-        }
-    });
+        });
     acknowledge_message_impl(
         cx,
         pool,
@@ -18306,22 +18440,20 @@ pub async fn create_file_reservations_with_actor_proof(
     proof: MessageSenderProof<'_>,
     idempotency: Option<IdempotencyClaim<'_>>,
 ) -> Outcome<IdempotentOutcome<Vec<FileReservationRow>>, DbError> {
-    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof)
-        .and_then(|()| {
-            validate_actor_idempotency_scope(project_id, "file_reservation_paths", idempotency)
-        })
-    {
+    if let Err(error) = validate_mailbox_actor_scope(project_id, agent_id, proof).and_then(|()| {
+        validate_actor_idempotency_scope(project_id, "file_reservation_paths", idempotency)
+    }) {
         return Outcome::Err(error);
     }
     let public_claim = idempotency;
     let scoped_key = idempotency.map(|claim| format!("mailbox/v1/{agent_id}/{}", claim.key));
-    let idempotency = idempotency.zip(scoped_key.as_deref()).map(|(claim, key)| {
-        IdempotencyClaim {
+    let idempotency = idempotency
+        .zip(scoped_key.as_deref())
+        .map(|(claim, key)| IdempotencyClaim {
             tool: "mailbox/file_reservation_paths",
             key,
             ..claim
-        }
-    });
+        });
     create_file_reservations_impl(
         cx,
         pool,
@@ -28971,7 +29103,15 @@ mod tests {
         token: &str,
     ) -> AgentRow {
         let agent = register_agent(
-            cx, pool, project_id, name, "codex-cli", "gpt-5", None, None, None,
+            cx,
+            pool,
+            project_id,
+            name,
+            "codex-cli",
+            "gpt-5",
+            None,
+            None,
+            None,
         )
         .await
         .into_result()
@@ -28997,6 +29137,273 @@ mod tests {
 
     #[test]
     #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_send_preserves_retry_and_live_authority() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-send.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let project_id = ensure_project(&cx, &pool, "/tmp/authenticated-mailbox-send")
+                .await
+                .into_result()
+                .unwrap()
+                .id
+                .unwrap();
+            let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "old-sender").await;
+            let recipient = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "recipient").await;
+            let peer = mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "peer").await;
+            let sender_id = sender.id.unwrap();
+            let recipient_id = recipient.id.unwrap();
+            let old = mailbox_test_proof(project_id, "BlueLake", "old-sender");
+            let claim = IdempotencyClaim {
+                project_id,
+                tool: "send_message",
+                key: "deliver-once",
+                fingerprint: "stable-message-fingerprint",
+            };
+            let first = create_message_with_recipients_with_actor_proof(
+                &cx,
+                &pool,
+                project_id,
+                sender_id,
+                "Status",
+                "original body",
+                Some("work-123"),
+                Some("progress"),
+                "normal",
+                true,
+                &[(recipient_id, "to")],
+                old,
+                Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let IdempotentOutcome::Fresh(original) = first else {
+                panic!("first delivery must be fresh");
+            };
+            let repeated = create_message_with_recipients_with_actor_proof(
+                &cx,
+                &pool,
+                project_id,
+                sender_id,
+                "Status",
+                "original body",
+                Some("work-123"),
+                Some("progress"),
+                "normal",
+                true,
+                &[(recipient_id, "to")],
+                old,
+                Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert!(repeated.is_replayed());
+            assert_eq!(repeated.result().unwrap().id, original.id);
+            let inbox = fetch_inbox_with_actor_proof(
+                &cx,
+                &pool,
+                project_id,
+                recipient_id,
+                None,
+                10,
+                true,
+                mailbox_test_proof(project_id, "RedFox", "recipient"),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(inbox.len(), 1, "retry must not create a second delivery");
+            assert_eq!(inbox[0].message.body_md, "original body");
+            assert_eq!(inbox[0].message.topic.as_deref(), Some("progress"));
+
+            let peer_delivery = create_message_with_recipients_with_actor_proof(
+                &cx,
+                &pool,
+                project_id,
+                peer.id.unwrap(),
+                "Peer",
+                "peer body",
+                Some("work-123"),
+                None,
+                "normal",
+                false,
+                &[(recipient_id, "to")],
+                mailbox_test_proof(project_id, "GreenStone", "peer"),
+                Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert!(!peer_delivery.is_replayed());
+            assert_ne!(peer_delivery.result().unwrap().id, original.id);
+
+            let changed = create_message_with_recipients_with_actor_proof(
+                &cx,
+                &pool,
+                project_id,
+                sender_id,
+                "Changed",
+                "changed body",
+                Some("work-123"),
+                None,
+                "normal",
+                true,
+                &[(recipient_id, "to")],
+                old,
+                Some(IdempotencyClaim {
+                    fingerprint: "changed",
+                    ..claim
+                }),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let IdempotentOutcome::Conflict(conflict) = changed else {
+                panic!("changed request must retain the original key's result");
+            };
+            assert_eq!(conflict.tool, "send_message");
+            assert_eq!(conflict.key, "deliver-once");
+
+            set_agent_contact_policy(&cx, &pool, recipient_id, "block_all")
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                create_message_with_recipients_with_actor_proof(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender_id,
+                    "Refused",
+                    "must not deliver",
+                    Some("work-123"),
+                    None,
+                    "normal",
+                    false,
+                    &[(recipient_id, "to")],
+                    old,
+                    None,
+                )
+                .await,
+                Outcome::Err(_)
+            ));
+            // Replaying history creates no mail and therefore does not require
+            // renewed recipient consent. The sender must still be authorized.
+            assert!(
+                create_message_with_recipients_with_actor_proof(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender_id,
+                    "Status",
+                    "original body",
+                    Some("work-123"),
+                    Some("progress"),
+                    "normal",
+                    true,
+                    &[(recipient_id, "to")],
+                    old,
+                    Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap()
+                .is_replayed()
+            );
+            update_agent_registration_token(&cx, &pool, sender_id, "current-sender")
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                create_message_with_recipients_with_actor_proof(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender_id,
+                    "Status",
+                    "original body",
+                    Some("work-123"),
+                    Some("progress"),
+                    "normal",
+                    true,
+                    &[(recipient_id, "to")],
+                    old,
+                    Some(claim),
+                )
+                .await,
+                Outcome::Err(_)
+            ));
+            let current = mailbox_test_proof(project_id, "BlueLake", "current-sender");
+            assert!(
+                create_message_with_recipients_with_actor_proof(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender_id,
+                    "Status",
+                    "original body",
+                    Some("work-123"),
+                    Some("progress"),
+                    "normal",
+                    true,
+                    &[(recipient_id, "to")],
+                    current,
+                    Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap()
+                .is_replayed()
+            );
+            set_agent_retired_at(&cx, &pool, sender_id, Some(now_micros()))
+                .await
+                .into_result()
+                .unwrap();
+            assert!(matches!(
+                create_message_with_recipients_with_actor_proof(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender_id,
+                    "Status",
+                    "original body",
+                    Some("work-123"),
+                    Some("progress"),
+                    "normal",
+                    true,
+                    &[(recipient_id, "to")],
+                    current,
+                    Some(claim),
+                )
+                .await,
+                Outcome::Err(DbError::InvalidArgument {
+                    field: "agent_retired",
+                    ..
+                })
+            ));
+            let visible = list_thread_messages_with_actor_proof(
+                &cx,
+                &pool,
+                project_id,
+                recipient_id,
+                "work-123",
+                10,
+                mailbox_test_proof(project_id, "RedFox", "recipient"),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            assert_eq!(visible.len(), 2);
+            assert_eq!(visible[0].body_md, "original body");
+            assert_eq!(visible[1].body_md, "peer body");
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
     fn authenticated_mailbox_reads_filter_before_limit_and_hide_bcc() {
         let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-reads.db");
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
@@ -29012,28 +29419,53 @@ mod tests {
             let sender = mailbox_test_actor(&cx, &pool, project_id, "BlueLake", "sender").await;
             let recipient = mailbox_test_actor(&cx, &pool, project_id, "RedFox", "recipient").await;
             let blind = mailbox_test_actor(&cx, &pool, project_id, "GreenStone", "blind").await;
-            let outsider = mailbox_test_actor(&cx, &pool, project_id, "CopperRidge", "outsider").await;
+            let outsider =
+                mailbox_test_actor(&cx, &pool, project_id, "CopperRidge", "outsider").await;
             let sender_id = sender.id.unwrap();
             let recipient_id = recipient.id.unwrap();
             let proof = mailbox_test_proof(project_id, "RedFox", "recipient");
             let first = create_message_with_recipients(
-                &cx, &pool, project_id, sender_id, "Visible", "visible body",
-                Some("conversation"), "normal", true, "[]",
+                &cx,
+                &pool,
+                project_id,
+                sender_id,
+                "Visible",
+                "visible body",
+                Some("conversation"),
+                "normal",
+                true,
+                "[]",
                 &[(recipient_id, "to"), (blind.id.unwrap(), "bcc")],
             )
             .await
             .into_result()
             .unwrap();
             create_message_with_recipients(
-                &cx, &pool, project_id, sender_id, "Private", "private body",
-                Some("conversation"), "normal", false, "[]", &[(outsider.id.unwrap(), "to")],
+                &cx,
+                &pool,
+                project_id,
+                sender_id,
+                "Private",
+                "private body",
+                Some("conversation"),
+                "normal",
+                false,
+                "[]",
+                &[(outsider.id.unwrap(), "to")],
             )
             .await
             .into_result()
             .unwrap();
 
             let inbox = fetch_inbox_with_actor_proof(
-                &cx, &pool, project_id, recipient_id, None, 10, true, proof,
+                &cx,
+                &pool,
+                project_id,
+                recipient_id,
+                None,
+                10,
+                true,
+                proof,
             )
             .await
             .into_result()
@@ -29048,19 +29480,34 @@ mod tests {
 
             for thread in ["conversation".to_string(), first.id.unwrap().to_string()] {
                 let rows = list_thread_messages_with_actor_proof(
-                    &cx, &pool, project_id, recipient_id, &thread, 1, proof,
+                    &cx,
+                    &pool,
+                    project_id,
+                    recipient_id,
+                    &thread,
+                    1,
+                    proof,
                 )
                 .await
                 .into_result()
                 .unwrap();
-                assert_eq!(rows.len(), 1, "invisible newer mail cannot consume the limit");
+                assert_eq!(
+                    rows.len(),
+                    1,
+                    "invisible newer mail cannot consume the limit"
+                );
                 assert_eq!(rows[0].id, first.id.unwrap());
                 let envelope: serde_json::Value =
                     serde_json::from_str(&rows[0].recipients).unwrap();
                 assert!(envelope.get("bcc").is_none());
             }
             let sent = list_thread_messages_with_actor_proof(
-                &cx, &pool, project_id, sender_id, "conversation", 10,
+                &cx,
+                &pool,
+                project_id,
+                sender_id,
+                "conversation",
+                10,
                 mailbox_test_proof(project_id, "BlueLake", "sender"),
             )
             .await
@@ -29073,14 +29520,29 @@ mod tests {
             let wrong = mailbox_test_proof(project_id, "RedFox", "wrong");
             assert!(matches!(
                 fetch_inbox_with_actor_proof(
-                    &cx, &pool, project_id, recipient_id, None, 0, false, wrong,
-                ).await,
+                    &cx,
+                    &pool,
+                    project_id,
+                    recipient_id,
+                    None,
+                    0,
+                    false,
+                    wrong,
+                )
+                .await,
                 Outcome::Err(_)
             ));
             assert!(matches!(
                 list_thread_messages_with_actor_proof(
-                    &cx, &pool, project_id, recipient_id, "conversation", 10, wrong,
-                ).await,
+                    &cx,
+                    &pool,
+                    project_id,
+                    recipient_id,
+                    "conversation",
+                    10,
+                    wrong,
+                )
+                .await,
                 Outcome::Err(_)
             ));
             assert!(matches!(
@@ -29093,14 +29555,32 @@ mod tests {
             ));
 
             let broadcast = create_message_with_recipients_topic(
-                &cx, &pool, project_id, sender_id, "Shared", "shared body",
-                Some("broadcast"), None, None, "normal", false, "[]", &[], Some("to"),
+                &cx,
+                &pool,
+                project_id,
+                sender_id,
+                "Shared",
+                "shared body",
+                Some("broadcast"),
+                None,
+                None,
+                "normal",
+                false,
+                "[]",
+                &[],
+                Some("to"),
             )
             .await
             .into_result()
             .unwrap();
             let shared = list_thread_messages_with_actor_proof(
-                &cx, &pool, project_id, recipient_id, "broadcast", 10, proof,
+                &cx,
+                &pool,
+                project_id,
+                recipient_id,
+                "broadcast",
+                10,
+                proof,
             )
             .await
             .into_result()
@@ -29129,8 +29609,17 @@ mod tests {
             let actor_id = actor.id.unwrap();
             let old = mailbox_test_proof(project_id, "RedFox", "old-token");
             let message = create_message_with_recipients(
-                &cx, &pool, project_id, sender.id.unwrap(), "Receipt", "ack body",
-                None, "normal", true, "[]", &[(actor_id, "to")],
+                &cx,
+                &pool,
+                project_id,
+                sender.id.unwrap(),
+                "Receipt",
+                "ack body",
+                None,
+                "normal",
+                true,
+                "[]",
+                &[(actor_id, "to")],
             )
             .await
             .into_result()
@@ -29147,7 +29636,12 @@ mod tests {
                 .into_result()
                 .unwrap();
             let first = acknowledge_message_with_actor_proof(
-                &cx, &pool, actor_id, message_id, old, Some(claim),
+                &cx,
+                &pool,
+                actor_id,
+                message_id,
+                old,
+                Some(claim),
             )
             .await
             .into_result()
@@ -29158,8 +29652,16 @@ mod tests {
             assert!(timestamps.0 > 0 && timestamps.1 > 0);
             assert_eq!(
                 acknowledge_message_with_actor_proof(
-                    &cx, &pool, actor_id, message_id, old, Some(claim),
-                ).await.into_result().unwrap(),
+                    &cx,
+                    &pool,
+                    actor_id,
+                    message_id,
+                    old,
+                    Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap(),
                 IdempotentOutcome::Replayed(timestamps)
             );
 
@@ -29169,8 +29671,14 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 acknowledge_message_with_actor_proof(
-                    &cx, &pool, actor_id, message_id, old, Some(claim),
-                ).await,
+                    &cx,
+                    &pool,
+                    actor_id,
+                    message_id,
+                    old,
+                    Some(claim),
+                )
+                .await,
                 Outcome::Err(_)
             ));
             assert!(matches!(
@@ -29182,8 +29690,16 @@ mod tests {
             let current = mailbox_test_proof(project_id, "RedFox", "new-token");
             assert_eq!(
                 acknowledge_message_with_actor_proof(
-                    &cx, &pool, actor_id, message_id, current, Some(claim),
-                ).await.into_result().unwrap(),
+                    &cx,
+                    &pool,
+                    actor_id,
+                    message_id,
+                    current,
+                    Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap(),
                 IdempotentOutcome::Replayed(timestamps)
             );
             let inbox = fetch_inbox_with_actor_proof(
@@ -29205,13 +29721,17 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 authenticate_mailbox_actor(
-                    &cx, &pool, project_id, actor_id,
+                    &cx,
+                    &pool,
+                    project_id,
+                    actor_id,
                     MessageSenderProof::Session {
                         project_id,
                         agent_name: "RedFox",
                         inception_ts: actor.inception_ts.saturating_add(1),
                     },
-                ).await,
+                )
+                .await,
                 Outcome::Err(_)
             ));
 
@@ -29221,8 +29741,14 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 acknowledge_message_with_actor_proof(
-                    &cx, &pool, actor_id, message_id, current, Some(claim),
-                ).await,
+                    &cx,
+                    &pool,
+                    actor_id,
+                    message_id,
+                    current,
+                    Some(claim),
+                )
+                .await,
                 Outcome::Err(_)
             ));
             assert!(matches!(
@@ -29271,8 +29797,16 @@ mod tests {
                 fingerprint: "same-fingerprint",
             };
             let first = create_file_reservations_with_actor_proof(
-                &cx, &pool, project_id, owner_id, &["src/**"], 3600, true, "owner",
-                owner_proof, Some(claim),
+                &cx,
+                &pool,
+                project_id,
+                owner_id,
+                &["src/**"],
+                3600,
+                true,
+                "owner",
+                owner_proof,
+                Some(claim),
             )
             .await
             .into_result()
@@ -29282,8 +29816,16 @@ mod tests {
             };
             let owner_lease = first[0].id.unwrap();
             let peer_rows = create_file_reservations_with_actor_proof(
-                &cx, &pool, project_id, peer_id, &["docs/**"], 3600, true, "peer",
-                peer_proof, Some(claim),
+                &cx,
+                &pool,
+                project_id,
+                peer_id,
+                &["docs/**"],
+                3600,
+                true,
+                "peer",
+                peer_proof,
+                Some(claim),
             )
             .await
             .into_result()
@@ -29296,8 +29838,18 @@ mod tests {
 
             let legacy_key = format!("mailbox/v1/{owner_id}/{}", claim.key);
             let legacy = create_file_reservations_idempotent(
-                &cx, &pool, project_id, peer_id, &["legacy/**"], 3600, true, "legacy",
-                IdempotencyClaim { key: &legacy_key, ..claim },
+                &cx,
+                &pool,
+                project_id,
+                peer_id,
+                &["legacy/**"],
+                3600,
+                true,
+                "legacy",
+                IdempotencyClaim {
+                    key: &legacy_key,
+                    ..claim
+                },
             )
             .await
             .into_result()
@@ -29309,8 +29861,19 @@ mod tests {
             assert_eq!(legacy[0].path_pattern, "legacy/**");
 
             let conflict = create_file_reservations_with_actor_proof(
-                &cx, &pool, project_id, owner_id, &["other/**"], 3600, true, "changed",
-                owner_proof, Some(IdempotencyClaim { fingerprint: "different", ..claim }),
+                &cx,
+                &pool,
+                project_id,
+                owner_id,
+                &["other/**"],
+                3600,
+                true,
+                "changed",
+                owner_proof,
+                Some(IdempotencyClaim {
+                    fingerprint: "different",
+                    ..claim
+                }),
             )
             .await
             .into_result()
@@ -29322,13 +29885,28 @@ mod tests {
             assert_eq!(conflict.key, claim.key);
             assert!(matches!(
                 create_file_reservations_with_actor_proof(
-                    &cx, &pool, project_id, peer_id, &["src/lib.rs"], 3600, true, "overlap",
-                    peer_proof, None,
-                ).await,
+                    &cx,
+                    &pool,
+                    project_id,
+                    peer_id,
+                    &["src/lib.rs"],
+                    3600,
+                    true,
+                    "overlap",
+                    peer_proof,
+                    None,
+                )
+                .await,
                 Outcome::Err(DbError::ResourceBusy(_))
             ));
             let foreign_release = release_reservations_with_actor_proof(
-                &cx, &pool, project_id, peer_id, None, Some(&[owner_lease]), peer_proof,
+                &cx,
+                &pool,
+                project_id,
+                peer_id,
+                None,
+                Some(&[owner_lease]),
+                peer_proof,
             )
             .await
             .into_result()
@@ -29341,15 +29919,31 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 create_file_reservations_with_actor_proof(
-                    &cx, &pool, project_id, owner_id, &["src/**"], 3600, true, "owner",
-                    owner_proof, Some(claim),
-                ).await,
+                    &cx,
+                    &pool,
+                    project_id,
+                    owner_id,
+                    &["src/**"],
+                    3600,
+                    true,
+                    "owner",
+                    owner_proof,
+                    Some(claim),
+                )
+                .await,
                 Outcome::Err(_)
             ));
             assert!(matches!(
                 release_reservations_with_actor_proof(
-                    &cx, &pool, project_id, owner_id, None, Some(&[owner_lease]), owner_proof,
-                ).await,
+                    &cx,
+                    &pool,
+                    project_id,
+                    owner_id,
+                    None,
+                    Some(&[owner_lease]),
+                    owner_proof,
+                )
+                .await,
                 Outcome::Err(_)
             ));
             // Simulate an already-selected id after credential rotation. The
@@ -29368,7 +29962,8 @@ mod tests {
                     }),
                     None,
                     Some((owner_id, owner_proof)),
-                ).await,
+                )
+                .await,
                 Outcome::Err(_)
             ));
             let active = list_file_reservations(&cx, &pool, project_id, true)
@@ -29378,8 +29973,16 @@ mod tests {
             assert!(active.iter().any(|row| row.id == Some(owner_lease)));
             let current = mailbox_test_proof(project_id, "BlueLake", "new-owner");
             let replayed = create_file_reservations_with_actor_proof(
-                &cx, &pool, project_id, owner_id, &["src/**"], 3600, true, "owner",
-                current, Some(claim),
+                &cx,
+                &pool,
+                project_id,
+                owner_id,
+                &["src/**"],
+                3600,
+                true,
+                "owner",
+                current,
+                Some(claim),
             )
             .await
             .into_result()
@@ -29394,15 +29997,31 @@ mod tests {
                 .unwrap();
             assert!(matches!(
                 create_file_reservations_with_actor_proof(
-                    &cx, &pool, project_id, owner_id, &["src/**"], 3600, true, "owner",
-                    current, Some(claim),
-                ).await,
+                    &cx,
+                    &pool,
+                    project_id,
+                    owner_id,
+                    &["src/**"],
+                    3600,
+                    true,
+                    "owner",
+                    current,
+                    Some(claim),
+                )
+                .await,
                 Outcome::Err(_)
             ));
             assert!(matches!(
                 release_reservations_with_actor_proof(
-                    &cx, &pool, project_id, owner_id, None, Some(&[owner_lease]), current,
-                ).await,
+                    &cx,
+                    &pool,
+                    project_id,
+                    owner_id,
+                    None,
+                    Some(&[owner_lease]),
+                    current,
+                )
+                .await,
                 Outcome::Err(_)
             ));
             set_agent_retired_at(&cx, &pool, owner_id, None)
@@ -29410,7 +30029,13 @@ mod tests {
                 .into_result()
                 .unwrap();
             let released = release_reservations_with_actor_proof(
-                &cx, &pool, project_id, owner_id, None, Some(&[owner_lease]), current,
+                &cx,
+                &pool,
+                project_id,
+                owner_id,
+                None,
+                Some(&[owner_lease]),
+                current,
             )
             .await
             .into_result()
@@ -29420,9 +30045,18 @@ mod tests {
             assert!(released[0].released_ts.is_some());
             assert!(matches!(
                 create_file_reservations_with_actor_proof(
-                    &cx, &pool, project_id, peer_id, &["src/lib.rs"], 3600, true, "after release",
-                    peer_proof, None,
-                ).await,
+                    &cx,
+                    &pool,
+                    project_id,
+                    peer_id,
+                    &["src/lib.rs"],
+                    3600,
+                    true,
+                    "after release",
+                    peer_proof,
+                    None,
+                )
+                .await,
                 Outcome::Ok(IdempotentOutcome::Fresh(_))
             ));
         });

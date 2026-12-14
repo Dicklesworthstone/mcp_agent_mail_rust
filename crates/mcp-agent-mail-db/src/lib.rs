@@ -12,6 +12,8 @@
 //! an MCP server. Use the proof-bearing operations when acting for an agent:
 //!
 //! - [`queries::authenticate_mailbox_actor`] validates the current identity.
+//! - [`queries::create_message_with_recipients_with_actor_proof`] sends to
+//!   explicit recipients in the same project, enforcing contact policy.
 //! - [`queries::fetch_inbox_with_actor_proof`] reads that agent's inbox.
 //! - [`queries::list_thread_messages_with_actor_proof`] reads visible thread
 //!   messages, applying visibility before the result limit.
@@ -54,15 +56,18 @@
 //! }
 //! ```
 //!
-//! For keyed acknowledgement and reservation requests, the host supplies an
+//! For keyed send, acknowledgement and reservation requests, the host supplies an
 //! [`IdempotencyClaim`] whose fingerprint covers the normalized arguments.
-//! Use the canonical tool name (`acknowledge_message` or
+//! Use the canonical tool name (`send_message`, `acknowledge_message` or
 //! `file_reservation_paths`); the authenticated entry point isolates its stored
 //! keys by actor and from ordinary tool requests. A replay describes the
 //! original database result, not renewed authority to publish an old lease.
-//! The current archive reconstruction flow does not restore these
-//! `mailbox/*` idempotency namespaces. Preserving their retry guarantees through
-//! archive reconstruction requires further recovery integration by the host.
+//! When reconstruction has a readable source database, it preserves live
+//! `mailbox/send_message` and `mailbox/file_reservation_paths` receipts, proving
+//! actor ownership and remapping both result identities and actor-key prefixes.
+//! Fingerprints must use stable request identities, not database row IDs.
+//! Archive-only reconstruction cannot recover these retry receipts, and
+//! acknowledgement retry receipts are not salvaged by this recovery path.
 //!
 //! These are database operations. Applications that promise archive-backed
 //! durability must also integrate the `mcp-agent-mail-storage` publication and

@@ -2134,7 +2134,10 @@ mod tests {
                 let after_cluster = 1 + cluster.chars().count();
                 let mut state = unicode_compose_state(field, &text, 1);
                 state.handle_key(&make_key(KeyCode::Right));
-                assert_eq!(unicode_compose_text_and_cursor(&state), (text.as_str(), after_cluster));
+                assert_eq!(
+                    unicode_compose_text_and_cursor(&state),
+                    (text.as_str(), after_cluster)
+                );
                 state.handle_key(&make_key(KeyCode::Left));
                 assert_eq!(unicode_compose_text_and_cursor(&state), (text.as_str(), 1));
                 assert_eq!(
@@ -2170,7 +2173,10 @@ mod tests {
 
             let mut state = unicode_compose_state(field, "👩💻!", 1);
             state.handle_key(&make_key(KeyCode::Char('\u{200d}')));
-            assert_eq!(unicode_compose_text_and_cursor(&state), ("👩\u{200d}💻!", 3));
+            assert_eq!(
+                unicode_compose_text_and_cursor(&state),
+                ("👩\u{200d}💻!", 3)
+            );
             state.handle_key(&make_key(KeyCode::Backspace));
             assert_eq!(unicode_compose_text_and_cursor(&state), ("!", 0));
 
@@ -2233,7 +2239,10 @@ mod tests {
         state.handle_key(&make_key(KeyCode::Char('\u{0301}')));
         assert_eq!(state.subject, subject);
         assert_eq!(state.subject_cursor, MAX_SUBJECT_LEN);
-        assert!(!state.dirty, "grapheme editing must retain the scalar length limit");
+        assert!(
+            !state.dirty,
+            "grapheme editing must retain the scalar length limit"
+        );
     }
 
     #[test]
@@ -2247,7 +2256,10 @@ mod tests {
         assert_eq!(truncate_to_display_width(text, 3), "Ae\u{0301}");
         assert_eq!(truncate_to_display_width(text, 4), "Ae\u{0301}👩\u{200d}💻");
         assert_eq!(truncate_to_display_width(text, 5), "Ae\u{0301}👩\u{200d}💻");
-        assert_eq!(truncate_to_display_width(text, 6), "Ae\u{0301}👩\u{200d}💻界");
+        assert_eq!(
+            truncate_to_display_width(text, 6),
+            "Ae\u{0301}👩\u{200d}💻界"
+        );
     }
 
     #[test]
@@ -2260,7 +2272,13 @@ mod tests {
         let text = "Ae\u{0301}👩\u{200d}💻界Z";
         panel.draw_text(0, 0, text, cp.value_fg, cp.bg, 8, &mut frame);
         for (column, cluster) in [(1, "e\u{0301}"), (2, "👩\u{200d}💻"), (4, "界")] {
-            let id = frame.buffer.get(column, 0).unwrap().content.grapheme_id().unwrap();
+            let id = frame
+                .buffer
+                .get(column, 0)
+                .unwrap()
+                .content
+                .grapheme_id()
+                .unwrap();
             assert_eq!(frame.pool.get(id), Some(cluster));
         }
         assert!(frame.buffer.get(3, 0).unwrap().is_continuation());
@@ -2271,7 +2289,13 @@ mod tests {
         assert!(frame.buffer.get(3, 0).unwrap().is_continuation());
 
         panel.draw_text(0, 1, text, cp.value_fg, cp.bg, 3, &mut frame);
-        let accent = frame.buffer.get(1, 1).unwrap().content.grapheme_id().unwrap();
+        let accent = frame
+            .buffer
+            .get(1, 1)
+            .unwrap()
+            .content
+            .grapheme_id()
+            .unwrap();
         assert_eq!(frame.pool.get(accent), Some("e\u{0301}"));
         assert!(frame.buffer.get(2, 1).unwrap().content.is_empty());
     }

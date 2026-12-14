@@ -542,7 +542,9 @@ fn quick_triage_live_probe(target: &DoctorLiveProbeTarget) -> CliResult<TriageLi
                 "id": "database_file_metadata", "status": "fail", "detail": detail,
             }));
             findings.push(quick_triage_problem(
-                "live-mailbox-preflight-failed", "P0", &detail,
+                "live-mailbox-preflight-failed",
+                "P0",
+                &detail,
             ));
             None
         }
@@ -556,9 +558,8 @@ fn quick_triage_live_probe(target: &DoctorLiveProbeTarget) -> CliResult<TriageLi
                     "status": "ok",
                     "detail": "Regular file with space for a SQLite header; contents were not read.",
                 }));
-                let permissions = fixers::world_readable_storage_db::detect(
-                    std::slice::from_ref(&path),
-                );
+                let permissions =
+                    fixers::world_readable_storage_db::detect(std::slice::from_ref(&path));
                 checks.push(serde_json::json!({
                     "id": fixers::world_readable_storage_db::FM_ID,
                     "status": if cfg!(unix) {
@@ -568,10 +569,12 @@ fn quick_triage_live_probe(target: &DoctorLiveProbeTarget) -> CliResult<TriageLi
                     },
                 }));
                 for permission in permissions {
-                    let mut finding = serde_json::to_value(permission.to_finding())
-                        .map_err(|error| CliError::Other(format!(
-                            "serializing quick permission finding: {error}"
-                        )))?;
+                    let mut finding =
+                        serde_json::to_value(permission.to_finding()).map_err(|error| {
+                            CliError::Other(format!(
+                                "serializing quick permission finding: {error}"
+                            ))
+                        })?;
                     finding["source"] = serde_json::json!("quick_probe");
                     findings.push(finding);
                 }
@@ -582,7 +585,9 @@ fn quick_triage_live_probe(target: &DoctorLiveProbeTarget) -> CliResult<TriageLi
                     "id": "database_file_metadata", "status": "fail", "detail": detail,
                 }));
                 findings.push(quick_triage_problem(
-                    "live-mailbox-preflight-failed", "P0", &detail,
+                    "live-mailbox-preflight-failed",
+                    "P0",
+                    &detail,
                 ));
             }
         }
@@ -615,7 +620,9 @@ fn quick_triage_live_probe(target: &DoctorLiveProbeTarget) -> CliResult<TriageLi
                     "id": "recovery_breaker", "status": "fail", "detail": detail,
                 }));
                 findings.push(quick_triage_problem(
-                    "live-mailbox-recovery-evidence-unavailable", "P1", &detail,
+                    "live-mailbox-recovery-evidence-unavailable",
+                    "P1",
+                    &detail,
                 ));
             }
         }
@@ -3413,9 +3420,7 @@ fn load_stored_doctor_report(path: &Path) -> Result<serde_json::Value, UnusableD
 /// oversized evidence instead of turning its metadata preflight into a scan.
 const QUICK_TRIAGE_REPORT_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-fn load_quick_triage_doctor_report(
-    path: &Path,
-) -> Result<serde_json::Value, UnusableDoctorReport> {
+fn load_quick_triage_doctor_report(path: &Path) -> Result<serde_json::Value, UnusableDoctorReport> {
     reject_symlink_ancestor(path, "doctor report")
         .map_err(|error| UnusableDoctorReport::Unreadable(error.to_string()))?;
     let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
@@ -5395,12 +5400,9 @@ mod tests {
         write_quick_triage_metadata_fixture(&database_path);
         let original = fs::read(&database_path).unwrap();
         let probe_target = quick_triage_test_target(&database_path);
-        let envelope = triage_envelope_with_probe(
-            target.path(),
-            true,
-            &probe_target,
-            |_, _| panic!("quick triage must not run the full probe"),
-        )
+        let envelope = triage_envelope_with_probe(target.path(), true, &probe_target, |_, _| {
+            panic!("quick triage must not run the full probe")
+        })
         .unwrap();
 
         assert_eq!(envelope["live_health"]["status"], "partial");
@@ -5613,8 +5615,7 @@ mod tests {
                 // read a valid large report through the existing loader.
                 assert!(load_stored_doctor_report(&report_path).is_ok());
             }
-            std::os::unix::fs::symlink("runs/prior", target.path().join(".doctor/latest"))
-                .unwrap();
+            std::os::unix::fs::symlink("runs/prior", target.path().join(".doctor/latest")).unwrap();
 
             let envelope = triage_envelope_with_probe(
                 target.path(),
