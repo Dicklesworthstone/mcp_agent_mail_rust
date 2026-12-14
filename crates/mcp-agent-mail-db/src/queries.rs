@@ -11,7 +11,7 @@
 use crate::error::DbError;
 use crate::idempotency::{
     IdempotencyCheck, IdempotencyClaim, IdempotencyConflict, IdempotentOutcome,
-    idempotency_retention_secs,
+    MailboxAcknowledgementDelivery, MailboxAcknowledgementReceipt, idempotency_retention_secs,
 };
 use crate::models::{
     ATC_POPULATION_MAX_NAME_BYTES, ATC_POPULATION_MAX_PROGRAM_BYTES,
@@ -17008,6 +17008,8 @@ pub async fn acknowledge_message_with_replay_cutoff_if_live(
 /// Claims use the canonical tool name `acknowledge_message`; this entrypoint
 /// isolates stored keys from ordinary tool clients and scopes them by actor.
 /// The caller must supply a stable fingerprint of the normalized arguments.
+/// The transaction records a versioned delivery/identity receipt internally;
+/// the public result stays the original read and acknowledgement timestamps.
 pub async fn acknowledge_message_with_actor_proof(
     cx: &Cx,
     pool: &DbPool,
@@ -17043,6 +17045,157 @@ pub async fn acknowledge_message_with_actor_proof(
     )
     .await
     .map(|outcome| restore_mailbox_idempotency_scope(outcome, public_claim))
+}
+
+/// Read the chosen delivery's committed receipt and identity in the caller's
+/// transaction. This is metadata-only: acknowledging mail never needs to load
+/// its body. Shared replays prove the historical receipt without reapplying
+/// today's contact policy to an already accepted acknowledgement.
+async fn mailbox_acknowledgement_receipt_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    agent_id: i64,
+    message_id: i64,
+    delivery: MailboxAcknowledgementDelivery,
+) -> Outcome<MailboxAcknowledgementReceipt, DbError> {
+    let sql = match delivery {
+        MailboxAcknowledgementDelivery::Direct => {
+            "SELECT a.inception_ts, m.created_ts, r.kind, r.read_ts, r.ack_ts \
+             FROM message_recipients r \
+             JOIN agents a ON a.id = r.agent_id \
+             JOIN messages m ON m.id = r.message_id \
+             WHERE r.agent_id = ?1 AND r.message_id = ?2 \
+               AND a.project_id = ?3 AND m.project_id = ?3 \
+               AND typeof(a.inception_ts) = 'integer' AND typeof(m.created_ts) = 'integer' \
+               AND typeof(r.read_ts) = 'integer' AND typeof(r.ack_ts) = 'integer' \
+               AND r.kind IN ('to', 'cc', 'bcc')"
+        }
+        MailboxAcknowledgementDelivery::Project => {
+            "SELECT a.inception_ts, m.created_ts, d.kind, r.read_ts, r.ack_ts \
+             FROM project_mailbox_receipts r \
+             JOIN project_mailbox_deliveries d ON d.message_id = r.message_id \
+             JOIN agents a ON a.id = r.agent_id \
+             JOIN messages m ON m.id = r.message_id \
+             WHERE r.agent_id = ?1 AND r.message_id = ?2 \
+               AND a.project_id = ?3 AND m.project_id = ?3 AND d.project_id = ?3 \
+               AND typeof(a.inception_ts) = 'integer' AND typeof(m.created_ts) = 'integer' \
+               AND typeof(r.read_ts) = 'integer' AND typeof(r.ack_ts) = 'integer' \
+               AND a.inception_ts <= m.created_ts AND m.sender_id <> a.id \
+               AND d.kind IN ('to', 'cc') \
+               AND NOT EXISTS (SELECT 1 FROM message_recipients direct \
+                               WHERE direct.agent_id = r.agent_id \
+                                 AND direct.message_id = r.message_id)"
+        }
+    };
+    let rows = match map_sql_outcome(
+        traw_query(
+            cx,
+            tracked,
+            sql,
+            &[
+                Value::BigInt(agent_id),
+                Value::BigInt(message_id),
+                Value::BigInt(project_id),
+            ],
+        )
+        .await,
+    ) {
+        Outcome::Ok(rows) => rows,
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let invalid = || {
+        DbError::Internal(
+            "authenticated acknowledgement receipt lacks exact delivery and identity evidence"
+                .to_string(),
+        )
+    };
+    let [row] = rows.as_slice() else {
+        return Outcome::Err(invalid());
+    };
+    let integer = |index| match row.get(index) {
+        Some(Value::BigInt(value)) => Some(*value),
+        Some(Value::Int(value)) => Some(i64::from(*value)),
+        _ => None,
+    };
+    let (Some(agent_inception_ts), Some(message_created_ts), Some(read_ts), Some(ack_ts)) =
+        (integer(0), integer(1), integer(3), integer(4))
+    else {
+        return Outcome::Err(invalid());
+    };
+    let Some(Value::Text(kind)) = row.get(2) else {
+        return Outcome::Err(invalid());
+    };
+    let receipt = MailboxAcknowledgementReceipt {
+        version: 1,
+        agent_id,
+        agent_inception_ts,
+        message_id,
+        message_created_ts,
+        delivery,
+        delivery_kind: kind.clone(),
+        read_ts,
+        ack_ts,
+    };
+    match receipt.validate() {
+        Ok(()) => Outcome::Ok(receipt),
+        Err(_) => Outcome::Err(invalid()),
+    }
+}
+
+async fn replay_mailbox_acknowledgement_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    agent_id: i64,
+    message_id: i64,
+    result_json: &str,
+) -> Outcome<(i64, i64), DbError> {
+    // Existing tuple receipts can still replay in their original database.
+    // They carry no delivery identity and cannot authorize reconstruction.
+    if result_json.trim_start().starts_with('[') {
+        return match decode_idempotency_result(result_json, "mailbox/acknowledge_message") {
+            Ok(result) => Outcome::Ok(result),
+            Err(error) => Outcome::Err(error),
+        };
+    }
+    let receipt: MailboxAcknowledgementReceipt =
+        match decode_idempotency_result(result_json, "mailbox/acknowledge_message") {
+            Ok(receipt) => receipt,
+            Err(error) => return Outcome::Err(error),
+        };
+    if let Err(error) = receipt.validate() {
+        return Outcome::Err(DbError::Internal(format!(
+            "authenticated acknowledgement replay refused: {error}"
+        )));
+    }
+    if receipt.agent_id != agent_id || receipt.message_id != message_id {
+        return Outcome::Err(DbError::invalid(
+            "idempotency_scope",
+            "The stored acknowledgement belongs to a different actor or message.",
+        ));
+    }
+    match mailbox_acknowledgement_receipt_in_tx(
+        cx,
+        tracked,
+        project_id,
+        agent_id,
+        message_id,
+        receipt.delivery,
+    )
+    .await
+    {
+        Outcome::Ok(current) if current == receipt => Outcome::Ok(receipt.result()),
+        Outcome::Ok(_) => Outcome::Err(DbError::Internal(
+            "authenticated acknowledgement replay refused: original identity or receipt changed"
+                .to_string(),
+        )),
+        Outcome::Err(error) => Outcome::Err(error),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -17117,16 +17270,36 @@ async fn acknowledge_message_impl(
             match idempotency_check_in_tx(cx, &tracked, claim, now).await {
                 Outcome::Ok(IdempotencyCheck::Proceed) => {}
                 Outcome::Ok(IdempotencyCheck::Replay(result_json)) => {
+                    let timestamps = if let Some(proof) = actor_proof {
+                        try_in_tx!(
+                            cx,
+                            &tracked,
+                            replay_mailbox_acknowledgement_in_tx(
+                                cx,
+                                &tracked,
+                                actor_proof_project_id(proof),
+                                agent_id,
+                                message_id,
+                                &result_json,
+                            )
+                            .await
+                        )
+                    } else {
+                        match decode_idempotency_result::<(i64, i64)>(
+                            &result_json,
+                            "acknowledge_message",
+                        ) {
+                            Ok(timestamps) => timestamps,
+                            Err(error) => {
+                                rollback_tx(cx, &tracked).await;
+                                return Outcome::Err(error);
+                            }
+                        }
+                    };
                     rollback_tx(cx, &tracked).await;
-                    return match decode_idempotency_result::<(i64, i64)>(
-                        &result_json,
-                        "acknowledge_message",
-                    ) {
-                        Ok(ts) => match archive_receipts_after_commit(pool, &conn, agent_id, &[message_id]) {
-                            Ok(()) => Outcome::Ok(IdempotentOutcome::Replayed(ts)),
-                            Err(error) => Outcome::Err(error),
-                        },
-                        Err(e) => Outcome::Err(e),
+                    return match archive_receipts_after_commit(pool, &conn, agent_id, &[message_id]) {
+                        Ok(()) => Outcome::Ok(IdempotentOutcome::Replayed(timestamps)),
+                        Err(error) => Outcome::Err(error),
                     };
                 }
                 Outcome::Ok(IdempotencyCheck::Conflict(info)) => {
@@ -17211,7 +17384,7 @@ async fn acknowledge_message_impl(
         let read_sql =
             "SELECT read_ts, ack_ts FROM message_recipients WHERE agent_id = ? AND message_id = ?";
         let read_params = [Value::BigInt(agent_id), Value::BigInt(message_id)];
-        let (read_ts, ack_ts) =
+        let (read_ts, ack_ts, delivery) =
             match map_sql_outcome(traw_query(cx, &tracked, read_sql, &read_params).await) {
                 Outcome::Ok(rows) if rows.is_empty() => {
                     // GH#282: a project mailbox delivery records this agent's
@@ -17236,7 +17409,7 @@ async fn acknowledge_message_impl(
                             format!("{agent_id}:{message_id}"),
                         ));
                     };
-                    (read_ts, ack_ts)
+                    (read_ts, ack_ts, MailboxAcknowledgementDelivery::Project)
                 }
                 Outcome::Ok(rows) => {
                     let row = rows.first();
@@ -17256,7 +17429,7 @@ async fn acknowledge_message_impl(
                             "acknowledge_message did not store integer read_ts and ack_ts for {agent_id}:{message_id}"
                         )));
                     };
-                    (read_ts, ack_ts)
+                    (read_ts, ack_ts, MailboxAcknowledgementDelivery::Direct)
                 }
                 Outcome::Err(e) => {
                     rollback_tx(cx, &tracked).await;
@@ -17272,10 +17445,36 @@ async fn acknowledge_message_impl(
                 }
             };
 
-        // Record the idempotency key + serialized (read_ts, ack_ts) in the SAME
-        // transaction as the ack, so a crash cannot split the key from the write.
+        // Record the result in the SAME transaction as the acknowledgement.
+        // Authenticated claims also retain the exact delivery and incarnations,
+        // so recovery never has to infer a message from non-unique timestamps.
         if let Some(claim) = idempotency {
-            let result_json = match serde_json::to_string(&(read_ts, ack_ts)) {
+            let encoded = if let Some(proof) = actor_proof {
+                let receipt = try_in_tx!(
+                    cx,
+                    &tracked,
+                    mailbox_acknowledgement_receipt_in_tx(
+                        cx,
+                        &tracked,
+                        actor_proof_project_id(proof),
+                        agent_id,
+                        message_id,
+                        delivery,
+                    )
+                    .await
+                );
+                if receipt.result() != (read_ts, ack_ts) {
+                    rollback_tx(cx, &tracked).await;
+                    return Outcome::Err(DbError::Internal(
+                        "authenticated acknowledgement changed before its retry receipt was recorded"
+                            .to_string(),
+                    ));
+                }
+                serde_json::to_string(&receipt)
+            } else {
+                serde_json::to_string(&(read_ts, ack_ts))
+            };
+            let result_json = match encoded {
                 Ok(json) => json,
                 Err(e) => {
                     rollback_tx(cx, &tracked).await;
@@ -29587,6 +29786,352 @@ mod tests {
             .unwrap();
             assert_eq!(shared.len(), 1);
             assert_eq!(shared[0].id, broadcast.id.unwrap());
+        });
+    }
+
+    async fn seed_mailbox_acknowledgement_receipt_fixture(cx: &Cx, pool: &DbPool) {
+        let conn = acquire_conn(cx, pool).await.into_result().unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at)
+             VALUES (1, 'ack-receipts', '/tmp/ack-receipts', 0);
+             INSERT INTO agents
+                 (id, project_id, name, program, model, inception_ts, last_active_ts, registration_token)
+             VALUES (1, 1, 'BlueLake', 'test', 'test', 1, 1, 'sender-token'),
+                    (2, 1, 'RedFox', 'test', 'test', 10, 10, 'actor-token'),
+                    (3, 1, 'GreenStone', 'test', 'test', 10, 10, 'peer-token');
+             INSERT INTO messages
+                 (id, project_id, sender_id, subject, body_md, created_ts, ack_required)
+             VALUES (11, 1, 1, 'direct', 'direct body', 100, 1),
+                    (12, 1, 1, 'shared', 'shared body', 200, 1),
+                    (13, 1, 1, 'untouched', 'untouched body', 300, 1),
+                    (14, 1, 1, 'both', 'both deliveries', 400, 1);
+             INSERT INTO message_recipients (message_id, agent_id, kind, read_ts)
+             VALUES (11, 2, 'bcc', 101), (13, 2, 'to', NULL), (14, 2, 'to', NULL);
+             INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+             VALUES (12, 1, 'cc', 200), (14, 1, 'cc', 400);
+             INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts)
+             VALUES (12, 2, 205);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_ack_records_exact_delivery_and_preserves_public_replay() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-ack-receipts.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            seed_mailbox_acknowledgement_receipt_fixture(&cx, &pool).await;
+            let proof = mailbox_test_proof(1, "RedFox", "actor-token");
+            for (message_id, created, key, delivery, kind, prior_read) in [
+                (11, 100, "direct", "direct", "bcc", Some(101)),
+                (12, 200, "shared", "project", "cc", Some(205)),
+                (14, 400, "both", "direct", "to", None),
+            ] {
+                let claim = IdempotencyClaim {
+                    project_id: 1,
+                    tool: "acknowledge_message",
+                    key,
+                    fingerprint: "opaque-fingerprint",
+                };
+                let first = acknowledge_message_with_actor_proof(
+                    &cx, &pool, 2, message_id, proof, Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap();
+                let IdempotentOutcome::Fresh(timestamps) = first else {
+                    panic!("the first acknowledgement must commit its retry evidence");
+                };
+                assert_eq!(timestamps.0, prior_read.unwrap_or(timestamps.1));
+                let raw = {
+                    let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                    let rows = conn
+                        .query_sync(
+                            "SELECT result_json FROM idempotency_keys WHERE project_id = 1 \
+                             AND tool = 'mailbox/acknowledge_message' AND idempotency_key = ?",
+                            &[Value::Text(format!("mailbox/v1/2/{key}"))],
+                        )
+                        .unwrap();
+                    assert_eq!(rows.len(), 1);
+                    rows[0].get_named::<String>("result_json").unwrap()
+                };
+                let stored: serde_json::Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    stored,
+                    serde_json::json!({
+                        "version": 1,
+                        "agent_id": 2,
+                        "agent_inception_ts": 10,
+                        "message_id": message_id,
+                        "message_created_ts": created,
+                        "delivery": delivery,
+                        "delivery_kind": kind,
+                        "read_ts": timestamps.0,
+                        "ack_ts": timestamps.1,
+                    })
+                );
+                if delivery == "project" {
+                    // Historical acknowledgement remains replayable after an
+                    // agent opts out of new unsolicited project mail.
+                    set_agent_contact_policy(&cx, &pool, 2, "block_all")
+                        .await
+                        .into_result()
+                        .unwrap();
+                }
+                assert_eq!(
+                    acknowledge_message_with_actor_proof(
+                        &cx, &pool, 2, message_id, proof, Some(claim),
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+                    IdempotentOutcome::Replayed(timestamps),
+                );
+                assert!(matches!(
+                    acknowledge_message_with_actor_proof(
+                        &cx, &pool, 2, 13, proof, Some(claim),
+                    )
+                    .await,
+                    Outcome::Err(DbError::InvalidArgument {
+                        field: "idempotency_scope",
+                        ..
+                    }),
+                ));
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                let untouched = conn
+                    .query_sync(
+                        "SELECT read_ts, ack_ts FROM message_recipients WHERE message_id = 13 AND agent_id = 2",
+                        &[],
+                    )
+                    .unwrap();
+                assert_eq!(untouched[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+                assert_eq!(untouched[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+                assert!(
+                    conn.query_sync(
+                        "SELECT agent_id FROM project_mailbox_receipts WHERE agent_id = 3 OR message_id = 14",
+                        &[],
+                    )
+                    .unwrap()
+                    .is_empty(),
+                    "direct precedence and peer receipts remain unchanged"
+                );
+                // Retained tuple rows remain usable in their original DB.
+                // Decoding must not manufacture v1 identity evidence.
+                let legacy = serde_json::to_string(&timestamps).unwrap();
+                conn.execute_sync(
+                    "UPDATE idempotency_keys SET result_json = ? WHERE project_id = 1 \
+                     AND tool = 'mailbox/acknowledge_message' AND idempotency_key = ?",
+                    &[
+                        Value::Text(legacy),
+                        Value::Text(format!("mailbox/v1/2/{key}")),
+                    ],
+                )
+                .unwrap();
+                drop(conn);
+                assert_eq!(
+                    acknowledge_message_with_actor_proof(
+                        &cx, &pool, 2, message_id, proof, Some(claim),
+                    )
+                    .await
+                    .into_result()
+                    .unwrap(),
+                    IdempotentOutcome::Replayed(timestamps),
+                );
+            }
+            let ordinary = acknowledge_message_idempotent(
+                &cx,
+                &pool,
+                2,
+                13,
+                IdempotencyClaim {
+                    project_id: 1,
+                    tool: "acknowledge_message",
+                    key: "ordinary",
+                    fingerprint: "ordinary",
+                },
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let rows = conn
+                .query_sync(
+                    "SELECT result_json FROM idempotency_keys WHERE tool = 'acknowledge_message'",
+                    &[],
+                )
+                .unwrap();
+            let result: (i64, i64) =
+                serde_json::from_str(&rows[0].get_named::<String>("result_json").unwrap()).unwrap();
+            assert_eq!(ordinary, IdempotentOutcome::Fresh(result));
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn authenticated_mailbox_ack_refuses_changed_or_ambiguous_retry_evidence() {
+        let (cx, pool, _dir) = setup_test_pool("authenticated-mailbox-ack-refusal.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            seed_mailbox_acknowledgement_receipt_fixture(&cx, &pool).await;
+            let proof = mailbox_test_proof(1, "RedFox", "actor-token");
+            let claim = IdempotencyClaim {
+                project_id: 1,
+                tool: "acknowledge_message",
+                key: "bound-ack",
+                fingerprint: "opaque",
+            };
+            let first = acknowledge_message_with_actor_proof(
+                &cx, &pool, 2, 11, proof, Some(claim),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let timestamps = *first.result().unwrap();
+            let raw = {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.query_sync("SELECT result_json FROM idempotency_keys", &[])
+                    .unwrap()[0]
+                    .get_named::<String>("result_json")
+                    .unwrap()
+            };
+            for (change, restore) in [
+                (
+                    "UPDATE agents SET inception_ts = 11 WHERE id = 2",
+                    "UPDATE agents SET inception_ts = 10 WHERE id = 2",
+                ),
+                (
+                    "UPDATE messages SET created_ts = 101 WHERE id = 11",
+                    "UPDATE messages SET created_ts = 100 WHERE id = 11",
+                ),
+                (
+                    "UPDATE message_recipients SET kind = 'cc' WHERE message_id = 11",
+                    "UPDATE message_recipients SET kind = 'bcc' WHERE message_id = 11",
+                ),
+                (
+                    "UPDATE message_recipients SET read_ts = 102 WHERE message_id = 11",
+                    "UPDATE message_recipients SET read_ts = 101 WHERE message_id = 11",
+                ),
+            ] {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.execute_raw(change).unwrap();
+                drop(conn);
+                assert!(
+                    matches!(
+                        acknowledge_message_with_actor_proof(
+                            &cx, &pool, 2, 11, proof, Some(claim),
+                        )
+                        .await,
+                        Outcome::Err(_)
+                    ),
+                    "{change}"
+                );
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.execute_raw(restore).unwrap();
+            }
+            for malformed in [
+                format!("{{\"message_id\":13,{}", &raw[1..]),
+                raw.replace("\"version\":1", "\"version\":2"),
+                raw.replace("\"agent_id\":2", "\"agent_id\":3"),
+                raw.replace("\"message_id\":11", "\"message_id\":13"),
+                raw.replace("\"message_created_ts\":100", "\"message_created_ts\":null"),
+            ] {
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                conn.execute_sync(
+                    "UPDATE idempotency_keys SET result_json = ?",
+                    &[Value::Text(malformed.clone())],
+                )
+                .unwrap();
+                drop(conn);
+                assert!(matches!(
+                    acknowledge_message_with_actor_proof(
+                        &cx, &pool, 2, 11, proof, Some(claim),
+                    )
+                    .await,
+                    Outcome::Err(_)
+                ));
+                let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+                assert_eq!(
+                    conn.query_sync("SELECT result_json FROM idempotency_keys", &[])
+                        .unwrap()[0]
+                        .get_named::<String>("result_json")
+                        .unwrap(),
+                    malformed
+                );
+            }
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_sync(
+                "UPDATE idempotency_keys SET result_json = ?",
+                &[Value::Text(raw)],
+            )
+            .unwrap();
+            conn.execute_raw(
+                "UPDATE messages SET created_ts = 'unknown' WHERE id = 13;
+                 INSERT OR REPLACE INTO inbox_stats (agent_id, total_count, unread_count, ack_pending_count)
+                 VALUES (2, 99, 99, 99);",
+            )
+            .unwrap();
+            drop(conn);
+            let fresh_claim = IdempotencyClaim {
+                key: "bad-identity",
+                ..claim
+            };
+            assert!(matches!(
+                acknowledge_message_with_actor_proof(
+                    &cx, &pool, 2, 13, proof, Some(fresh_claim),
+                )
+                .await,
+                Outcome::Err(_)
+            ));
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            let unchanged = conn
+                .query_sync(
+                    "SELECT read_ts, ack_ts FROM message_recipients WHERE message_id = 13 AND agent_id = 2",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(unchanged[0].get_named::<Option<i64>>("read_ts").unwrap(), None);
+            assert_eq!(unchanged[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
+            assert_eq!(
+                conn.query_sync("SELECT total_count FROM inbox_stats WHERE agent_id = 2", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("total_count")
+                    .unwrap(),
+                99
+            );
+            assert_eq!(
+                conn.query_sync("SELECT COUNT(*) AS n FROM idempotency_keys", &[])
+                    .unwrap()[0]
+                    .get_named::<i64>("n")
+                    .unwrap(),
+                1
+            );
+            conn.execute_raw("UPDATE messages SET created_ts = 300 WHERE id = 13")
+                .unwrap();
+            drop(conn);
+            assert_eq!(
+                acknowledge_message_with_actor_proof(
+                    &cx, &pool, 2, 11, proof, Some(claim),
+                )
+                .await
+                .into_result()
+                .unwrap(),
+                IdempotentOutcome::Replayed(timestamps),
+            );
+            assert!(
+                acknowledge_message_with_actor_proof(
+                    &cx, &pool, 2, 13, proof, Some(fresh_claim),
+                )
+                .await
+                .into_result()
+                .unwrap()
+                .result()
+                .is_some()
+            );
         });
     }
 

@@ -170,9 +170,115 @@ pub(crate) enum IdempotencyCheck {
     Conflict(IdempotencyConflict),
 }
 
+/// The delivery whose acknowledgement was committed by an authenticated caller.
+/// Direct recipients take precedence over the project's shared mailbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum MailboxAcknowledgementDelivery {
+    Direct,
+    Project,
+}
+
+/// Durable identity evidence for an authenticated acknowledgement retry.
+///
+/// The public result remains (read_ts, ack_ts). Keeping the accepted message,
+/// actor incarnation and delivery here lets reconstruction prove which receipt
+/// those timestamps belong to instead of guessing from non-unique timestamps.
+/// No credentials or message bodies are retained. The numeric message id must
+/// survive reconstruction because the exported mailbox fingerprints it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MailboxAcknowledgementReceipt {
+    pub(crate) version: u32,
+    pub(crate) agent_id: i64,
+    pub(crate) agent_inception_ts: i64,
+    pub(crate) message_id: i64,
+    pub(crate) message_created_ts: i64,
+    pub(crate) delivery: MailboxAcknowledgementDelivery,
+    pub(crate) delivery_kind: String,
+    pub(crate) read_ts: i64,
+    pub(crate) ack_ts: i64,
+}
+
+impl MailboxAcknowledgementReceipt {
+    /// Reject unsupported versions and invalid identities before using a receipt
+    /// for replay or recovery. Deserialization already requires integer timestamps
+    /// and rejects missing, duplicate and unknown fields.
+    pub(crate) fn validate(&self) -> Result<(), &'static str> {
+        if self.version != 1 {
+            return Err("unsupported acknowledgement receipt version");
+        }
+        if self.agent_id <= 0 || self.message_id <= 0 {
+            return Err("acknowledgement receipt lacks positive actor/message identities");
+        }
+        let valid_kind = match self.delivery {
+            MailboxAcknowledgementDelivery::Direct => {
+                matches!(self.delivery_kind.as_str(), "to" | "cc" | "bcc")
+            }
+            MailboxAcknowledgementDelivery::Project => {
+                matches!(self.delivery_kind.as_str(), "to" | "cc")
+            }
+        };
+        if !valid_kind {
+            return Err("acknowledgement receipt has an invalid delivery role");
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn result(&self) -> (i64, i64) {
+        (self.read_ts, self.ack_ts)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_acknowledgement_receipt_requires_unambiguous_versioned_evidence() {
+        let raw = r#"{"version":1,"agent_id":2,"agent_inception_ts":10,"message_id":7,"message_created_ts":20,"delivery":"direct","delivery_kind":"bcc","read_ts":30,"ack_ts":40}"#;
+        let receipt: MailboxAcknowledgementReceipt = serde_json::from_str(raw).unwrap();
+        receipt.validate().unwrap();
+        assert_eq!(receipt.result(), (30, 40));
+
+        for field in [
+            "version",
+            "agent_id",
+            "agent_inception_ts",
+            "message_id",
+            "message_created_ts",
+            "read_ts",
+            "ack_ts",
+        ] {
+            let duplicate = format!("{{\"{field}\":1,{}", &raw[1..]);
+            assert!(
+                serde_json::from_str::<MailboxAcknowledgementReceipt>(&duplicate).is_err(),
+                "duplicate {field} cannot be collapsed into apparently valid evidence"
+            );
+        }
+        for malformed in [
+            raw.replace("\"version\":1", "\"version\":1.0"),
+            raw.replace("\"message_id\":7", "\"message_id\":\"7\""),
+            raw.replace("\"agent_inception_ts\":10", "\"agent_inception_ts\":null"),
+            raw.replace("\"message_created_ts\":20", "\"message_created_ts\":20.5"),
+            raw.replace("\"read_ts\":30", "\"read_ts\":9223372036854775808"),
+            raw.replace("\"delivery\":\"direct\"", "\"delivery\":\"unknown\""),
+            format!("{{\"unrecognized_identity\":1,{}", &raw[1..]),
+            "[30,40]".to_string(),
+        ] {
+            assert!(serde_json::from_str::<MailboxAcknowledgementReceipt>(&malformed).is_err());
+        }
+        for invalid in [
+            raw.replace("\"version\":1", "\"version\":2"),
+            raw.replace("\"agent_id\":2", "\"agent_id\":0"),
+            raw.replace("\"message_id\":7", "\"message_id\":-1"),
+            raw.replace("\"delivery\":\"direct\"", "\"delivery\":\"project\""),
+            raw.replace("\"delivery_kind\":\"bcc\"", "\"delivery_kind\":\"other\""),
+        ] {
+            let receipt: MailboxAcknowledgementReceipt = serde_json::from_str(&invalid).unwrap();
+            assert!(receipt.validate().is_err());
+        }
+    }
 
     #[test]
     fn retention_parse_defaults_and_overrides() {
