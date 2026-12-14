@@ -8,6 +8,7 @@ use std::collections::{HashSet, VecDeque};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::recovery::message_reconcile::database::durability::releases;
 
 mod checkpoint;
 
@@ -300,6 +301,9 @@ fn attempt(
                     "reservation reconciliation source generation changed; rescan required".into(),
                 ));
             }
+            // Capture the failure sequence before publication. A later WBQ
+            // failure requires another complete proof even for identical bytes.
+            let tickets = releases::tickets_for(config, &source.project_slug, &source.artifact);
             let admission = if control.generation.is_some() && queue.contains(id) {
                 control.retry_admissions += 1;
                 ReleaseAdmission::RetainedRetry(control.stop)
@@ -317,6 +321,19 @@ fn attempt(
                 &mut archive_state,
                 control.verification,
             );
+            if result.is_ok() {
+                // Publication guards have unwound; retain the source lease
+                // until fresh source and complete canonical/alias proof ends.
+                durability::confirm_repaired(
+                    cx,
+                    pool,
+                    config,
+                    control.identity,
+                    &source,
+                    &tickets,
+                    control.stop,
+                );
+            }
             (Some(source), result)
         }
         Ok(None) => (None, Ok(false)),
@@ -519,6 +536,20 @@ fn run_batch(
         #[cfg(test)]
         tests::observe_boundary(tests::Boundary::FenceReady);
     }
+    if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
+        report.interrupted = true;
+        return Ok(finish(report, &cursor.retries));
+    }
+    // Checkpoint restoration and busy-fence deferral precede injection. A
+    // retained ID keeps its FIFO position and cooldown; ledger recovery never
+    // consumes capacity twice or grants authority to a captured release.
+    let now = Instant::now();
+    releases::seed_retries(config, expected_generation.flatten(), |id| {
+        if cursor.retries.contains(id) || cursor.retries.is_full() {
+            return false;
+        }
+        cursor.retries.defer(id, now)
+    });
     let source_identity = cursor.source_identity.clone();
     let mut verification = PassVerification::for_batch();
     let mut control = PassControl {

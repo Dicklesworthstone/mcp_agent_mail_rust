@@ -24,6 +24,7 @@ use super::agent_reconcile::{Artifact, committed_artifact, head_tree, read_artif
 use super::{ReservationArchiveState, reservation_artifact_state};
 use crate::{ProjectArchive, StorageError};
 
+mod durability;
 mod repair_lock;
 mod retry;
 
@@ -568,6 +569,17 @@ struct Target {
     committed_matches: bool,
 }
 
+enum PreparedTarget {
+    AbsentAlias,
+    PreservedAlias,
+    Ready(Target),
+}
+
+struct PreparedReleaseTargets {
+    targets: Vec<Target>,
+    preserved_alias: bool,
+}
+
 fn prepare_target(
     archive: &ProjectArchive,
     repo: &Repository,
@@ -576,7 +588,7 @@ fn prepare_target(
     path: PathBuf,
     optional: bool,
     archive_state: &mut ReservationArchiveState,
-) -> crate::Result<Option<Target>> {
+) -> crate::Result<PreparedTarget> {
     let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
     let working = read_artifact(&path)?;
     if !optional {
@@ -587,7 +599,7 @@ fn prepare_target(
         archive_state.committed = reservation_artifact_state(committed.as_ref().map(|a| &a.value));
     }
     if optional && working.is_none() && committed.is_none() {
-        return Ok(None);
+        return Ok(PreparedTarget::AbsentAlias);
     }
     let belongs = |artifact: &Artifact| {
         artifact.value["id"] == source.artifact["id"]
@@ -603,7 +615,7 @@ fn prepare_target(
             .or(committed.as_ref())
             .is_some_and(|artifact| !belongs(artifact))
     {
-        return Ok(None);
+        return Ok(PreparedTarget::PreservedAlias);
     }
     // The digest is reused by later leases. Its working copy, when present,
     // decides current ownership; a previous lease's committed digest remains
@@ -667,7 +679,7 @@ fn prepare_target(
     let committed_matches = committed
         .as_ref()
         .is_some_and(|artifact| artifact.bytes == bytes);
-    Ok(Some(Target {
+    Ok(PreparedTarget::Ready(Target {
         path,
         relative,
         working,
@@ -680,6 +692,57 @@ fn prepare_target(
 enum ReleaseTargets {
     StableOnly,
     WithOwnedAliases,
+}
+
+/// Publication and durability confirmation share the same ownership rules.
+/// A missing alias has no blocker in either copy. A reused alias is preserved,
+/// but cannot discharge the failed release without separate ownership proof.
+fn prepare_release_targets(
+    archive: &ProjectArchive,
+    repo: &Repository,
+    tree: Option<&git2::Tree<'_>>,
+    original: &ReleaseSource,
+    selection: ReleaseTargets,
+    archive_state: &mut ReservationArchiveState,
+    verification: &mut PassVerification,
+) -> crate::Result<PreparedReleaseTargets> {
+    let root = crate::archive_project_root_checked(archive)?;
+    let project_path = root.join("project.json");
+    let project_rel = crate::rel_path_cached(&archive.canonical_repo_root, &project_path)?;
+    verification.verify_project(repo, tree, &project_path, &project_rel, original)?;
+    let dir = root.join("file_reservations");
+    let stable = dir.join(reservation_artifact_filename(
+        original.generation.as_deref(),
+        original.id,
+    ));
+    let mut paths = vec![(stable, false)];
+    if selection == ReleaseTargets::WithOwnedAliases {
+        let digest = hex::encode(Sha1::digest(
+            original.artifact["path_pattern"]
+                .as_str()
+                .expect("source path")
+                .as_bytes(),
+        ));
+        paths.push((dir.join(format!("{digest}.json")), true));
+        // Only the history reconciler visits reusable aliases, checking
+        // their current owner. A closeout replay never writes these paths.
+        if original.generation.is_some() {
+            paths.push((dir.join(format!("id-{}.json", original.id)), true));
+        }
+    }
+    let mut targets = Vec::new();
+    let mut preserved_alias = false;
+    for (path, optional) in paths {
+        match prepare_target(archive, repo, tree, original, path, optional, archive_state)? {
+            PreparedTarget::Ready(target) => targets.push(target),
+            PreparedTarget::AbsentAlias => {}
+            PreparedTarget::PreservedAlias => preserved_alias = true,
+        }
+    }
+    Ok(PreparedReleaseTargets {
+        targets,
+        preserved_alias,
+    })
 }
 
 enum ReleaseAdmission<'a> {
@@ -1096,49 +1159,21 @@ fn publish_release(
                 "reservation source/generation changed before publication; deferred",
             ));
         }
-        let root = crate::archive_project_root_checked(&archive)?;
         let repo_root = crate::archive_repo_root_checked(&archive)?;
         let (repo, head) = verification.repository(repo_root)?;
         let tree = head
             .map(|head| repo.find_object(head, None)?.peel_to_tree())
             .transpose()?;
-        let project_path = root.join("project.json");
-        let project_rel = crate::rel_path_cached(&archive.canonical_repo_root, &project_path)?;
-        verification.verify_project(&repo, tree.as_ref(), &project_path, &project_rel, original)?;
-        let dir = root.join("file_reservations");
-        let stable = dir.join(reservation_artifact_filename(
-            original.generation.as_deref(),
-            original.id,
-        ));
-        let mut paths = vec![(stable, false)];
-        if targets == ReleaseTargets::WithOwnedAliases {
-            let digest = hex::encode(Sha1::digest(
-                original.artifact["path_pattern"]
-                    .as_str()
-                    .expect("source path")
-                    .as_bytes(),
-            ));
-            paths.push((dir.join(format!("{digest}.json")), true));
-            // Only the history reconciler visits reusable aliases, checking
-            // their current owner. A closeout replay never writes these paths.
-            if original.generation.is_some() {
-                paths.push((dir.join(format!("id-{}.json", original.id)), true));
-            }
-        }
-        let mut targets = Vec::new();
-        for (path, optional) in paths {
-            if let Some(target) = prepare_target(
-                &archive,
-                &repo,
-                tree.as_ref(),
-                original,
-                path,
-                optional,
-                archive_state,
-            )? {
-                targets.push(target);
-            }
-        }
+        let targets = prepare_release_targets(
+            &archive,
+            &repo,
+            tree.as_ref(),
+            original,
+            targets,
+            archive_state,
+            verification,
+        )?
+        .targets;
         if targets.iter().all(|target| {
             target.committed_matches
                 && target

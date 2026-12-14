@@ -6,9 +6,12 @@
 //! oversized and unsupported failures require the existing operator clear.
 //! Profile failures share this bounded ledger, but their separate proof lane
 //! verifies the current authoritative incarnation rather than replaying stale data.
+//! Modern terminal reservation failures bind each row's complete projection;
+//! release recovery must verify the live source and canonical/owned-alias targets.
 
 mod extra_paths;
 pub(crate) mod profiles;
+pub(crate) mod releases;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -80,6 +83,7 @@ impl Scope {
 enum WitnessKind {
     Message,
     AgentProfile(profiles::Binding),
+    ReservationRelease(releases::Binding),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -413,20 +417,39 @@ impl Drop for Registration {
     }
 }
 
-/// Called at BOTH retry-exhaustion sites. Refusal is visible before any
-/// operation is inspected; a pending registration prevents an earlier repair
-/// from clearing the latch while these witnesses are still being collected.
+/// Refusal is visible before any failed operation is inspected; a pending
+/// registration prevents an earlier repair from clearing the latch while these
+/// witnesses are collected. Reservation batches consume the same global bound
+/// one row at a time, so a partially repaired batch cannot forgive other rows.
 pub(crate) fn record_failures<'a>(ops: impl IntoIterator<Item = &'a WriteOp>) {
     let registration = Registration::begin();
     let mut count = 0;
-    for op in ops {
-        count += 1;
-        if count > MAX_FAILURES {
+    'operations: for op in ops {
+        if let WriteOp::FileReservation {
+            config,
+            project_slug,
+            reservations,
+        } = op
+            && !reservations.is_empty()
+        {
+            for reservation in reservations {
+                if count >= MAX_FAILURES {
+                    registration.record(None);
+                    break 'operations;
+                }
+                count += 1;
+                registration.record(releases::witness(config, project_slug, reservation));
+            }
+            continue;
+        }
+        if count >= MAX_FAILURES {
             registration.record(None);
             break;
         }
-        let witness = Witness::from_op(op);
-        registration.record(witness);
+        count += 1;
+        // An empty reservation batch is unsupported, just like an empty input
+        // iterator: neither carries proof that the failed operation is durable.
+        registration.record(Witness::from_op(op));
     }
     if count == 0 {
         registration.record(None);
@@ -465,6 +488,7 @@ fn complete(ticket: &Ticket) {
             failure_kind = match &ticket.witness.kind {
                 WitnessKind::Message => "message",
                 WitnessKind::AgentProfile(_) => "agent_profile",
+                WitnessKind::ReservationRelease(_) => "reservation_release",
             },
             failure_timestamp_us = failed_at,
             "all tracked WBQ failures verified in the archive; write refusal cleared");
