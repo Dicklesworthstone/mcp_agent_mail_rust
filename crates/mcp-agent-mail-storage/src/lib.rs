@@ -1758,14 +1758,7 @@ pub fn write_op_sync(op: &WriteOp) -> Result<()> {
         .storage
         .archive_direct_write_latency_us
         .record(duration_as_micros_u64(started.elapsed()));
-    // A version refusal preserves newer reservation evidence; it is not a
-    // broken Git repository and must not trigger automatic archive repair.
-    if !matches!(
-        &result,
-        Err(StorageError::ReservationPublicationConflict { .. })
-    ) {
-        note_archive_write_outcome(op, result.is_err());
-    }
+    note_archive_write_outcome(op, &result);
     if result.is_err() {
         metrics.storage.archive_direct_write_errors_total.add(1);
     }
@@ -2063,14 +2056,6 @@ fn finish_direct_write(
         .storage
         .archive_direct_write_latency_us
         .record(duration_as_micros_u64(started.elapsed()));
-    // Failing to acquire project ownership is not evidence of Git damage.
-    let project_busy = matches!(
-        op,
-        WriteOp::FileReservation { .. } | WriteOp::AgentProfile { .. }
-    ) && matches!(
-        &result,
-        Err(StorageError::LockContention { .. } | StorageError::LockTimeout(_))
-    );
     // A request abandoning admission is not evidence that its archive failed.
     // Keep the failed-request counters, but do not let cancelled callers trip
     // the archive breaker or trigger recovery of a healthy repository. An
@@ -2082,14 +2067,8 @@ fn finish_direct_write(
             &result,
             Err(StorageError::Io(error)) if error.kind() == std::io::ErrorKind::Interrupted
         );
-    if !project_busy
-        && !cancelled_reservation
-        && !matches!(
-            &result,
-            Err(StorageError::ReservationPublicationConflict { .. })
-        )
-    {
-        note_archive_write_outcome(op, result.is_err());
+    if !cancelled_reservation {
+        note_archive_write_outcome(op, &result);
     }
     match result {
         Ok(()) => DirectArchiveWrite::Written,
@@ -4822,7 +4801,21 @@ fn write_op_archive_identity(op: &WriteOp) -> (PathBuf, &str) {
 /// trip. Fed from the WBQ drain loop and from the direct/synchronous write
 /// paths (br-spy9z), so a broken archive trips the breaker no matter which
 /// path is hammering it; any success on either path resets its counter.
-fn note_archive_write_outcome(op: &WriteOp, failed: bool) {
+/// Admission refusals and reservation version conflicts leave an existing
+/// failure streak untouched: they prove neither archive damage nor recovery.
+/// Callers still record durability errors and retain outstanding retry work.
+fn note_archive_write_outcome(op: &WriteOp, result: &Result<()>) {
+    let failed = match result {
+        Ok(()) => false,
+        Err(
+            StorageError::LockContention { .. }
+            | StorageError::LockTimeout(_)
+            | StorageError::GitIndexLock { .. }
+            | StorageError::ReservationPublicationConflict { .. },
+        ) => return,
+        Err(StorageError::Git(error)) if error.code() == ErrorCode::Locked => return,
+        Err(_) => true,
+    };
     let (storage_root, project_slug) = write_op_archive_identity(op);
     let archive_key = format!("{}::{}", storage_root.display(), project_slug);
     let (trip, state) = WBQ_CIRCUIT_BREAKER.record_with(
@@ -5181,11 +5174,6 @@ fn wbq_drain_loop_with_profile_budget(
                 // durability path, without silently dropping accepted work.
             }
             deferred_since.remove(&project_key);
-            let group_failed = result.is_err();
-            let reservation_version_refused = matches!(
-                &result,
-                Err(StorageError::ReservationPublicationConflict { .. })
-            );
             for envelope in envelopes {
                 let latency_us = u64::try_from(
                     envelope
@@ -5197,7 +5185,7 @@ fn wbq_drain_loop_with_profile_budget(
                 .unwrap_or(u64::MAX);
                 metrics.storage.wbq_queue_latency_us.record(latency_us);
             }
-            if let Err(error) = result {
+            if let Err(error) = &result {
                 // Execution exhausted its retry budget or panicked. Reaching
                 // this branch means archive persistence is not confirmed — that's
                 // a durability failure that must be visible to the API gate
@@ -5227,12 +5215,10 @@ fn wbq_drain_loop_with_profile_budget(
             // failures on one archive trips a bounded boot-check self-heal +
             // actionable escalation instead of degrading silently; a success
             // resets that archive's counter. (br-bvq1x.9.8 Part 3)
-            // Version refusal is not Git corruption. Keep the durability
-            // failure above: a refused mixed reservation batch may include
-            // other accepted rows that still lack archive coverage.
-            if !reservation_version_refused {
-                note_archive_write_outcome(envelopes[0].op.as_ref(), group_failed);
-            }
+            // Ordinary contention and version refusal leave this counter
+            // unchanged. Keep the durability failure above: accepted rows
+            // still need archive coverage even when no repair is warranted.
+            note_archive_write_outcome(envelopes[0].op.as_ref(), &result);
             // One dequeue can contain many independently published groups.
             // A slow later group must not hide earlier progress from health.
             metrics
@@ -38847,6 +38833,220 @@ mod tests {
             .find(|row| row.archive_key == key)
             .expect("failed direct write must feed the per-archive circuit breaker");
         assert!(row.consecutive_failures >= 1);
+    }
+
+    fn reservation_breaker_test_op(config: &Config, project: &str) -> WriteOp {
+        WriteOp::FileReservation {
+            project_slug: project.to_string(),
+            config: config.clone(),
+            reservations: vec![serde_json::json!({
+                "id": 71,
+                "project": project,
+                "agent": "GreenCastle",
+                "path_pattern": "src/**",
+                "exclusive": true,
+                "created_ts": "2026-01-01T00:00:00Z",
+                "expires_ts": "2026-01-01T01:00:00Z",
+                "released_ts": "2026-01-01T00:10:00Z",
+                "db_generation": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "revision": 1,
+            })],
+        }
+    }
+
+    fn breaker_state_for_op(op: &WriteOp) -> Option<WbqCircuitBreakerArchive> {
+        let (root, project) = write_op_archive_identity(op);
+        let key = format!("{}::{project}", root.display());
+        wbq_circuit_breaker_snapshot()
+            .into_iter()
+            .find(|entry| entry.archive_key == key)
+    }
+
+    #[test]
+    fn gh428_release_backlog_contention_retains_debt_and_failure_streak() {
+        if !isolated_coalescer_regression(
+            "tests::gh428_release_backlog_contention_retains_debt_and_failure_streak",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("mailbox");
+        let config = test_config(&root);
+        let project = "release-backlog-contention";
+        let op = reservation_breaker_test_op(&config, project);
+        // Establish a real filesystem failure before the transient refusal.
+        // Deferring a busy release must neither add to nor erase that history.
+        fs::write(&root, b"retained filesystem blocker").unwrap();
+        assert!(write_op_sync(&op).is_err());
+        let failure = breaker_state_for_op(&op).expect("record the filesystem failure");
+        assert_eq!(failure.consecutive_failures, 1);
+        fs::rename(&root, tmp.path().join("retained-blocker")).unwrap();
+
+        let archive = ensure_archive(&config, project).unwrap();
+        let reservation_dir = archive.root.join("file_reservations");
+        ensure_dir(&reservation_dir).unwrap();
+        let backlog = ArchiveRetryBacklog::new();
+        assert_eq!(backlog.push(op.clone(), 8), ArchiveBacklogPush::Queued);
+        let journal = backlog
+            .queue
+            .lock()
+            .unwrap()
+            .front()
+            .unwrap()
+            .journal_path
+            .clone()
+            .unwrap();
+        let journal_bytes = fs::read(&journal).unwrap();
+        let artifact = reservation_dir.join("id-71-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json");
+        let process_lock = archive_process_lock(&archive).unwrap();
+        let owner = process_lock.lock().unwrap();
+        let metrics = mcp_agent_mail_core::global_metrics();
+        let errors_before = metrics.storage.archive_direct_write_errors_total.load();
+
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::RetryLater(1)
+        ));
+        assert_eq!(breaker_state_for_op(&op), Some(failure));
+        assert_eq!(backlog.backlog_state().0, 1);
+        assert_eq!(fs::read(&journal).unwrap(), journal_bytes);
+        assert!(!artifact.exists());
+        assert_eq!(
+            metrics.storage.archive_direct_write_errors_total.load(),
+            errors_before + 1,
+            "unpublished releases remain visible as failed writes"
+        );
+        drop(owner);
+
+        assert!(matches!(
+            backlog.drain_step(),
+            ArchiveBacklogDrainStep::Materialized
+        ));
+        flush_async_commits();
+        assert_eq!(backlog.backlog_state().0, 0);
+        assert_eq!(backlog.dead_lettered_total.load(Ordering::Relaxed), 0);
+        let WriteOp::FileReservation { reservations, .. } = &op else {
+            unreachable!();
+        };
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&artifact).unwrap()).unwrap(),
+            reservations[0]
+        );
+        assert!(!journal.exists());
+        let resolved = journal
+            .parent()
+            .unwrap()
+            .join("resolved")
+            .join(journal.file_name().unwrap());
+        assert_eq!(fs::read(resolved).unwrap(), journal_bytes);
+        assert!(
+            breaker_state_for_op(&op).is_none(),
+            "successful publication clears the earlier real failure"
+        );
+    }
+
+    #[test]
+    fn gh428_release_writebehind_contention_does_not_trigger_archive_repair() {
+        if !isolated_coalescer_regression(
+            "tests::gh428_release_writebehind_contention_does_not_trigger_archive_repair",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let project = "release-writebehind-contention";
+        let archive = ensure_archive(&config, project).unwrap();
+        let reservation_dir = archive.root.join("file_reservations");
+        ensure_dir(&reservation_dir).unwrap();
+        let op = reservation_breaker_test_op(&config, project);
+        let (sender, receiver) = std::sync::mpsc::sync_channel(8);
+        let depth = Arc::new(AtomicU64::new(0));
+        for _ in 0..WBQ_CIRCUIT_BREAKER_FAILURE_THRESHOLD {
+            assert_eq!(
+                wbq_enqueue_with_sender(&sender, &depth, op.clone()),
+                WbqEnqueueResult::Enqueued
+            );
+        }
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        sender.send(WbqMsg::Flush(done_tx)).unwrap();
+        sender.send(WbqMsg::Shutdown).unwrap();
+        drop(sender);
+        let process_lock = archive_process_lock(&archive).unwrap();
+        let owner = process_lock.lock().unwrap();
+
+        wbq_drain_loop(
+            Arc::new(Mutex::new(Some(receiver))),
+            Arc::clone(&depth),
+            8,
+            8,
+        );
+        drop(owner);
+
+        assert_eq!(done_rx.recv().unwrap(), WbqFlushOutcome::PersistenceFailed);
+        assert_eq!(depth.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            wbq_stats().unrecoverable_errors,
+            WBQ_CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+            "failed releases retain their durability error accounting"
+        );
+        assert!(
+            !reservation_dir
+                .join("id-71-gaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.json")
+                .exists()
+        );
+        assert!(
+            breaker_state_for_op(&op).is_none(),
+            "a held project lock must not trigger archive self-heal after repeated releases"
+        );
+    }
+
+    #[test]
+    fn gh428_typed_archive_lock_refusals_preserve_real_failure_history() {
+        let tmp = TempDir::new().unwrap();
+        let op = reservation_breaker_test_op(&test_config(tmp.path()), "typed-lock-refusals");
+        note_archive_write_outcome(&op, &Err(std::io::Error::other("disk failure").into()));
+        let failure = breaker_state_for_op(&op).unwrap();
+        for refusal in [
+            StorageError::LockContention {
+                message: "project ownership busy".to_string(),
+            },
+            StorageError::LockTimeout("project ownership busy".to_string()),
+            StorageError::GitIndexLock {
+                message: "index owned by another writer".to_string(),
+                lock_path: tmp.path().join(".git/index.lock"),
+                attempts: 3,
+            },
+            StorageError::Git(git2::Error::new(
+                ErrorCode::Locked,
+                git2::ErrorClass::Index,
+                "index owned by another writer",
+            )),
+            StorageError::ReservationPublicationConflict {
+                id: 71,
+                message: "newer reservation evidence retained".to_string(),
+            },
+        ] {
+            note_archive_write_outcome(&op, &Err(refusal));
+            assert_eq!(breaker_state_for_op(&op), Some(failure.clone()));
+        }
+
+        note_archive_write_outcome(&op, &Ok(()));
+        assert!(breaker_state_for_op(&op).is_none());
+        note_archive_write_outcome(
+            &op,
+            &Err(git2::Error::new(
+                ErrorCode::GenericError,
+                git2::ErrorClass::Index,
+                "unreadable lock data",
+            )
+            .into()),
+        );
+        assert_eq!(breaker_state_for_op(&op).unwrap().consecutive_failures, 1);
+        note_archive_write_outcome(
+            &op,
+            &Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "filesystem busy").into()),
+        );
+        assert_eq!(breaker_state_for_op(&op).unwrap().consecutive_failures, 2);
     }
 
     #[test]
