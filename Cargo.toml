@@ -73,7 +73,7 @@ mcp-agent-mail-tools = { path = "crates/mcp-agent-mail-tools", default-features 
 mcp-agent-mail-cli = { path = "crates/mcp-agent-mail-cli", default-features = false }
 mcp-agent-mail-guard = { path = "crates/mcp-agent-mail-guard" }
 mcp-agent-mail-share = { path = "crates/mcp-agent-mail-share", default-features = false }
-mcp-agent-mail-conformance = { path = "crates/mcp-agent-mail-conformance" }
+mcp-agent-mail-conformance = { path = "crates/mcp-agent-mail-conformance", default-features = false }
 mcp-agent-mail-search-core = { path = "crates/mcp-agent-mail-search-core" }
 mcp-agent-mail-test-helpers = { path = "crates/mcp-agent-mail-test-helpers" }
 

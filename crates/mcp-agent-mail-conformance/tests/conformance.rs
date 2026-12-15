@@ -26,6 +26,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+// Cargo unifies the feature choices of the server and the CLI dev dependency.
+// Check the database actually linked into this test, including workspace runs.
+#[cfg(any(feature = "portable", feature = "default"))]
+#[test]
+fn conformance_uses_selected_search_tier() {
+    assert_eq!(
+        mcp_agent_mail_db::search_service::SEMANTIC_TIER_COMPILED,
+        cfg!(feature = "default"),
+        "a portable-only run must exercise lexical search, and defaults must retain hybrid"
+    );
+}
+
 /// Auto-increment ID field names that are non-deterministic across test runs.
 ///
 /// Includes both a row's own `id` and foreign keys that REFERENCE an

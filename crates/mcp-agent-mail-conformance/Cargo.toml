@@ -20,13 +20,19 @@ workspace = true
 name = "it"
 path = "tests/it.rs"
 
+[features]
+# Exercise the same server and CLI graph as the selected binaries. Enabling
+# their defaults unconditionally also enables hybrid search in portable CI.
+default = ["mcp-agent-mail-server/default", "mcp-agent-mail-cli/default"]
+portable = ["mcp-agent-mail-server/portable", "mcp-agent-mail-cli/portable"]
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 indexmap = { version = "2", features = ["serde"] }
 clap.workspace = true
 chrono.workspace = true
-mcp-agent-mail-server = { path = "../mcp-agent-mail-server" }
+mcp-agent-mail-server.workspace = true
 
 [dev-dependencies]
 insta = { version = "1.47.2", features = ["json"] }
@@ -40,7 +46,7 @@ mcp-agent-mail-tools.workspace = true
 # The doc-drift guard counts live `am doctor` verbs and `am robot`
 # subcommands straight from the clap tree, so README/AGENTS tables cannot
 # drift from the shipped CLI surface.
-mcp-agent-mail-cli = { path = "../mcp-agent-mail-cli" }
+mcp-agent-mail-cli.workspace = true
 # test-internals enables `Cx::for_testing()` for the conformance test suite
 # only (dev-dependency); the capability-security gate stays intact elsewhere.
 asupersync = { workspace = true, features = ["test-internals"] }
