@@ -703,9 +703,14 @@ class ArchiveParityTests(unittest.TestCase):
 
     def test_expensive_sqlite_observation_cannot_pass_after_its_deadline(self):
         self.update_db('ALTER TABLE messages RENAME TO retained_messages')
+        # Stream the recursive rows into a scalar aggregate. A CROSS JOIN can
+        # materialize the entire work table and raise SQLITE_FULL before the
+        # progress handler has a chance to interrupt the observation.
         self.update_db('''CREATE VIEW messages AS
-            WITH RECURSIVE work(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM work WHERE n<100000000)
-            SELECT m.* FROM retained_messages m CROSS JOIN work WHERE work.n=100000000''')
+            SELECT m.* FROM retained_messages m WHERE (
+                WITH RECURSIVE work(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM work WHERE n<100000000)
+                SELECT MAX(n) FROM work
+            )=100000000''')
         ok, detail = smoke.archive_db_parity(self.root / 'storage', self.arm.db_path,
                                             deadline=time.monotonic() + 0.2)
         self.assertFalse(ok)
