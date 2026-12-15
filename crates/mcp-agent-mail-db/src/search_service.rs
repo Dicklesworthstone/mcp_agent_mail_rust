@@ -6769,6 +6769,16 @@ mod tests {
                 ],
             )
             .unwrap();
+            // GH#404 seeds the file-backed identity during initial checkout.
+            // Recreate an unseeded legacy mailbox for the read-only probe,
+            // then restore the checkpoint's generation before indexing.
+            let generation = crate::queries::db_generation_id_conn(&conn)
+                .expect("file-backed recovery checkpoint generation");
+            assert_eq!(
+                conn.execute_sync("DELETE FROM db_identity WHERE singleton = 0", &[])
+                    .unwrap(),
+                1
+            );
             assert!(crate::queries::db_generation_id_conn(&conn).is_none());
             let before = probe_lexical_readiness(&cx, &pool)
                 .await
@@ -6783,6 +6793,11 @@ mod tests {
                 !before.verified,
                 "bridge existence alone cannot certify this pool"
             );
+            conn.execute_sync(
+                "INSERT INTO db_identity(singleton, generation_id) VALUES (0, ?)",
+                &[Value::Text(generation.clone())],
+            )
+            .unwrap();
             let query = SearchQuery {
                 limit: Some(1),
                 explain: true,
@@ -6810,6 +6825,10 @@ mod tests {
                 .into_result()
                 .unwrap();
             assert!(ready.initialized && ready.available && ready.verified && !ready.backfilling);
+            assert_eq!(
+                crate::queries::db_generation_id_conn(&conn),
+                Some(generation)
+            );
             assert!(!ready.catch_up_required);
             assert_eq!(lexical_readiness(&pool), ready);
             {

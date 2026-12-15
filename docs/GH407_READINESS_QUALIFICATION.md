@@ -5,18 +5,63 @@ It complements the supervisor change in `c56722595d20182d37b0fced7313b7030794006
 and its real-supervisor regression. It does not alter the supervisor or any
 production Rust code.
 
-Initial reviewed source: `6eb6264d5d6becc2a7609d795c7209c88aac9d55`, rechecked against
-`462914b703b93ea0d3d070dccf990e225a0a189a` before publication. The intervening
-changes do not alter the supervisor, native readiness tests, or pinned
-dependencies. Current-main native compilation and execution of the existing
-Rust regression bodies remain **unverified**. The completed historical native
-control below independently reproduces the v0.3.41 bug and validates the real
-database-fault adapter; it does not qualify the current supervisor fix. Earlier
-harness-only and incomplete native attempts are retained with their original
-scope and measurements.
+## December 15, 2026 Linux verification
 
-This contribution adds qualification tooling and documentation. It leaves
-production Rust, dependency manifests, and Beads status unchanged.
+The supervisor kept the database probe fresh across idle periods. A second
+failure appeared under concurrent reads. The lexical readiness registry and
+the bridge's source proofs used exclusive try-locks. When one reader held a
+lock, another could report an uninitialized or unverified index. The fix in
+`7ae1be8552d50d7447838d07a6feb80ad01c460b` shares read access and still
+withholds proof during an exclusive write. The six-second sample lifetime,
+probe budget, polling protocol and qualification thresholds are unchanged.
+
+The same Node 26.15.0 harness ran against each supplied Linux x86-64 ELF
+with the expected SHA-256 pinned before launch. All three executables report
+version 0.3.41. The table counts each of the 35 cases once per run.
+
+| Supplied executable and SHA-256 | Pass | Fail | Incomplete | Decisive observation |
+|---|---:|---:|---:|---|
+| Signed release `0427aeb52d0982f1d903c97f4cc15493afb8680b80433ab33fa8a9bac9d4c1ed` | 4 | 3 | 28 | All 48 baseline burst requests returned 503 `lexical_unverified`. |
+| Earlier development build `185755b5dbfdc4f87ab2474598dfc42f6b8ca97792673363c69375741547b8c9` | 4 | 3 | 28 | Seven of 48 returned 503 `lexical_initializing`, failing all three baselines. |
+| Development build with shared reads `b4983b86bc5ed9323f77c311796d3f29180443e5bd47edc25abfd6b98602c6e8` | 35 | 0 | 0 | All 16 concurrent first requests after idle succeeded. A real schema outage returned 503 `database_probe_failed`. Restoration recovered without polling. |
+
+The signed control could not reach the idle trials in the full harness. In a
+separate comparison using its same process adapter, each of three eight-second
+idle periods produced a first 503 `database_probe_stale` followed by a
+successful MCP `ensure_project` on that release. The earlier development
+build returned 200 and completed the write all three times. This isolates the
+supervisor fix from the burst regression.
+
+The shared-read build used 0.027 cores over the 30-second idle window. All
+three owned servers exited cleanly. Its report SHA-256 is
+`f5e10e57514cd71de011b2d041d22f857bd5c90a5e3cac3b10fadb3eaa4086d0`.
+With integrity checks enabled and a project created by MCP, both
+`am doctor check --json` and `am robot health --format json` reported healthy
+after separate eight-second idle periods. Each following HTTP check returned
+200 ready. With the harness's explicit integrity-disable setting, robot
+health correctly warned about the disabled checks even while database
+connectivity and schema were healthy.
+
+All three named native supervisor regressions passed in an eight-test
+Nextest run. The database and storage rerun passed 23 of 23 after the
+legacy fixture was corrected to account for generation creation during
+recovery initialization. The harness controls passed 56 Node and 27 Python
+tests. Reproduce the development build and run from the primary checkout
+using a fresh output parent and the digest of the binary actually built.
+
+```bash
+rch exec --require-remote -- cargo build --locked --config profile.dev.debug=0 \
+  --config profile.dev.opt-level=0 -p mcp-agent-mail-cli -p mcp-agent-mail \
+  --bin am --bin mcp-agent-mail --jobs 2
+binary="${CARGO_TARGET_DIR:-$PWD/target}/debug/am"
+node scripts/qualify_health_idle.mjs --binary "$binary" \
+  --expected-sha256 "$(sha256sum "$binary" | cut -d ' ' -f 1)" \
+  --output-parent "$(mktemp -d)"
+```
+
+The historical review below started at `6eb6264d5d6becc2a7609d795c7209c88aac9d55`
+and was rechecked at `462914b703b93ea0d3d070dccf990e225a0a189a`. Its
+measurements and verification limits apply to the runs described there.
 
 ## Qualification files
 
@@ -903,9 +948,9 @@ copies and the public release executable are excluded from the archive.
 
 The final harness SHA-256 is
 `af57aec75844c8f4cd7797b74c5c6e7548d45a8dc65b4a03aec6072ae7ddaf5a`.
-The exact-pinned current-source build, three native readiness regressions,
-and complete current-build black-box run remain unverified. The entry point
-remains:
+That historical run did not cover the current-source build, the three native
+readiness regressions or a complete current-build run. For the separate
+exact-source qualification driver, run
 
 ```bash
 python3 scripts/ci/qualify_issue407.py \
