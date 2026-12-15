@@ -607,6 +607,14 @@ run_subsuite() {
 BIN="$(e2e_ensure_binary "mcp-agent-mail" | tail -n 1)"
 AM_BIN="$(e2e_ensure_binary "am" | tail -n 1)"
 
+e2e_banner "Authenticated HTTP mailbox isolation and first use"
+if PATH="$(dirname "$BIN"):$PATH" python3 -B "$SCRIPT_DIR/check_stdio_mailbox.py" --full "$BIN" serve \
+    > "$E2E_ARTIFACT_DIR/mailbox-http.jsonl"; then
+    e2e_pass "HTTP storage selection, restart, first use and committed delivery"
+else
+    e2e_fail "HTTP mailbox contract failed (see mailbox-http.jsonl)"
+fi
+
 # ---------------------------------------------------------------------------
 # Run 1: health + bearer auth + OPTIONS bypass + CORS + well-known
 # ---------------------------------------------------------------------------

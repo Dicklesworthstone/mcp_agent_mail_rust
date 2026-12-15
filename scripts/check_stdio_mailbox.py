@@ -1,16 +1,27 @@
-"""Exercise a real stdio executable in fresh private homes, without logging RPCs."""
+"""Check stdio and authenticated HTTP mailboxes without recording RPC payloads."""
 
+import errno
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
+import secrets
 import select
+import shutil
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import closing, contextmanager
+
+
+ATTACHMENT = b"Synthetic delivery attachment\n"
+LEASE = "src/alpha.rs"
+CONTACT = "Contact approved: GreenLake -> RedStone"
 
 
 def require(condition, message):
@@ -32,53 +43,258 @@ def contains_credential(value):
 
 
 @contextmanager
-def session(command, project, env, report):
+def stdio_exchange(command, project, env, report):
     process = subprocess.Popen(
         command, cwd=project, env=env, stdin=subprocess.PIPE,
         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
     )
-    sequence = 0
 
-    def request(method, **params):
-        nonlocal sequence
-        sequence += 1
-        payload = dict(jsonrpc="2.0", method=method, params=params, id=sequence)
+    def exchange(payload):
         process.stdin.write(json.dumps(payload).encode() + b"\n")
         process.stdin.flush()
-        require(select.select([process.stdout], [], [], 30)[0], f"{method} timed out")
-        line = process.stdout.readline()
-        require(line, f"EOF during {method}")
-        response = json.loads(line)
-        require(response.get("id") == sequence and "result" in response, f"{method} failed")
-        return response["result"]
-
-    def call(tool, *, reject=False, **args):
-        reply = request("tools/call", name=tool, arguments=args)
-        if reject:
-            require(reply.get("isError") and "isolated mailbox" in str(reply),
-                    f"{tool} did not refuse a shared write")
+        if "id" not in payload:
             return None
-        require(not reply.get("isError"), f"{tool} failed")
-        result = json.loads(reply["content"][0]["text"])
-        if args.get("return_registration_token") is False:
-            require(not contains_credential(reply)
-                    and result.get("registration_token_returned") is False,
-                    "token suppression contract failed")
-        return result
+        require(select.select([process.stdout], [], [], 30)[0], "stdio response timed out")
+        line = process.stdout.readline()
+        require(line, f"EOF during {payload['method']}")
+        return json.loads(line)
 
     try:
-        info = request("initialize", protocolVersion="2024-11-05", capabilities={},
-                       clientInfo=dict(name="mailbox-test", version="1"))
-        report["version"] = info["serverInfo"]["version"]
-        process.stdin.write(b'{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
-        process.stdin.flush()
-        yield request, call
+        yield exchange
     finally:
         process.stdin.close()
         exit_code = process.wait(timeout=30)
         process.stdout.close()
         report.setdefault("exits", []).append(exit_code)
         require(exit_code == 0, f"stdio exit {exit_code}")
+
+
+@contextmanager
+def http_exchange(command, project, env, report):
+    """Use the private server's console to request its ordinary graceful shutdown."""
+    import fcntl
+    import struct
+    import termios
+
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+    token = secrets.token_hex(32)
+    child_env = dict(env, HTTP_BEARER_TOKEN=token, HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED="false",
+                     TUI_ENABLED="true", TERM="xterm-256color", LANG="C.UTF-8")
+    # A controlling terminal lets the real TUI flush the workers on 'q'.
+    # Start the drain thread only after spawning, and join it before reopening.
+    terminal, slave = os.openpty()
+    try:
+        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 140, 0, 0))
+
+        def take_terminal():
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        process = subprocess.Popen(
+            [*command, "--host", "127.0.0.1", "--port", str(port), "--path", "/mcp/"],
+            cwd=project, env=child_env, stdin=slave, stdout=slave, stderr=slave,
+            preexec_fn=take_terminal,
+        )
+    except BaseException:
+        os.close(terminal)
+        raise
+    finally:
+        os.close(slave)
+
+    read_errors = []
+
+    def drain():
+        try:
+            while os.read(terminal, 65536):
+                pass
+        except OSError as error:
+            # A closed PTY reports EIO on Linux.
+            if error.errno != errno.EIO:
+                read_errors.append(error.errno)
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
+
+    def post(payload, authenticated):
+        headers = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
+                   "User-Agent": "mcp_agent_mail_rust-agent (mailbox verification)"}
+        if authenticated:
+            headers["Authorization"] = "Bearer " + token
+        with closing(http.client.HTTPConnection("127.0.0.1", port, timeout=30)) as connection:
+            connection.request("POST", "/mcp/", json.dumps(payload).encode(), headers)
+            response = connection.getresponse()
+            return response.status, response.read()
+
+    def exchange(payload):
+        if payload["method"] == "initialize":
+            deadline = time.monotonic() + 30
+            while True:
+                require(process.poll() is None, "HTTP server exited during startup")
+                require(time.monotonic() < deadline, "HTTP startup timed out")
+                try:
+                    status, _ = post(payload, False)
+                except ConnectionRefusedError:
+                    time.sleep(0.1)
+                    continue
+                if status != 503:
+                    break
+                time.sleep(0.1)
+            report.setdefault("unauthenticated", []).append(status)
+            require(status == 401, "HTTP accepted or misclassified unauthenticated initialize")
+        status, body = post(payload, True)
+        if "id" not in payload:
+            require(status in (200, 202, 204), "HTTP notification rejected")
+            return None
+        require(status == 200, f"HTTP status {status} during {payload['method']}")
+        return json.loads(body)
+
+    try:
+        yield exchange
+    finally:
+        try:
+            if process.poll() is None:
+                os.write(terminal, b"q")
+            code = process.wait(timeout=45)
+            report.setdefault("exits", []).append(code)
+            require(code == 0, f"HTTP exit {code}")
+        finally:
+            os.close(terminal)
+            reader.join(timeout=2)
+            require(not reader.is_alive() and not read_errors, "HTTP console did not drain")
+
+
+@contextmanager
+def session(command, project, env, report):
+    transport = http_exchange if command[1:] == ["serve"] else stdio_exchange
+    with transport(command, project, env, report) as exchange:
+        sequence = 0
+
+        def request(method, **params):
+            nonlocal sequence
+            sequence += 1
+            response = exchange(dict(jsonrpc="2.0", method=method, params=params, id=sequence))
+            require(response.get("id") == sequence and "result" in response, f"{method} failed")
+            return response["result"]
+
+        def call(tool, *, reject=False, **args):
+            reply = request("tools/call", name=tool, arguments=args)
+            if reject:
+                require(reply.get("isError") and "isolated mailbox" in str(reply),
+                        f"{tool} did not refuse a shared write")
+                return None
+            require(not reply.get("isError"), f"{tool} failed")
+            result = json.loads(reply["content"][0]["text"])
+            if args.get("return_registration_token") is False:
+                require(not contains_credential(reply)
+                        and result.get("registration_token_returned") is False,
+                        "token suppression contract failed")
+            return result
+
+        info = request("initialize", protocolVersion="2024-11-05", capabilities={},
+                       clientInfo=dict(name="mailbox-test", version="1"))
+        report["version"] = info["serverInfo"]["version"]
+        exchange(dict(jsonrpc="2.0", method="notifications/initialized"))
+        yield request, call
+
+
+def empty_recovery_state(root):
+    """A database with no projects has recovery metadata but no Git repository yet."""
+    state = root / "recovery-state"
+    manifest = (state / "active.json").read_bytes()
+    metadata = json.loads(manifest)
+    baseline = state / ("g" + metadata["generation"]) / "baseline.jsonl"
+    require(all(metadata[key] == 0 for key in ("projects", "agents", "receipts", "contacts"))
+            and baseline.read_bytes() == b"", "nonempty recovery state after denial")
+    journal = (state / ".git-pending.jsonl").read_bytes()
+    return hashlib.sha256(manifest).hexdigest(), hashlib.sha256(journal).hexdigest()
+
+
+def inventory(home, root, report, *, empty_start=None):
+    """Locate shadow stores even when the database has an unexpected filename."""
+    stores = []
+    backups = []
+    pending = {}
+    indexes = []
+    for entry in home.rglob("*"):
+        if ".git" in entry.parts or entry.is_symlink():
+            continue
+        name = entry.name
+        relative = str(entry.relative_to(home))
+        if entry.is_dir():
+            if name == "search_index":
+                indexes.append(relative)
+            continue
+        if not entry.is_file():
+            continue
+        if "pending" in name and name.endswith(".jsonl"):
+            pending[relative] = entry.stat().st_size
+        with entry.open("rb") as reader:
+            if reader.read(16) == b"SQLite format 3\x00":
+                if name.startswith("storage.sqlite3.bak"):
+                    backups.append(relative)
+                else:
+                    stores.append(relative)
+    report.update(sqlite_files=sorted(stores), backups=sorted(backups),
+                  pending=pending, indexes=sorted(indexes))
+    require(stores == [str((root / "storage.sqlite3").relative_to(home))],
+            "unexpected SQLite store")
+    require(all((home / path).is_relative_to(root) for path in [*indexes, *pending, *backups]),
+            "index, pending journal or backup outside selected store")
+    if empty_start is None:
+        require(not any(pending.values()), "undrained publication journal")
+    else:
+        journal = str((root / "recovery-state/.git-pending.jsonl").relative_to(home))
+        require(set(pending) == {journal} and empty_recovery_state(root) == empty_start,
+                "denied operation changed startup recovery state")
+        report["unchanged_startup_journal_sha256"] = empty_start[1]
+
+
+def check_ids(report, layer, observed, expected):
+    """Retain exact differences on failures. A duplicate is an extra ID."""
+    from collections import Counter
+
+    actual = Counter(observed)
+    wanted = Counter(expected)
+    report.setdefault("ids", {})[layer] = sorted(actual.elements())
+    if actual != wanted:
+        report.setdefault("differences", {})[layer] = {
+            "missing": sorted((wanted - actual).elements()),
+            "extra": sorted((actual - wanted).elements()),
+        }
+        raise AssertionError(f"{layer} message IDs differ")
+
+
+def verify_sql_state(db, project, message_id, report):
+    rows = db.execute(
+        "SELECT m.id,m.subject,m.ack_required,m.attachments,m.body_md,p.human_key,a.name "
+        "FROM messages m LEFT JOIN projects p ON p.id=m.project_id "
+        "LEFT JOIN agents a ON a.id=m.sender_id AND a.project_id=m.project_id ORDER BY m.id"
+    ).fetchall()
+    check_ids(report, "sql", [row[0] for row in rows], report["ids"]["inbox"])
+    require([row[1] for row in rows] == [CONTACT, "Citrine"]
+            and all(row[5:] == (str(project), "GreenLake") for row in rows),
+            "unexpected SQL message or project")
+    require(rows[1][0] == message_id and rows[1][2] == 1, "wrong ACK target")
+    require(rows[0][2] == 0 and json.loads(rows[0][3]) == []
+            and json.loads(rows[1][3]) == [report["attachment"]], "SQL attachment mismatch")
+    recipients = db.execute(
+        "SELECT d.message_id,a.name,d.kind,d.read_ts,d.ack_ts,p.human_key FROM message_recipients d "
+        "LEFT JOIN agents a ON a.id=d.agent_id LEFT JOIN projects p ON p.id=a.project_id "
+        "ORDER BY d.message_id"
+    ).fetchall()
+    check_ids(report, "recipients", [row[0] for row in recipients], report["ids"]["sql"])
+    require(all(row[1:3] == ("RedStone", "to") and row[5] == str(project) for row in recipients)
+            and recipients[1][3] and recipients[1][4], "missing read or ACK receipt")
+    leases = db.execute(
+        "SELECT f.id,p.human_key,a.name,f.path_pattern,f.exclusive,f.released_ts "
+        "FROM file_reservations f LEFT JOIN agents a ON a.id=f.agent_id AND a.project_id=f.project_id "
+        "LEFT JOIN projects p ON p.id=f.project_id"
+    ).fetchall()
+    require(leases == [(report["lease_id"], str(project), "GreenLake", LEASE, 1, None)],
+            "lease did not survive in the selected database")
+    return {row[0]: (row[1], row[4]) for row in rows}
 
 
 def inspect_store(home, root, project, slug, message_id, env, report):
@@ -88,10 +304,16 @@ def inspect_store(home, root, project, slug, message_id, env, report):
     report["archives"] = [str(path.relative_to(home)) for path in archives]
     require(databases == [root / "storage.sqlite3"], "database outside selected mailbox")
     require(archives == [root], "missing or split Git history")
+    extra = report.get("ordinary_project")
+    projects = [(slug, str(project))]
+    if extra:
+        projects.append((extra["slug"], extra["path"]))
+    if "lease_id" in report:
+        inventory(home, root, report)
     db = sqlite3.connect(databases[0].as_uri() + "?mode=ro", uri=True)
     try:
-        require(db.execute("SELECT slug, human_key FROM projects").fetchall()
-                == [(slug, str(project))], "wrong SQL project")
+        require(sorted(db.execute("SELECT slug, human_key FROM projects")) == sorted(projects),
+                "wrong SQL project")
         require(db.execute("SELECT name FROM agents ORDER BY name").fetchall()
                 == [("GreenLake",), ("RedStone",)], "wrong SQL identities")
         rows = db.execute(
@@ -100,6 +322,10 @@ def inspect_store(home, root, project, slug, message_id, env, report):
             "WHERE m.subject='Citrine' AND m.body_md='Synthetic delivery'"
         ).fetchall()
         require(rows == [(message_id, "GreenLake", "RedStone")], "SQL delivery mismatch")
+        if "lease_id" in report:
+            deliveries = verify_sql_state(db, project, message_id, report)
+        else:
+            deliveries = {message_id: ("Citrine", "Synthetic delivery")}
     finally:
         db.close()
 
@@ -110,52 +336,147 @@ def inspect_store(home, root, project, slug, message_id, env, report):
     report["commit"] = oid
     paths = git("ls-tree", "-r", "--name-only", oid).decode().splitlines()
     prefix = f"projects/{slug}/"
+
     def committed(path):
         require(path in paths, "missing committed artifact")
         return git("show", f"{oid}:{path}")
 
-    metadata = json.loads(committed(prefix + "project.json"))
-    require(metadata["slug"] == slug and metadata["human_key"] == str(project),
-            "committed project mismatch")
+    require({p for p in paths if p.endswith("/project.json")}
+            == {f"projects/{key}/project.json" for key, _ in projects},
+            "unexpected committed projects")
+    for key, location in projects:
+        metadata = json.loads(committed(f"projects/{key}/project.json"))
+        require(metadata["slug"] == key and metadata["human_key"] == location,
+                "committed project mismatch")
     for name in ["GreenLake", "RedStone"]:
         profile = json.loads(committed(prefix + f"agents/{name}/profile.json"))
         require(profile["name"] == name, "committed profile mismatch")
     for folder in ["messages/", "agents/GreenLake/outbox/", "agents/RedStone/inbox/"]:
-        copies = [p for p in paths if p.startswith(prefix + folder)
-                  and p.endswith(f"__{message_id}.md")]
-        require(len(copies) == 1, f"missing or duplicate {folder} copy")
-        header, _, body = committed(copies[0]).partition(b"\n---\n")
-        envelope = json.loads(header.removeprefix(b"---json\n"))
-        expected = dict(id=message_id, subject="Citrine", project_slug=slug,
-                        project=str(project), to=["RedStone"])
-        require(all(envelope.get(k) == v for k, v in expected.items())
-                and envelope["from"] == "GreenLake" and body.strip() == b"Synthetic delivery",
-                f"incorrect committed {folder} copy")
+        copies = [p for p in paths if p.startswith(prefix + folder) and p.endswith(".md")]
+        if "lease_id" in report:
+            check_ids(report, folder, [int(p.rsplit("__", 1)[1][:-3]) for p in copies],
+                      report["ids"]["sql"])
+        else:
+            copies = [p for p in copies if p.endswith(f"__{message_id}.md")]
+            require(len(copies) == 1, f"missing or duplicate {folder} copy")
+        for path in copies:
+            copy_id = int(path.rsplit("__", 1)[1][:-3])
+            subject, text = deliveries[copy_id]
+            header, _, body = committed(path).partition(b"\n---\n")
+            envelope = json.loads(header.removeprefix(b"---json\n"))
+            expected = dict(id=copy_id, subject=subject, project_slug=slug,
+                            project=str(project), to=["RedStone"])
+            require(all(envelope.get(k) == v for k, v in expected.items())
+                    and envelope["from"] == "GreenLake" and body.strip() == text.encode().strip(),
+                    f"incorrect committed {folder} copy")
+            if "lease_id" in report:
+                attachments = [report["attachment"]] if copy_id == message_id else []
+                require(envelope["attachments"] == attachments
+                        and envelope["ack_required"] == (copy_id == message_id),
+                        f"incorrect attachment or ACK flag in {folder}")
+    if "lease_id" in report:
+        attachment_path = report["attachment"]["path"]
+        require(attachment_path.startswith(prefix + "attachments/files/")
+                and committed(attachment_path) == ATTACHMENT, "committed attachment mismatch")
+        leases = [json.loads(committed(p)) for p in paths
+                  if p.startswith(prefix + "file_reservations/") and p.endswith(".json")]
+        require(leases and all(lease["id"] == report["lease_id"] and lease["agent"] == "GreenLake"
+                               and lease["project"] == str(project) and lease["path_pattern"] == LEASE
+                               and lease["exclusive"] and not lease.get("released_ts")
+                               for lease in leases), "committed lease mismatch")
 
 
-def exercise(command, case, report):
-    home = Path(tempfile.mkdtemp(prefix="am-session-")).resolve()
+def ordinary_parent():
+    # The child has a cleared environment and a separate TMPDIR below its HOME.
+    # Keep the ordinary control out of all other path tiers in core/ephemeral.rs.
+    for parent in (Path(tempfile.gettempdir()).resolve(), Path.home().resolve()):
+        if any(parent.is_relative_to(p) for p in
+               ("/tmp", "/var/tmp", "/dev/shm", "/private/tmp", "/var/folders", "/home/runner/work")):
+            continue
+        if any(p.startswith(("test_", "test-", "repro-", "repro_", ".tmp", ".temp", "ntm-session-"))
+               or p.endswith(("_test", "-test")) or p in ("tests", "reproduction", ".ntm")
+               for p in parent.parts):
+            continue
+        return parent
+    raise AssertionError("need an ordinary parent outside temporary and test paths")
+
+
+def check_signal(home, root, slug, message_id, report):
+    signal = root / "signals/projects" / slug / "agents/RedStone.signal"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if signal.is_file():
+            value = json.loads(signal.read_bytes())
+            if value.get("message_id") == message_id:
+                require(value["project"] == slug and value["agent"] == "RedStone",
+                        "wrong notification target")
+                require(list(home.rglob("*.signal")) == [signal], "unexpected notification location")
+                report["signal"] = str(signal.relative_to(home))
+                return
+        time.sleep(0.05)
+    raise AssertionError("missing delivery notification")
+
+
+def check_inbox(call, slug, message_id, report, layer):
+    inbox = call("fetch_inbox", agent_name="RedStone", project_key=slug, include_bodies=True)
+    ids = [m["id"] for m in inbox if m["body_md"] == "Synthetic delivery"]
+    require(ids == [message_id], f"{layer} delivery mismatch")
+    if "lease_id" in report:
+        require(sorted(m["subject"] for m in inbox) == sorted([CONTACT, "Citrine"]),
+                f"{layer} expected contact approval and delivery")
+        actual = [m["id"] for m in inbox]
+        require(len(set(actual)) == 2, "duplicate inbox ID")
+        if layer == "inbox":
+            report.setdefault("ids", {})[layer] = sorted(actual)
+        else:
+            check_ids(report, layer, actual, report["ids"]["inbox"])
+
+
+def exercise(command, case, report, full=False):
+    home = Path(tempfile.mkdtemp(prefix="am-session-", dir=ordinary_parent() if full else None)).resolve()
     report["fixture"] = home.name
-    project = home / "alpha"
-    project.mkdir()
+    scratch = home / "scratch" if full else home
+    ordinary = home / "ordinary"
+    temporary = scratch / "alpha"
+    temporary.mkdir(parents=True)
+    ordinary.mkdir()
+    project = ordinary if case == "ordinary" else temporary
     default = home / "data/mcp-agent-mail/git_mailbox_repo"
     private = home / "private"
     root = default
-    env = dict(HOME=str(home), PATH=os.environ["PATH"], TMPDIR=str(home),
+    env = dict(HOME=str(home), PATH=os.environ["PATH"], TMPDIR=str(scratch),
                AM_EPHEMERAL_ROOT=str(private), TUI_ENABLED="false",
                AM_NO_UPDATE_CHECK="1", GIT_CONFIG_NOSYSTEM="1")
     for key in ["DATA", "CONFIG", "STATE", "CACHE"]:
         env[f"XDG_{key}_HOME"] = str(home / key.lower())
     if case != "fresh":
         default.mkdir(parents=True)
+    require(default.exists() == (case != "fresh"), "incorrect initial mailbox state")
+    report["preexisting_default"] = default.exists()
     if case in ("share", "fresh"):
         env["ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE"] = "1"
     elif case == "explicit":
         root = home / "chosen"
         root.mkdir()
         env.update(STORAGE_ROOT=str(root), DATABASE_URL=f"sqlite:///{root}/storage.sqlite3")
-    else:
+    elif case != "ordinary":
         env["AM_EPHEMERAL_MODE"] = case
+    if full:
+        require(temporary.is_relative_to(scratch) and not ordinary.is_relative_to(scratch),
+                "ordinary and ephemeral controls must be distinct")
+        source = project / "payload.txt"
+        source.write_bytes(ATTACHMENT)
+        # Auto and force must override this default signal destination.
+        env.update(NOTIFICATIONS_ENABLED="true", NOTIFICATIONS_DEBOUNCE_MS="0",
+                   NOTIFICATIONS_SIGNALS_DIR=str(root / "signals"),
+                   ALLOW_ABSOLUTE_ATTACHMENT_PATHS="true")
+        report["fixture"] = str(home)
+        if case == "deny":
+            # Compare with an actual idle startup on the same database. Even before
+            # any writes, recovery queues the active manifest and its empty baseline.
+            with session(command, project, env, report) as (request, _):
+                request("tools/list")
+            empty_start = empty_recovery_state(default)
 
     with session(command, project, env, report) as (request, call):
         catalog = {}
@@ -177,63 +498,140 @@ def exercise(command, case, report):
             call("register_agent", reject=True, project_key=str(project), name="GreenLake", **identity)
         else:
             slug = call("ensure_project", human_key=str(project))["slug"]
+            if case in ("auto", "force"):
+                roots = list(private.iterdir()) if private.is_dir() else []
+                require(len(roots) == 1, "expected one isolated store")
+                root = roots[0]
+                if full:
+                    other = call("ensure_project", human_key=str(ordinary))
+                    require(other["slug"] != slug, "ordinary project aliased the temporary one")
+                    report["ordinary_project"] = dict(slug=other["slug"], path=str(ordinary))
+            if case == "ordinary":
+                call("ensure_project", reject=True, human_key=str(temporary))
+                call("macro_start_session", reject=True, human_key=str(temporary),
+                     agent_name="BlueCloud", **identity)
+            if full:
+                require(report["suppression"]["register_agent"],
+                        "registration suppression unavailable on this build")
             for name, key in [("GreenLake", str(project)), ("RedStone", slug)]:
                 # Legacy responses stay in this private process and never enter the report.
                 if report["suppression"]["register_agent"]:
                     identity["return_registration_token"] = False
                 result = call("register_agent", project_key=key, name=name, **identity)
                 require(result["name"] == name, "unexpected registration")
-            sent = call("send_message", project_key=slug, sender_name="GreenLake",
-                        to=["RedStone"], subject="Citrine", body_md="Synthetic delivery")
-            message_id = sent["deliveries"][0]["payload"]["id"]
+            send = dict(project_key=slug, sender_name="GreenLake", to=["RedStone"],
+                        subject="Citrine", body_md="Synthetic delivery")
+            if full:
+                lease = call("file_reservation_paths", project_key=slug, agent_name="GreenLake",
+                             paths=[LEASE], exclusive=True, ttl_seconds=3600, reason="Delivery test")
+                require(len(lease["granted"]) == 1 and not lease["conflicts"], "lease not granted")
+                report["lease_id"] = lease["granted"][0]["id"]
+                send.update(ack_required=True, attachment_paths=[str(source)], convert_images=False,
+                            idempotency_key="delivery-proof")
+            sent = call("send_message", **send)
+            require(len(sent["deliveries"]) == 1, "unexpected delivery count")
+            message = sent["deliveries"][0]["payload"]
+            message_id = message["id"]
             report["message_id"] = message_id
+            if full:
+                attachment, = message["attachments"]
+                require(attachment["content_sha256"] == hashlib.sha256(ATTACHMENT).hexdigest()
+                        and attachment["bytes"] == len(ATTACHMENT), "attachment payload mismatch")
+                report["attachment"] = {key: attachment[key] for key in
+                                        ("type", "media_type", "bytes", "sha1", "content_sha256",
+                                         "width", "height", "path")}
+                check_signal(home, root, slug, message_id, report)
+                check_inbox(call, slug, message_id, report, "inbox")
+                ack = call("acknowledge_message", project_key=slug, agent_name="RedStone",
+                           message_id=message_id)
+                require(ack["acknowledged"] and ack["message_id"] == message_id,
+                        "ACK not accepted")
 
     if case == "deny":
         url = (default / "storage.sqlite3").as_uri() + "?mode=ro"
         with closing(sqlite3.connect(url, uri=True)) as db:
             require(not db.execute("SELECT 1 FROM projects").fetchall(), "denied project persisted")
+            if full:
+                for table in ("agents", "messages", "message_recipients", "file_reservations"):
+                    require(not db.execute(f"SELECT 1 FROM {table}").fetchall(), "denied row persisted")
+                inventory(home, default, report, empty_start=empty_start)
+                require(not list(home.rglob(".git")) and not list(home.rglob("*.signal")),
+                        "denied operation created an archive or notification")
         require(not list(home.rglob("project.json")), "denied project archived")
         return
-    with session(command, project, env, report) as (_, call):
-        inbox = call("fetch_inbox", agent_name="RedStone", project_key=slug, include_bodies=True)
-        ids = [m["id"] for m in inbox if m["body_md"] == "Synthetic delivery"]
-        require(ids == [message_id], "reopened inbox mismatch")
-    if case in ("auto", "force"):
-        roots = list(private.iterdir()) if private.is_dir() else []
-        require(len(roots) == 1, "expected one isolated store")
-        root = roots[0]
+    with session(command, project, env, report) as (request, call):
+        check_inbox(call, slug, message_id, report, "reopened")
+        if full:
+            replay = call("send_message", **send)
+            require(replay.get("idempotent_replay") is True, "send was not replayed")
+            check_ids(report, "replay", [d["payload"]["id"] for d in replay["deliveries"]],
+                      [message_id])
+            conflicts = call("check_file_reservation_conflicts", project_key=slug,
+                             agent_name="RedStone", paths=[LEASE])
+            require(not conflicts["conflict_free"]
+                    and conflicts["conflicts"][0]["holders"][0]["agent"] == "GreenLake",
+                    "lease no longer excludes another agent")
+            results = call("search_messages", project_key=slug, query="Citrine")
+            check_ids(report, "search", [m["id"] for m in results["result"]], [message_id])
+            if "ordinary_project" in report:
+                other = report["ordinary_project"]
+                resource = request("resources/read", uri=f"resource://agents/{other['slug']}?format=json")
+                metadata = json.loads(resource["contents"][0]["text"])["project"]
+                require(metadata["human_key"] == str(ordinary), "ordinary project lost at restart")
     inspect_store(home, root, project, slug, message_id, env, report)
     if root != default:
         require(not list(default.iterdir()), "default store changed")
 
 
-def main(argv):
-    if not argv:
-        raise SystemExit("usage: check_stdio_mailbox.py /path/to/mcp-agent-mail | /path/to/am serve-stdio")
-    executable = Path(argv[0])
-    if not executable.is_absolute() or not executable.is_file() or not os.access(executable, os.X_OK):
-        raise SystemExit("select an executable by absolute path")
-    # Preserve argv[0] for installations where both names link to one binary.
-    if executable.name == "am" and argv[1:] == ["serve-stdio"]:
-        command = [str(executable), "serve-stdio"]
-    elif executable.name == "mcp-agent-mail" and not argv[1:]:
-        command = [str(executable)]
+def select_command(argv):
+    """Require the requested build to match a trusted PATH or workspace binary."""
+    requested = Path(argv[0])
+    if requested.name == "am" and argv[1:] == ["serve-stdio"]:
+        name, args = "am", ["serve-stdio"]
+    elif requested.name == "mcp-agent-mail" and not argv[1:]:
+        name, args = "mcp-agent-mail", []
+    elif requested.name == "mcp-agent-mail" and argv[1:] == ["serve"] and os.name == "posix":
+        name, args = "mcp-agent-mail", ["serve"]
     else:
-        raise SystemExit("only mcp-agent-mail or am serve-stdio can be exercised")
+        raise SystemExit("expected mcp-agent-mail, mcp-agent-mail serve (POSIX) or am serve-stdio")
+    target = Path(__file__).resolve().parents[1] / "target"
+    candidates = [target / profile / name for profile in ("debug", "release")]
+    installed = shutil.which(name)
+    if installed and Path(installed).is_absolute():
+        candidates.append(Path(installed))
+    # Preserve argv[0] when both installed names link to one executable.
+    for candidate in candidates:
+        if requested == candidate and candidate.is_file() and os.access(candidate, os.X_OK):
+            return [str(candidate), *args]
+    raise SystemExit("use an absolute workspace executable or put its trusted directory first in PATH")
+
+
+def main(argv):
+    full = argv[:1] == ["--full"]
+    if full:
+        argv = argv[1:]
+    if not argv:
+        raise SystemExit("usage: check_stdio_mailbox.py [--full] /path/to/mcp-agent-mail [serve] | /path/to/am serve-stdio")
+    command = select_command(argv)
+    executable = Path(command[0])
     checksum = hashlib.sha256()
     with executable.open("rb") as binary:
         for chunk in iter(lambda: binary.read(1024 * 1024), b""):
             checksum.update(chunk)
     digest = checksum.hexdigest()
     failures = 0
-    for case in ("explicit", "share", "auto", "force", "deny", "fresh"):
-        report = dict(case=case, binary_sha256=digest)
+    cases = ["explicit", "share", "auto", "force", "deny", "fresh"]
+    if full:
+        cases.append("ordinary")
+    for case in cases:
+        report = dict(case=case, binary_sha256=digest, full=full,
+                      transport="http" if command[1:] == ["serve"] else "stdio")
         started = time.monotonic()
         try:
-            exercise(command, case, report)
+            exercise(command, case, report, full)
             report["status"] = "pass"
         except (AssertionError, OSError, ValueError, KeyError, IndexError,
-                TypeError, sqlite3.Error, subprocess.SubprocessError) as error:
+                TypeError, sqlite3.Error, subprocess.SubprocessError, http.client.HTTPException) as error:
             failures += 1
             report["status"] = "fail"
             report["reason"] = str(error) if isinstance(error, AssertionError) else type(error).__name__

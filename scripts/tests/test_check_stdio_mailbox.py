@@ -1,4 +1,4 @@
-"""Negative controls for the stdio inspector, using real Git objects and SQLite."""
+"""Negative controls for the transport inspector, using real Git objects and SQLite."""
 
 from contextlib import closing
 import json
@@ -10,7 +10,10 @@ import subprocess
 import tempfile
 import unittest
 
-from scripts.check_stdio_mailbox import contains_credential, inspect_store
+from scripts.check_stdio_mailbox import (
+    CONTACT, LEASE, check_ids, contains_credential, empty_recovery_state, inspect_store,
+    inventory, select_command, verify_sql_state,
+)
 
 
 class MailboxInspectorTests(unittest.TestCase):
@@ -50,6 +53,14 @@ class MailboxInspectorTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "database outside"):
             self.inspect()
 
+    def test_rejects_executable_outside_trusted_search_path_and_extra_flags(self):
+        other = self.home / "am"
+        other.symlink_to("/bin/true")
+        for command in ([str(other), "serve-stdio"], [str(other), "serve-stdio", "--help"],
+                        ["am", "serve-stdio"]):
+            with self.subTest(command=command), self.assertRaises(SystemExit):
+                select_command(command)
+
     def populate(self, inbox_id=7):
         with closing(sqlite3.connect(self.root / "storage.sqlite3")) as conn:
             conn.executescript("""
@@ -84,6 +95,78 @@ class MailboxInspectorTests(unittest.TestCase):
         self.populate(inbox_id=8)
         with self.assertRaisesRegex(AssertionError, "incorrect committed agents/RedStone/inbox"):
             self.inspect()
+
+    def test_equal_count_duplicate_records_both_differences(self):
+        report = {}
+        with self.assertRaisesRegex(AssertionError, "reopened message IDs differ"):
+            check_ids(report, "reopened", [7, 7], [7, 8])
+        self.assertEqual(report["differences"]["reopened"], {"missing": [8], "extra": [7]})
+
+    def test_unknown_database_filename_cannot_hide_split_storage(self):
+        self.populate()
+        with closing(sqlite3.connect(self.home / "elsewhere")) as conn:
+            conn.execute("CREATE TABLE projects(id INTEGER)")
+        report = {}
+        with self.assertRaisesRegex(AssertionError, "unexpected SQLite store"):
+            inventory(self.home, self.root, report)
+        self.assertEqual(report["sqlite_files"], ["elsewhere", "private/storage.sqlite3"])
+
+    def test_search_index_outside_authorized_root_fails(self):
+        self.populate()
+        (self.home / "search_index").mkdir()
+        with self.assertRaisesRegex(AssertionError, "outside selected store"):
+            inventory(self.home, self.root, {})
+
+    def test_denial_compares_journal_bytes_and_requires_an_empty_baseline(self):
+        self.populate()
+        state = self.root / "recovery-state"
+        (state / "g1").mkdir(parents=True)
+        (state / "active.json").write_text(json.dumps(
+            dict(generation="1", projects=0, agents=0, receipts=0, contacts=0)))
+        baseline = state / "g1/baseline.jsonl"
+        baseline.touch()
+        journal = state / ".git-pending.jsonl"
+        journal.write_text('{"path":"recovery-state/g1/baseline.jsonl"}\n')
+        before = empty_recovery_state(self.root)
+        inventory(self.home, self.root, {}, empty_start=before)
+        with self.assertRaisesRegex(AssertionError, "undrained publication"):
+            inventory(self.home, self.root, {})
+        journal.write_text('{"path":"recovery-state/g2/baseline.jsonl"}\n')
+        with self.assertRaisesRegex(AssertionError, "changed startup recovery"):
+            inventory(self.home, self.root, {}, empty_start=before)
+        baseline.write_text('{"project_id":1}\n')
+        with self.assertRaisesRegex(AssertionError, "nonempty recovery"):
+            empty_recovery_state(self.root)
+
+    def test_sql_requires_receipt_attachment_and_lease_after_restart(self):
+        report = dict(ids={"inbox": [6, 7]}, attachment={"bytes": 30}, lease_id=9)
+        with closing(sqlite3.connect(self.root / "storage.sqlite3")) as db:
+            db.executescript("""
+                CREATE TABLE projects(id, human_key);
+                CREATE TABLE agents(id, project_id, name);
+                INSERT INTO agents VALUES (1,3,'GreenLake'),(2,3,'RedStone');
+                CREATE TABLE messages(id, project_id, sender_id, subject, body_md, ack_required, attachments);
+                INSERT INTO messages VALUES (7,3,1,'Citrine','Synthetic delivery',1,'[{"bytes":30}]');
+                CREATE TABLE message_recipients(message_id, agent_id, kind, read_ts, ack_ts);
+                INSERT INTO message_recipients VALUES (6,2,'to',NULL,NULL),(7,2,'to',20,21);
+                CREATE TABLE file_reservations(id, agent_id, project_id, path_pattern, exclusive, released_ts);
+            """)
+            db.execute("INSERT INTO projects VALUES (3, ?)", (str(self.project),))
+            db.execute("INSERT INTO messages VALUES (6,3,1,?,'Approved',0,'[]')", (CONTACT,))
+            db.execute("INSERT INTO file_reservations VALUES (9,1,3,?,1,NULL)", (LEASE,))
+            db.commit()
+            verify_sql_state(db, self.project, 7, report)
+            for change, reason in (
+                ("UPDATE message_recipients SET ack_ts=NULL", "ACK receipt"),
+                ("UPDATE messages SET attachments='[]'", "attachment mismatch"),
+                ("UPDATE file_reservations SET released_ts=22", "lease did not survive"),
+                ("UPDATE agents SET project_id=4 WHERE id=2", "ACK receipt"),
+            ):
+                with self.subTest(change=change):
+                    db.execute(change)
+                    with self.assertRaisesRegex(AssertionError, reason):
+                        verify_sql_state(db, self.project, 7, report)
+                    db.rollback()
 
     def test_credentials_in_structured_and_text_results_are_detected(self):
         sentinel = {"registration_token": secrets.token_hex(16)}
