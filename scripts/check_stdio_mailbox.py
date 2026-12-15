@@ -68,7 +68,9 @@ def error_signals(sample):
     return [tag for tag in ("timed out", "timeout", "deadline", "pool exhausted",
                             "busy", "overload", "load shedding", "cancelled", "pressure",
                             "permission denied", "disk full", "corrupt_no_lock", "panic",
-                            "database is locked", "too many open files", "not initialized")
+                            "database is locked", "too many open files", "not initialized",
+                            "database_initializing", "connection setup started",
+                            "blocking_dispatch_unattributed")
             if tag.encode() in text]
 
 
@@ -231,6 +233,22 @@ def http_exchange(command, project, env, report):
             require(not reader.is_alive() and not read_errors, "HTTP console did not drain")
 
 
+def rpc_result(response, sequence, operation, report):
+    # Only the locally chosen operation and known error categories are safe to
+    # print. A rejected request can echo credentials in any response field.
+    if (isinstance(response, dict) and response.get("jsonrpc") == "2.0"
+            and type(response.get("id")) is int and response["id"] == sequence
+            and "error" not in response and isinstance(response.get("result"), dict)):
+        return response["result"]
+    error = response.get("error") if isinstance(response, dict) else None
+    if isinstance(error, dict):
+        report["rpc_error_signals"] = error_signals(json.dumps(error).encode())
+        code = error.get("code")
+        if type(code) is int and -32768 <= code <= -32000:
+            report["rpc_error_code"] = code
+    raise AssertionError(f"{operation} failed")
+
+
 @contextmanager
 def session(command, project, env, report):
     transport = http_exchange if command[1:] == ["serve"] else stdio_exchange
@@ -240,9 +258,16 @@ def session(command, project, env, report):
         def request(method, **params):
             nonlocal sequence
             sequence += 1
-            response = exchange(dict(jsonrpc="2.0", method=method, params=params, id=sequence))
-            require(response.get("id") == sequence and "result" in response, f"{method} failed")
-            return response["result"]
+            operation = params["name"] if method == "tools/call" else method
+            started = time.monotonic()
+            try:
+                response = exchange(dict(jsonrpc="2.0", method=method, params=params, id=sequence))
+                return rpc_result(response, sequence, operation, report)
+            finally:
+                if operation in ("fetch_inbox", "search_messages"):
+                    report.setdefault("mailbox_calls", []).append(dict(
+                        operation=operation, session=1 + len(report.get("exits", [])),
+                        seconds=round(time.monotonic() - started, 4)))
 
         def call(tool, *, reject=False, **args):
             reply = request("tools/call", name=tool, arguments=args)

@@ -14,12 +14,32 @@ import unittest
 from scripts.check_stdio_mailbox import (
     CONTACT, LEASE, call_suppressed, check_ids, check_inbox, check_initial_state, check_tooling,
     contains_credential, empty_recovery_state, inspect_store, inventory, read_catalog,
-    record_startup, select_command, stdio_exchange, supports_suppression, unread_projection_matches,
+    record_startup, rpc_result, select_command, stdio_exchange, supports_suppression, unread_projection_matches,
     verify_omission, verify_sql_state,
 )
 
 
 class ToolingInspectorTests(unittest.TestCase):
+    def test_rpc_result_rejects_ambiguous_ids_and_never_records_error_payloads(self):
+        sentinel = secrets.token_hex(16)
+        report = {}
+        response = {"jsonrpc": "2.0", "id": 1, "result": {"private": sentinel}}
+        self.assertEqual(rpc_result(response, 1, "fetch_inbox", report), response["result"])
+        self.assertEqual(report, {})
+        for malformed in (None, [], dict(response, id=True), dict(response, id=1.0),
+                          dict(response, id=2), dict(response, result=None),
+                          dict(response, jsonrpc="1.0"), dict(response, error=None),
+                          dict(response, error={"code": sentinel, "message": sentinel})):
+            with self.assertRaisesRegex(AssertionError, "^fetch_inbox failed$"):
+                rpc_result(malformed, 1, "fetch_inbox", report)
+            self.assertNotIn(sentinel, json.dumps(report))
+        error = {"code": -32603, "message": "deadline " + sentinel,
+                 "data": {"registration_token": sentinel, "reason": "database_initializing"}}
+        with self.assertRaisesRegex(AssertionError, "^fetch_inbox failed$"):
+            rpc_result({"jsonrpc": "2.0", "id": 1, "error": error}, 1, "fetch_inbox", report)
+        self.assertEqual(report, {"rpc_error_code": -32603,
+                                  "rpc_error_signals": ["deadline", "database_initializing"]})
+
     def test_same_version_wrong_operation_or_schema_refuses_before_registration(self):
         dispatched = []
 
