@@ -470,7 +470,7 @@ def check_archive(command, project, env, home, root, report):
                     call("register_agent", **args)
             delivery = call("send_message", project_key=slug, sender_name="GreenLake",
                             to=["RedStone"], subject="Archive probe", body_md=location.name)
-            sent[slug] = (location, delivery["deliveries"][0]["payload"]["id"])
+            sent[slug] = (location, checked_message_id(delivery["deliveries"][0]["payload"]["id"]))
 
         def roster(unread):
             uri = f"resource://agents/{slug}?unread={unread}&format=json"
@@ -636,12 +636,19 @@ def inventory(home, root, report, *, empty_start=None):
         report["unchanged_startup_journal_sha256"] = empty_start[1]
 
 
+def checked_message_id(value):
+    # bool compares equal to 0/1 in Python. Reject it and any non-ID payload
+    # before comparing counters or retaining values in the report.
+    require(type(value) is int and value > 0, "invalid message ID")
+    return value
+
+
 def check_ids(report, layer, observed, expected):
     """Retain exact differences on failures. A duplicate is an extra ID."""
     from collections import Counter
 
-    actual = Counter(observed)
-    wanted = Counter(expected)
+    actual = Counter(map(checked_message_id, observed))
+    wanted = Counter(map(checked_message_id, expected))
     report.setdefault("ids", {})[layer] = sorted(actual.elements())
     if actual != wanted:
         report.setdefault("differences", {})[layer] = {
@@ -805,11 +812,11 @@ def check_signal(home, root, slug, message_id, report):
 def check_inbox(call, slug, message_id, report, layer):
     inbox = call("fetch_inbox", agent_name="RedStone", project_key=slug, include_bodies=True)
     ids = [m["id"] for m in inbox if m["body_md"] == "Synthetic delivery"]
-    require(ids == [message_id], f"{layer} delivery mismatch")
+    check_ids(report, f"{layer}_delivery", ids, [message_id])
     if "lease_id" in report:
         require(sorted(m["subject"] for m in inbox) == sorted([CONTACT, "Citrine"]),
                 f"{layer} expected contact approval and delivery")
-        actual = [m["id"] for m in inbox]
+        actual = [checked_message_id(m["id"]) for m in inbox]
         require(len(set(actual)) == 2, "duplicate inbox ID")
         if layer == "inbox":
             report.setdefault("ids", {})[layer] = sorted(actual)
@@ -1024,7 +1031,7 @@ def exercise(command, case, report, full=False):
             sent = call("send_message", **send)
             require(len(sent["deliveries"]) == 1, "unexpected delivery count")
             message = sent["deliveries"][0]["payload"]
-            message_id = message["id"]
+            message_id = checked_message_id(message["id"])
             report["message_id"] = message_id
             if full:
                 attachment, = message["attachments"]

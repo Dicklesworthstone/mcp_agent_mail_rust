@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 from scripts.check_stdio_mailbox import (
-    CONTACT, LEASE, call_suppressed, check_ids, check_initial_state, check_tooling,
+    CONTACT, LEASE, call_suppressed, check_ids, check_inbox, check_initial_state, check_tooling,
     contains_credential, empty_recovery_state, inspect_store, inventory, read_catalog,
     record_startup, select_command, supports_suppression, verify_omission, verify_sql_state,
 )
@@ -224,6 +224,25 @@ class MailboxInspectorTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "reopened message IDs differ"):
             check_ids(report, "reopened", [7, 7], [7, 8])
         self.assertEqual(report["differences"]["reopened"], {"missing": [8], "extra": [7]})
+
+    def test_restart_records_delivery_without_a_lease_and_rejects_invalid_ids(self):
+        report = {"message_id": 1}
+        inbox = [{"id": 1, "body_md": "Synthetic delivery"}]
+
+        def reopen():
+            check_inbox(lambda *args, **kwargs: inbox, "sample", 1, report, "reopened")
+
+        reopen()
+        self.assertEqual(report["ids"]["reopened_delivery"], [1])
+        inbox[0]["id"] = 8
+        with self.assertRaisesRegex(AssertionError, "message IDs differ"):
+            reopen()
+        self.assertEqual(report["differences"]["reopened_delivery"], {"missing": [1], "extra": [8]})
+        for invalid in (True, 1.0, 0, -1, "private response", None):
+            inbox[0]["id"] = invalid
+            with self.assertRaisesRegex(AssertionError, "invalid message ID"):
+                reopen()
+            self.assertEqual(report["ids"]["reopened_delivery"], [8])
 
     def test_unknown_database_filename_cannot_hide_split_storage(self):
         self.populate()
