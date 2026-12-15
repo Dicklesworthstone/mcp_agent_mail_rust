@@ -271,13 +271,20 @@ def read_catalog(request):
     cursors = set()
     page = request("tools/list")
     while True:
+        require(isinstance(page, dict) and isinstance(page.get("tools"), list),
+                "invalid tools/list page")
         for tool in page["tools"]:
+            require(isinstance(tool, dict) and isinstance(tool.get("name"), str)
+                    and tool["name"].strip(), "invalid tool name")
             require(tool["name"] not in catalog, "duplicate tool in tools/list")
-            catalog[tool["name"]] = tool["inputSchema"].get("properties", {})
+            schema = tool.get("inputSchema")
+            require(isinstance(schema, dict) and isinstance(schema.get("properties", {}), dict),
+                    "invalid tool input schema")
+            catalog[tool["name"]] = schema.get("properties", {})
         cursor = page.get("nextCursor")
-        if not cursor:
+        if cursor is None:
             return catalog
-        require(isinstance(cursor, str) and cursor not in cursors and page["tools"],
+        require(isinstance(cursor, str) and cursor and cursor not in cursors and page["tools"],
                 "tools/list pagination stopped making progress")
         cursors.add(cursor)
         page = request("tools/list", cursor=cursor)
@@ -456,6 +463,30 @@ def check_private_cli(executable, project, env, root, report):
     require(all(flags.values()), "missing command or option in CLI help")
 
 
+def unread_projection_matches(counted, omitted, expected):
+    names = {"GreenLake", "RedStone"}
+    if any(not isinstance(rows, list) or len(rows) != len(names)
+           or {row["name"] for row in rows} != names
+           for rows in (counted, omitted)):
+        return False
+    return (all(type(row.get("unread_count")) is int for row in counted)
+            and {row["name"]: row["unread_count"] for row in counted}
+            == {"GreenLake": 0, "RedStone": expected}
+            and all("unread_count" not in row for row in omitted))
+
+
+def check_message_copy(data, mid, subject, text, slug, project, folder):
+    header, separator, body = data.partition(b"\n---\n")
+    require(separator and header.startswith(b"---json\n"), "invalid message front matter")
+    envelope = json.loads(header.removeprefix(b"---json\n"))
+    require(isinstance(envelope, dict) and checked_message_id(envelope.get("id")) == mid
+            and envelope["project_slug"] == slug and envelope["project"] == str(project)
+            and envelope["from"] == "GreenLake" and envelope["to"] == ["RedStone"]
+            and envelope["subject"] == subject and body.strip() == text.encode().strip(),
+            f"incorrect committed {folder} copy")
+    return envelope
+
+
 def check_archive(command, project, env, home, root, report):
     """Restore committed messages from two projects without using the live working tree."""
     sibling = home / "second"
@@ -475,18 +506,37 @@ def check_archive(command, project, env, home, root, report):
                     call("register_agent", **args)
             delivery = call("send_message", project_key=slug, sender_name="GreenLake",
                             to=["RedStone"], subject="Archive probe", body_md=location.name)
-            sent[slug] = (location, checked_message_id(delivery["deliveries"][0]["payload"]["id"]))
+            require(len(delivery["deliveries"]) == 1, "wrong archive delivery count")
+            mid = checked_message_id(delivery["deliveries"][0]["payload"]["id"])
+            inbox = call("fetch_inbox", agent_name="RedStone", project_key=slug,
+                         include_bodies=True, mark_read=False)
+            require(len(inbox) == 2 and {row["subject"] for row in inbox} == {CONTACT, "Archive probe"},
+                    "expected one approval and one archive delivery")
+            messages = {checked_message_id(row["id"]): (row["subject"], row["body_md"])
+                        for row in inbox}
+            require(len(messages) == 2 and messages.get(mid) == ("Archive probe", location.name),
+                    "archive inbox delivery mismatch")
+            sent[slug] = (location, mid, messages)
 
-        def roster(unread):
+        # Give identically named agents different counts. Reading the last
+        # project's roster twice must not pass a project isolation check.
+        first_slug = next(iter(sent))
+        read_id = sent[first_slug][1]
+        receipt = call("mark_message_read", project_key=first_slug, agent_name="RedStone",
+                       message_id=read_id)
+        require(checked_message_id(receipt["message_id"]) == read_id
+                and receipt["read"] is True and receipt["read_at"], "archive read receipt mismatch")
+
+        def roster(slug, unread):
             uri = f"resource://agents/{slug}?unread={unread}&format=json"
             payload = request("resources/read", uri=uri)["contents"][0]["text"]
-            return {row["name"]: row for row in json.loads(payload)["agents"]}
+            return json.loads(payload)["agents"]
 
-        counted, omitted = roster("true"), roster("false")
-        report["unread"] = (counted.keys() == omitted.keys() == {"GreenLake", "RedStone"}
-                            and counted["RedStone"].get("unread_count", 0) > 0
-                            and counted["GreenLake"].get("unread_count") == 0
-                            and all("unread_count" not in agent for agent in omitted.values()))
+        projections = [unread_projection_matches(roster(slug, "true"), roster(slug, "false"),
+                                                 1 if slug == first_slug else 2)
+                       for slug in sent]
+        report["unread_by_project"] = projections
+        report["unread"] = all(projections)
 
     def git(directory, *args):
         return subprocess.check_output(["git", "-C", directory, *args], env=env,
@@ -502,25 +552,44 @@ def check_archive(command, project, env, home, root, report):
     require(not (restored / "storage.sqlite3").exists(), "archive unexpectedly includes database")
     require({path for path in paths if path.endswith("/project.json")}
             == {f"projects/{slug}/project.json" for slug in sent}, "wrong committed project set")
+    copies = {path for path in paths if re.match(
+        r"^projects/[^/]+/(?:messages|agents/[^/]+/(?:inbox|outbox))/.+\.md$", path)}
     url = (root / "storage.sqlite3").as_uri() + "?mode=ro"
     with closing(sqlite3.connect(url, uri=True)) as db:
-        for slug, (location, mid) in sent.items():
+        expected_ids = [mid for _, _, messages in sent.values() for mid in messages]
+        require(len(set(expected_ids)) == 4, "message IDs reused across projects")
+        check_ids(report, "sql", [row[0] for row in db.execute("SELECT id FROM messages")],
+                  expected_ids)
+        check_ids(report, "recipients", [row[0] for row in db.execute(
+            "SELECT message_id FROM message_recipients")], expected_ids)
+        for slug, (location, _, messages) in sent.items():
             prefix = f"projects/{slug}"
             top = git(root / prefix, "rev-parse", "--show-toplevel")
             require(Path(top).resolve() == root, "project has a separate history")
             metadata = json.loads((restored / prefix / "project.json").read_bytes())
-            require(metadata["human_key"] == str(location), "restored the wrong project")
-            rows = db.execute("SELECT m.body_md FROM messages m JOIN projects p ON p.id=m.project_id "
-                              "WHERE p.slug=? AND m.id=?", (slug, mid)).fetchall()
-            require(rows == [(location.name,)], "database delivery mismatch")
+            require(metadata["slug"] == slug and metadata["human_key"] == str(location),
+                    "restored the wrong project")
+            rows = db.execute(
+                "SELECT m.id,m.subject,m.body_md,d.read_ts IS NOT NULL FROM messages m "
+                "JOIN projects p ON p.id=m.project_id "
+                "JOIN agents a ON a.id=m.sender_id AND a.project_id=p.id "
+                "JOIN message_recipients d ON d.message_id=m.id "
+                "JOIN agents r ON r.id=d.agent_id AND r.project_id=p.id "
+                "WHERE p.slug=? AND p.human_key=? AND a.name='GreenLake' AND r.name='RedStone' "
+                "AND d.kind='to' AND d.ack_ts IS NULL ORDER BY m.id", (slug, str(location)))
+            require(list(rows) == sorted((mid, subject, body, int(mid == read_id))
+                                         for mid, (subject, body) in messages.items()),
+                    "database delivery or read receipt mismatch")
             for folder in ("messages", "agents/GreenLake/outbox", "agents/RedStone/inbox"):
-                copies = [path for path in paths if path.startswith(f"{prefix}/{folder}/")
-                          and path.endswith(f"__{mid}.md")]
-                require(len(copies) == 1, "missing or duplicate restored message")
-                header, _, body = (restored / copies[0]).read_bytes().partition(b"\n---\n")
-                envelope = json.loads(header.removeprefix(b"---json\n"))
-                require(envelope["id"] == mid and envelope["project_slug"] == slug
-                        and body.strip() == location.name.encode(), "restored message mismatch")
+                entries = {path: int(path.rsplit("__", 1)[1][:-3]) for path in copies
+                           if path.startswith(f"{prefix}/{folder}/")}
+                check_ids(report, f"{location.name}/{folder}", entries.values(), messages)
+                copies.difference_update(entries)
+                for path, mid in entries.items():
+                    subject, text = messages[mid]
+                    check_message_copy((restored / path).read_bytes(), mid, subject, text,
+                                       slug, location, folder)
+    require(not copies, "message copied to an unexpected project or agent")
     report.update(commit=commit, restored_projects=len(sent), shared_history=True)
     require(report["unread"], "unread projection ignored or wrong counts")
 
@@ -759,13 +828,7 @@ def inspect_store(home, root, project, slug, message_id, env, report):
         for path in copies:
             copy_id = int(path.rsplit("__", 1)[1][:-3])
             subject, text = deliveries[copy_id]
-            header, _, body = committed(path).partition(b"\n---\n")
-            envelope = json.loads(header.removeprefix(b"---json\n"))
-            expected = dict(id=copy_id, subject=subject, project_slug=slug,
-                            project=str(project), to=["RedStone"])
-            require(all(envelope.get(k) == v for k, v in expected.items())
-                    and envelope["from"] == "GreenLake" and body.strip() == text.encode().strip(),
-                    f"incorrect committed {folder} copy")
+            envelope = check_message_copy(committed(path), copy_id, subject, text, slug, project, folder)
             if "lease_id" in report:
                 attachments = [report["attachment"]] if copy_id == message_id else []
                 require(envelope["attachments"] == attachments

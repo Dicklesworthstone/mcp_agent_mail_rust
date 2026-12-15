@@ -14,8 +14,8 @@ import unittest
 from scripts.check_stdio_mailbox import (
     CONTACT, LEASE, call_suppressed, check_ids, check_inbox, check_initial_state, check_tooling,
     contains_credential, empty_recovery_state, inspect_store, inventory, read_catalog,
-    record_startup, select_command, stdio_exchange, supports_suppression, verify_omission,
-    verify_sql_state,
+    record_startup, select_command, stdio_exchange, supports_suppression, unread_projection_matches,
+    verify_omission, verify_sql_state,
 )
 
 
@@ -58,6 +58,27 @@ class ToolingInspectorTests(unittest.TestCase):
             pages = iter([page("one", "a"), last])
             with self.assertRaisesRegex(AssertionError, failure):
                 read_catalog(lambda *args, **kwargs: next(pages))
+
+    def test_catalog_does_not_treat_a_malformed_cursor_as_the_last_page(self):
+        tool = {"name": "register_agent", "inputSchema": {"properties": {}}}
+        for cursor in (False, 0, "", [], {}):
+            with self.subTest(cursor=cursor), self.assertRaisesRegex(AssertionError, "pagination"):
+                read_catalog(lambda _: {"tools": [tool], "nextCursor": cursor})
+        for schema in (None, [], {"properties": "invalid"}):
+            with self.subTest(schema=schema), self.assertRaisesRegex(AssertionError, "input schema"):
+                read_catalog(lambda _: {"tools": [dict(tool, inputSchema=schema)]})
+
+    def test_unread_projection_distinguishes_projects_and_exact_integer_counts(self):
+        omitted = [{"name": name} for name in ("GreenLake", "RedStone")]
+        counted = [dict(omitted[0], unread_count=0), dict(omitted[1], unread_count=1)]
+        self.assertTrue(unread_projection_matches(counted[::-1], omitted, 1))
+        self.assertFalse(unread_projection_matches(counted, omitted, 2))
+        self.assertFalse(unread_projection_matches(counted + counted[:1], omitted, 1))
+        self.assertFalse(unread_projection_matches(counted, omitted + omitted[:1], 1))
+        self.assertFalse(unread_projection_matches(counted, counted, 1))
+        for invalid in (True, 1.0, -1, "1", None):
+            rows = [counted[0], dict(omitted[1], unread_count=invalid)]
+            self.assertFalse(unread_projection_matches(rows, omitted, 1))
 
     def setUp(self):
         row = dict(name="ensure_project", calls=1, latency={"is_slow": True})
@@ -242,6 +263,11 @@ sys.exit(int(sys.argv[1]))
     def test_equal_count_inbox_substitution_fails(self):
         self.populate(inbox_id=8)
         with self.assertRaisesRegex(AssertionError, "incorrect committed agents/RedStone/inbox"):
+            self.inspect()
+
+    def test_non_integer_inbox_id_fails_before_comparison(self):
+        self.populate(inbox_id=7.0)
+        with self.assertRaisesRegex(AssertionError, "invalid message ID"):
             self.inspect()
 
     def test_equal_count_duplicate_records_both_differences(self):
