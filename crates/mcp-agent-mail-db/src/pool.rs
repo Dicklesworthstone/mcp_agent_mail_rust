@@ -3381,6 +3381,44 @@ struct PoolMessageIdState {
     successful_checkout: AtomicBool,
 }
 
+/// Milestones for a single new connection, relative to the start of checkout.
+/// A timeout can drop a pending factory, so only report completed stages.
+#[derive(Default)]
+struct CheckoutSetup {
+    started: Duration,
+    gate: OnceLock<Duration>,
+    file_init: OnceLock<Duration>,
+    opened: OnceLock<Duration>,
+    memory_schema: OnceLock<Duration>,
+    configured: OnceLock<Duration>,
+}
+
+impl CheckoutSetup {
+    fn describe(&self) -> String {
+        use std::fmt::Write as _;
+        let mut detail = format!(
+            "{} {}ms",
+            crate::error::SETUP_STARTED_MARKER,
+            self.started.as_millis()
+        );
+        let mut previous = self.started;
+        for (stage, milestone) in [
+            ("init gate", &self.gate),
+            ("file initialization", &self.file_init),
+            ("open", &self.opened),
+            ("memory schema", &self.memory_schema),
+            ("connection settings", &self.configured),
+        ] {
+            if let Some(&at) = milestone.get() {
+                let elapsed = at.saturating_sub(previous).as_millis();
+                let _ = write!(detail, ", {stage} {elapsed}ms");
+                previous = at;
+            }
+        }
+        detail
+    }
+}
+
 /// A capability held by the exact pool that claimed its first init gate.
 /// It travels explicitly through reconstruction, including across awaits.
 /// Only a durable promotion may exchange its old allocator for a fresh one;
@@ -4372,9 +4410,18 @@ impl DbPool {
         let message_id_state = Arc::clone(&self.message_id_state);
         let engine_generation = self.engine_generation;
 
-        let out = self
+        // SQLModel uses the same timeout for waiting on a saturated pool and
+        // rejecting a new connection that finished after its deadline. Record
+        // when this checkout actually won a slot, without inspecting other
+        // requests' counters or changing the pool's deadline or error kind.
+        let setup = OnceLock::new();
+        let mut out = self
             .pool
             .acquire(cx, || {
+                let timing = setup.get_or_init(|| CheckoutSetup {
+                    started: start.elapsed(),
+                    ..Default::default()
+                });
                 let sqlite_path = sqlite_path.clone();
                 let sqlite_identity = sqlite_identity.clone();
                 let sqlite_authority = sqlite_authority.clone();
@@ -4429,7 +4476,7 @@ impl DbPool {
                         // thread forever. A cancelled waiter must also return
                         // its reserved pool slot while the initializer remains
                         // active, without resetting that owner's gate.
-                        match init_gate.claim_or_wait_with(SQLITE_INIT_GATE_WAIT_BUDGET, || {
+                        let claim = init_gate.claim_or_wait_with(SQLITE_INIT_GATE_WAIT_BUDGET, || {
                             cx2.checkpoint().map_err(|_| {
                                 cx2.cancel_reason().unwrap_or_else(|| {
                                     asupersync::CancelReason::user(
@@ -4437,7 +4484,9 @@ impl DbPool {
                                     )
                                 })
                             })
-                        }) {
+                        });
+                        let _ = timing.gate.set(start.elapsed());
+                        match claim {
                             Err(reason) => return Outcome::Cancelled(reason),
                             Ok(SqliteInitGateClaim::Ready) => {}
                             Ok(SqliteInitGateClaim::TimedOut) => {
@@ -4481,6 +4530,7 @@ impl DbPool {
                                     Outcome::Ok(()) => {
                                         completion.success = true;
                                         drop(completion);
+                                        let _ = timing.file_init.set(start.elapsed());
                                     }
                                     Outcome::Err(e) => return Outcome::Err(e),
                                     Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -4535,10 +4585,13 @@ impl DbPool {
                         }
                     };
                     message_id_state.opened_connection.store(true, Ordering::Release);
+                    let _ = timing.opened.set(start.elapsed());
 
                     if sqlite_path == ":memory:" && !skip_startup_init {
                         match initialize_in_memory_connection(&cx2, &conn, run_migrations).await {
-                            Outcome::Ok(()) => {}
+                            Outcome::Ok(()) => {
+                                let _ = timing.memory_schema.set(start.elapsed());
+                            }
                             Outcome::Err(error) => {
                                 crate::close_db_conn(conn, "pool in-memory schema init failed");
                                 return Outcome::Err(error);
@@ -4644,10 +4697,28 @@ impl DbPool {
                     if let Some(owner) = &mut initializing_owner {
                         owner.completed = true;
                     }
+                    let _ = timing.configured.set(start.elapsed());
                     Outcome::Ok(conn)
                 }
             })
             .await;
+
+        if let Outcome::Err(SqlError::Pool(error)) = &mut out
+            && error.kind == sqlmodel_core::error::PoolErrorKind::Timeout
+            && let Some(timing) = setup.get()
+        {
+            let database = if self.sqlite_path == ":memory:" {
+                "memory"
+            } else {
+                "file"
+            };
+            error.message = format!(
+                "{}; {database} {}, total checkout {}ms",
+                error.message,
+                timing.describe(),
+                start.elapsed().as_millis()
+            );
+        }
 
         let journal_size_limit_state = self.journal_size_limit_state.load(Ordering::Acquire);
         let out = match out {
@@ -8355,26 +8426,9 @@ async fn initialize_in_memory_connection(
         )));
     }
 
-    match schema::migrate_to_latest_base(cx, conn).await {
-        Outcome::Ok(_) => {}
-        Outcome::Err(err) => {
-            return Outcome::Err(SqlError::Custom(format!(
-                "sqlite memory init stage=migrate_to_latest_base failed: {err}"
-            )));
-        }
-        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-    }
-
-    match schema::migrate_runtime_canonical_followup(cx, conn).await {
-        Outcome::Ok(_) => {}
-        Outcome::Err(err) => {
-            return Outcome::Err(SqlError::Custom(format!(
-                "sqlite memory init stage=migrate_runtime_canonical_followup failed: {err}"
-            )));
-        }
-        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    match schema::migrate_private_memory(cx, conn).await {
+        Outcome::Ok(()) => {}
+        failure => return failure,
     }
 
     if let Err(err) = schema::enforce_runtime_fts_cleanup(conn) {
@@ -27152,6 +27206,92 @@ mod tests {
     }
 
     #[test]
+    fn private_memory_bootstrap_matches_shared_migrations_and_rejects_drift() {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let reference = DbConn::open_memory().unwrap();
+        let started = Instant::now();
+        reference.execute_raw(schema::PRAGMA_DB_INIT_SQL).unwrap();
+        reference
+            .execute_raw(&schema::init_schema_sql_base())
+            .unwrap();
+        runtime
+            .block_on(schema::migrate_to_latest_base(&cx, &reference))
+            .into_result()
+            .unwrap();
+        runtime
+            .block_on(schema::migrate_runtime_canonical_followup(&cx, &reference))
+            .into_result()
+            .unwrap();
+        schema::enforce_runtime_fts_cleanup(&reference).unwrap();
+        reference
+            .execute_raw(&schema::schema_user_version_sql())
+            .unwrap();
+        let shared = started.elapsed();
+
+        let private = DbConn::open_memory().unwrap();
+        let started = Instant::now();
+        runtime
+            .block_on(initialize_in_memory_connection(&cx, &private, true))
+            .into_result()
+            .unwrap();
+        eprintln!(
+            "memory bootstrap shared={shared:?} private={:?}",
+            started.elapsed()
+        );
+        // applied_at is wall-clock time. Everything else, including exact
+        // trigger definitions and migration checksums, must be identical.
+        for sql in [
+            "SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name",
+            "SELECT id, description, checksum FROM mcp_agent_mail_migrations ORDER BY id",
+            "PRAGMA user_version",
+        ] {
+            let expected = reference.query_sync(sql, &[]).unwrap();
+            let actual = private.query_sync(sql, &[]).unwrap();
+            assert!(!expected.is_empty(), "{sql}");
+            assert_eq!(expected.len(), actual.len(), "{sql}");
+            for (left, right) in expected.iter().zip(&actual) {
+                assert!(
+                    left.values().eq(right.values()),
+                    "{sql}: {left:?} vs {right:?}"
+                );
+            }
+        }
+        private
+            .execute_raw("UPDATE mcp_agent_mail_migrations SET checksum = 'changed' WHERE id = 'v1_create_table_projects'")
+            .unwrap();
+        let error = runtime
+            .block_on(schema::migrate_private_memory(&cx, &private))
+            .into_result()
+            .expect_err("a private ledger must still reject checksum drift");
+        assert!(
+            error.to_string().contains("v1_create_table_projects"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn private_memory_migrations_refuse_file_backed_connections() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = DbConn::open_file(temp.path().join("database").display().to_string()).unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let error = runtime
+            .block_on(schema::migrate_private_memory(&Cx::for_testing(), &file))
+            .into_result()
+            .expect_err("other processes can update this ledger");
+        assert!(error.to_string().contains(":memory:"));
+        assert!(
+            file.query_sync("SELECT name FROM sqlite_master", &[])
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn memory_pool_acquire_initializes_base_and_atc_schema() {
         let cfg = DbPoolConfig {
             database_url: "sqlite:///:memory:".to_string(),
@@ -27448,6 +27588,76 @@ mod tests {
             let rows = conn.query_sync("SELECT 1 AS value", &[]).unwrap();
             assert_eq!(rows[0].get_named::<i64>("value").unwrap(), 1);
         });
+    }
+
+    #[test]
+    fn checkout_timeout_distinguishes_connection_setup_from_a_held_slot() {
+        let temp = tempfile::tempdir().unwrap();
+        let config = DbPoolConfig {
+            database_url: sqlite_url_from_path(&temp.path().join("private.sqlite3")),
+            storage_root: Some(temp.path().join("archive")),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            acquire_timeout_ms: 250,
+            ..Default::default()
+        };
+        let pool = DbPool::new(&config).unwrap();
+        let gate = sqlite_init_gate(pool.sqlite_identity.as_deref(), &pool.storage_root);
+        assert_eq!(
+            gate.claim_or_wait(Duration::ZERO),
+            SqliteInitGateClaim::Initialize
+        );
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let timeout_detail = |pool: &DbPool| {
+            let result = runtime.block_on(pool.acquire(&cx)).map(drop);
+            let Outcome::Err(SqlError::Pool(error)) = result else {
+                panic!("expected a pool timeout, got {result:?}");
+            };
+            assert_eq!(error.kind, sqlmodel_core::error::PoolErrorKind::Timeout);
+            error.message
+        };
+
+        // Hold the actual initializer past this checkout's deadline, then
+        // let the waiting connection run normal file creation and migrations.
+        let detail = std::thread::scope(|scope| {
+            let owner = SqliteInitGateCompletion {
+                gate: &gate,
+                success: false,
+            };
+            scope.spawn(move || {
+                let started = Instant::now();
+                while owner.gate.waiter_count() == 0 {
+                    assert!(started.elapsed() < Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                drop(owner);
+            });
+            timeout_detail(&pool)
+        });
+        assert!(detail.contains("file connection setup started"), "{detail}");
+        assert!(detail.contains("init gate "), "{detail}");
+        assert!(detail.contains("file initialization "), "{detail}");
+        assert!(crate::error::pool_setup_timeout_advice(&detail).is_some());
+        assert!(crate::error::is_pool_exhausted_error(&detail));
+        assert!(!pool.is_initialized());
+        assert_eq!(pool.pool_stats().active_connections, 0);
+        assert_eq!(pool.pool_stats().pending_requests, 0);
+
+        let reader = DbPool::new_query_only(&config).unwrap();
+        let lease = runtime.block_on(reader.acquire(&cx)).into_result().unwrap();
+        let busy = timeout_detail(&reader);
+        assert!(!busy.contains("connection setup"), "{busy}");
+        assert!(crate::error::pool_setup_timeout_advice(&busy).is_none());
+        assert_eq!(reader.pool_stats().active_connections, 1);
+        assert_eq!(reader.pool_stats().pending_requests, 0);
+        lease
+            .query_sync("SELECT 1 FROM projects LIMIT 0", &[])
+            .unwrap();
     }
 
     /// GH#245 regression guard: the default pool acquire timeout must stay

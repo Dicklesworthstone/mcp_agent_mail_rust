@@ -5,6 +5,21 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 
+pub(crate) const SETUP_STARTED_MARKER: &str = "connection setup started after";
+
+fn is_pool_setup_timeout(detail: &str) -> bool {
+    detail.contains("acquire timeout:") && detail.contains(SETUP_STARTED_MARKER)
+}
+
+/// Query helpers can wrap a driver timeout as a pool, schema, or `SQLite`
+/// error. Only a checkout that entered the factory emits this marker.
+#[must_use]
+pub fn pool_setup_timeout_advice(detail: &str) -> Option<&'static str> {
+    is_pool_setup_timeout(detail).then_some(
+        "Database checkout timed out after connection setup began. Check the stage timings in error_detail and run `am doctor health` before retrying.",
+    )
+}
+
 /// Database error types
 #[derive(Error, Debug)]
 pub enum DbError {
@@ -908,8 +923,11 @@ fn exhausted_next_action(class: DbErrorClass, inner_detail: &str) -> String {
              Agent Mail server owns this mailbox; route the operation through that server \
              (see `am doctor locks --json` for the owner)."
             .to_string(),
-        DbErrorClass::PoolExhaustion => "Reduce concurrent Agent Mail callers or raise pool \
-             capacity, then retry. Inspect `am robot metrics` for pool wait times."
+        DbErrorClass::PoolExhaustion => pool_setup_timeout_advice(inner_detail)
+            .unwrap_or(
+                "Reduce concurrent Agent Mail callers or raise pool capacity, then retry. \
+                 Inspect `am robot metrics` for pool wait times.",
+            )
             .to_string(),
         DbErrorClass::FdExhaustion => fd_next_action(fd_eviction_freed(inner_detail)),
         other => format!(
@@ -1391,6 +1409,7 @@ fn contains_pool_exhaustion(msg: &str) -> bool {
     let lower = lower.trim();
     (lower.contains("pool") && (lower.contains("timeout") || lower.contains("exhausted")))
         || lower.contains("queuepool")
+        || is_pool_setup_timeout(msg)
         || lower == "timeout"
         || lower.contains("timed out waiting for connection")
         || lower.contains("timeout waiting for connection")

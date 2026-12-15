@@ -4535,23 +4535,25 @@ pub async fn validate_startup_schema_gate<C: Connection>(
     }
 }
 
-async fn run_migrations<C: Connection>(
-    cx: &Cx,
-    conn: &C,
-    base_mode: bool,
-) -> Outcome<Vec<String>, SqlError> {
-    let migrations = if base_mode {
-        schema_migrations_base()
-    } else {
-        schema_migrations()
-    };
-    run_specific_migrations(cx, conn, migrations).await
+#[derive(Clone, Copy)]
+enum MigrationAccess {
+    Shared,
+    PrivateMemory,
 }
 
 async fn run_specific_migrations<C: Connection>(
     cx: &Cx,
     conn: &C,
     migrations: Vec<Migration>,
+) -> Outcome<Vec<String>, SqlError> {
+    apply_pending_migrations(cx, conn, migrations, MigrationAccess::Shared).await
+}
+
+async fn apply_pending_migrations<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    migrations: Vec<Migration>,
+    access: MigrationAccess,
 ) -> Outcome<Vec<String>, SqlError> {
     let runner = MigrationRunner::new(migrations.clone()).table_name(MIGRATIONS_TABLE_NAME);
     let status = match runner.status(cx, conn).await {
@@ -4575,11 +4577,17 @@ async fn run_specific_migrations<C: Connection>(
         if migration_status != MigrationStatus::Pending {
             continue;
         }
-        let already_applied = match has_applied_migration_id(cx, conn, &id).await {
-            Outcome::Ok(value) => value,
-            Outcome::Err(err) => return Outcome::Err(err),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        // status() just read and checked the ledger. Another initializer can
+        // change it on disk between steps. A fresh, unpublished :memory:
+        // connection has only our own successful commits to account for.
+        let already_applied = match access {
+            MigrationAccess::PrivateMemory => applied.contains(&id),
+            MigrationAccess::Shared => match has_applied_migration_id(cx, conn, &id).await {
+                Outcome::Ok(value) => value,
+                Outcome::Err(err) => return Outcome::Err(err),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            },
         };
         if already_applied {
             continue;
@@ -5884,7 +5892,7 @@ pub async fn migrate_to_latest<C: Connection>(cx: &Cx, conn: &C) -> Outcome<Vec<
     let applied = if already_complete {
         Vec::new()
     } else {
-        match run_migrations(cx, conn, false).await {
+        match run_specific_migrations(cx, conn, expected).await {
             Outcome::Ok(applied) => applied,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -5924,6 +5932,14 @@ pub async fn migrate_to_latest_base<C: Connection>(
     cx: &Cx,
     conn: &C,
 ) -> Outcome<Vec<String>, SqlError> {
+    migrate_base(cx, conn, MigrationAccess::Shared).await
+}
+
+async fn migrate_base<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    access: MigrationAccess,
+) -> Outcome<Vec<String>, SqlError> {
     match init_migrations_table(cx, conn).await {
         Outcome::Ok(()) => {}
         Outcome::Err(e) => return Outcome::Err(e),
@@ -5940,7 +5956,7 @@ pub async fn migrate_to_latest_base<C: Connection>(
     let applied = if already_complete {
         Vec::new()
     } else {
-        match run_migrations(cx, conn, true).await {
+        match apply_pending_migrations(cx, conn, expected, access).await {
             Outcome::Ok(applied) => applied,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
@@ -5982,6 +5998,14 @@ pub async fn migrate_runtime_canonical_followup<C: Connection>(
     cx: &Cx,
     conn: &C,
 ) -> Outcome<Vec<String>, SqlError> {
+    migrate_followup(cx, conn, MigrationAccess::Shared).await
+}
+
+async fn migrate_followup<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    access: MigrationAccess,
+) -> Outcome<Vec<String>, SqlError> {
     match init_migrations_table(cx, conn).await {
         Outcome::Ok(()) => {}
         Outcome::Err(e) => return Outcome::Err(e),
@@ -5998,7 +6022,35 @@ pub async fn migrate_runtime_canonical_followup<C: Connection>(
     if already_complete {
         return Outcome::Ok(Vec::new());
     }
-    run_specific_migrations(cx, conn, expected).await
+    apply_pending_migrations(cx, conn, expected, access).await
+}
+
+/// Only for a newly opened `:memory:` connection before the pool publishes it.
+/// All file-backed and general-purpose migration entry points use shared access.
+pub(crate) async fn migrate_private_memory(cx: &Cx, conn: &crate::DbConn) -> Outcome<(), SqlError> {
+    if conn.path() != ":memory:" {
+        return Outcome::Err(SqlError::Custom(
+            "private memory migrations require a :memory: connection".into(),
+        ));
+    }
+    match migrate_base(cx, conn, MigrationAccess::PrivateMemory).await {
+        Outcome::Ok(_) => {}
+        Outcome::Err(err) => {
+            return Outcome::Err(SqlError::Custom(format!(
+                "sqlite memory init stage=migrate_to_latest_base failed: {err}"
+            )));
+        }
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    }
+    match migrate_followup(cx, conn, MigrationAccess::PrivateMemory).await {
+        Outcome::Ok(_) => Outcome::Ok(()),
+        Outcome::Err(err) => Outcome::Err(SqlError::Custom(format!(
+            "sqlite memory init stage=migrate_runtime_canonical_followup failed: {err}"
+        ))),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
 }
 
 pub async fn migrate_atc_runtime_canonical_followup<C: Connection>(

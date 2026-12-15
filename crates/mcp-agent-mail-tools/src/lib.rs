@@ -745,6 +745,12 @@ pub mod tool_util {
         Value::Object(object)
     }
 
+    fn pool_error_message(detail: &str) -> &'static str {
+        mcp_agent_mail_db::error::pool_setup_timeout_advice(detail).unwrap_or(
+            "Database connection pool exhausted. Reduce concurrency or increase pool settings.",
+        )
+    }
+
     /// Build the JSON retry-context block for a spent retry budget (D3).
     fn retry_exhaustion_data(
         operation: &'static str,
@@ -828,11 +834,17 @@ pub mod tool_util {
                     }
                     mcp_agent_mail_db::DbErrorClass::PoolExhaustion => legacy_tool_error(
                         "DATABASE_POOL_EXHAUSTED",
-                        format!(
-                            "Database connection pool exhausted; the server already retried \
-                             {attempts} times over {elapsed_ms} ms. Reduce concurrent agents \
-                             or increase pool settings before retrying."
-                        ),
+                        mcp_agent_mail_db::error::pool_setup_timeout_advice(&inner_detail)
+                            .map_or_else(
+                                || format!(
+                                    "Database connection pool exhausted; the server already retried \
+                                     {attempts} times over {elapsed_ms} ms. Reduce concurrent agents \
+                                     or increase pool settings before retrying."
+                                ),
+                                |advice| format!(
+                                    "Retry budget exhausted after {attempts} attempts over {elapsed_ms} ms. {advice}"
+                                ),
+                            ),
                         true,
                         db_error_data(
                             classification,
@@ -1160,7 +1172,7 @@ pub mod tool_util {
             }
             DbError::Pool(message) => legacy_tool_error(
                 "DATABASE_POOL_EXHAUSTED",
-                "Database connection pool exhausted. Reduce concurrency or increase pool settings.",
+                pool_error_message(&message),
                 true,
                 db_error_data(
                     classification,
@@ -1175,19 +1187,15 @@ pub mod tool_util {
                 // errors. Keep its already-known pool classification in the
                 // wire code; do not change the classifier or retry policy.
                 // Earlier corruption/FD/lock cases retain their precedence.
-                let (error_type, display) = if classification.class
-                    == mcp_agent_mail_db::DbErrorClass::PoolExhaustion
-                {
-                    (
-                        "DATABASE_POOL_EXHAUSTED",
-                        "Database connection pool exhausted. Reduce concurrency or increase pool settings.",
-                    )
-                } else {
-                    (
-                        "DATABASE_ERROR",
-                        "A database error occurred. This may be a transient issue - try again.",
-                    )
-                };
+                let (error_type, display) =
+                    if classification.class == mcp_agent_mail_db::DbErrorClass::PoolExhaustion {
+                        ("DATABASE_POOL_EXHAUSTED", pool_error_message(&message))
+                    } else {
+                        (
+                            "DATABASE_ERROR",
+                            "A database error occurred. This may be a transient issue - try again.",
+                        )
+                    };
                 legacy_tool_error(
                     error_type,
                     display,
@@ -1255,7 +1263,7 @@ pub mod tool_util {
                 max_overflow,
             } => legacy_tool_error(
                 "DATABASE_POOL_EXHAUSTED",
-                "Database connection pool exhausted. Reduce concurrency or increase pool settings.",
+                pool_error_message(&message),
                 true,
                 db_error_data(
                     classification,
@@ -2184,15 +2192,14 @@ pub mod tool_util {
             return inventory;
         }
 
-        // Do not hold the cache mutex across filesystem I/O. Cache the result
-        // only when both HEAD and worktree cleanliness remain unchanged across
-        // the full scan; a concurrent writer otherwise gets the conservative
-        // uncached behavior on this and subsequent reads.
+        // Scan outside the cache mutex. An incomplete scan must be retried on
+        // the next read even when the archive generation has not changed.
         let inventory = scan_read_archive_inventory(storage_root);
-        // ubs:ignore — archive generation metadata detects concurrent changes; it is not a cryptographic signature.
-        if inventory.parse_errors == 0
-            && clean_read_archive_signature(storage_root).as_ref() == Some(&signature_before)
-        {
+        if inventory.parse_errors != 0 {
+            return inventory;
+        }
+        // ubs:ignore — compare archive generations (writer epoch or clean Git commit) across the scan.
+        if clean_read_archive_signature(storage_root).as_ref() == Some(&signature_before) {
             cache_read_archive_inventory(signature_before, &inventory);
         }
         inventory
@@ -3689,6 +3696,47 @@ body
             assert_eq!(data["error"]["type"], "DATABASE_POOL_EXHAUSTED");
             assert_eq!(data["error"]["data"]["pool_size"], 10);
             assert_eq!(data["error"]["data"]["max_overflow"], 5);
+        }
+
+        #[test]
+        fn db_error_to_mcp_error_distinguishes_slow_setup_from_pool_capacity() {
+            let detail = "acquire timeout: no connections available; memory connection setup started after 0ms, memory schema 11000ms, total checkout 11001ms";
+            for error in [
+                DbError::Pool(detail.into()),
+                DbError::Sqlite(detail.into()),
+                DbError::Schema(detail.into()),
+                DbError::PoolExhausted {
+                    message: detail.into(),
+                    pool_size: 1,
+                    max_overflow: 0,
+                },
+                DbError::RetryBudgetExhausted {
+                    operation: "fetch_inbox",
+                    attempts: 2,
+                    budget: 2,
+                    elapsed_ms: 22_002,
+                    inner: Box::new(DbError::Pool(detail.into())),
+                },
+            ] {
+                let exhausted = matches!(&error, DbError::RetryBudgetExhausted { .. });
+                let err = db_error_to_mcp_error(error);
+                let data = err.data.expect("pool timeout");
+                assert_eq!(data["error"]["type"], "DATABASE_POOL_EXHAUSTED");
+                assert_eq!(data["error"]["recoverable"], true);
+                let info = &data["error"]["data"];
+                assert_eq!(info["db_error_classification"]["class"], "pool_exhaustion");
+                assert!(info["error_detail"].as_str().unwrap().contains(detail));
+                assert!(err.message.contains("connection setup"));
+                assert!(!err.message.contains("increase pool"));
+                if exhausted {
+                    assert_eq!(info["retry_exhaustion"]["attempts_made"], 2);
+                    assert_eq!(info["retry_exhaustion"]["immediate_retry_useful"], false);
+                    let next = &info["failure_envelope"]["retry"]["next_action"];
+                    assert!(next.as_str().unwrap().contains("connection setup"));
+                }
+            }
+            let busy = db_error_to_mcp_error(DbError::Pool("QueuePool limit reached".into()));
+            assert!(busy.message.contains("increase pool"));
         }
 
         #[test]
