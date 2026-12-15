@@ -681,7 +681,10 @@ fn validate_then_decide_reuse_preflight(
     probe_port: impl FnOnce() -> PortStatus,
 ) -> std::io::Result<ReusePreflightDecision> {
     config.validate_user_env_authority()?;
-    Ok(decide_reuse_preflight(reuse_running_enabled, probe_port()))
+    Ok(decide_reuse_preflight(
+        reuse_running_enabled && !config.server_mailbox_is_isolated(),
+        probe_port(),
+    ))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -738,6 +741,12 @@ fn main() {
     // Load configuration and stamp interface mode (binary-level, per ADR-001).
     let mut config = Config::from_env();
     config.interface_mode = InterfaceMode::Mcp;
+    if matches!(&cli.command, None | Some(Commands::Serve { .. }))
+        && let Err(error) = config.isolate_server_mailbox()
+    {
+        eprintln!("Cannot select server mailbox: {error}");
+        std::process::exit(1);
+    }
 
     // MCP mode: initialize logging after env config is loaded so headless env
     // toggles like `TUI_ENABLED=false` suppress TUI log routing correctly.
@@ -845,9 +854,13 @@ fn main() {
                         "am: an Agent Mail server is already running on {}:{}.",
                         config.http_host, config.http_port
                     );
-                    eprintln!(
-                        "am: use --reuse-running to reuse it, or stop it before starting a new instance."
-                    );
+                    if config.server_mailbox_is_isolated() {
+                        eprintln!("am: choose a free --port for this isolated mailbox.");
+                    } else {
+                        eprintln!(
+                            "am: use --reuse-running to reuse it, or stop it before starting a new instance."
+                        );
+                    }
                     std::process::exit(2);
                 }
                 ReusePreflightDecision::PortOccupiedByOtherProcess { description } => {

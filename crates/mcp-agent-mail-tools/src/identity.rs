@@ -1865,23 +1865,18 @@ pub fn agent_archive_profile_json(
     })
 }
 
-/// If the project root is ephemeral and the current storage root is the
-/// default global mailbox, compute an isolated storage root and return a
-/// rerouted clone of `config`.  Returns `None` when no reroute is needed
-/// (production path, or operator already set a custom `STORAGE_ROOT`).
-fn maybe_reroute_ephemeral_storage(config: &Config, human_key: &str) -> Option<Config> {
-    let isolated =
-        mcp_agent_mail_core::config::compute_ephemeral_storage_root(Path::new(human_key), config)?;
-
-    tracing::info!(
-        human_key,
-        isolated_root = %isolated.display(),
-        "Auto-rerouting ephemeral project to isolated storage root",
-    );
-
-    let mut rerouted = config.clone();
-    rerouted.storage_root = isolated;
-    Some(rerouted)
+/// The server owns a single DB, index and worker set. Routing just the
+/// metadata write elsewhere would leave all subsequent mail in this DB.
+pub(crate) fn require_project_mailbox(config: &Config, human_key: &str) -> McpResult<()> {
+    if config.project_requires_isolation(Path::new(human_key)) {
+        return Err(legacy_tool_error(
+            "CONFIGURATION_ERROR",
+            "Temporary project requires an isolated mailbox. Start a separate server from the project directory or set a private STORAGE_ROOT and DATABASE_URL together.",
+            false,
+            json!({"field": "human_key", "reason": "ephemeral_mailbox_required"}),
+        ));
+    }
+    Ok(())
 }
 
 fn enqueue_project_semantic_index(project: &mcp_agent_mail_db::ProjectRow) {
@@ -3157,9 +3152,8 @@ Check that all parameters have valid values."
         ));
     }
 
-    let base_config = Config::get();
-    let config = maybe_reroute_ephemeral_storage(&base_config, &human_key).unwrap_or(base_config);
-    let config = &config;
+    let config = &Config::get();
+    require_project_mailbox(config, &human_key)?;
     let pool = get_db_pool_for_request(ctx)?;
 
     // Log identity_mode if provided (future: resolve project identity via git remotes, etc.)
@@ -7400,18 +7394,20 @@ mod tests {
             ..Config::default()
         };
 
-        let rerouted = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let rerouted = mcp_agent_mail_core::compute_ephemeral_storage_root(
+            Path::new("/tmp/test-project"),
+            &config,
+        );
+        let error = require_project_mailbox(&config, "/tmp/test-project").unwrap_err();
+        assert!(error.message.contains("isolated mailbox"));
         assert!(
             rerouted.is_some(),
             "tmp project should trigger auto-reroute"
         );
         let rerouted = rerouted.unwrap();
-        assert_ne!(rerouted.storage_root, config.storage_root);
+        assert_ne!(rerouted, config.storage_root);
         assert!(
-            rerouted
-                .storage_root
-                .to_string_lossy()
-                .contains(".am-ephemeral"),
+            rerouted.to_string_lossy().contains(".am-ephemeral"),
             "rerouted path should be under .am-ephemeral"
         );
     }
@@ -7424,7 +7420,11 @@ mod tests {
             ..Config::default()
         };
 
-        let rerouted = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let rerouted = mcp_agent_mail_core::compute_ephemeral_storage_root(
+            Path::new("/tmp/test-project"),
+            &config,
+        );
+        require_project_mailbox(&config, "/tmp/test-project").unwrap();
         assert!(
             rerouted.is_none(),
             "custom storage root should skip auto-reroute"
@@ -7440,7 +7440,11 @@ mod tests {
         };
 
         // Deny mode treats all contexts as production, so no reroute
-        let rerouted = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let rerouted = mcp_agent_mail_core::compute_ephemeral_storage_root(
+            Path::new("/tmp/test-project"),
+            &config,
+        );
+        assert!(require_project_mailbox(&config, "/tmp/test-project").is_err());
         assert!(rerouted.is_none(), "deny mode should skip auto-reroute");
     }
 
@@ -7452,18 +7456,19 @@ mod tests {
             ..Config::default()
         };
 
-        let r1 = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
-        let r2 = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let root_for = |key: &str| {
+            mcp_agent_mail_core::compute_ephemeral_storage_root(Path::new(key), &config)
+        };
+        let r1 = root_for("/tmp/test-project");
+        let r2 = root_for("/tmp/test-project");
         assert_eq!(
-            r1.as_ref().map(|c| &c.storage_root),
-            r2.as_ref().map(|c| &c.storage_root),
+            r1, r2,
             "same project path should produce the same isolated root"
         );
 
-        let r3 = maybe_reroute_ephemeral_storage(&config, "/tmp/different-project");
+        let r3 = root_for("/tmp/different-project");
         assert_ne!(
-            r1.as_ref().map(|c| &c.storage_root),
-            r3.as_ref().map(|c| &c.storage_root),
+            r1, r3,
             "different project paths should produce different isolated roots"
         );
     }
@@ -7477,9 +7482,12 @@ mod tests {
             ..Config::default()
         };
 
-        let rerouted = maybe_reroute_ephemeral_storage(&config, "/tmp/test-project");
+        let rerouted = mcp_agent_mail_core::compute_ephemeral_storage_root(
+            Path::new("/tmp/test-project"),
+            &config,
+        );
         assert!(rerouted.is_some());
-        let root = rerouted.unwrap().storage_root;
+        let root = rerouted.unwrap();
         assert!(
             root.starts_with("/dev/shm/my-ephemeral"),
             "rerouted path should be under custom ephemeral root, got: {root:?}"
@@ -7496,7 +7504,7 @@ mod tests {
 
         // `cargo test` itself sets `RUST_TEST_THREADS`, which is a high-
         // confidence ephemeral signal, so going through
-        // `maybe_reroute_ephemeral_storage` (which consults the real process
+        // `compute_ephemeral_storage_root` (which consults the real process
         // env via `std_env_lookup`) would classify every test run as
         // ephemeral regardless of the project path. Drive
         // `compute_ephemeral_storage_root_with_env` directly with an empty

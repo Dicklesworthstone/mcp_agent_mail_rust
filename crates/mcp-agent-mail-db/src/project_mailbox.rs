@@ -476,7 +476,8 @@ fn add_roster_unread_count(
 }
 
 /// Count only while the caller's request and runtime context remain live.
-/// Cancellation is checked around each bounded statement; snapshot cleanup
+///
+/// Cancellation is checked around each bounded statement. Snapshot cleanup
 /// remains executable after cancellation and no partial counts are returned.
 pub fn project_inbox_unread_counts(
     cx: &asupersync::Cx,

@@ -80,7 +80,7 @@ mod tests {
     use super::super::super as database;
     use super::super::{
         Config, Cx, DbPool, PreparedMessage, ReconcileCursor, WriteOp, clear_by_operator, ledger,
-        outcome, prepare_message_classified, record_failures,
+        prepare_message_classified, record_failures,
     };
     use super::*;
     use fastmcp_core::block_on;
@@ -203,7 +203,7 @@ mod tests {
     }
 
     fn seed(cx: &Cx, pool: &DbPool) -> PreparedMessage {
-        let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+        let conn = database::outcome(block_on(pool.acquire(cx))).unwrap();
         conn.execute_raw(&format!(
             "UPDATE messages SET attachments = '{}' WHERE id = 901",
             metadata()
@@ -284,7 +284,7 @@ mod tests {
     }
 
     fn assert_source(cx: &Cx, pool: &DbPool) {
-        let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+        let conn = database::outcome(block_on(pool.acquire(cx))).unwrap();
         let rows = conn
             .query_sync("SELECT attachments FROM messages WHERE id = 901", &[])
             .unwrap();

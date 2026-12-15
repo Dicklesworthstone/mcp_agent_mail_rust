@@ -855,6 +855,14 @@ else
 fi
 
 # ===========================================================================
-# Summary
+# Private process, restart and independent Git/SQLite readback
 # ===========================================================================
+e2e_case_banner "Stdio mailbox isolation and first use"
+if python3 "$SCRIPT_DIR/../../scripts/check_stdio_mailbox.py" "$(command -v am)" serve-stdio \
+    > "$E2E_ARTIFACT_DIR/mailbox-isolation.jsonl"; then
+    e2e_pass "stdio storage selection, restart, first use and committed delivery"
+else
+    e2e_fail "stdio mailbox contract failed (see mailbox-isolation.jsonl)"
+fi
+
 e2e_summary

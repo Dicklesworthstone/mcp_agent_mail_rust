@@ -6643,12 +6643,12 @@ mod tests {
             };
             assert!(!sql.to_ascii_uppercase().contains(" JOIN "), "{sql}");
         }
-        assert!(
+        assert_eq!(
             run_specific_migrations(cx, conn, vec![lookup])
                 .await
                 .into_result()
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            Vec::<String>::new()
         );
 
         // Both projects exist. A mismatched endpoint must fail independently

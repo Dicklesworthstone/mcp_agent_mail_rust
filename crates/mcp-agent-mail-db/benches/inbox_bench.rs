@@ -16,8 +16,8 @@ use criterion::{BenchmarkId, Criterion, criterion_group, criterion_main};
 use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::schema;
 use mcp_agent_mail_db::sync::{
-    InboxEventPosition, fetch_inbox_metadata_rows_from_conn, fetch_inbox_rows_from_conn,
-    inbox_delivery_events_from_conn,
+    InboxDeliveryEvent, InboxEventPosition, fetch_inbox_metadata_rows_from_conn,
+    fetch_inbox_rows_from_conn, inbox_delivery_events_from_conn,
 };
 use sqlmodel_core::Value;
 
@@ -480,7 +480,7 @@ fn bench_exhausted_invisible_cursor(c: &mut Criterion) {
                 let first =
                     inbox_delivery_events_from_conn(&conn, project, recipient, Some(0), 100)
                         .expect("exhaust invisible shared history");
-                assert!(first.events.is_empty());
+                assert_eq!(first.events, Vec::<InboxDeliveryEvent>::new());
                 assert!(!first.has_more);
                 assert!(first.tail_cursor > 0);
                 (conn, project, recipient, first)
@@ -493,7 +493,7 @@ fn bench_exhausted_invisible_cursor(c: &mut Criterion) {
                 let page =
                     inbox_delivery_events_from_conn(conn, *project, *recipient, Some(cursor), 100)
                         .expect("resume the last empty page");
-                assert!(page.events.is_empty());
+                assert_eq!(page.events, Vec::<InboxDeliveryEvent>::new());
                 assert!(!page.has_more);
                 assert_eq!(page.tail_cursor, first.tail_cursor);
                 assert!((cursor..=page.tail_cursor).contains(&page.next_cursor));

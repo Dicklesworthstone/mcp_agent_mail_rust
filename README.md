@@ -91,12 +91,16 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_r
 | **16-Screen TUI** | Live operator cockpit for messages, threads, agents, search, reservations, metrics, health, analytics, attachments, archive browsing, and ATC |
 | **Web UI** | Server-rendered `/mail/` routes for human oversight, unified inbox review, search, attachments, and overseer messaging |
 | **Robot Mode** | 19 agent-optimized CLI subcommands with `toon`/`json` output (`md` for thread and message views) for non-interactive workflows |
-| **Git-Backed Archive** | Every message, reservation, and agent profile stored as files in per-project Git repos |
+| **Git-Backed Archive** | One Git repository per storage root, with a directory for each project's messages, reservations and profiles |
 | **Hybrid Search** | Portable releases default to lexical Search V3 through the local Tantivy bridge. Builds with `hybrid` and `AM_SEARCH_SEMANTIC_ENABLED=true` can add semantic candidates through FrankenSearch. |
 | **Pre-Commit Guard** | Git hook that blocks commits touching files reserved by other agents |
 | **Dual-Mode Interface** | MCP server (`mcp-agent-mail`) and operator CLI (`am`) share tools but enforce strict surface separation |
 
 ### Quick Example
+
+Before registering, use `tools/list` to [check the connected server's identity schema](#agent-identities).
+If `register_agent` lacks `return_registration_token`, keep the entire response private
+or stop. Use the returned name in subsequent calls. This example assumes BlueLake.
 
 ```bash
 # Start the server (the installer already configured your detected coding agents;
@@ -107,7 +111,7 @@ am
 
 # Agents coordinate through MCP tools:
 #   ensure_project(human_key="/abs/path")
-#   register_agent(project_key="/abs/path", program="claude-code", model="opus-4.6")
+#   register_agent(project_key="/abs/path", program="claude-code", model="opus-4.6", return_registration_token=false)
 #   file_reservation_paths(project_key="/abs/path", agent_name="BlueLake", paths=["src/**"], ttl_seconds=3600, exclusive=true)
 #   send_message(project_key="/abs/path", sender_name="BlueLake", to=["GreenCastle"], subject="Starting refactor", body_md="Taking src/**", thread_id="FEAT-123")
 #   fetch_inbox(project_key="/abs/path", agent_name="BlueLake")
@@ -430,9 +434,10 @@ Once the server is running, agents use MCP tools to coordinate:
 Terminology note: `ensure_project` takes a `human_key`, which must be the absolute repo path. Most follow-on tools take `project_key`, which can be that same absolute path or the project's computed slug.
 
 ```
-# Register identity
+# Check tools/list for register_agent.inputSchema.properties.return_registration_token first.
+# Stop if absent on a transcript-visible connection. Use the returned name below.
 ensure_project(human_key="/abs/path/to/repo")
-register_agent(project_key="/abs/path/to/repo", program="claude-code", model="opus-4.6")
+register_agent(project_key="/abs/path/to/repo", program="claude-code", model="opus-4.6", return_registration_token=false)
 
 # Reserve files before editing
 file_reservation_paths(project_key="/abs/path/to/repo", agent_name="GreenCastle", paths=["src/**"], ttl_seconds=3600, exclusive=true)
@@ -659,6 +664,9 @@ project and user-level URLs. Use `am setup run` to configure clients separately,
 or `am serve-http --setup` to update detected clients to that launch's endpoint.
 The setup flag can rewrite existing entries; omit it for temporary test servers.
 
+Check `am agents register --help` and `am agents create --help` separately.
+An installed 0.3.41 pair lacked `--show-token` and printed credentials by
+default in JSON. Keep output private on unknown builds. In this checkout,
 `am agents register` and `am agents create` save the registration token privately
 for subsequent `am mail send` calls. Their table, JSON, and TOON output omits the
 token by default; structured output includes `registration_token_returned: false`.
@@ -721,8 +729,8 @@ transcript:
   a session header retain the default stateless behavior. Bearer/JWT authorization
   is still checked on every request:
   this is identity context inside an authorized connection, not authentication.
-- **Binding.** `create_agent_identity` (use `return_registration_token: false`
-  to keep the token out of the transcript) binds the new agent, and so does a
+- **Binding.** `create_agent_identity` (check [its schema](#agent-identities)
+  before requesting `return_registration_token: false`) binds the new agent, and so does a
   `register_agent` that creates its agent. Naming an existing agent never binds
   it.
 - **Acting as a bound agent.** `send_message` / `reply_message` from the session
@@ -873,6 +881,10 @@ append-only, body-free delivery events oldest first; its `--after` value is a
 delivery cursor, never a message ID. Persist `next_cursor` only after the
 corresponding events have been processed.
 
+Check `am inbox-events --help` on the client machine before adding
+`--timeout-seconds 5`. Builds offering this flag apply it separately to
+each route ping and the fetch. A timeout leaves your last processed cursor valid.
+
 ```bash
 # Establish a durable starting position without consuming events.
 am inbox-events --project /abs/path --agent BlueLake --position-now --format json
@@ -952,6 +964,17 @@ The original grants remain unchanged; inspect them before making a new attempt.
 
 ### Agent identities
 
+**Check the specific operation before a transcript-visible registration.**
+After MCP initialization, use `tools/list` and follow any `nextCursor`.
+Find the exact tool by name and inspect `inputSchema.properties` for
+`return_registration_token`. If missing, decline the call or use a trusted
+private response channel with transcript and raw RPC logging disabled.
+An installed 0.3.41 server accepted the unknown option on `register_agent`
+and still returned credentials. The same server advertised and honored it
+on `create_agent_identity`. Creation cannot update an existing agent.
+Check for `rotate_agent_token` and `revoke_agent_token` individually too.
+See the [operator checks](docs/OPERATOR_COOKBOOK.md#check-the-connected-build-before-registering).
+
 Omit `name` from `register_agent` (or `name_hint` from `create_agent_identity`)
 to allocate a fresh identity. The allocator tries up to four short adjective+noun
 names such as `GreenLake`. If those draws collide, it switches to names such as
@@ -978,7 +1001,7 @@ without regard to case: registering `APP-X-REFACTOR` after `app-x-refactor`
 updates the same identity and returns its original canonical spelling.
 `create_agent_identity` instead rejects a name that is already in use.
 
-Both `register_agent` and `create_agent_identity` accept
+In this checkout, both `register_agent` and `create_agent_identity` accept
 `return_registration_token: false` to omit the credential from the MCP result
 and return `registration_token_returned: false`. The default remains `true`.
 The token is still issued and stored; session-bound identities can send without
@@ -1024,6 +1047,8 @@ resource://config/environment
 `resource://agents/...` and `resource://file_reservations/...` take the project in the path segment. Inbox, mailbox, thread, and message resources put the agent or thread in the path and the project in the query string.
 
 For roster polling, use `resource://agents/<project-slug>?unread=false&format=json`.
+Check a populated roster first. Older servers may ignore the option and
+include `unread_count` anyway. In this checkout the option has the following behavior.
 This returns the canonical active and retired identities without reading messages
 or receipts, and omits `unread_count` from every entry. The default
 `unread=true` keeps exact direct and eligible shared unread counts. Its database
@@ -1389,11 +1414,14 @@ sequenceDiagram
     participant S as Agent Mail Server
     participant B as Agent B (BlueLake)
 
+    A->>S: tools/list
+    B->>S: tools/list
+    Note over A,B: Both clients verify register_agent supports token suppression
     A->>S: ensure_project(human_key="/abs/path")
-    A->>S: register_agent(project_key="/abs/path", program="claude-code")
+    A->>S: register_agent(project_key="/abs/path", program="claude-code", model="opus-4.6", return_registration_token=false)
     S-->>A: identity: GreenCastle
 
-    B->>S: register_agent(project_key="/abs/path", program="codex-cli")
+    B->>S: register_agent(project_key="/abs/path", program="codex-cli", model="gpt-5", return_registration_token=false)
     S-->>B: identity: BlueLake
 
     A->>S: file_reservation_paths(project_key="/abs/path", agent_name="GreenCastle", paths=["src/auth/**"], exclusive=true)
@@ -1420,7 +1448,7 @@ sequenceDiagram
 
 ### Same Repository
 
-1. **Register identity:** `ensure_project(human_key=<abs-path>)` + `register_agent(project_key=<abs-path>, ...)`
+1. **Register identity** after [checking the connected server's schema](#agent-identities). Use `ensure_project(human_key=<abs-path>)` and `register_agent(project_key=<abs-path>, return_registration_token=false, ...)` when supported.
 2. **Reserve files before editing:** `file_reservation_paths(project_key, agent_name, paths=["src/**"], ttl_seconds=3600, exclusive=true)`
 3. **Communicate with threads:** `send_message(..., thread_id="FEAT-123")`, check with `fetch_inbox`, acknowledge with `acknowledge_message`
 4. **Quick reads:** `resource://inbox/{Agent}?project=<abs-path>&limit=20`
@@ -1624,6 +1652,8 @@ All configuration via environment variables. The server reads them at startup vi
 | `DATABASE_CACHE_BUDGET_KB` | profile-derived `524288` | Total SQLite page-cache budget across pooled connections, clamped to 16 MiB..4 GiB |
 | `AM_READ_CACHE_ENTRIES_PER_CATEGORY` | profile-derived `16384` | Per-category read-cache entry cap, clamped to 1,024..1,048,576 |
 | `STORAGE_ROOT` | XDG-aware (see below) | Archive root directory |
+| `AM_EPHEMERAL_MODE` | `auto` | With default storage, a temporary server launch selects a separate mailbox. `force` always selects it and `deny` disables automatic routing. Sharing requires separate permission. |
+| `AM_EPHEMERAL_ROOT` | `/tmp/.am-ephemeral` | Absolute private base for isolated server storage, partitioned by the canonical launch directory |
 | `ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE` | `false` | Permit `/tmp`-style project roots in the default global mailbox archive. Prefer a per-run `STORAGE_ROOT` instead. |
 | `LOG_LEVEL` | `info` | Minimum level for Agent Mail's own logs: `trace`, `debug`, `info`, `warn`, `error` or `off` (`WARNING`/`CRITICAL` accepted). Dependencies log at `warn` unless `LOG_LEVEL` is stricter. `RUST_LOG`, when set, replaces it for `mcp-agent-mail` (and for `am` with `AM_ALLOW_DEBUG_STARTUP_LOGS=1`) |
 | `TUI_ENABLED` | `true` | Interactive TUI toggle |
@@ -1821,24 +1851,32 @@ This table resolves the three-way ambiguity:
 
 | Path | Purpose | Notes |
 |------|---------|-------|
-| `~/.mcp_agent_mail_git_mailbox_repo/` | Legacy archive root (pre-v1) | No longer created; honored if it already exists on disk |
+| `~/.mcp_agent_mail_git_mailbox_repo/` | Legacy archive root (pre-v1) | Honored when it contains a `projects/` directory |
 | `$XDG_DATA_HOME/mcp-agent-mail/git_mailbox_repo/` | Current archive root (`STORAGE_ROOT` default) | `~/.local/share/mcp-agent-mail/git_mailbox_repo/` on most Linux systems |
 | `$XDG_CONFIG_HOME/mcp-agent-mail/config.env` | Canonical env file (installer writes here) | `~/.config/mcp-agent-mail/config.env` on most Linux systems |
 | `$XDG_CONFIG_HOME/mcp-agent-mail/.env` | Compatibility env file | Checked when `config.env` is absent |
 | `~/.mcp_agent_mail/.env` | Legacy env file | Checked after XDG paths |
 | `<STORAGE_ROOT>/storage.sqlite3` | Runtime database (`DATABASE_URL` default) | Inside the archive root unless `DATABASE_URL` is set |
 
-The `STORAGE_ROOT` resolution logic: if the legacy path `~/.mcp_agent_mail_git_mailbox_repo/`
-exists on disk, it is used for backward compatibility. Otherwise the XDG data
-directory is preferred. Override with `STORAGE_ROOT=/your/path` in the environment.
+An explicit `STORAGE_ROOT` takes precedence. Otherwise a legacy archive with a
+`projects/` directory wins over the XDG path. An empty legacy directory does not.
+
+For test runs on any build, use a private `STORAGE_ROOT` and a `DATABASE_URL`
+inside it. With automatic isolation in this checkout, start the server from
+the temporary project directory and reopen it from the same directory. All
+projects on that server share one mailbox. A default server refuses temporary
+project writes that would require switching stores. An explicit database
+outside the default mailbox requires an explicit archive root for these runs.
 
 ### Storage Layout (inside STORAGE_ROOT)
 
 ```
 $STORAGE_ROOT/                              # e.g. ~/.local/share/mcp-agent-mail/git_mailbox_repo/
+├── .git/                                   # Shared history for all projects in this root
+├── storage.sqlite3                         # Default database unless DATABASE_URL overrides it
 ├── projects/
 │   └── {project_slug}/
-│       ├── .git/                           # Per-project git repository
+│       ├── project.json
 │       ├── messages/
 │       │   └── {YYYY}/{MM}/               # Date-partitioned canonical messages
 │       ├── agents/
@@ -1849,6 +1887,13 @@ $STORAGE_ROOT/                              # e.g. ~/.local/share/mcp-agent-mail
 │       └── file_reservations/              # Reservation artifacts
 └── .archive.lock                           # Global advisory lock
 ```
+
+Back up the full archive including `.git/` and take a consistent SQLite
+snapshot from the actual `DATABASE_URL`. Publication can lag an accepted
+write. Copying a project directory loses history. An archive-only rebuild
+cannot restore the original database's retained retry receipts. Even on the
+original database, retry guarantees depend on the tool and retention window.
+After recovery, check the original delivery or grant before retrying.
 
 ### Key Design Decisions
 
@@ -2546,8 +2591,10 @@ Why it's useful
 - Offers quick reads (`resource://inbox/{Agent}?project=<abs-path>`, `resource://thread/{id}?project=<abs-path>`) and macros that bundle common flows.
 
 How to use effectively
-1) Register an identity: call ensure_project with this repo's absolute path as
-   `human_key`, then call register_agent using that same absolute path as `project_key`.
+1) Inspect tools/list for register_agent.inputSchema.properties.return_registration_token.
+   If absent, keep responses private or stop. Call ensure_project with this repo's
+   absolute path as `human_key`, then register_agent with that path as `project_key`
+   and return_registration_token=false when supported.
 2) Reserve files before you edit: file_reservation_paths(project_key, agent_name,
    paths=["src/**"], ttl_seconds=3600, exclusive=true)
 3) Communicate with threads: use send_message(..., thread_id="FEAT-123"); check inbox

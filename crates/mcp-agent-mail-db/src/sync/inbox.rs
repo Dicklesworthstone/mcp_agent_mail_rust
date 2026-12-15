@@ -1064,7 +1064,7 @@ fn delivery_event_window(
             let stream = match (direct_head, shared_head) {
                 (Some(left), Some(right)) if left <= right => &mut direct,
                 (Some(_), None) => &mut direct,
-                (Some(_), Some(_)) | (None, Some(_)) => &mut shared,
+                (_, Some(_)) => &mut shared,
                 (None, None) => break,
             };
             let key = stream

@@ -4665,7 +4665,7 @@ mod tests {
                 3,
             )
             .unwrap();
-            assert!(tail.events.is_empty());
+            assert_eq!(tail.events, Vec::<InboxDeliveryEvent>::new());
             assert!(!tail.has_more);
             assert_eq!(tail.next_cursor, second.next_cursor);
             assert!(
@@ -5029,7 +5029,7 @@ mod tests {
                 3,
             )
             .unwrap();
-            assert!(page.events.is_empty());
+            assert_eq!(page.events, Vec::<InboxDeliveryEvent>::new());
             assert!(!page.has_more);
             assert!(page.tail_cursor > previous_tail);
             assert_eq!(page.next_cursor, page.tail_cursor);
@@ -5136,7 +5136,7 @@ mod tests {
                 10,
             )
             .unwrap();
-            assert!(resumed.events.is_empty());
+            assert_eq!(resumed.events, Vec::<InboxDeliveryEvent>::new());
             assert_eq!(resumed.next_cursor, blocked.next_cursor);
             // Consuming a cursor does not remove history. An explicit replay
             // still applies the new visibility policy to retained events.

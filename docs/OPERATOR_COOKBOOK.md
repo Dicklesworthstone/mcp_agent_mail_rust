@@ -14,6 +14,51 @@ background and TUI-specific troubleshooting.
 > Use targeted messaging only. `am mail send` requires explicit `--to`
 > recipients; broadcast messaging is intentionally unsupported.
 
+### Check the connected build before registering
+
+Treat credentials as private even when both executables say 0.3.41.
+After MCP initialization, request `tools/list` and follow each `nextCursor`.
+Inspect the entry for the exact operation you intend to call.
+
+| Intended action | Check before sending any credentials or registering |
+|---|---|
+| Register or update an agent | Inspect `register_agent` → `inputSchema.properties` for `return_registration_token`. Only request suppression if advertised. |
+| Allocate a new identity | Check `create_agent_identity` independently. It cannot update an existing agent. |
+| Rotate or revoke a token | Look up `rotate_agent_token` and `revoke_agent_token` separately. Both require the current credential. Use a private channel. |
+
+When available, send `return_registration_token: false`. Before displaying
+anything, verify that `registration_token_returned` is false and the result
+contains no `registration_token`. Allowlist the fields you display. A successful
+call can silently ignore an unknown option. If the option is absent, use a
+trusted private response channel or decline the call. Disable raw RPC logging.
+Check `am agents register --help` and `am agents create --help` separately
+for `--show-token` before relying on private output defaults.
+
+Probe `resource://agents/<project-slug>?unread=false&format=json` on a populated
+roster. A server returning `unread_count` ignored the option. Check
+`am inbox-events --help` for `--timeout-seconds` before using it and persist
+`next_cursor` only after processing the page.
+
+### Preserve a recoverable mailbox
+
+Use a consistent SQLite snapshot of the database resolved from `DATABASE_URL`
+and keep the whole archive, including the shared `$STORAGE_ROOT/.git/`.
+A project directory alone omits the history shared with other projects.
+After pending writes have drained, record the Git commit and inspect its tree.
+
+```bash
+# Set STORAGE_ROOT to the archive you intend to inspect.
+git -C "${STORAGE_ROOT:?set the archive path}" rev-parse --show-toplevel
+git -C "$STORAGE_ROOT" rev-parse HEAD
+git -C "$STORAGE_ROOT" ls-tree --name-only HEAD:projects
+```
+
+Check that the first result is the intended root. Compare the committed
+message IDs against the snapshot. Git can lag successful deliveries, and the
+database can live outside this directory. An exact retry against the original
+database can reuse a retained idempotency receipt. An archive-only reconstruction
+does not recover those receipts. Inspect deliveries and leases before resending.
+
 ## 1. Bootstrap a local checkout and inspect setup [read-only]
 
 **Goal:** See what `am setup` would configure before writing any local config.
@@ -214,6 +259,10 @@ the WAL.
 ## 3. Register a named operator agent [stateful]
 
 **Goal:** Create or refresh an explicit agent identity for a project.
+
+Before running the example, [check the installed CLI](#check-the-connected-build-before-registering).
+If you cannot confirm that it suppresses tokens, run only in a trusted private
+terminal with logging disabled or stop. Re-registration can rotate a credential.
 
 ```bash
 PROJECT=/abs/path/project

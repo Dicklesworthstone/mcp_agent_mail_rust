@@ -243,7 +243,12 @@ impl<'a> Mailbox<'a> {
     // it before taking the outer writer lease; keep no connection across a
     // later query, including when the caller injects a one-connection pool.
     async fn prepare(&self, cx: &Cx) -> Outcome<(), MailboxError> {
-        let conn = mailbox_try!(self.pool.acquire(cx).await);
+        let conn = mailbox_try!(
+            self.pool
+                .acquire(cx)
+                .await
+                .map_err(|error| DbError::Pool(error.to_string()))
+        );
         drop(conn);
         mailbox_result!(
             validate_pool_binding(self.pool, self.config).map_err(MailboxError::Source)

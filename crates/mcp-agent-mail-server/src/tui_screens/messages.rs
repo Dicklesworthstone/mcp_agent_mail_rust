@@ -9011,7 +9011,7 @@ first body
     #[test]
     fn typed_message_search_coalesces_input_and_returns_to_idle_after_results() {
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
-        state.push_event(MailEvent::message_received(
+        assert!(state.push_event(MailEvent::message_received(
             101,
             "BlueLake",
             vec!["RedFox".to_string()],
@@ -9019,7 +9019,7 @@ first body
             "thread-1",
             "project",
             "body",
-        ));
+        )));
         let mut screen = MessageBrowserScreen::new();
         screen.focus = Focus::SearchBar;
         screen.search_input.set_focused(true);

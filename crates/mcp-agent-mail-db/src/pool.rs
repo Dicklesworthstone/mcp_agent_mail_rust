@@ -3057,8 +3057,8 @@ impl DbPoolConfig {
     /// as ephemeral (tmp, dev/shm, test harness, CI runner, etc.).
     ///
     /// When the project root is ephemeral and the current `storage_root` is
-    /// the default global mailbox, this method replaces it with an isolated
-    /// hash-derived directory under the configured ephemeral base. This
+    /// the default global mailbox, this method moves the default database
+    /// and archive together under the configured ephemeral base. This
     /// prevents transient test/CI/NTM runs from contaminating the operator's
     /// production mail archive.
     ///
@@ -3084,6 +3084,17 @@ impl DbPoolConfig {
                 isolated_root = %isolated.display(),
                 "DbPoolConfig: auto-rerouting ephemeral project to isolated storage root",
             );
+            let default_db = core_config.storage_root.join("storage.sqlite3");
+            if self.database_url == "sqlite:///./storage.sqlite3"
+                || self.database_url == "sqlite+aiosqlite:///./storage.sqlite3"
+                || self
+                    .sqlite_path()
+                    .is_ok_and(|path| Path::new(&path) == default_db)
+            {
+                self.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(
+                    &isolated.join("storage.sqlite3"),
+                );
+            }
             self.storage_root = Some(isolated);
         }
         self
@@ -48114,6 +48125,10 @@ mod tests {
             "ephemeral project should be rerouted away from the default archive"
         );
         assert!(!rerouted.resolved_storage_root().as_os_str().is_empty());
+        assert_eq!(
+            Path::new(&rerouted.sqlite_path().unwrap()),
+            rerouted.resolved_storage_root().join("storage.sqlite3")
+        );
     }
 
     #[test]

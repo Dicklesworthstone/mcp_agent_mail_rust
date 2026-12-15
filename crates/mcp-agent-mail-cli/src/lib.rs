@@ -8091,7 +8091,21 @@ fn handle_serve_http(
     takeover: bool,
     setup: bool,
 ) -> CliResult<()> {
-    config.validate_user_env_authority()?;
+    config.isolate_server_mailbox()?;
+    let isolated = config.server_mailbox_is_isolated();
+    if isolated {
+        use mcp_agent_mail_server::startup_checks::{PortStatus, check_port_status};
+        if takeover
+            || !matches!(
+                check_port_status(&config.http_host, config.http_port),
+                PortStatus::Free
+            )
+        {
+            return Err(CliError::Other(
+                "Choose a free port without --takeover for this isolated mailbox.".to_string(),
+            ));
+        }
+    }
     if no_tui {
         config.tui_enabled = false;
     }
@@ -8102,7 +8116,12 @@ fn handle_serve_http(
     // otherwise. On a terminal the coexistence choice is explicit (br-mljnz):
     // attach read-only, take over through the managed-service stop/restore
     // path, or quit. Automation keeps the silent read-only attach.
-    let takeover = match live_service_tui_decision(&config, config.tui_enabled, takeover) {
+    let decision = if isolated {
+        LiveServiceTuiDecision::Proceed
+    } else {
+        live_service_tui_decision(&config, config.tui_enabled, takeover)
+    };
+    let takeover = match decision {
         LiveServiceTuiDecision::AttachReadOnly => return run_read_only_tui_attachment(&config),
         LiveServiceTuiDecision::Quit => {
             eprintln!("[info] Leaving the running server untouched.");
@@ -8123,12 +8142,16 @@ fn handle_serve_http(
     // takeover it stops a conflicting managed service via its supervisor and
     // the guard restarts it when this session ends (br-mljnz).
     let _managed_service_restore = ManagedServiceRestoreGuard {
-        kind: maybe_stop_conflicting_managed_service(
-            &config.http_host,
-            config.http_port,
-            config.tui_enabled,
-            takeover,
-        ),
+        kind: if isolated {
+            None
+        } else {
+            maybe_stop_conflicting_managed_service(
+                &config.http_host,
+                config.http_port,
+                config.tui_enabled,
+                takeover,
+            )
+        },
     };
 
     // GH#246: a managed duplicate must CONVERGE instead of crash-looping.
@@ -8198,6 +8221,12 @@ fn handle_serve_http(
             )));
         }
 
+        // Never clear another server from an isolated instance's port,
+        // even if it appeared between preflight and bind.
+        if isolated {
+            _restart_lock = acquired_lock;
+            break;
+        }
         // Kill any existing Agent Mail server on the port FIRST — on macOS
         // we can't find processes by DB file handle (no /proc), but we CAN
         // find them by port.  This also handles Codex-spawned `am serve-http`.
@@ -10066,7 +10095,8 @@ pub fn run_stdio_server(config: &Config) -> std::io::Result<()> {
 }
 
 fn handle_serve_stdio() -> CliResult<()> {
-    let config = Config::from_env();
+    let mut config = Config::from_env();
+    config.isolate_server_mailbox()?;
     apply_release_logging_defaults(false, &config.log_level);
     prepare_runtime_server_startup(&config)?;
     let result = run_stdio_server(&config);

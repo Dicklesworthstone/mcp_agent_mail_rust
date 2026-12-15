@@ -2637,6 +2637,14 @@ pub mod tool_util {
         // the scoped path so the cache key matches the pool the SQL will
         // actually run against.
         let is_absolute = std::path::Path::new(raw_identifier).is_absolute();
+        let write_config = allow_create
+            .then(mcp_agent_mail_core::Config::get)
+            .filter(|config| pool.storage_root() == config.storage_root);
+        if is_absolute && let Some(config) = &write_config {
+            // Slug normalization can map two distinct paths onto an existing
+            // row. Check the caller's path before that lookup loses it.
+            crate::identity::require_project_mailbox(config, raw_identifier)?;
+        }
         let out = if is_absolute && allow_create {
             mcp_agent_mail_db::queries::ensure_project(ctx.cx(), pool, raw_identifier).await
         } else if is_absolute {
@@ -2647,7 +2655,16 @@ pub mod tool_util {
         };
 
         match db_outcome_to_mcp_result(out) {
-            Ok(project) => Ok(project),
+            Ok(project) => {
+                // Existing slugs (including historical split archives) must
+                // follow the same write policy as new absolute keys.
+                if let Some(config) = &write_config
+                    && project.human_key != raw_identifier
+                {
+                    crate::identity::require_project_mailbox(config, &project.human_key)?;
+                }
+                Ok(project)
+            }
             Err(e) => {
                 // Only enhance NOT_FOUND errors with fuzzy suggestions
                 let is_not_found = e

@@ -386,6 +386,60 @@ fn readme_counts_match_live_inventory() {
 }
 
 #[test]
+fn operator_docs_protect_credentials_and_shared_history() {
+    let readme = read_file(workspace_root().join(README_RELATIVE));
+    let cookbook = read_file(workspace_root().join("docs/OPERATOR_COOKBOOK.md"));
+    let layout_is_shared = |text: &str| {
+        let Some((_, layout)) = text.split_once("### Storage Layout (inside STORAGE_ROOT)") else {
+            return false;
+        };
+        let tree = layout.split("```").nth(1).unwrap_or_default();
+        let git_lines: Vec<_> = tree.lines().filter(|line| line.contains(".git/")).collect();
+        git_lines.len() == 1 && git_lines[0].starts_with("├── .git/")
+    };
+    assert!(layout_is_shared(&readme));
+    let nested = readme.replace("├── .git/", "│       ├── .git/");
+    assert!(!layout_is_shared(&nested));
+
+    // Check the instructions before the first copyable registration, so
+    // unrelated historical notes about older versions remain valid.
+    let gated = |text: &str| {
+        let Some((before, call)) = text.split_once("register_agent(project_key=") else {
+            return false;
+        };
+        before.contains("tools/list")
+            && before.contains("return_registration_token")
+            && call
+                .lines()
+                .next()
+                .is_some_and(|line| line.contains("return_registration_token=false"))
+    };
+    assert!(gated(&readme));
+    let version_only = readme.replace("tools/list", "--version");
+    assert!(!gated(&version_only));
+    for doc in [&readme, &cookbook] {
+        for keyword in [
+            "tools/list",
+            "inputSchema.properties",
+            "register_agent",
+            "create_agent_identity",
+            "return_registration_token",
+            "rotate_agent_token",
+            "revoke_agent_token",
+            "unread=false",
+            "--timeout-seconds",
+            "DATABASE_URL",
+            "archive-only",
+        ] {
+            assert!(
+                doc.contains(keyword),
+                "missing operator guidance for {keyword}"
+            );
+        }
+    }
+}
+
+#[test]
 fn agents_md_counts_match_live_inventory() {
     let counts = live_counts();
     let agents = read_file(workspace_root().join(AGENTS_RELATIVE));

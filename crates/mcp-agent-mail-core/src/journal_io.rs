@@ -275,6 +275,48 @@ fn require_same_file(left: &File, right: &File) -> io::Result<()> {
     }
 }
 
+/// Create missing mailbox directories relative to retained parent handles.
+/// Existing entries are never chmodded. The caller checks each component's
+/// ownership policy before the walk can create anything beneath it.
+pub(crate) fn prepare_mailbox_tree(
+    path: &Path,
+    validate: impl Fn(&Path, &std::fs::Metadata) -> io::Result<()>,
+) -> io::Result<()> {
+    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+        return Err(invalid(
+            "mailbox path must be absolute without parent traversal",
+        ));
+    }
+    let mut current = PathBuf::new();
+    let mut parent = None;
+    for part in path.components() {
+        current.push(part);
+        let Component::Normal(name) = part else {
+            continue;
+        };
+        let next = if crate::disk::is_trusted_system_directory_alias(&current) {
+            open_root(&current)?
+        } else {
+            let directory = match parent {
+                Some(handle) => handle,
+                None => open_root(
+                    current
+                        .parent()
+                        .ok_or_else(|| invalid("missing volume root"))?,
+                )?,
+            };
+            let name = name
+                .to_str()
+                .ok_or_else(|| invalid("non-UTF8 mailbox path"))?;
+            open_directory_at(&directory, name, true)?
+        };
+        validate(&current, &next.metadata()?)?;
+        parent = Some(next);
+    }
+    let leaf = parent.ok_or_else(|| invalid("mailbox cannot be a volume root"))?;
+    require_same_file(&leaf, &open_root(path)?)
+}
+
 fn check_regular_single_link(file: &File) -> io::Result<()> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {

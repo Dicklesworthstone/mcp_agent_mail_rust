@@ -938,8 +938,10 @@ pub(crate) fn verify_empty_memory_source(
 }
 
 /// An absent clock is an old schema, never evidence that the index is fresh.
+///
 /// Errors reading a present clock must remain errors rather than becoming a
 /// zero revision that could authorize a stale marker.
+#[cfg(any(test, feature = "hybrid"))]
 pub(crate) fn lexical_change_clock(conn: &DbConn) -> Result<Option<LexicalChangeClock>, String> {
     lexical_change_clock_with_cancellation(conn, None)
 }

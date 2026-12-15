@@ -5116,6 +5116,18 @@ pub async fn ensure_project(
         ));
     }
 
+    // Registration, macros and CLI write paths can create projects without
+    // calling the MCP ensure_project tool. Never insert temporary mail into
+    // the default pool on those paths either. Leave existing rows readable.
+    let config = mcp_agent_mail_core::Config::get();
+    if pool.storage_root() == config.storage_root
+        && config.project_requires_isolation(Path::new(human_key))
+    {
+        return Outcome::Err(DbError::invalid(
+            "human_key",
+            "Temporary project requires an isolated mailbox. Launch from the project directory or set a private STORAGE_ROOT and DATABASE_URL together.",
+        ));
+    }
     drop(conn);
 
     // Use an explicit write transaction and conflict-safe insert so project creation
@@ -17241,7 +17253,9 @@ pub async fn acknowledge_message_with_replay_cutoff_if_live(
 }
 
 /// Acknowledge an authenticated caller's delivery using the existing atomic
-/// receipt and idempotency transaction. Credentials and lifecycle are checked
+/// receipt and idempotency transaction.
+///
+/// Credentials and lifecycle are checked
 /// before an existing result may be replayed, as well as before a fresh write.
 ///
 /// Claims use the canonical tool name `acknowledge_message`; this entrypoint
@@ -18859,7 +18873,9 @@ pub async fn create_file_reservations_idempotent(
 }
 
 /// Acquire or extend leases after authenticating the holder in the same writer
-/// transaction as overlap checks and idempotency. A revoked caller cannot replay
+/// transaction as overlap checks and idempotency.
+///
+/// A revoked caller cannot replay
 /// an earlier grant. Existing holders keep the canonical lease id on renewal.
 ///
 /// Claims use the canonical tool name `file_reservation_paths`; stored keys
@@ -21038,6 +21054,7 @@ pub struct FileReservationSnapshotAgent {
 }
 
 /// Project authority, holder identities, and leases observed in one read scope.
+///
 /// Only holders of returned leases are included, even for historical reads.
 /// Retired holders remain authoritative; unrelated project identities do not
 /// consume the snapshot's row or byte budget.
@@ -26205,7 +26222,7 @@ mod tests {
                 "{case}"
             );
             assert!(
-                AFTER_INBOX_CURSOR_PUBLICATION.with_borrow(|hook| hook.is_none()),
+                AFTER_INBOX_CURSOR_PUBLICATION.with_borrow(Option::is_none),
                 "{case}"
             );
             assert!(

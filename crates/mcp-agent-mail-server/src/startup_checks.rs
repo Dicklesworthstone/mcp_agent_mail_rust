@@ -2333,6 +2333,20 @@ fn probe_storage_root(config: &Config) -> ProbeResult {
         });
     }
 
+    // A privileged supervisor may be able to write through an explicitly
+    // read-only directory. Respect the operator's mode before probing it.
+    #[cfg(unix)]
+    if root
+        .symlink_metadata()
+        .is_ok_and(|meta| meta.permissions().readonly())
+    {
+        return ProbeResult::Fail(ProbeFailure {
+            name: "storage",
+            problem: format!("Storage directory {} is read-only", root.display()),
+            fix: "Select a writable STORAGE_ROOT or review its permissions.".into(),
+        });
+    }
+
     // Check writability via a unique, create_new probe to avoid clobbering files.
     let probe_nonce = std::time::SystemTime::now() // ubs:ignore -- Nonsecret filename; create_new below refuses collisions.
         .duration_since(std::time::UNIX_EPOCH)
@@ -4499,6 +4513,80 @@ mod tests {
                 "preflight must leave database initialization to startup"
             );
         }
+    }
+
+    #[test]
+    fn startup_probes_distinguish_blocked_storage_and_missing_explicit_database_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let blocked = dir.path().join("occupied");
+        std::fs::write(&blocked, b"unrelated file").unwrap();
+        let missing = dir.path().join("not-configured");
+        let database = missing.join("mail.sqlite3");
+        let mut config = Config {
+            storage_root: blocked.join("archive"),
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&database),
+            ..default_config()
+        };
+        for invalid_storage in [true, false] {
+            let report = run_stdio_startup_probes(&config);
+            let failures = report.failures();
+            assert_eq!(
+                failures.iter().any(|f| f.name == "storage"
+                    && f.problem.contains("not a directory")
+                    && f.fix.contains("STORAGE_ROOT")),
+                invalid_storage,
+                "{report:?}"
+            );
+            assert!(failures.iter().any(|f| f.name == "database"
+                && f.problem.contains("does not exist")
+                && f.fix.contains("mail.sqlite3")));
+            assert_eq!(std::fs::read(&blocked).unwrap(), b"unrelated file");
+            assert!(!missing.exists());
+            config.storage_root = dir.path().join("writable");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_probes_preserve_database_and_sidecars_in_read_only_storage() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("archive");
+        std::fs::create_dir(&root).unwrap();
+        let pieces = [
+            "storage.sqlite3",
+            "storage.sqlite3-wal",
+            "storage.sqlite3-shm",
+        ];
+        for piece in pieces {
+            std::fs::write(root.join(piece), piece).unwrap();
+        }
+        let config = Config {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
+                &root.join("storage.sqlite3"),
+            ),
+            storage_root: root.clone(),
+            http_host: "127.0.0.1".into(),
+            http_port: 0,
+            ..default_config()
+        };
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o500)).unwrap();
+        for check in [run_stdio_startup_probes, run_http_startup_preflight_probes] {
+            let _ = take_startup_work_counts();
+            let report = check(&config);
+            assert!(
+                report.failures().iter().any(|failure| {
+                    failure.name == "storage" && failure.problem.contains("read-only")
+                }),
+                "{report:?}"
+            );
+            assert_eq!(take_startup_work_counts()[0], 0, "unexpected recovery");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), pieces.len());
+            for piece in pieces {
+                assert_eq!(std::fs::read(root.join(piece)).unwrap(), piece.as_bytes());
+            }
+        }
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
