@@ -16,7 +16,7 @@ withholds proof during an exclusive write. The six-second sample lifetime,
 probe budget, polling protocol and qualification thresholds are unchanged.
 
 The same Node 26.15.0 harness ran against each supplied Linux x86-64 ELF
-with the expected SHA-256 pinned before launch. All three executables report
+with the expected SHA-256 pinned before launch. All four executables report
 version 0.3.41. The table counts each of the 35 cases once per run.
 
 | Supplied executable and SHA-256 | Pass | Fail | Incomplete | Decisive observation |
@@ -24,6 +24,7 @@ version 0.3.41. The table counts each of the 35 cases once per run.
 | Signed release `0427aeb52d0982f1d903c97f4cc15493afb8680b80433ab33fa8a9bac9d4c1ed` | 4 | 3 | 28 | All 48 baseline burst requests returned 503 `lexical_unverified`. |
 | Earlier development build `185755b5dbfdc4f87ab2474598dfc42f6b8ca97792673363c69375741547b8c9` | 4 | 3 | 28 | Seven of 48 returned 503 `lexical_initializing`, failing all three baselines. |
 | Development build with shared reads `b4983b86bc5ed9323f77c311796d3f29180443e5bd47edc25abfd6b98602c6e8` | 35 | 0 | 0 | All 16 concurrent first requests after idle succeeded. A real schema outage returned 503 `database_probe_failed`. Restoration recovered without polling. |
+| Unsigned release build `01ce2bd3825fb5cf61e8498a48e3c75627e27256c91935e64dc836a439f6be36` | 35 | 0 | 0 | All three idle first requests and all 16 concurrent requests succeeded. The real outage returned 503. All three servers exited 0 with no forced shutdown or surviving group members. |
 
 The signed control could not reach the idle trials in the full harness. In a
 separate comparison using its same process adapter, each of three eight-second
@@ -32,18 +33,79 @@ successful MCP `ensure_project` on that release. The earlier development
 build returned 200 and completed the write all three times. This isolates the
 supervisor fix from the burst regression.
 
-The shared-read build used 0.027 cores over the 30-second idle window. All
-three owned servers exited cleanly. Its report SHA-256 is
+The development build with shared reads used 0.027 cores over the 30-second
+idle window. All three owned servers exited cleanly. Its report SHA-256 is
 `f5e10e57514cd71de011b2d041d22f857bd5c90a5e3cac3b10fadb3eaa4086d0`.
-With integrity checks enabled and a project created by MCP, both
+The optimized build used 0.0087 cores over 30.010 seconds. Its report SHA-256 is
+`2b44fa4af789bb617d5a6f88704fc71a02b319cd70cbe82acfb4636f611bc00f`.
+The Python driver's `validate_harness_report` checked the source assertion,
+binary and harness digests, run directory, defaults and all 35 verdicts.
+
+The first optimized run exposed a Node timer warning. The wait loop read the
+clock twice and could cross the deadline between checking it and scheduling
+the last sleep. Using one sample per iteration removed the warning. With
+harness SHA-256 `bbb30595be4a3b2d9f2c9d3ee149391262f5b4f3647d487a0d29242460bfa69e`,
+the same optimized ELF passed all 35 cases again, averaging 0.0090 cores
+over 30.011 seconds. The signed control again failed all 48 baseline requests.
+The repeated candidate report passed the same validator and had SHA-256
+`8f47f936c25ecf1970a47d473fc895f9830cb7968988e99e048465a375b9f949`.
+In the separate paired idle comparison with this same harness and the
+optimized binary, the signed control returned three stale 503s and the
+optimized build returned three ready 200s. All six MCP writes succeeded.
+
+On both builds, with integrity checks enabled and a project created by MCP,
 `am doctor check --json` and `am robot health --format json` reported healthy
 after separate eight-second idle periods. Each following HTTP check returned
 200 ready. With the harness's explicit integrity-disable setting, robot
 health correctly warned about the disabled checks even while database
 connectivity and schema were healthy.
 
+RCH bound the locked release build to
+`105b5a80f1b08561470bfaac37aff23bd39bc761`. The companion
+`mcp-agent-mail` SHA-256 was
+`ec4dc718ac2e81fa03fbdaea49b47204c86a651291e060fa348baa6cf8c29261`.
+The original 30-minute worker allocation expired during compilation. The
+successful build used a one-hour worker allocation and took 35m 44s.
+To reproduce the original run, use that source revision in the primary
+checkout. The build and harness must use the same target directory.
+
+```bash
+source_sha="$(git rev-parse HEAD)"
+RCH_BUILD_TIMEOUT_SEC=3600 rch exec --require-remote -- \
+  cargo build --locked --release -j 2 -p mcp-agent-mail-cli -p mcp-agent-mail \
+  --bin am --bin mcp-agent-mail
+binary="${CARGO_TARGET_DIR:-$PWD/target}/release/am"
+node scripts/qualify_health_idle.mjs --binary "$binary" \
+  --source-sha "$source_sha" \
+  --expected-sha256 "$(sha256sum "$binary" | cut -d ' ' -f 1)" \
+  --output-parent "$(mktemp -d)"
+```
+
 All three named native supervisor regressions passed in an eight-test
-Nextest run. The database and storage rerun passed 23 of 23 after the
+Nextest run on `vmi1227854` (8/8, log `mail-check-MqX2yFJA`). The checkout
+at `018cb0ba` had local harness and documentation edits. Its `crates` tree
+matched `105b5a80` at `4f2019183f77e94aa2222d79c41f763f12b8d6b0`.
+Two broader unoptimized runs on `vmi1153651` each passed 29/31. Both
+parallel and serial runs hit two in-memory checkout deadlines during setup.
+See `br-kp1in.165` for these failures. The separate optimized HTTP restart
+failure in `br-kp1in.166` also remains outside this idle qualification.
+
+```bash
+rch exec --require-remote -- cargo nextest run --locked \
+  --config profile.test.debug=0 --config profile.test.opt-level=0 \
+  --config profile.test.package.mcp-agent-mail-cli.opt-level=1 \
+  -p mcp-agent-mail-server --lib --build-jobs 2 -j 2 --no-fail-fast -- \
+  tests::health_readiness_supervisor_refreshes_without_client_polls \
+  tests::health_readiness_fails_closed_on_pending_pool_acquisition \
+  tests::health_readiness_invalidates_another_pool_generation \
+  tests::health_readiness_fails_fast_when_sqlite_activity_lock_is_exclusive \
+  tests::health_readiness_reflects_real_archive_write_failure \
+  tests::health_readiness_requires_serving_pool_initialization \
+  tests::health_readiness_refuses_mismatched_serving_configuration \
+  tests::startup_readiness_shutdown_cancels_pending_native_acquisition_and_retries
+```
+
+The database and storage rerun passed 23 of 23 after the
 legacy fixture was corrected to account for generation creation during
 recovery initialization. The harness controls passed 56 Node and 27 Python
 tests. Reproduce the development build and run from the primary checkout
@@ -946,7 +1008,7 @@ the archive labels the surviving observations from that attempt as excerpts.
 The final controls and later runs were recorded afresh. Git-backed source
 copies and the public release executable are excluded from the archive.
 
-The final harness SHA-256 is
+The harness SHA-256 for that historical run was
 `af57aec75844c8f4cd7797b74c5c6e7548d45a8dc65b4a03aec6072ae7ddaf5a`.
 That historical run did not cover the current-source build, the three native
 readiness regressions or a complete current-build run. For the separate

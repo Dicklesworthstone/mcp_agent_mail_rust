@@ -1029,9 +1029,10 @@ export async function makeNodeIO(binary, outputDirectory, options = {}) {
         get: route => transport(route),
         async idle(seconds) {
           const until = nativeNow() + seconds;
-          while (nativeNow() < until) {
+          // A second clock read can cross the deadline before the last timer.
+          for (let now = nativeNow(); now < until; now = nativeNow()) {
             need(!io.cancelled, 'Qualification interrupted by ' + io.cancelled);
-            await delay(Math.min(0.25, until - nativeNow()));
+            await delay(Math.min(0.25, until - now));
           }
         },
         resources: async () => snapshot(true),

@@ -5671,6 +5671,7 @@ fn spawn_http_supervisor_task(
 async fn spawn_http_server_instance(
     runtime_handle: &RuntimeHandle,
     config: mcp_agent_mail_core::Config,
+    tui_state: Option<&Arc<tui_bridge::TuiSharedState>>,
 ) -> std::io::Result<(mcp_agent_mail_core::Config, HttpServerInstance)> {
     let server = build_server(&config);
     let server_info = server.info().clone();
@@ -5700,6 +5701,7 @@ async fn spawn_http_server_instance(
         config.clone(),
         Arc::clone(&request_diagnostics),
         Some(runtime_handle.clone()),
+        tui_state.cloned(),
     ));
     let _ = state.self_ref.set(Arc::downgrade(&state));
 
@@ -5844,6 +5846,7 @@ async fn stop_http_server_instance_with_timeouts(
 async fn respawn_http_server_instance_with_retry<AbortFn, RetryFn>(
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
+    tui_state: Option<&Arc<tui_bridge::TuiSharedState>>,
     last_restart_sleep_ms: &mut u64,
     should_abort: AbortFn,
     on_retry_error: RetryFn,
@@ -5857,7 +5860,7 @@ where
         last_restart_sleep_ms,
         should_abort,
         on_retry_error,
-        |cfg| spawn_http_server_instance(runtime_handle, cfg),
+        |cfg| spawn_http_server_instance(runtime_handle, cfg, tui_state),
         |duration| sleep(wall_now(), duration),
     )
     .await
@@ -5941,7 +5944,7 @@ async fn run_http_server_supervisor(
 ) -> std::io::Result<()> {
     let readiness_started = Instant::now();
     let (updated_config, mut instance) =
-        spawn_http_server_instance(&runtime_handle, config.clone()).await?;
+        spawn_http_server_instance(&runtime_handle, config.clone(), tui_state.as_ref()).await?;
     config = updated_config;
 
     record_http_server_started(
@@ -6021,6 +6024,7 @@ async fn run_http_server_supervisor(
             instance = respawn_http_server_instance_with_retry(
                 &runtime_handle,
                 &mut config,
+                tui_state.as_ref(),
                 &mut last_restart_sleep_ms,
                 || {
                     cx.is_cancel_requested()
@@ -6100,7 +6104,7 @@ async fn run_http_server_supervisor(
                     instance = handle_transport_switch(
                         &runtime_handle,
                         &mut config,
-                        tui_state.as_deref(),
+                        tui_state.as_ref(),
                         instance,
                         desired,
                     )
@@ -6115,7 +6119,7 @@ async fn run_http_server_supervisor(
                     instance = handle_transport_switch(
                         &runtime_handle,
                         &mut config,
-                        tui_state.as_deref(),
+                        tui_state.as_ref(),
                         instance,
                         desired,
                     )
@@ -6211,6 +6215,7 @@ async fn run_http_server_supervisor(
         instance = respawn_http_server_instance_with_retry(
             &runtime_handle,
             &mut config,
+            tui_state.as_ref(),
             &mut last_restart_sleep_ms,
             || {
                 cx.is_cancel_requested()
@@ -6248,7 +6253,7 @@ async fn run_http_server_supervisor(
 async fn handle_transport_switch(
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
-    tui_state: Option<&tui_bridge::TuiSharedState>,
+    tui_state: Option<&Arc<tui_bridge::TuiSharedState>>,
     instance: HttpServerInstance,
     desired: tui_bridge::TransportBase,
 ) -> std::io::Result<HttpServerInstance> {
@@ -6257,17 +6262,17 @@ async fn handle_transport_switch(
     }
 
     let prev_path = config.http_path.clone();
-    record_http_server_shutdown(tui_state);
+    record_http_server_shutdown(tui_state.map(Arc::as_ref));
     if let Err(err) = stop_http_server_instance(instance).await {
         tracing::warn!("failed to stop HTTP server before transport switch: {err}");
     }
 
     config.http_path = desired.http_path().to_string();
-    match spawn_http_server_instance(runtime_handle, config.clone()).await {
+    match spawn_http_server_instance(runtime_handle, config.clone(), tui_state).await {
         Ok((new_cfg, new_instance)) => {
             *config = new_cfg;
             record_http_server_started(
-                tui_state,
+                tui_state.map(Arc::as_ref),
                 config,
                 format!("mode switched to {}", desired.as_str()),
             );
@@ -6282,7 +6287,7 @@ async fn handle_transport_switch(
 async fn rollback_http_transport_switch(
     runtime_handle: &RuntimeHandle,
     config: &mut mcp_agent_mail_core::Config,
-    tui_state: Option<&tui_bridge::TuiSharedState>,
+    tui_state: Option<&Arc<tui_bridge::TuiSharedState>>,
     prev_path: String,
     switch_err: std::io::Error,
 ) -> std::io::Result<HttpServerInstance> {
@@ -6293,8 +6298,9 @@ async fn rollback_http_transport_switch(
     let rollback_instance = respawn_http_server_instance_with_retry(
         runtime_handle,
         config,
+        tui_state,
         &mut last_restart_sleep_ms,
-        || tui_state.is_some_and(tui_bridge::TuiSharedState::is_shutdown_requested),
+        || tui_state.is_some_and(|state| state.is_shutdown_requested()),
         |err, backoff_ms| {
             tracing::error!(
                 error = %err,
@@ -6307,7 +6313,7 @@ async fn rollback_http_transport_switch(
     )
     .await?;
     record_http_server_started(
-        tui_state,
+        tui_state.map(Arc::as_ref),
         config,
         format!("mode switch failed; rolled back ({switch_err})"),
     );
@@ -12733,6 +12739,8 @@ struct HttpState {
     web_root: Option<static_files::WebRoot>,
     /// Reused snapshot state for `/mail/ws-state` polling when no live TUI is active.
     ws_state_fallback: Arc<tui_bridge::TuiSharedState>,
+    /// Only the supervisor's actual TUI has a worker that publishes DB readiness.
+    startup_tui: Option<Arc<tui_bridge::TuiSharedState>>,
     request_diagnostics: Arc<HttpRequestRuntimeDiagnostics>,
     /// Aggregates the failed-request WARN for repeated 401/404 probes.
     probe_rejection_log: HttpProbeRejectionLog,
@@ -12887,6 +12895,7 @@ impl HttpState {
         config: mcp_agent_mail_core::Config,
         request_diagnostics: Arc<HttpRequestRuntimeDiagnostics>,
         health_refresh_runtime: Option<RuntimeHandle>,
+        startup_tui: Option<Arc<tui_bridge::TuiSharedState>>,
     ) -> Self {
         let handler = Arc::new(HttpRequestHandler::with_config(HttpHandlerConfig {
             base_path: config.http_path.clone(),
@@ -12931,6 +12940,7 @@ impl HttpState {
             jwks_refreshing: AtomicBool::new(false),
             web_root,
             ws_state_fallback,
+            startup_tui,
             request_diagnostics,
             probe_rejection_log: HttpProbeRejectionLog::default(),
             http_sessions: http_sessions::HttpSessionRegistry::default(),
@@ -14847,6 +14857,44 @@ to skip auth for local requests.</p>
         self.dispatch_inner_with_cx(request, None, &cx, &cancel)
     }
 
+    /// The TUI binds before startup recovery completes. In particular, a strict
+    /// query-only checkout can bypass the migration gate and race that recovery.
+    /// Wait on the blocking dispatch worker, before opening any mailbox handles.
+    /// A completed failure still permits the tools' normal degraded read paths.
+    fn wait_for_mailbox_startup(
+        &self,
+        cx: &Cx,
+        cancel: &DispatchCancel,
+        budget: Duration,
+    ) -> Result<(), McpError> {
+        let Some(state) = self.startup_tui.as_ref() else {
+            return Ok(());
+        };
+        let started = Instant::now();
+        let mut warmup = state.db_warmup_state();
+        loop {
+            dispatch_checkpoint(cx, cancel)?;
+            if state.is_shutdown_requested() {
+                return Err(dispatch_cancelled_error());
+            }
+            if warmup != tui_bridge::DbWarmupState::Pending {
+                return Ok(());
+            }
+            let remaining = budget.saturating_sub(started.elapsed());
+            // Detach wakes all TUI waiters even if the warmup is still pending.
+            if remaining.is_zero() || state.is_headless_detach_requested() {
+                return Err(mcp_agent_mail_tools::tool_util::legacy_mcp_error(
+                    McpErrorCode::InternalError,
+                    "RESOURCE_BUSY",
+                    "Mailbox database is initializing. Retry shortly.",
+                    true,
+                    serde_json::json!({ "reason": "database_initializing" }),
+                ));
+            }
+            warmup = state.wait_for_db_warmup(remaining.min(Duration::from_millis(25)));
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn dispatch_inner_with_cx(
         &self,
@@ -14898,6 +14946,9 @@ to skip auth for local requests.</p>
             "tools/call" => {
                 let mut params: fastmcp_protocol::CallToolParams = parse_params(request.params)?;
                 let tool_name = params.name.clone();
+                if tool_name != "health_check" {
+                    self.wait_for_mailbox_startup(cx, cancel, TUI_DEFERRED_WORKER_DB_GRACE)?;
+                }
 
                 if (tool_name == "send_message" || tool_name == "reply_message")
                     && let Some(arguments) = params.arguments.as_mut()
@@ -15148,6 +15199,11 @@ to skip auth for local requests.</p>
             }
             "resources/read" => {
                 let params: fastmcp_protocol::ReadResourceParams = parse_params(request.params)?;
+                if !params.uri.starts_with("resource://config/")
+                    && !params.uri.starts_with("resource://tooling/")
+                {
+                    self.wait_for_mailbox_startup(cx, cancel, TUI_DEFERRED_WORKER_DB_GRACE)?;
+                }
                 // Extract format from resource URI query params (TOON support)
                 let format_value = extract_format_from_uri(&params.uri);
                 dispatch_checkpoint(cx, cancel)?;
@@ -24259,6 +24315,111 @@ mod tests {
     }
 
     #[test]
+    fn mailbox_startup_only_waits_for_a_pending_supervised_database() {
+        let mut http = build_state(mcp_agent_mail_core::Config::default());
+        let cx = http.request_cx();
+        let cancel = DispatchCancel::new();
+        // Headless servers also have a pending websocket snapshot. It has no
+        // warmup worker and must never prevent dispatch.
+        http.wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect("headless");
+        let state = tui_bridge::TuiSharedState::new(&http.config);
+        http.startup_tui = Some(Arc::clone(&state));
+        let error = http
+            .wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect_err("pending mailbox cannot be opened");
+        assert_eq!(
+            mcp_agent_mail_tools::tool_error_code(&error),
+            Some("RESOURCE_BUSY")
+        );
+        let data = error.data.expect("retry details");
+        assert_eq!(data["error"]["recoverable"], true);
+        assert_eq!(data["error"]["data"]["reason"], "database_initializing");
+        assert_eq!(state.db_warmup_state(), tui_bridge::DbWarmupState::Pending);
+        state.mark_db_warmup_failed();
+        http.wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect("degraded reads after terminal failure");
+        state.mark_db_ready();
+        http.wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect("poller recovery");
+    }
+
+    #[test]
+    fn mailbox_startup_intercepts_early_requests_but_keeps_discovery_available() {
+        let mut http = build_state(mcp_agent_mail_core::Config::default());
+        let state = tui_bridge::TuiSharedState::new(&http.config);
+        http.startup_tui = Some(Arc::clone(&state));
+        // A detach wakes pending waiters without granting DB access. This also
+        // makes a busy response observable without waiting for the whole grace.
+        state.request_headless_detach();
+        for request in [
+            tool_call("fetch_inbox", serde_json::json!({})),
+            JsonRpcRequest::new(
+                "resources/read",
+                Some(serde_json::json!({"uri": "resource://projects"})),
+                2,
+            ),
+        ] {
+            let error = http.dispatch_inner(request).expect_err("pending warmup");
+            assert_eq!(
+                mcp_agent_mail_tools::tool_error_code(&error),
+                Some("RESOURCE_BUSY")
+            );
+        }
+        let catalog = http
+            .dispatch_inner(JsonRpcRequest::new("tools/list", None, 3))
+            .expect("discovery during warmup");
+        assert!(
+            catalog["tools"]
+                .as_array()
+                .is_some_and(|tools| !tools.is_empty())
+        );
+        assert!(state.take_headless_detach_requested());
+        let cx = http.request_cx();
+        let cancel = DispatchCancel::new();
+        cancel.request(&cx);
+        let error = http
+            .wait_for_mailbox_startup(&cx, &cancel, Duration::ZERO)
+            .expect_err("cancelled dispatch");
+        assert_eq!(error.message, "Request cancelled");
+        state.request_shutdown();
+        let error = http
+            .wait_for_mailbox_startup(&http.request_cx(), &DispatchCancel::new(), Duration::ZERO)
+            .expect_err("supervisor shutdown");
+        assert_eq!(error.message, "Request cancelled");
+    }
+
+    #[test]
+    fn mailbox_startup_resumes_on_warmup_completion() {
+        let mut http = build_state(mcp_agent_mail_core::Config::default());
+        let state = tui_bridge::TuiSharedState::new(&http.config);
+        http.startup_tui = Some(Arc::clone(&state));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (started, waiting) = std::sync::mpsc::sync_channel(0);
+            scope.spawn(move || {
+                let cx = http.request_cx();
+                started.send(()).expect("start dispatch");
+                let outcome = http.wait_for_mailbox_startup(
+                    &cx,
+                    &DispatchCancel::new(),
+                    TUI_DEFERRED_WORKER_DB_GRACE,
+                );
+                tx.send(outcome).expect("send dispatch result");
+            });
+            waiting.recv().expect("dispatch worker");
+            assert!(matches!(
+                rx.recv_timeout(Duration::from_millis(50)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ));
+            handle_tui_readiness_warmup_result(Some(&state), Ok(()));
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("warmup released waiter")
+                .expect("ready");
+        });
+    }
+
+    #[test]
     fn readiness_check_recovers_missing_sqlite_before_startup_integrity_check() {
         let temp = tempfile::tempdir().expect("tempdir");
         let storage_root = temp.path().join("storage");
@@ -26132,6 +26293,7 @@ first body
             server_capabilities,
             config,
             Arc::new(HttpRequestRuntimeDiagnostics::default()),
+            None,
             None,
         )
     }
