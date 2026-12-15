@@ -480,9 +480,10 @@ pub(crate) fn publish_mailbox_project_metadata(
     let stop = AtomicBool::new(false);
     let control = RepairControl { cx, stop: &stop };
     control.checkpoint()?;
-    let _mutation = crate::ArchiveMutationGuard::try_begin_repair(&config.storage_root, || {
-        control.cancelled()
-    })?;
+    // A previous send's Git worker may still be publishing. Give metadata
+    // the same bounded, cancellable turn as its message, before taking the
+    // project lock or reading the working tree and HEAD.
+    let _mutation = control.begin_at(&config.storage_root)?;
     archive.with_reservation_repair_lock(
         || control.cancelled(),
         || {
