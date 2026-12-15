@@ -1837,7 +1837,7 @@ fn build_tool_directory(config: &Config) -> McpResult<ToolDirectory> {
                     related: vec!["register_agent".to_string(), "summarize_thread".to_string(), "fetch_inbox".to_string()],
                     expected_frequency: "Whenever onboarding a new contributor to an active thread.".to_string(),
                     required_capabilities: vec!["messaging".to_string(), "summarization".to_string(), "workflow".to_string()],
-                    usage_examples: vec![ToolUsageExample { hint: "Join thread".to_string(), sample: "macro_prepare_thread(project_key='backend', thread_id='TKT-123', program='codex', model='gpt5', agent_name='ThreadHelper', return_registration_token=false)".to_string() }],
+                    usage_examples: vec![ToolUsageExample { hint: "Join thread".to_string(), sample: "macro_prepare_thread(project_key='backend', thread_id='TKT-123', program='codex', model='gpt5', agent_name='GreenCastle', return_registration_token=false)".to_string() }],
                     capabilities: vec!["messaging".to_string(), "summarization".to_string(), "workflow".to_string()],
                     complexity: "medium".to_string(),
                 },
@@ -2420,7 +2420,13 @@ pub fn tooling_locks(_ctx: &McpContext) -> McpResult<String> {
         tracing::warn!("Failed to collect lock status: {e}");
         serde_json::json!({"archive_root": "", "exists": false, "locks": []})
     });
+    serde_json::to_string(&tooling_locks_from_status(&lock_info))
+        .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+}
 
+/// Classify the storage inventory identically for MCP and local robot navigation.
+#[must_use]
+pub fn tooling_locks_from_status(lock_info: &serde_json::Value) -> LocksResponse {
     let archive_root = lock_info
         .get("archive_root")
         .and_then(serde_json::Value::as_str);
@@ -2449,13 +2455,16 @@ pub fn tooling_locks(_ctx: &McpContext) -> McpResult<String> {
             // unrelated or partially-written lock files.
             let path = l.get("path").and_then(|v| v.as_str())?;
 
-            // Extract project slug from path (e.g. ".../projects/<slug>/...").
-            let project_slug = path
-                .split("projects/")
-                .nth(1)
-                .and_then(|s| s.split('/').next())
-                .filter(|s| !s.is_empty())?
-                .to_string();
+            // An ancestor of the archive may itself be named "projects".
+            let relative = Path::new(path).strip_prefix(archive_root?).ok()?;
+            let mut parts = relative.strip_prefix("projects").ok()?.components();
+            let std::path::Component::Normal(slug) = parts.next()? else {
+                return None;
+            };
+            if !matches!(parts.next()?, std::path::Component::Normal(_)) {
+                return None;
+            }
+            let project_slug = slug.to_str()?.to_owned();
 
             let pid = l
                 .get("owner")
@@ -2512,7 +2521,7 @@ pub fn tooling_locks(_ctx: &McpContext) -> McpResult<String> {
 
     let active = total.saturating_sub(stale);
 
-    let response = LocksResponse {
+    LocksResponse {
         locks,
         summary: LocksSummary {
             total,
@@ -2520,10 +2529,7 @@ pub fn tooling_locks(_ctx: &McpContext) -> McpResult<String> {
             stale,
             metadata_missing,
         },
-    };
-
-    serde_json::to_string(&response)
-        .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
+    }
 }
 
 /// Get active archive locks (query-aware variant).
@@ -9931,9 +9937,9 @@ mod resource_shape_tests {
 
                     let state = fastmcp_core::SessionState::new();
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
-                    let mut router = fastmcp_server::Router::new();
-                    router.add_resource(AgentsListResource);
-                    let response = router
+                    let mut resource_router = fastmcp_server::Router::new();
+                    resource_router.add_resource(AgentsListResource);
+                    let response = resource_router
                         .handle_resources_read(
                             &ctx,
                             &fastmcp_protocol::ReadResourceParams {
@@ -10197,6 +10203,22 @@ mod resource_shape_tests {
                     let ctx = McpContext::with_state(cx.clone(), 1, state.clone());
                     crate::session_identity::bind(&ctx, &agent);
                     let router = agent_mail_resource_router();
+                    // Backdating inception above changes the identity proof.
+                    // The original registration must fail even with the same
+                    // name and numeric ID, then the stored identity must work.
+                    let stored = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                        .await
+                        .into_result()
+                        .expect("read the backdated registration");
+                    assert_eq!(stored.inception_ts, inception_ts);
+                    let refusal =
+                        crate::session_identity::authorize_actor(&ctx, &stored, false, "read mail")
+                            .expect_err("original registration is no longer current");
+                    assert_eq!(
+                        crate::tool_error_code(&refusal),
+                        Some("SESSION_IDENTITY_MISMATCH")
+                    );
+                    crate::session_identity::bind(&ctx, &stored);
                     for include_bodies in [false, true] {
                         let response = router.handle_resources_read(
                             &ctx,
@@ -10620,7 +10642,9 @@ mod resource_shape_tests {
                 let own = register_agent(&cx, &pool, project_id, "BlueLake").await;
                 let own_id = own.id.unwrap();
                 let read_pool = get_resource_db_pool(&cx).await.unwrap();
-                let cached = queries::get_agent_by_id(&cx, &read_pool, own_id)
+                // Stable pools retain agent rows. One-use live resource
+                // wrappers bypass the cache (GH#417). Exercise both paths.
+                let cached = queries::get_agent_by_id(&cx, &pool, own_id)
                     .await
                     .into_result()
                     .unwrap();
@@ -10639,7 +10663,7 @@ mod resource_shape_tests {
                     )
                     .expect("rename without invalidating the stale cache");
                 drop(writer);
-                let cached = queries::get_agent_by_id(&cx, &read_pool, own_id)
+                let cached = queries::get_agent_by_id(&cx, &pool, own_id)
                     .await
                     .into_result()
                     .unwrap();
@@ -10647,6 +10671,18 @@ mod resource_shape_tests {
                     cached.name, "BlueLake",
                     "the negative must exercise a genuinely stale cache entry"
                 );
+                let error = resolve_resource_agent(&ctx, &pool, project_id, "RedPeak")
+                    .await
+                    .expect_err("cached BlueLake cannot authorize RedPeak on a stable pool");
+                assert_eq!(
+                    crate::tool_error_code(&error),
+                    Some("SESSION_IDENTITY_MISMATCH")
+                );
+                let live = queries::get_agent_by_id(&cx, &read_pool, own_id)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(live.name, "RedPeak");
                 let router = agent_mail_resource_router();
                 for path in AGENT_MAIL_RESOURCE_PATHS {
                     let error = router

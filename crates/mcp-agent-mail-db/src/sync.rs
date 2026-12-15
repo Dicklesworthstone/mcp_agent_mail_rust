@@ -2304,6 +2304,17 @@ fn mark_messages_read_batch_sync_with_checkpoint(
     result
 }
 
+/// Commit a short synchronous write only if all of its admission checks pass.
+/// The callback holds the writer slot and must not wait on other writers.
+pub fn with_sync_write_transaction<T>(
+    conn: &DbConn,
+    context: &'static str,
+    write: impl FnOnce() -> Result<T, DbError>,
+) -> Result<T, DbError> {
+    let transaction = SyncWriteTransaction::begin_with_context(conn, context)?;
+    transaction.finish(write())
+}
+
 /// Own only a transaction successfully begun here. COMMIT failure and
 /// unwinding must release it too. A refused nested BEGIN never gives us
 /// ownership of the caller's transaction.

@@ -3273,6 +3273,7 @@ fn probe_db_lock(config: &Config) -> ProbeResult {
 }
 
 /// Check the mailbox before CLI startup can rotate locks, migrate or repair it.
+///
 /// Stop on the first failure, before opening an invalid path or touching the
 /// archive of a locked database. The server checks again after preparation.
 ///

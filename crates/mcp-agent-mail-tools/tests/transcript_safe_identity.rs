@@ -478,14 +478,21 @@ fn macro_dispatch_controls_echo_independently_of_rotation() {
             .await
             .into_result()
             .unwrap();
-            let token = row.registration_token.expect("persisted token");
-            assert!(!token.is_empty());
+            let token = row
+                .registration_token
+                .filter(|value| !value.is_empty())
+                .expect("persisted nonempty token");
             if echo == Some(false) {
                 assert!(agent.get("registration_token").is_none());
                 assert_eq!(agent["registration_token_returned"], false);
                 assert!(!text.contains(&token));
             } else {
-                assert!(agent["registration_token"].as_str() == Some(token.as_str()));
+                // Keep both credentials out of assertion diagnostics.
+                assert!(
+                    agent["registration_token"]
+                        .as_str()
+                        .is_some_and(|echo| echo == token)
+                );
                 assert!(agent.get("registration_token_returned").is_none());
             }
             if name == "BlueLake" {

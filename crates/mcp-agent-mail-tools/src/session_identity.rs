@@ -484,6 +484,9 @@ mod tests {
             id: Some(id),
             project_id,
             name: name.to_string(),
+            // Rebuilding this fixture represents the same registration.
+            // Tests for a new incarnation explicitly change its inception.
+            inception_ts: 0,
             ..mcp_agent_mail_db::AgentRow::default()
         }
     }

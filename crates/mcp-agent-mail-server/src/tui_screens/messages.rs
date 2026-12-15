@@ -6996,16 +6996,17 @@ first body
             "compose sender should be created in the live configured db, not only the archive snapshot"
         );
 
-        let profile_path = storage_root
-            .join("projects")
-            .join("ahead-project")
-            .join("agents")
-            .join(COMPOSE_SENDER_NAME)
-            .join("profile.json");
-        assert!(
-            profile_path.exists(),
-            "compose sender profile should be mirrored into the archive"
-        );
+        mcp_agent_mail_storage::flush_async_commits();
+        let relative = Path::new("projects/ahead-project/agents/HumanOverseer/profile.json");
+        let bytes = std::fs::read(storage_root.join(relative)).expect("mirrored profile");
+        let profile: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(profile["name"], COMPOSE_SENDER_NAME);
+        assert_eq!(profile["program"], "am-tui");
+        assert!(profile.get("registration_token").is_none());
+        let repo = git2::Repository::open(&storage_root).expect("restored archive repository");
+        let head = repo.head().unwrap().peel_to_tree().unwrap();
+        let oid = head.get_path(relative).expect("committed profile").id();
+        assert_eq!(repo.find_blob(oid).unwrap().content(), bytes);
     }
 
     #[test]
@@ -7047,6 +7048,7 @@ first body
         )
         .expect("ensure compose sender");
 
+        mcp_agent_mail_storage::flush_async_commits();
         let live_conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("reopen db");
         let sender_count = live_conn
             .query_sync(
@@ -9033,11 +9035,11 @@ first body
         screen.search_debounce.deadline = Some(Instant::now() + Duration::from_secs(60));
         screen.tick(100_000, &state);
         assert!(screen.results.is_empty());
-        assert!(screen.last_search.is_empty());
+        assert_eq!(screen.last_search, "");
 
         screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('e'))), &state);
         assert!(screen.prefers_fast_tick(&state));
-        screen.search_debounce.deadline = Some(Instant::now() - Duration::from_millis(1));
+        screen.search_debounce.deadline = Some(Instant::now());
         screen.tick(100_001, &state);
         assert_eq!(screen.last_search, "ne");
         assert_eq!(screen.results.len(), 1);
@@ -9695,6 +9697,71 @@ first body
             &parents,
         )
         .unwrap()
+    }
+
+    fn assert_no_compose_sender(conn: &DbConn) {
+        let rows = conn
+            .query_sync(
+                "SELECT id FROM agents WHERE name = ? COLLATE NOCASE",
+                &[Value::Text(COMPOSE_SENDER_NAME.to_string())],
+            )
+            .unwrap();
+        assert!(rows.is_empty(), "failed publication left an active sender");
+    }
+
+    #[test]
+    fn ensure_compose_sender_refuses_invalid_git_metadata_before_insert() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let git = config.storage_root.join(".git");
+        std::fs::write(&git, b"invalid metadata\n").unwrap();
+        let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+        assert!(error.contains("prepare compose sender archive"), "{error}");
+        assert_eq!(std::fs::read(git).unwrap(), b"invalid metadata\n");
+        assert_no_compose_sender(&conn);
+    }
+
+    #[test]
+    fn ensure_compose_sender_cannot_bypass_archived_deregistration_on_retry() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let repo = git2::Repository::init(&config.storage_root).unwrap();
+        let relative = Path::new("projects/proj/agents/HumanOverseer/profile.json");
+        let bytes = br#"{"name":"HumanOverseer","deregistered_at":"2026-01-01T00:00:00Z"}"#;
+        commit_compose_profile_fixture(&repo, relative, bytes);
+        for _ in 0..2 {
+            let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+            assert!(error.contains("permanent deregistration"), "{error}");
+            assert_no_compose_sender(&conn);
+            assert_eq!(
+                std::fs::read(config.storage_root.join(relative)).unwrap(),
+                bytes
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_compose_sender_rolls_back_busy_publication_and_retries_cleanly() {
+        let (_dir, config, conn) = compose_lifecycle_fixture();
+        let archive = mcp_agent_mail_storage::ensure_archive(&config, "proj").unwrap();
+        let mut lock = mcp_agent_mail_storage::FileLock::new(archive.lock_path);
+        lock.acquire().unwrap();
+        let error = MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap_err();
+        assert!(error.contains("Cannot publish compose sender"), "{error}");
+        assert_no_compose_sender(&conn);
+        lock.release().unwrap();
+        MessageBrowserScreen::ensure_compose_sender("proj", &config).unwrap();
+        mcp_agent_mail_storage::flush_async_commits();
+        assert!(
+            archive
+                .root
+                .join("agents/HumanOverseer/profile.json")
+                .is_file()
+        );
+        assert_eq!(
+            conn.query_sync("SELECT id FROM agents WHERE name = 'HumanOverseer'", &[])
+                .unwrap()
+                .len(),
+            1
+        );
     }
 
     #[test]

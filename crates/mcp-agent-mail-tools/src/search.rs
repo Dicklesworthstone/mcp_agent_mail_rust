@@ -2309,7 +2309,7 @@ mod tests {
                 ctx,
                 fastmcp::CallToolParams {
                     name: "search_messages".to_string(),
-                    arguments: Some(arguments),
+                    arguments: Some(arguments.clone()),
                     meta: None,
                 },
                 fastmcp_core::SessionState::new(),
@@ -2327,11 +2327,16 @@ mod tests {
             !payload.contains("HiddenOwl"),
             "search must not disclose BCC identities"
         );
-        let payload = serde_json::from_str(payload).expect("tool JSON");
         if response.is_error {
-            Err(payload)
+            Err(crate::test_support::search_refusal(
+                &crate::SearchMessages,
+                ctx,
+                arguments,
+                payload,
+            )
+            .await)
         } else {
-            Ok(payload)
+            Ok(serde_json::from_str(payload).expect("tool JSON"))
         }
     }
 
@@ -2378,7 +2383,9 @@ mod tests {
                 .expect("first filtered page");
             let cursor = first["next_cursor"].as_str().expect("nonterminal page");
             assert_eq!(first["result"][0]["id"], 96);
-            assert_eq!(first["result"][1]["id"], 93);
+            // Recency orders by timestamp DESC, then ID ASC. Deliveries
+            // 90 and 93 share a timestamp on opposite sides of the cursor.
+            assert_eq!(first["result"][1]["id"], 90);
 
             for (field, value) in [
                 ("query", "body"),
@@ -2422,7 +2429,7 @@ mod tests {
                 .iter()
                 .map(|hit| hit["id"].as_i64().unwrap())
                 .collect();
-            assert_eq!(ids, [90, 87, 84], "resume at the last visible match");
+            assert_eq!(ids, [93, 84, 87], "resume inside the tied timestamp");
             assert_eq!(second["result"][0]["body_md"], "needle body");
             assert!(second["result"][0]["score"].is_number());
         });

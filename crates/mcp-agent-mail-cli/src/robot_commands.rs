@@ -421,115 +421,6 @@ fn navigate_workspace_root_from(start: &Path) -> Option<PathBuf> {
     None
 }
 
-const NAVIGATE_I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
-const NAVIGATE_I64_MAX_F64: f64 = 9_223_372_036_854_775_807.0;
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn navigate_ts_f64_to_rfc3339(timestamp: f64) -> Option<String> {
-    if !timestamp.is_finite() {
-        return None;
-    }
-    let secs_f = timestamp.floor();
-    if !(NAVIGATE_I64_MIN_F64..=NAVIGATE_I64_MAX_F64).contains(&secs_f) {
-        return None;
-    }
-    let secs = secs_f as i64;
-    let nanos = ((timestamp - secs_f) * 1e9).clamp(0.0, 999_999_999.0) as u32;
-    chrono::DateTime::from_timestamp(secs, nanos).map(|dt| dt.to_rfc3339())
-}
-
-fn build_navigate_tooling_locks_data(lock_info: serde_json::Value) -> serde_json::Value {
-    let raw_locks = lock_info
-        .get("locks")
-        .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-
-    let mut locks: Vec<serde_json::Value> = raw_locks
-        .iter()
-        .filter_map(|lock| {
-            let path = lock.get("path").and_then(serde_json::Value::as_str)?;
-            let project_slug = path
-                .split("projects/")
-                .nth(1)
-                .and_then(|value| value.split('/').next())
-                .filter(|value| !value.is_empty())?
-                .to_string();
-            let pid = lock
-                .get("owner")
-                .and_then(|owner| owner.get("pid"))
-                .and_then(serde_json::Value::as_u64)?;
-            let acquired_ts = lock
-                .get("owner")
-                .and_then(|owner| owner.get("created_ts"))
-                .and_then(serde_json::Value::as_f64)
-                .and_then(navigate_ts_f64_to_rfc3339)
-                .unwrap_or_default();
-
-            Some(serde_json::json!({
-                "project_slug": project_slug,
-                "holder": format!("pid:{pid}"),
-                "acquired_ts": acquired_ts,
-            }))
-        })
-        .collect();
-    locks.sort_by(|left, right| {
-        let left_project = left
-            .get("project_slug")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let right_project = right
-            .get("project_slug")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let left_holder = left
-            .get("holder")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        let right_holder = right
-            .get("holder")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
-        left_project
-            .cmp(right_project)
-            .then(left_holder.cmp(right_holder))
-    });
-
-    let total = locks.len() as u64;
-    let total_raw = raw_locks.len() as u64;
-    let metadata_missing = total_raw.saturating_sub(total);
-    let stale = locks
-        .iter()
-        .filter(|lock| {
-            lock.get("holder")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|holder| holder.strip_prefix("pid:"))
-                .and_then(|pid| pid.parse::<u32>().ok())
-                .is_some_and(|pid| {
-                    #[cfg(target_os = "linux")]
-                    {
-                        !Path::new(&format!("/proc/{pid}")).exists()
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    {
-                        let _ = pid;
-                        false
-                    }
-                })
-        })
-        .count() as u64;
-
-    serde_json::json!({
-        "locks": locks,
-        "summary": {
-            "total": total,
-            "active": total.saturating_sub(stale),
-            "stale": stale,
-            "metadata_missing": metadata_missing,
-        },
-    })
-}
-
 // ── Output format ────────────────────────────────────────────────────────────
 
 /// Output format for robot commands.
@@ -15981,7 +15872,8 @@ fn build_navigate_tooling(
                         "locks": [],
                     })
                 });
-            let data = build_navigate_tooling_locks_data(lock_info);
+            let data =
+                serde_json::json!(mcp_agent_mail_tools::tooling_locks_from_status(&lock_info));
             ("tooling/locks".to_string(), data)
         }
         ["tooling", "capabilities", agent_name] => (
@@ -26658,23 +26550,27 @@ mod tests {
     #[test]
     fn test_build_navigate_tooling_locks_data_matches_resource_shape() {
         let current_pid = u64::from(std::process::id());
-        let data = build_navigate_tooling_locks_data(serde_json::json!({
+        let inventory = serde_json::json!({
+            "archive_root": "/tmp/projects/checkout/archive",
             "locks": [
                 {
-                    "path": "/tmp/archive/projects/proj-a/lock.json",
+                    "path": "/tmp/projects/checkout/archive/projects/proj-a/index.lock",
                     "owner": {
                         "pid": current_pid,
                         "created_ts": 1_735_689_600.5
                     }
                 },
                 {
-                    "path": "/tmp/archive/projects/proj-b/lock.json",
+                    "path": "/tmp/projects/checkout/archive/projects/proj-b/index.lock",
                     "owner": {
                         "created_ts": 1_735_689_600.0
                     }
-                }
+                },
+                {"path": "/tmp/projects/checkout/archive/recovery-state/.state.lock"},
+                {"path": "/tmp/projects/checkout/archive/projects/proj-a/build_slots/ci/.slot.lock"}
             ]
-        }));
+        });
+        let data = serde_json::json!(mcp_agent_mail_tools::tooling_locks_from_status(&inventory));
 
         let locks = data["locks"].as_array().expect("locks array");
         assert_eq!(locks.len(), 1);

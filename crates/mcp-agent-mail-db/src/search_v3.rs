@@ -57,12 +57,14 @@ pub struct TantivyBridge {
     catch_ups_started: AtomicU64,
     catch_up_completed: AtomicU64,
     backfill_in_progress: AtomicBool,
-    verified_source: Mutex<Option<ObservedLexicalSource>>,
+    // Concurrent readiness readers share each proof. A writer still excludes
+    // them, and none of the reads on the request path waits for publication.
+    verified_source: RwLock<Option<ObservedLexicalSource>>,
     /// Usable generation proof, distinct from exact current-revision coverage.
-    available_source: Mutex<Option<ObservedLexicalSource>>,
+    available_source: RwLock<Option<ObservedLexicalSource>>,
     /// Last source revision seen by this process. A marker refreshed by a
     /// different process cannot invalidate this process's result cache.
-    observed_source: Mutex<Option<ObservedLexicalSource>>,
+    observed_source: RwLock<Option<ObservedLexicalSource>>,
     /// Private snapshot indexes cannot publish shared markers, cache epochs or
     /// live-index health metrics, regardless of their storage backend.
     publish_source_state: bool,
@@ -117,9 +119,9 @@ impl TantivyBridge {
             catch_ups_started: AtomicU64::new(0),
             catch_up_completed: AtomicU64::new(0),
             backfill_in_progress: AtomicBool::new(false),
-            verified_source: Mutex::new(None),
-            available_source: Mutex::new(None),
-            observed_source: Mutex::new(None),
+            verified_source: RwLock::new(None),
+            available_source: RwLock::new(None),
+            observed_source: RwLock::new(None),
             publish_source_state,
             handles,
             index_dir: index_dir.to_owned(),
@@ -140,9 +142,9 @@ impl TantivyBridge {
             catch_ups_started: AtomicU64::new(0),
             catch_up_completed: AtomicU64::new(0),
             backfill_in_progress: AtomicBool::new(false),
-            verified_source: Mutex::new(None),
-            available_source: Mutex::new(None),
-            observed_source: Mutex::new(None),
+            verified_source: RwLock::new(None),
+            available_source: RwLock::new(None),
+            observed_source: RwLock::new(None),
             publish_source_state: false,
             handles,
             index_dir: PathBuf::new(),
@@ -174,10 +176,10 @@ impl TantivyBridge {
     }
 
     pub(crate) fn source_is_verified(&self, path: &str, generation: Option<&str>) -> bool {
-        let Ok(observed) = self.observed_source.try_lock() else {
+        let Ok(observed) = self.observed_source.try_read() else {
             return false;
         };
-        let Ok(verified) = self.verified_source.try_lock() else {
+        let Ok(verified) = self.verified_source.try_read() else {
             return false;
         };
         verified.as_ref().is_some_and(|source| {
@@ -191,10 +193,10 @@ impl TantivyBridge {
     /// still needs the ordinary row-delta, watermark and publication checks;
     /// INSERT OR REPLACE and late commits can require repair.
     pub(crate) fn source_is_available(&self, path: &str, generation: Option<&str>) -> bool {
-        let Ok(observed) = self.observed_source.try_lock() else {
+        let Ok(observed) = self.observed_source.try_read() else {
             return false;
         };
-        let Ok(available) = self.available_source.try_lock() else {
+        let Ok(available) = self.available_source.try_read() else {
             return false;
         };
         let (Some(current), Some(indexed)) = (observed.as_ref(), available.as_ref()) else {
@@ -219,7 +221,7 @@ impl TantivyBridge {
     pub(crate) fn revoke_source_proof_for(&self, path: &str, generation: Option<&str>) {
         let observed = self
             .observed_source
-            .lock()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if observed
             .as_ref()
@@ -234,11 +236,11 @@ impl TantivyBridge {
     pub(crate) fn revoke_source_proof(&self) {
         *self
             .verified_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         *self
             .available_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
 
@@ -851,7 +853,7 @@ fn observe_lexical_source(bridge: &TantivyBridge, source: ObservedLexicalSource)
     }
     let mut observed = bridge
         .observed_source
-        .lock()
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if observed.as_ref() != Some(&source) {
         *observed = Some(source);
@@ -869,11 +871,11 @@ fn record_verified_source(bridge: &TantivyBridge, source: ObservedLexicalSource)
     {
         *bridge
             .available_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source.clone());
         *bridge
             .verified_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(source);
     }
 }
@@ -2472,7 +2474,7 @@ fn backfill_into_bridge_locked_with_opener(
     // The unchanged marker is the only exact proof reusable before planning.
     *bridge
         .verified_source
-        .lock()
+        .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     let db_stats = fetch_db_message_stats(&conn, cancelled)?;
     let index_stats = fetch_index_message_stats(bridge)?;
@@ -2591,7 +2593,7 @@ fn backfill_into_bridge_locked_with_opener(
     if matches!(plan, BackfillPlan::FullRebuild) {
         *bridge
             .available_source
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
     }
     bridge.backfill_in_progress.store(true, Ordering::Release);
@@ -3097,6 +3099,18 @@ mod tests {
         let bridge = TantivyBridge::open(index.path()).unwrap();
         backfill_into_bridge(&bridge, &path, None).unwrap();
         assert!(bridge.source_is_available(&path, Some("gh382-generation")));
+        {
+            let _observed = bridge.observed_source.read().unwrap();
+            let _available = bridge.available_source.read().unwrap();
+            let _verified = bridge.verified_source.read().unwrap();
+            assert!(bridge.source_is_available(&path, Some("gh382-generation")));
+            assert!(bridge.source_is_verified(&path, Some("gh382-generation")));
+        }
+        {
+            let _writer = bridge.observed_source.write().unwrap();
+            assert!(!bridge.source_is_available(&path, Some("gh382-generation")));
+            assert!(!bridge.source_is_verified(&path, Some("gh382-generation")));
+        }
         bridge.revoke_source_proof_for("/unrelated-mailbox", Some("gh382-generation"));
         bridge.revoke_source_proof_for(&path, Some("another-generation"));
         assert!(bridge.source_is_available(&path, Some("gh382-generation")));

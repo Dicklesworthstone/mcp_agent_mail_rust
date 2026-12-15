@@ -82,7 +82,7 @@ impl SearchDebounce {
 /// lifetime must cover both the synchronous reads and search service calls.
 struct SearchMailbox {
     db: crate::ObservabilitySyncDb,
-    database_url: String,
+    raw_database_url: String,
     storage_root: String,
 }
 
@@ -98,13 +98,13 @@ impl SearchMailbox {
         )?;
         Ok(db.map(|db| Self {
             db,
-            database_url: cfg.raw_database_url.clone(),
+            raw_database_url: cfg.raw_database_url.clone(),
             storage_root: cfg.storage_root.clone(),
         }))
     }
 
     fn matches(&self, cfg: &crate::tui_bridge::ConfigSnapshot) -> bool {
-        self.database_url == cfg.raw_database_url && self.storage_root == cfg.storage_root
+        self.raw_database_url == cfg.raw_database_url && self.storage_root == cfg.storage_root
     }
 
     fn query_pool(&self) -> Result<mcp_agent_mail_db::DbPool, String> {
@@ -118,15 +118,19 @@ impl SearchMailbox {
             run_migrations: false,
             ..Default::default()
         };
-        if let Some(primary) = &self.db.archive_primary_path {
-            // Never retain a temporary DB in the process-wide pool cache.
-            // Its private lexical index must not replace the live index.
-            mcp_agent_mail_db::create_query_only_pool(&config)
-                .map(|pool| pool.with_search_identity_path(primary))
-        } else {
-            mcp_agent_mail_db::get_or_create_live_query_only_pool(&config)
-        }
-        .map_err(|error| format!("failed to open search pool: {error}"))
+        self.db
+            .archive_primary_path
+            .as_ref()
+            .map_or_else(
+                || mcp_agent_mail_db::get_or_create_live_query_only_pool(&config),
+                |primary| {
+                    // Never cache a temporary DB or let its private lexical
+                    // index replace the live index.
+                    mcp_agent_mail_db::create_query_only_pool(&config)
+                        .map(|pool| pool.with_search_identity_path(primary))
+                },
+            )
+            .map_err(|error| format!("failed to open search pool: {error}"))
     }
 }
 

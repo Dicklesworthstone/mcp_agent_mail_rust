@@ -18765,7 +18765,29 @@ pub async fn get_reservation_conflict_snapshot(
     .await
 }
 
-// A successful grant/renewal is durable holder activity, even when the tool's
+/// An operator can maintain a lease without demonstrating holder liveness.
+/// This controls activity attribution only, never ownership or authorization.
+#[derive(Debug, Clone, Copy)]
+pub enum ReservationActor {
+    Holder(i64),
+    OperatorFor(i64),
+}
+
+impl From<i64> for ReservationActor {
+    fn from(agent_id: i64) -> Self {
+        Self::Holder(agent_id)
+    }
+}
+
+impl ReservationActor {
+    const fn holder_id(self) -> i64 {
+        match self {
+            Self::Holder(id) | Self::OperatorFor(id) => id,
+        }
+    }
+}
+
+// A holder's successful grant/renewal is durable activity, even when the tool's
 // earlier best-effort touch was throttled or failed. Record it in the SAME
 // transaction as the lease change so stale-release readers can never observe a
 // renewed lease with pre-renewal inactivity evidence.
@@ -18802,7 +18824,7 @@ pub async fn create_file_reservations(
     cx: &Cx,
     pool: &DbPool,
     project_id: i64,
-    agent_id: i64,
+    actor: impl Into<ReservationActor>,
     paths: &[&str],
     ttl_seconds: i64,
     exclusive: bool,
@@ -18812,7 +18834,7 @@ pub async fn create_file_reservations(
         cx,
         pool,
         project_id,
-        agent_id,
+        actor.into(),
         paths,
         ttl_seconds,
         exclusive,
@@ -18850,7 +18872,7 @@ pub async fn create_file_reservations_idempotent(
     cx: &Cx,
     pool: &DbPool,
     project_id: i64,
-    agent_id: i64,
+    actor: impl Into<ReservationActor>,
     paths: &[&str],
     ttl_seconds: i64,
     exclusive: bool,
@@ -18861,7 +18883,7 @@ pub async fn create_file_reservations_idempotent(
         cx,
         pool,
         project_id,
-        agent_id,
+        actor.into(),
         paths,
         ttl_seconds,
         exclusive,
@@ -18912,7 +18934,7 @@ pub async fn create_file_reservations_with_actor_proof(
         cx,
         pool,
         project_id,
-        agent_id,
+        ReservationActor::Holder(agent_id),
         paths,
         ttl_seconds,
         exclusive,
@@ -18929,7 +18951,7 @@ async fn create_file_reservations_impl(
     cx: &Cx,
     pool: &DbPool,
     project_id: i64,
-    agent_id: i64,
+    actor: ReservationActor,
     paths: &[&str],
     ttl_seconds: i64,
     exclusive: bool,
@@ -18937,6 +18959,7 @@ async fn create_file_reservations_impl(
     idempotency: Option<IdempotencyClaim<'_>>,
     actor_proof: Option<MessageSenderProof<'_>>,
 ) -> Outcome<IdempotentOutcome<Vec<FileReservationRow>>, DbError> {
+    let agent_id = actor.holder_id();
     let lease_extension = ttl_seconds.saturating_mul(1_000_000);
 
     run_with_mvcc_retry(cx, "create_file_reservations", || async {
@@ -19219,7 +19242,7 @@ async fn create_file_reservations_impl(
             out.push(row);
         }
 
-        if !out.is_empty() {
+        if !out.is_empty() && matches!(actor, ReservationActor::Holder(_)) {
             try_in_tx!(
                 cx,
                 &tracked,
@@ -20773,11 +20796,13 @@ pub async fn renew_reservations(
     cx: &Cx,
     pool: &DbPool,
     project_id: i64,
-    agent_id: i64,
+    actor: impl Into<ReservationActor>,
     extend_seconds: i64,
     paths: Option<&[&str]>,
     reservation_ids: Option<&[i64]>,
 ) -> Outcome<Vec<FileReservationRow>, DbError> {
+    let actor = actor.into();
+    let agent_id = actor.holder_id();
     let extend = extend_seconds.saturating_mul(1_000_000);
 
     // Retry the whole read-modify-write with an attempt-local connection.
@@ -20947,7 +20972,7 @@ pub async fn renew_reservations(
             }
         }
 
-        if !reservations.is_empty() {
+        if !reservations.is_empty() && matches!(actor, ReservationActor::Holder(_)) {
             try_in_tx!(
                 cx,
                 &tracked,

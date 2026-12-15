@@ -681,7 +681,7 @@ fn rust_tool_count_matches_expected() {
 // Per-cluster tests for granular reporting
 // ──────────────────────────────────────────────────────────────────────────────
 
-pub(crate) const NATIVE_RESOURCE_URIS: [&str; 2] = [
+pub const NATIVE_RESOURCE_URIS: [&str; 2] = [
     "resource://tooling/metrics_core",
     "resource://tooling/diagnostics",
 ];
@@ -915,7 +915,7 @@ fn router_tool_inventory_metrics_and_directory_agree_across_profiles() {
                             .any(|error| error.contains("set_contact_policy] incorrect directory"))
                     );
 
-                    let mut undocumented = tools.clone();
+                    let mut undocumented = tools;
                     let credential = undocumented
                         .iter_mut()
                         .find(|tool| tool.name == "revoke_agent_token")

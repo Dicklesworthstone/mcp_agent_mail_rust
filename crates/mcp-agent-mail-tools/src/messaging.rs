@@ -3306,7 +3306,10 @@ async fn send_message_routed(
     let thread_id = thread_id
         .map(|t| t.trim().to_string())
         .filter(|t| !t.is_empty());
-    let config = &Config::get();
+    // Keep one consistent configuration across awaits without embedding the
+    // entire snapshot in every send and contact-handshake future.
+    let snapshot = Box::new(Config::get());
+    let config = snapshot.as_ref();
 
     if let Some(receipt) = try_replay_message(
         ctx,
@@ -4256,7 +4259,9 @@ pub async fn reply_message(
     });
 
     let prefix = subject_prefix.unwrap_or_else(|| "Re:".to_string());
-    let config = &Config::get();
+    // As with a direct send, the policy snapshot must survive every await.
+    let snapshot = Box::new(Config::get());
+    let config = snapshot.as_ref();
 
     // Validate importance override if provided (resolved to final value after
     // the original message is fetched below).
@@ -8111,7 +8116,7 @@ mod tests {
             return;
         }
 
-        async fn peek(ctx: &McpContext) -> McpResult<String> {
+        async fn fetch(ctx: &McpContext, mark_read: bool) -> McpResult<String> {
             fetch_inbox(
                 ctx,
                 "/inbox-activity-admission".to_string(),
@@ -8123,7 +8128,7 @@ mod tests {
                 None,
                 None,
                 None,
-                Some(false),
+                Some(mark_read),
             )
             .await
         }
@@ -8181,7 +8186,7 @@ mod tests {
                     .build()
                     .expect("read runtime");
                 let ctx = McpContext::new(Cx::for_testing(), 1);
-                done_tx.send(runtime.block_on(peek(&ctx))).unwrap();
+                done_tx.send(runtime.block_on(fetch(&ctx, false))).unwrap();
             });
             let response = done_rx.recv_timeout(Duration::from_secs(2));
             let elapsed = started.elapsed();
@@ -8246,14 +8251,26 @@ mod tests {
             assert!(due, "skipped activity must not claim the touch throttle");
             assert_eq!(mcp_agent_mail_db::get_cached_pool(&cfg).is_some(), warm);
 
-            // A later read still records activity once ordinary write
-            // admission and a hot authoritative pool are both available.
+            // Even with immediate admission, a passive monitor cannot keep
+            // an abandoned agent alive or consume its pending delivery.
             drop(get_db_pool().expect("normal writer can warm the pool"));
             let ctx = McpContext::new(Cx::for_testing(), 2);
-            runtime.block_on(peek(&ctx)).expect("subsequent inbox read");
+            runtime.block_on(fetch(&ctx, false)).expect("warm peek");
+            assert_eq!(read_persisted_state(), activity_before_release);
+            assert!(queries::agent_touch_due(&read_pool, recipient_id));
+
+            // A real consuming read still records activity and only a read
+            // receipt, leaving the explicit acknowledgement outstanding.
+            let response = runtime.block_on(fetch(&ctx, true)).expect("consume inbox");
+            let consumed: serde_json::Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(consumed[0]["id"], message_id);
+            assert!(!consumed[0]["read_ts"].is_null());
             let (activity, receipts) = read_persisted_state();
             assert!(activity > 1);
-            assert_eq!(receipts, vec![(message_id, None, None)]);
+            assert!(matches!(
+                receipts.as_slice(),
+                [(id, Some(read_ts), None)] if *id == message_id && *read_ts > 0
+            ));
             assert!(!queries::agent_touch_due(&read_pool, recipient_id));
             assert_eq!(active_writer_count(), 0);
         });

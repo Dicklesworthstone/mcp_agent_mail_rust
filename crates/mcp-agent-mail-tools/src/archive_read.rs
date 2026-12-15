@@ -977,7 +977,12 @@ fn try_reserve_worker(counter: &AtomicUsize, limit: usize) -> bool {
 
 impl WorkerPermit {
     fn acquire() -> Option<Self> {
-        try_reserve_worker(&WORKERS_ACTIVE, WORKER_LIMIT).then_some(Self)
+        // Construct only after admission. An eagerly constructed permit would
+        // decrement WORKERS_ACTIVE on rejection and underflow it on drain.
+        if !try_reserve_worker(&WORKERS_ACTIVE, WORKER_LIMIT) {
+            return None;
+        }
+        Some(Self)
     }
 }
 
@@ -1894,10 +1899,17 @@ mod tests {
             let permit = WorkerPermit::acquire().expect("reserve each available worker");
             builds.push((slot, build, error, permit));
         }
-        assert!(
-            WorkerPermit::acquire().is_none(),
-            "the worker cap is enforced"
-        );
+        for _ in 0..=WORKER_LIMIT {
+            assert!(
+                WorkerPermit::acquire().is_none(),
+                "the worker cap is enforced"
+            );
+            assert_eq!(
+                WORKERS_ACTIVE.load(Ordering::Acquire),
+                WORKER_LIMIT,
+                "a rejected reservation cannot release someone else's permit"
+            );
+        }
         let (release_fence, holder) = hold_snapshot_publication_fence();
         let (finished_tx, finished_rx) = mpsc::channel();
         let mut observations = Vec::new();
@@ -1941,6 +1953,10 @@ mod tests {
             active_while_held, 0,
             "the fence must not pin all worker permits"
         );
+        let next = WorkerPermit::acquire().expect("the next build must be admitted after drain");
+        assert_eq!(WORKERS_ACTIVE.load(Ordering::Acquire), 1);
+        drop(next);
+        assert_eq!(WORKERS_ACTIVE.load(Ordering::Acquire), 0);
         for ((_, _, expected), (claim_cleared, completion)) in
             observations.iter().zip(results_while_held)
         {
@@ -3233,9 +3249,10 @@ mod tests {
         reset_for_test();
     }
 
-    async fn fetch_checkpoint_fixture_unread(
+    async fn fetch_checkpoint_fixture_inbox(
         ctx: &fastmcp::prelude::McpContext,
-    ) -> Vec<serde_json::Value> {
+        unread_only: bool,
+    ) -> fastmcp::prelude::McpResult<Vec<serde_json::Value>> {
         let response = crate::fetch_inbox(
             ctx,
             "/single-flight-project".to_string(),
@@ -3244,14 +3261,13 @@ mod tests {
             None,
             Some(10),
             Some(true),
-            Some(true),
+            Some(unread_only),
             None,
             None,
             Some(false),
         )
-        .await
-        .expect("validated checkpoint supports a fresh unread query");
-        serde_json::from_str(&response).expect("inbox messages")
+        .await?;
+        Ok(serde_json::from_str(&response).expect("inbox messages"))
     }
 
     #[test]
@@ -3308,8 +3324,11 @@ mod tests {
                 runtime.block_on(async {
                     let cx = Cx::for_testing();
                     let ctx = fastmcp::prelude::McpContext::new(cx.clone(), 1);
-                    let initial = fetch_checkpoint_fixture_unread(&ctx).await;
+                    let initial = fetch_checkpoint_fixture_inbox(&ctx, true)
+                        .await
+                        .expect("validated checkpoint supports a fresh unread query");
                     assert_eq!(initial.len(), 1);
+                    assert_eq!(initial[0]["id"], 1);
                     let first = acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
                         .expect("read cache")
                         .expect("archive snapshot");
@@ -3324,7 +3343,9 @@ mod tests {
                         cheap_generation(&scope, Instant::now() + BUILD_TIMEOUT).unwrap();
 
                     retained
-                        .execute_raw("UPDATE message_recipients SET read_ts = 1000000, ack_ts = 2000000")
+                        .execute_raw(
+                            "UPDATE message_recipients SET read_ts = 1000000, ack_ts = 2000000",
+                        )
                         .expect("handle the message in retained source");
                     mcp_agent_mail_db::recovery_state::persist_receipts(
                         &retained,
@@ -3334,28 +3355,32 @@ mod tests {
                     )
                     .expect("publish receipt without touching Git or configured live database");
                     let retained_after = fs::read(&retained_path).unwrap();
-                    let handled = fetch_checkpoint_fixture_unread(&ctx).await;
+                    let handled = fetch_checkpoint_fixture_inbox(&ctx, true)
+                        .await
+                        .expect("published receipts support a fresh unread query");
                     assert!(handled.is_empty(), "next read must not replay handled mail");
-                    let refreshed = acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
-                        .expect("refreshed cache")
-                        .expect("archive snapshot");
+                    let refreshed =
+                        acquire_if_needed(&storage_root, &sqlite_path, &database_url, &cx)
+                            .expect("refreshed cache")
+                            .expect("archive snapshot");
                     assert!(!Arc::ptr_eq(&first, &refreshed));
                     let after = exact_generation(&scope, Instant::now() + BUILD_TIMEOUT).unwrap();
                     let cheap_after =
                         cheap_generation(&scope, Instant::now() + BUILD_TIMEOUT).unwrap();
                     assert_eq!(before.archive, after.archive, "no Git/storage publication");
-                    assert_eq!(before.live, after.live, "configured live source is unchanged");
+                    assert_eq!(
+                        before.live, after.live,
+                        "configured live source is unchanged"
+                    );
                     assert_ne!(before.recovery, after.recovery);
                     assert_ne!(cheap_before, cheap_after);
 
                     let revision_path = storage_root
                         .join(mcp_agent_mail_db::recovery_state::DIRECTORY)
                         .join("read-revision.json");
-                    fs::rename(
-                        &revision_path,
-                        directory.path().join("retained-read-revision.json"),
-                    )
-                    .expect("retain revision while exercising an older checkpoint");
+                    let complete_revision = directory.path().join("retained-read-revision.json");
+                    fs::rename(&revision_path, &complete_revision)
+                        .expect("retain the completed publication witness");
                     let slot = slot_for(scope).unwrap();
                     for malformed in [false, true] {
                         if malformed {
@@ -3364,15 +3389,36 @@ mod tests {
                         }
                         let builds_before = slot.reconstructions.load(Ordering::Acquire);
                         for new_builds in 1..=2 {
-                            let handled = fetch_checkpoint_fixture_unread(&ctx).await;
-                            assert_eq!(handled, [] as [serde_json::Value; 0]);
+                            let error = fetch_checkpoint_fixture_inbox(&ctx, true)
+                                .await
+                                .expect_err("unverified receipts cannot establish unread state");
+                            let data = error.data.expect("structured recovery error");
+                            assert_eq!(data["error"]["type"], "RECOVERY_STATE_UNAVAILABLE");
+                            assert_eq!(data["error"]["recoverable"], true);
+                            assert_eq!(data["error"]["data"]["source"], "archive_snapshot");
                             assert_eq!(
                                 slot.reconstructions.load(Ordering::Acquire),
                                 builds_before + new_builds,
-                                "missing/malformed revision must allow fresh reads without cache reuse or a rebuild loop"
+                                "each read must rebuild once without reusing an unverified snapshot"
                             );
                         }
+                        let history = fetch_checkpoint_fixture_inbox(&ctx, false)
+                            .await
+                            .expect("history remains readable without a publication witness");
+                        assert_eq!(history.len(), 1);
+                        assert_eq!(history[0]["id"], 1);
+                        assert_eq!(history[0]["subject"], "hello");
                     }
+                    fs::rename(
+                        &revision_path,
+                        directory.path().join("malformed-revision.json"),
+                    )
+                    .expect("retain the malformed witness");
+                    fs::rename(&complete_revision, &revision_path).expect("restore publication");
+                    let restored = fetch_checkpoint_fixture_inbox(&ctx, true)
+                        .await
+                        .expect("completed publication restores unread filtering");
+                    assert!(restored.is_empty(), "handled mail must not reappear");
                     assert_eq!(fs::read(&retained_path).unwrap(), retained_after);
                 });
             },

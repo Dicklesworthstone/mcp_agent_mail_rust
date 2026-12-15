@@ -203,7 +203,7 @@ async fn evicted_fixture(cx: &Cx, root: &std::path::Path) -> EvictedFixture {
 #[test]
 fn real_tools_do_not_borrow_names_or_mutate_mail_and_profiles_after_eviction() {
     run_case(|cx, root| async move {
-        let fixture = evicted_fixture(&cx, &root).await;
+        let fixture = Box::pin(evicted_fixture(&cx, &root)).await;
         let before = stored_agent(&cx, &fixture.first_project, &fixture.victim).await;
         for sender in [&fixture.original, &fixture.victim] {
             let recipient = if sender == &fixture.original {
@@ -279,7 +279,7 @@ fn real_tools_do_not_borrow_names_or_mutate_mail_and_profiles_after_eviction() {
 #[test]
 fn shared_session_with_no_remaining_proofs_keeps_its_evicted_project_restricted() {
     run_case(|cx, root| async move {
-        let fixture = evicted_fixture(&cx, &root).await;
+        let fixture = Box::pin(evicted_fixture(&cx, &root)).await;
         // Explicitly drop all remaining proofs. This is the public session
         // lifecycle helper used by retirement, not a private-state overwrite.
         for binding in session_identity::session_bindings(&fixture.actor) {
@@ -380,7 +380,7 @@ async fn handshake(
 #[test]
 fn auto_accept_preflights_evicted_target_before_any_handshake_writes() {
     run_case(|cx, root| async move {
-        let fixture = evicted_fixture(&cx, &root).await;
+        let fixture = Box::pin(evicted_fixture(&cx, &root)).await;
         for binding in session_identity::session_bindings(&fixture.actor) {
             session_identity::unbind(&fixture.actor, binding.agent_id);
         }

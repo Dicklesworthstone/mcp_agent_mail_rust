@@ -72,7 +72,7 @@ use sqlmodel_core::{Connection, Value};
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-#[cfg(feature = "hybrid")]
+#[cfg(any(feature = "hybrid", feature = "tantivy-engine"))]
 use std::sync::RwLock;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -1178,9 +1178,9 @@ struct LexicalReadinessSource {
 }
 
 #[cfg(feature = "tantivy-engine")]
-fn lexical_readiness_sources() -> &'static Mutex<HashMap<String, LexicalReadinessSource>> {
-    static SOURCES: OnceLock<Mutex<HashMap<String, LexicalReadinessSource>>> = OnceLock::new();
-    SOURCES.get_or_init(|| Mutex::new(HashMap::new()))
+fn lexical_readiness_sources() -> &'static RwLock<HashMap<String, LexicalReadinessSource>> {
+    static SOURCES: OnceLock<RwLock<HashMap<String, LexicalReadinessSource>>> = OnceLock::new();
+    SOURCES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 /// No database or filesystem work is performed here.
@@ -1199,7 +1199,9 @@ pub fn lexical_readiness(pool: &DbPool) -> LexicalReadiness {
         let Some(bridge) = crate::search_v3::try_get_bridge() else {
             return state;
         };
-        let Ok(sources) = lexical_readiness_sources().try_lock() else {
+        // Health probes can arrive in bursts. Other readers are compatible,
+        // but a source replacement in progress still withholds admission.
+        let Ok(sources) = lexical_readiness_sources().try_read() else {
             return state;
         };
         let Some(source) = sources.get(&pool.engine_identity_key()) else {
@@ -1352,7 +1354,7 @@ pub async fn probe_lexical_readiness(cx: &Cx, pool: &DbPool) -> Outcome<LexicalR
         {
             return lexical_failure(cx, map_bridge_bootstrap_error(&error));
         }
-        match lexical_readiness_sources().lock() {
+        match lexical_readiness_sources().write() {
             Ok(mut sources) => {
                 sources.insert(
                     pool.engine_identity_key(),
@@ -2031,7 +2033,7 @@ pub fn refresh_lexical_index_cancellable(
         if result.is_err() {
             // Even a preflight/open error revokes this pool's earlier proof.
             // Never revoke an unrelated process-global bridge after a switch.
-            let bound_source = lexical_readiness_sources().lock().ok().and_then(|sources| {
+            let bound_source = lexical_readiness_sources().read().ok().and_then(|sources| {
                 sources.get(&pool.engine_identity_key()).and_then(|source| {
                     source
                         .bridge
@@ -6810,6 +6812,16 @@ mod tests {
             assert!(ready.initialized && ready.available && ready.verified && !ready.backfilling);
             assert!(!ready.catch_up_required);
             assert_eq!(lexical_readiness(&pool), ready);
+            {
+                // Hold another request's read access across this lookup.
+                // A writer must still make the proof unavailable immediately.
+                let reader = lexical_readiness_sources().read().unwrap();
+                assert_eq!(lexical_readiness(&pool), ready);
+                drop(reader);
+                let _writer = lexical_readiness_sources().write().unwrap();
+                assert!(!lexical_readiness(&pool).initialized);
+            }
+            assert_eq!(lexical_readiness(&pool), ready);
 
             conn.execute_sync(
                 "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
@@ -7026,7 +7038,7 @@ mod tests {
     fn reset_lexical_bootstrap_tracking() {
         #[cfg(feature = "tantivy-engine")]
         lexical_readiness_sources()
-            .lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
         lexical_bootstrap_state()

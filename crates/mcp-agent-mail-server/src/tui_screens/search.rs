@@ -5064,13 +5064,13 @@ fn render_query_bar(
     let in_query = matches!(screen.focus, Focus::QueryBar);
     if content_inner.height >= 3 && (has_active_query || in_query) {
         let state_label = if screen.search_dirty {
-            if !screen.search_debounce.is_ready() {
-                "pending".to_string()
+            if screen.search_debounce.is_ready() {
+                "running"
             } else {
-                "running".to_string()
+                "pending"
             }
         } else {
-            "ready".to_string()
+            "ready"
         };
         let latency_label = screen
             .last_search_ms
@@ -6397,7 +6397,7 @@ mod tests {
             screen.prefers_fast_tick(&state),
             "new input replaces backoff"
         );
-        screen.search_debounce.deadline = Some(Instant::now() - Duration::from_millis(1));
+        screen.search_debounce.deadline = Some(Instant::now());
         screen.tick(100_001, &state);
         assert_eq!(screen.search_exec_count, 1);
         assert_eq!(screen.last_query, "\"a");
@@ -9331,7 +9331,7 @@ mod tests {
                 DbConn::open_memory().unwrap(),
                 ":memory:".to_owned(),
             ),
-            database_url: cfg.raw_database_url,
+            raw_database_url: cfg.raw_database_url,
             storage_root: cfg.storage_root,
         });
         screen.db_conn_attempted = true;
@@ -9489,7 +9489,7 @@ mod tests {
             .config_snapshot();
         let mailbox = SearchMailbox {
             db: crate::ObservabilitySyncDb::live(conn, ":memory:".to_owned()),
-            database_url: cfg.raw_database_url,
+            raw_database_url: cfg.raw_database_url,
             storage_root: cfg.storage_root,
         };
         screen.scope_project = Some(1);

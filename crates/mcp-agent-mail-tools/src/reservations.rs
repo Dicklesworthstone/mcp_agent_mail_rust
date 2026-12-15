@@ -2802,7 +2802,7 @@ async fn file_reservation_paths_with_pool(
                 ctx.cx(),
                 &pool,
                 project_id,
-                agent_id,
+                crate::tool_util::reservation_actor(ctx, agent_id),
                 &paths_to_grant,
                 ttl,
                 is_exclusive,
@@ -2830,7 +2830,7 @@ async fn file_reservation_paths_with_pool(
                 ctx.cx(),
                 &pool,
                 project_id,
-                agent_id,
+                crate::tool_util::reservation_actor(ctx, agent_id),
                 &paths_to_grant,
                 ttl,
                 is_exclusive,
@@ -2949,7 +2949,7 @@ async fn file_reservation_paths_with_pool(
                             ctx.cx(),
                             &pool,
                             project_id,
-                            agent_id,
+                            crate::tool_util::reservation_actor(ctx, agent_id),
                             &[],
                             ttl,
                             is_exclusive,
@@ -3456,7 +3456,7 @@ pub async fn renew_file_reservations(
             ctx.cx(),
             &pool,
             project_id,
-            agent_id,
+            crate::tool_util::reservation_actor(ctx, agent_id),
             extend,
             None, // Pass IDs only now that we've resolved globs in the tool layer
             Some(&ids_to_renew),
@@ -9470,8 +9470,14 @@ mod tests {
                     // The helper already creates this root. Require its exact
                     // private authority before constructing either mailbox pool.
                     std::fs::create_dir_all(&storage_root).expect("private outage archive root");
+                    // A seed checkpoint belongs to the live mailbox. Sharing
+                    // it would make the empty outage DB look like data loss
+                    // before the test ever gets to exhaust its only slot.
+                    let live_root = tmp.path().join("live-archive");
+                    std::fs::create_dir(&live_root).expect("private live archive root");
                     let pool = DbPool::new(&mcp_agent_mail_db::DbPoolConfig {
                         database_url: mailbox.database_url.clone(),
+                        storage_root: Some(live_root),
                         ..mcp_agent_mail_db::DbPoolConfig::default()
                     })
                     .expect("independent live mailbox");
@@ -10587,6 +10593,26 @@ mod tests {
         );
     }
 
+    fn non_git_reservation_workspace() -> tempfile::TempDir {
+        // Remote runners can put TMPDIR inside the checkout. A lease there
+        // inherits real Git history, which may exceed the activity scan budget.
+        for parent in std::iter::once(std::env::temp_dir()).chain(std::env::home_dir()) {
+            let Ok(parent) = parent.canonicalize() else {
+                continue;
+            };
+            if parent.ancestors().any(|dir| dir.join(".git").exists()) {
+                continue;
+            }
+            let workspace = tempfile::tempdir_in(parent).expect("private non-Git workspace");
+            assert!(matches!(
+                git2::Repository::discover(workspace.path()),
+                Err(error) if error.code() == git2::ErrorCode::NotFound
+            ));
+            return workspace;
+        }
+        panic!("reservation tests need a temporary directory outside any Git checkout");
+    }
+
     fn force_release_history_fixture(tail: usize) -> tempfile::TempDir {
         let dir = tempfile::tempdir().expect("workspace");
         let target = dir.path().join("target.rs");
@@ -10746,7 +10772,7 @@ mod tests {
     fn force_release_directory_lease_preserves_recent_nested_rename() {
         for recent_rename in [true, false] {
             with_serialized_reservations(|| {
-                let workspace = tempfile::tempdir().expect("directory workspace");
+                let workspace = non_git_reservation_workspace();
                 let root = workspace.path().join("src");
                 let nested = root.join("nested");
                 let original = nested.join("original.rs");
@@ -11781,7 +11807,7 @@ mod tests {
                 let workspace = if has_git {
                     force_release_history_fixture(0)
                 } else {
-                    tempfile::tempdir().expect("non-Git workspace")
+                    non_git_reservation_workspace()
                 };
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
@@ -11862,7 +11888,7 @@ mod tests {
             "cancel",
         ] {
             with_serialized_reservations(|| {
-                let workspace = tempfile::tempdir().expect("workspace");
+                let workspace = non_git_reservation_workspace();
                 run_async(|cx| async move {
                     let pool = get_db_pool().expect("db pool");
                     let fixture = inactive_force_release_fixture(

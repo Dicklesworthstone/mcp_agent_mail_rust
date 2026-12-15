@@ -2478,12 +2478,12 @@ mod tests {
         for tick in 1..=10 {
             screen.tick(tick, &state);
         }
-        assert!(state.screen_diagnostics_since(0).is_empty());
+        assert_eq!(state.screen_diagnostics_since(0), []);
 
         screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('b'))), &state);
         assert_eq!(screen.search_input.value(), "ab");
         assert!(screen.prefers_fast_tick(&state));
-        screen.search_debounce.deadline = Some(Instant::now() - Duration::from_millis(1));
+        screen.search_debounce.deadline = Some(Instant::now());
         screen.tick(11, &state);
         assert!(screen.db_context_unavailable);
         assert!(!screen.prefers_fast_tick(&state));

@@ -12877,6 +12877,24 @@ pub fn write_agent_profile_with_config(
     )
 }
 
+/// Publish with the ordinary lifecycle checks, refusing busy project locks or
+/// a busy publication fence immediately. A caller holding a database write
+/// transaction can then roll back and retry without blocking archive readers.
+pub fn try_write_agent_profile_with_config(
+    archive: &ProjectArchive,
+    config: &Config,
+    agent: &serde_json::Value,
+) -> Result<()> {
+    let mut deferred = false;
+    write_agent_profile_admitted(
+        archive,
+        config,
+        agent,
+        &mut None,
+        &mut ProfileAdmission::Defer(&mut deferred),
+    )
+}
+
 fn write_agent_profile_admitted(
     archive: &ProjectArchive,
     config: &Config,

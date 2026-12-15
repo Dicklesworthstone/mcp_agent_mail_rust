@@ -9,9 +9,9 @@ use std::path::PathBuf;
 
 use fastmcp_core::block_on;
 use mcp_agent_mail_core::Config;
-use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::sqlmodel_core::{Error as SqlError, Row, Value};
 use mcp_agent_mail_db::timestamps::micros_to_iso;
+use mcp_agent_mail_db::{DbConn, DbError};
 
 use crate::tui_compose::{ComposeEnvelope, ComposeProject, OVERSEER_AGENT_NAME};
 use crate::tui_screens::{OperatorTaskResult, operator_tool_context};
@@ -208,25 +208,29 @@ pub fn ensure_compose_sender_on_connection(
         }
         return Ok(());
     }
-    conn.execute_sync(
-        "INSERT INTO agents \
-         (project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy) \
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        &[
-            Value::BigInt(project_id),
-            Value::Text(OVERSEER_AGENT_NAME.to_string()),
-            Value::Text("am-tui".to_string()),
-            Value::Text("human".to_string()),
-            Value::Text("Human operator composing messages in TUI".to_string()),
-            Value::BigInt(now),
-            Value::BigInt(now),
-            Value::Text("auto".to_string()),
-            Value::Text("auto".to_string()),
-        ],
-    )
-    .map_err(|error| format!("Failed to create compose sender: {error}"))?;
-
-    if let Ok(Some(archive)) = mcp_agent_mail_storage::open_archive(config, project_slug) {
+    // Restored project directories can lack Git metadata. Prepare the repository
+    // before taking the writer slot. If publication then rejects the identity,
+    // a retry must not find an active sender and bypass that rejection.
+    let archive = mcp_agent_mail_storage::ensure_archive(config, project_slug)
+        .map_err(|error| format!("Failed to prepare compose sender archive: {error}"))?;
+    mcp_agent_mail_db::sync::with_sync_write_transaction(conn, "create compose sender", || {
+        conn.execute_sync(
+            "INSERT INTO agents \
+             (project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                Value::BigInt(project_id),
+                Value::Text(OVERSEER_AGENT_NAME.to_string()),
+                Value::Text("am-tui".to_string()),
+                Value::Text("human".to_string()),
+                Value::Text("Human operator composing messages in TUI".to_string()),
+                Value::BigInt(now),
+                Value::BigInt(now),
+                Value::Text("auto".to_string()),
+                Value::Text("auto".to_string()),
+            ],
+        )
+        .map_err(|error| DbError::Sqlite(error.to_string()))?;
         let agent_json = serde_json::json!({
             "name": OVERSEER_AGENT_NAME,
             "program": "am-tui",
@@ -240,10 +244,10 @@ pub fn ensure_compose_sender_on_connection(
             "retired_at": null,
             "deregistered_at": null,
         });
-        let _ =
-            mcp_agent_mail_storage::write_agent_profile_with_config(&archive, config, &agent_json);
-    }
-    Ok(())
+        mcp_agent_mail_storage::try_write_agent_profile_with_config(&archive, config, &agent_json)
+            .map_err(|error| DbError::Internal(format!("Cannot publish compose sender: {error}")))
+    })
+    .map_err(|error| format!("Failed to create compose sender: {error}"))
 }
 
 pub fn verify_form_mailbox_source(

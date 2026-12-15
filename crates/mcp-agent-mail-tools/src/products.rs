@@ -1122,7 +1122,7 @@ mod tests {
                 ctx,
                 fastmcp::CallToolParams {
                     name: "search_messages_product".to_string(),
-                    arguments: Some(arguments),
+                    arguments: Some(arguments.clone()),
                     meta: None,
                 },
                 fastmcp_core::SessionState::new(),
@@ -1139,11 +1139,16 @@ mod tests {
         let fastmcp::legacy_2024::LegacyContent::Text { text, .. } = &response.content[0] else {
             panic!("product search must return JSON text content");
         };
-        let payload = serde_json::from_str(text).expect("product search JSON");
         if response.is_error {
-            Err(payload)
+            Err(crate::test_support::search_refusal(
+                &crate::SearchMessagesProduct,
+                ctx,
+                arguments,
+                text,
+            )
+            .await)
         } else {
-            Ok(payload)
+            Ok(serde_json::from_str(text).expect("product search JSON"))
         }
     }
 
@@ -1241,7 +1246,7 @@ mod tests {
                         ("sender", "RedFox"),
                         ("importance", "normal"),
                         ("thread_id", "other"),
-                        ("ranking", "oldest"),
+                        ("ranking", "relevance"),
                         ("date_start", "1970-01-01T00:00:01Z"),
                         ("date_end", "1970-01-03T00:00:00Z"),
                     ] {
@@ -1253,6 +1258,16 @@ mod tests {
                         assert_eq!(error["error"]["type"], "INVALID_ARGUMENT", "{field}");
                         assert_eq!(error["error"]["data"]["field"], "cursor", "{field}");
                     }
+                    // Unsupported modes fail validation before cursor binding.
+                    let mut invalid_mode = arguments.clone();
+                    invalid_mode["cursor"] = cursor.into();
+                    invalid_mode["ranking"] = "oldest".into();
+                    let error = call_product_search_tool(&ctx, invalid_mode)
+                        .await.expect_err("unsupported ranking must be rejected");
+                    assert_eq!(error["error"]["type"], "INVALID_ARGUMENT");
+                    assert_eq!(error["error"]["data"]["field"], "ranking");
+                    assert_eq!(error["error"]["data"]["provided"], "oldest");
+
                     let suffix = cursor.split_once(':').unwrap().1;
                     for token in [
                         "garbage".to_string(),

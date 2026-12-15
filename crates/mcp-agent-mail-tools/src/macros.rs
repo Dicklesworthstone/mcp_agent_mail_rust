@@ -147,6 +147,7 @@ fn parse_macro_inbox_limit(inbox_limit: Option<i32>) -> McpResult<i32> {
 /// - `file_reservation_reason`: Reason for reservations
 /// - `file_reservation_ttl_seconds`: TTL for reservations
 /// - `inbox_limit`: Max inbox messages to fetch
+/// - `return_registration_token`: Return the rotated credential (default true)
 ///
 /// # Conformance
 /// Python-parity.
@@ -321,6 +322,7 @@ pub async fn macro_start_session(
 /// - `llm_mode`: Use LLM for summary refinement
 /// - `llm_model`: Override LLM model
 /// - `inbox_limit`: Max inbox messages
+/// - `return_registration_token`: Return a newly issued credential (default true)
 ///
 /// # Conformance
 /// Python-parity.
@@ -927,7 +929,9 @@ pub async fn macro_contact_handshake(
             } else {
                 target_agent_name.clone()
             };
-            let sent = crate::messaging::send_message(
+            // Only a handshake with a welcome message needs the send future.
+            // Keep it out of the state carried by every handshake caller.
+            let sent = Box::pin(crate::messaging::send_message(
                 ctx,
                 source_project_key.clone(),
                 from_agent.clone(),
@@ -950,7 +954,7 @@ pub async fn macro_contact_handshake(
                 // closed under MESSAGING_FAIL_CLOSED_SEND_PROFILE).
                 sender_token,
                 None, // idempotency_key
-            )
+            ))
             .await;
             match sent {
                 Ok(welcome_json) => Some(parse_json(welcome_json, "welcome_message")?),

@@ -145,6 +145,53 @@ mod issue353_bootstrap_tests {
         assert_eq!(DB_POOL_BOOTSTRAP_PROMOTIONS.load(Ordering::Relaxed), before);
     }
 
+    fn write_bootstrap_archive(storage_root: &std::path::Path) {
+        let project = storage_root.join("projects").join("bootstrap-recovery");
+        let messages = project.join("messages").join("2026").join("10");
+        std::fs::create_dir_all(&messages).unwrap();
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"bootstrap-recovery","human_key":"/bootstrap-recovery"}"#,
+        )
+        .unwrap();
+        for name in ["Alice", "Bob"] {
+            let agent = project.join("agents").join(name);
+            std::fs::create_dir_all(&agent).unwrap();
+            std::fs::write(
+                agent.join("profile.json"),
+                serde_json::json!({
+                    "name": name, "program": "coder", "model": "test",
+                    "inception_ts": "2026-10-28T00:00:00Z",
+                    "last_active_ts": "2026-10-28T00:00:01Z"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            messages.join("2026-10-28T12-00-00Z__first__1.md"),
+            "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"First\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-10-28T12:00:00Z\",\"attachments\":[]}\n---\n\nfirst body\n",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn gh353_missing_database_refuses_unprotected_archive_before_writer_handoff() {
+        if isolated_bootstrap_cancellation() {
+            return;
+        }
+        let (scratch, config) = mailbox();
+        write_bootstrap_archive(config.storage_root.as_ref().unwrap());
+        let error = get_db_pool_for_config(&config)
+            .map(drop)
+            .expect_err("bootstrap must refuse a legacy archive without continuity evidence");
+        let data = error.data.expect("structured bootstrap failure");
+        let detail = data["error"]["data"]["error_detail"].as_str().unwrap();
+        assert!(detail.contains("archive recovery requires explicit state-loss acceptance"));
+        assert!(!scratch.path().join("mail.sqlite3").exists());
+        assert_eq!(mcp_agent_mail_db::write_barrier::active_writer_count(), 0);
+    }
+
     #[test]
     fn gh353_missing_database_recovers_archive_before_writer_handoff() {
         if isolated_bootstrap_cancellation() {
@@ -152,26 +199,15 @@ mod issue353_bootstrap_tests {
         }
         let (scratch, config) = mailbox();
         let storage_root = config.storage_root.as_ref().unwrap();
-        let project = storage_root.join("projects").join("bootstrap-recovery");
-        let agent = project.join("agents").join("Alice");
-        let messages = project.join("messages").join("2026").join("10");
-        std::fs::create_dir_all(&agent).unwrap();
-        std::fs::create_dir_all(&messages).unwrap();
-        std::fs::write(
-            project.join("project.json"),
-            r#"{"slug":"bootstrap-recovery","human_key":"/bootstrap-recovery"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            agent.join("profile.json"),
-            r#"{"name":"Alice","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}"#,
-        )
-        .unwrap();
-        std::fs::write(
-            messages.join("2026-10-28T12-00-00Z__first__1.md"),
-            "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"First\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-10-28T12:00:00Z\",\"attachments\":[]}\n---\n\nfirst body\n",
-        )
-        .unwrap();
+        write_bootstrap_archive(storage_root);
+        // Publish the same cursor ceiling and receipt checkpoint as startup
+        // from an independent source, leaving the live database absent.
+        let seed = scratch.path().join("seed.sqlite3");
+        mcp_agent_mail_db::reconstruct_from_archive(&seed, storage_root).unwrap();
+        let source = mcp_agent_mail_db::CanonicalDbConn::open_file(seed.to_str().unwrap()).unwrap();
+        mcp_agent_mail_db::reconstruct_state::checkpoint_cursor(&source, storage_root).unwrap();
+        mcp_agent_mail_db::recovery_state::ensure_checkpoint(&source, storage_root).unwrap();
+        drop(source);
         let lazy = mcp_agent_mail_db::get_or_create_pool(&config).unwrap();
         let sqlite_path = scratch.path().join("mail.sqlite3");
         assert!(!sqlite_path.exists());
@@ -1817,6 +1853,18 @@ pub mod tool_util {
     fn acts_for_operator(ctx: &McpContext) -> bool {
         ctx.get_state::<bool>(OPERATOR_ON_BEHALF_STATE_KEY)
             .unwrap_or(false)
+    }
+
+    pub(super) fn reservation_actor(
+        ctx: &McpContext,
+        agent_id: i64,
+    ) -> mcp_agent_mail_db::queries::ReservationActor {
+        use mcp_agent_mail_db::queries::ReservationActor;
+        if acts_for_operator(ctx) {
+            ReservationActor::OperatorFor(agent_id)
+        } else {
+            ReservationActor::Holder(agent_id)
+        }
     }
 
     /// GH#334: record that the acting agent (the caller, never a recipient)
@@ -4328,6 +4376,24 @@ pub fn tool_cluster(tool_name: &str) -> Option<&'static str> {
 pub(crate) mod test_support {
     use std::path::PathBuf;
     use std::sync::Mutex;
+
+    /// Bare `FastMCP` routers return the handler's message on rejection. The
+    /// server's `InstrumentedTool` also serializes the structured error data.
+    /// Replay only rejected, read-only searches through their generated
+    /// handler to check both the router's text and the underlying envelope.
+    pub async fn search_refusal(
+        tool: &impl fastmcp::ToolHandler,
+        ctx: &fastmcp::McpContext,
+        arguments: serde_json::Value,
+        router_text: &str,
+    ) -> serde_json::Value {
+        let fastmcp_core::Outcome::Err(error) = tool.call_async(ctx, arguments).await else {
+            panic!("rejected search must also fail at the handler boundary");
+        };
+        assert_eq!(error.message, router_text);
+        assert_eq!(error.code, fastmcp::McpErrorCode::ToolExecutionError);
+        error.data.expect("structured search error")
+    }
 
     /// Paths of the private mailbox a test runs against.
     pub struct IsolatedMailbox {

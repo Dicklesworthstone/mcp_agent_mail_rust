@@ -4664,8 +4664,10 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
                     .collect();
                 assert_eq!(records.len(), 1, "the CLI persisted this exact identity");
                 let (path, state) = &records[0];
-                let token = state["sender_token"].as_str().expect("saved sender token");
-                assert!(!token.is_empty());
+                let token = state["sender_token"]
+                    .as_str()
+                    .filter(|value| !value.is_empty())
+                    .expect("saved nonempty sender token");
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
@@ -4687,7 +4689,11 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
                         &payload
                     };
                     if show_token {
-                        assert!(payload["registration_token"] == token);
+                        assert!(
+                            payload["registration_token"]
+                                .as_str()
+                                .is_some_and(|echo| echo == token)
+                        );
                     } else {
                         assert!(payload.get("registration_token").is_none());
                         assert_eq!(payload["registration_token_returned"], false);

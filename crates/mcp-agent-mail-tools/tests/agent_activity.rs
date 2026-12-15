@@ -263,6 +263,25 @@ async fn send_ack_required(ctx: &McpContext, project: &str, from: &str, to: &str
         .expect("message id")
 }
 
+async fn grant_lease(ctx: &McpContext, project: &str, path: &str, key: Option<&str>) -> i64 {
+    let granted: Value = serde_json::from_str(
+        &file_reservation_paths(
+            ctx,
+            project.to_string(),
+            "BlueLake".to_string(),
+            vec![path.to_string()],
+            Some(3600),
+            Some(true),
+            None,
+            key.map(str::to_string),
+        )
+        .await
+        .expect("file_reservation_paths"),
+    )
+    .expect("grant JSON");
+    granted["granted"][0]["id"].as_i64().expect("lease id")
+}
+
 #[test]
 fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
     run_with_storage(|cx| async move {
@@ -279,24 +298,12 @@ fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
         // BlueLake has done nothing itself, so its next touch is due: a
         // regression that touched it here would write, not be throttled.
         age_agent(&cx, "BlueLake", 7).await;
-        let granted: Value = serde_json::from_str(
-            &file_reservation_paths(
-                &operator,
-                project.clone(),
-                "BlueLake".to_string(),
-                vec!["src/lib.rs".to_string()],
-                Some(3600),
-                Some(true),
-                None,
-                None,
-            )
-            .await
-            .expect("file_reservation_paths"),
-        )
-        .expect("file_reservation_paths JSON");
-        let reservation_id = granted["granted"][0]["id"]
-            .as_i64()
-            .expect("reservation id");
+        let idle = activity(&cx, "BlueLake").await;
+        let reservation_id = grant_lease(&operator, &project, "src/lib.rs", None).await;
+        assert_eq!(activity(&cx, "BlueLake").await, idle, "operator grant");
+        let keyed_id =
+            grant_lease(&operator, &project, "src/other.rs", Some("operator-grant")).await;
+        assert_eq!(activity(&cx, "BlueLake").await, idle, "keyed grant");
         renew_file_reservations(
             &operator,
             project.clone(),
@@ -307,6 +314,7 @@ fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
         )
         .await
         .expect("renew_file_reservations");
+        assert_eq!(activity(&cx, "BlueLake").await, idle, "operator renewal");
         release_file_reservations(
             &operator,
             project.clone(),
@@ -316,6 +324,7 @@ fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
         )
         .await
         .expect("release_file_reservations");
+        assert_eq!(activity(&cx, "BlueLake").await, idle, "operator release");
         mark_message_read(
             &operator,
             project.clone(),
@@ -324,6 +333,7 @@ fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
         )
         .await
         .expect("mark_message_read");
+        assert_eq!(activity(&cx, "BlueLake").await, idle, "operator read");
         acknowledge_message(
             &operator,
             project.clone(),
@@ -355,6 +365,24 @@ fn operator_actions_on_an_agents_behalf_are_not_its_activity() {
             active > inception + 6 * DAY_MICROS,
             "BlueLake acknowledging its own mail must move its last_active_ts"
         );
+
+        // The actor's optional touch is now throttled. Its own lease writes
+        // must still record durable activity inside the grant/renew transaction.
+        age_agent(&cx, "BlueLake", 7).await;
+        renew_file_reservations(
+            &ctx,
+            project.clone(),
+            "BlueLake".to_string(),
+            Some(600),
+            None,
+            Some(vec![keyed_id]),
+        )
+        .await
+        .expect("holder renewal");
+        assert!(activity(&cx, "BlueLake").await.1 > inception + 6 * DAY_MICROS);
+        age_agent(&cx, "BlueLake", 7).await;
+        grant_lease(&ctx, &project, "src/holder.rs", None).await;
+        assert!(activity(&cx, "BlueLake").await.1 > inception + 6 * DAY_MICROS);
     });
 }
 
