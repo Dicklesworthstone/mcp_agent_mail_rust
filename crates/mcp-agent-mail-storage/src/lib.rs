@@ -5628,13 +5628,7 @@ fn wbq_execute_op_inner_admitted(
             agent_json,
         } => {
             let archive = ensure_archive(config, project_slug)?;
-            write_agent_profile_admitted(
-                &archive,
-                config,
-                agent_json,
-                mutation,
-                profile_admission,
-            )
+            write_agent_profile_admitted(&archive, config, agent_json, mutation, profile_admission)
         }
         WriteOp::FileReservation {
             project_slug,
@@ -12791,7 +12785,8 @@ fn with_profile_publication<T>(
         {
             **deferred = true;
             #[cfg(test)]
-            if let Some(hook) = PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| slot.borrow_mut().take()) {
+            if let Some(hook) = PROFILE_PROJECT_BUSY_TEST_HOOK.with(|slot| slot.borrow_mut().take())
+            {
                 hook();
             }
         }
@@ -32254,7 +32249,8 @@ mod tests {
                 assert!(Instant::now() < deadline, "another project did not publish");
                 std::thread::sleep(Duration::from_millis(2));
             }
-            let value: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+            let value: serde_json::Value =
+                serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
             assert_eq!(value["name"], name);
         }
         let (before_tx, before_rx) = std::sync::mpsc::sync_channel(1);
@@ -32276,7 +32272,10 @@ mod tests {
         let signal = config
             .notifications_signals_dir
             .join("projects/deferred-profile/agents/BlueLake.signal");
-        assert!(!signal.exists(), "the same-project successor overtook its profile");
+        assert!(
+            !signal.exists(),
+            "the same-project successor overtook its profile"
+        );
         assert!(!busy.root.join("agents/BlueLake/profile.json").exists());
         assert!((2..=3).contains(&depth.load(Ordering::Relaxed)));
         assert_eq!(wbq_stats().drained, 2);
@@ -32298,7 +32297,10 @@ mod tests {
         );
         worker.join().unwrap();
         assert!(signal.is_file());
-        assert!(broken.is_dir(), "the actual failed artifact remains unrepaired");
+        assert!(
+            broken.is_dir(),
+            "the actual failed artifact remains unrepaired"
+        );
         assert_eq!(depth.load(Ordering::Relaxed), 0);
         assert_eq!(wbq_stats().drained, 5);
         assert_eq!(wbq_stats().unrecoverable_errors, 1);

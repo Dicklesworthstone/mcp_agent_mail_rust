@@ -11,13 +11,43 @@ import tempfile
 import unittest
 
 from scripts.check_stdio_mailbox import (
-    CONTACT, LEASE, check_ids, check_initial_state, check_tooling, contains_credential,
-    empty_recovery_state, inspect_store, inventory, read_catalog, record_startup, select_command,
-    verify_sql_state,
+    CONTACT, LEASE, call_suppressed, check_ids, check_initial_state, check_tooling,
+    contains_credential, empty_recovery_state, inspect_store, inventory, read_catalog,
+    record_startup, select_command, supports_suppression, verify_omission, verify_sql_state,
 )
 
 
 class ToolingInspectorTests(unittest.TestCase):
+    def test_same_version_wrong_operation_or_schema_refuses_before_registration(self):
+        dispatched = []
+
+        def call(tool, **args):
+            dispatched.append((tool, args))
+
+        def build(option):
+            return {"version": "0.3.41", "tools": [
+                {"name": name, "inputSchema": {"properties": properties}}
+                for name, properties in [
+                    ("create_agent_identity", {"return_registration_token": {"type": "boolean"}}),
+                    ("register_agent", option),
+                ]
+            ]}
+
+        for spec in [None, {}, {"type": "string"}, {"type": ["boolean", "string"]},
+                     {"type": "boolean", "enum": [True]}, {"type": "boolean", "const": True}]:
+            props = {} if spec is None else {"return_registration_token": spec}
+            page = build(props)
+            catalog = read_catalog(lambda _: page)
+            self.assertTrue(supports_suppression(catalog, "create_agent_identity"))
+            for name in ("register_agent", "macro_start_session"):
+                with self.assertRaisesRegex(AssertionError, "suppression unavailable"):
+                    call_suppressed(call, catalog, name, program="codex-cli")
+            self.assertFalse(dispatched)
+        page = build({"return_registration_token": {"type": ["boolean", "null"]}})
+        call_suppressed(call, read_catalog(lambda _: page), "register_agent", program="codex-cli")
+        self.assertEqual(dispatched, [("register_agent", {"program": "codex-cli",
+                                                          "return_registration_token": False})])
+
     def test_catalog_rejects_cycles_and_duplicate_tool_names(self):
         def page(name, cursor):
             return {"tools": [{"name": name, "inputSchema": {}}], "nextCursor": cursor}
@@ -265,3 +295,19 @@ class MailboxInspectorTests(unittest.TestCase):
         self.assertTrue(contains_credential({"structuredContent": sentinel}))
         self.assertTrue(contains_credential({"content": [{"text": json.dumps(sentinel)}]}))
         self.assertFalse(contains_credential({"registration_token_returned": False}))
+
+    def test_nested_opt_out_checks_every_representation_without_logging_the_secret(self):
+        public = {"agent": {"registration_token_returned": False}}
+        reply = {"content": [{"text": json.dumps(public)}]}
+        verify_omission("macro_start_session", reply, public)
+        for missing in ({}, {"registration_token_returned": False},
+                        {"agent": {"registration_token_returned": 0}}):
+            with self.assertRaisesRegex(AssertionError, "marker"):
+                verify_omission("macro_start_session", reply, missing)
+        secret = secrets.token_hex(32)
+        hidden = {"agent": {"registration_token": secret}}
+        for extra in (hidden, json.dumps(hidden), json.dumps(json.dumps(hidden)),
+                      f"registration_token={secret}"):
+            with self.assertRaisesRegex(AssertionError, "unexpected credential") as caught:
+                verify_omission("macro_start_session", dict(reply, structuredContent=extra), public)
+            self.assertNotIn(secret, str(caught.exception))

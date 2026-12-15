@@ -24,20 +24,36 @@ Inspect the entry for the exact operation you intend to call.
 |---|---|
 | Register or update an agent | Inspect `register_agent` → `inputSchema.properties` for `return_registration_token`. Only request suppression if advertised. |
 | Allocate a new identity | Check `create_agent_identity` independently. It cannot update an existing agent. |
+| Start a session or prepare a thread | Check `macro_start_session` or `macro_prepare_thread` directly. The omission marker lives under `agent`. |
 | Rotate or revoke a token | Look up `rotate_agent_token` and `revoke_agent_token` separately. Both require the current credential. Use a private channel. |
 
+Require a boolean option that accepts `false` for the exact operation.
 When available, send `return_registration_token: false`. Before displaying
 anything, verify that `registration_token_returned` is false and the result
 contains no `registration_token`. Allowlist the fields you display. A successful
 call can silently ignore an unknown option. If the option is absent, use a
 trusted private response channel or decline the call. Disable raw RPC logging.
-Check `am agents register --help` and `am agents create --help` separately
-for `--show-token` before relying on private output defaults.
+Check `am agents register --help`, `am agents create --help`,
+`am macros start-session --help` and `am macros prepare-thread --help`
+separately for `--show-token` before relying on private output defaults.
 
 Probe `resource://agents/<project-slug>?unread=false&format=json` on a populated
 roster. A server returning `unread_count` ignored the option. Check
 `am inbox-events --help` for `--timeout-seconds` before using it and persist
-`next_cursor` only after processing the page.
+`next_cursor` only after processing the page. The signed Linux x86-64 GNU
+v0.3.41 release ignored `unread=false` and lacked the timeout flag.
+
+Run these checks from the repository against a trusted pair on your PATH.
+Each command creates isolated synthetic mailboxes and keeps its raw responses
+private. The reports identify the executable by SHA-256. To test a particular
+artifact, set `AM_EXPECT_BINARY_SHA256` to the verified digest of that
+executable for its invocation. An unsupported operation fails the check.
+
+```bash
+python3 -B scripts/check_stdio_mailbox.py --identity "$(command -v mcp-agent-mail)"
+python3 -B scripts/check_stdio_mailbox.py --identity "$(command -v mcp-agent-mail)" serve
+python3 -B scripts/check_stdio_mailbox.py --identity "$(command -v am)" serve-stdio
+```
 
 ### Preserve a recoverable mailbox
 

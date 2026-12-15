@@ -608,7 +608,10 @@ fn embedded_metadata_waits_for_a_short_publication_but_defers_behind_a_stalled_o
         let path = config.storage_root.join("projects/project/project.json");
         let publish = || publish_mailbox_project_metadata(cx, &archive, config, &project);
         let refusal = while_publication_fence_is_held(publish).unwrap_err();
-        assert!(matches!(refusal, crate::StorageError::LockContention { .. }));
+        assert!(matches!(
+            refusal,
+            crate::StorageError::LockContention { .. }
+        ));
         assert!(!path.exists());
         assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
 

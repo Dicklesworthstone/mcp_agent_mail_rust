@@ -2416,6 +2416,9 @@ pub struct AgentResponse {
     /// `sender_token` when sending messages to prove ownership of this agent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub registration_token: Option<String>,
+    /// Explicit opt-out survives nested macro responses. Absent by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_token_returned: Option<bool>,
     /// Retirement timestamp, when the identity is temporarily inactive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retired_at: Option<String>,
@@ -3254,7 +3257,7 @@ pub async fn register_agent(
     registration_proof: Option<String>,
     return_registration_token: Option<bool>,
 ) -> McpResult<String> {
-    let response = register_agent_with_token_policy(
+    register_agent_with_token_policy(
         ctx,
         project_key,
         program,
@@ -3267,19 +3270,9 @@ pub async fn register_agent(
         tmux_socket_path,
         registration_proof,
         TokenPolicy::Rotate,
+        return_registration_token.unwrap_or(true),
     )
-    .await?;
-    if return_registration_token.unwrap_or(true) {
-        return Ok(response);
-    }
-    let mut value: serde_json::Value = serde_json::from_str(&response)
-        .map_err(|error| McpError::internal_error(format!("JSON error: {error}")))?;
-    if let Some(agent) = value.as_object_mut() {
-        agent.remove("registration_token");
-        agent.insert("registration_token_returned".to_string(), json!(false));
-    }
-    serde_json::to_string(&value)
-        .map_err(|error| McpError::internal_error(format!("JSON error: {error}")))
+    .await
 }
 
 /// What a registration does to an existing agent's registration token.
@@ -3310,6 +3303,7 @@ pub(crate) async fn register_agent_with_token_policy(
     tmux_socket_path: Option<String>,
     registration_proof: Option<String>,
     token_policy: TokenPolicy,
+    echo_token: bool,
 ) -> McpResult<String> {
     use mcp_agent_mail_core::models::{detect_agent_name_mistake, generate_agent_name};
 
@@ -3712,10 +3706,10 @@ Check that all parameters have valid values."
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        // Empty means generation or persistence failed above; serialize null
-        // (the documented Optional) rather than Some("") so clients cannot
-        // store a blank token and get silently downgraded to unverified.
-        registration_token: (!registration_token.is_empty()).then_some(registration_token),
+        // A kept or unpersisted credential must never reach the caller.
+        registration_token: (echo_token && !registration_token.is_empty())
+            .then_some(registration_token),
+        registration_token_returned: (!echo_token).then_some(false),
         retired_at: row.retired_at.map(micros_to_iso),
         deregistered_at: None,
     };
@@ -4045,24 +4039,15 @@ Choose a different name (or omit the name to auto-generate one)."
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
-        // Same contract as register_agent: no persisted token → null.
         registration_token: (echo_token && !registration_token.is_empty())
             .then_some(registration_token),
+        registration_token_returned: (!echo_token).then_some(false),
         retired_at: row.retired_at.map(micros_to_iso),
         deregistered_at: None,
     };
 
-    if echo_token {
-        serde_json::to_string(&response)
-            .map_err(|e| McpError::internal_error(format!("JSON error: {e}")))
-    } else {
-        let mut value = serde_json::to_value(&response)
-            .map_err(|e| McpError::internal_error(format!("JSON error: {e}")))?;
-        // Python-parity marker: the caller opted out of the token echo.
-        value["registration_token_returned"] = serde_json::Value::Bool(false);
-        serde_json::to_string(&value)
-            .map_err(|e| McpError::internal_error(format!("JSON error: {e}")))
-    }
+    serde_json::to_string(&response)
+        .map_err(|e| McpError::internal_error(format!("JSON error: {e}")))
 }
 
 fn credential_authentication_error(agent_name: &str) -> McpError {
@@ -4577,6 +4562,7 @@ pub async fn whois(
                 .collect(),
             // Never expose registration_token in whois responses
             registration_token: None,
+            registration_token_returned: None,
             retired_at: agent_row.retired_at.map(micros_to_iso),
             deregistered_at: deregistered_at.map(micros_to_iso),
         },
@@ -4911,6 +4897,7 @@ mod tests {
             None,
             None,
             token_policy,
+            true,
         )
         .await
     }
@@ -7167,6 +7154,7 @@ mod tests {
                 .map(|s| (*s).to_string())
                 .collect(),
             registration_token: None,
+            registration_token_returned: None,
             retired_at: None,
             deregistered_at: None,
         };
@@ -7198,6 +7186,7 @@ mod tests {
                 .map(|s| (*s).to_string())
                 .collect(),
             registration_token: None,
+            registration_token_returned: None,
             retired_at: None,
             deregistered_at: None,
         };
@@ -7227,6 +7216,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },
@@ -7266,6 +7256,7 @@ mod tests {
                     .map(|s| (*s).to_string())
                     .collect(),
                 registration_token: None,
+                registration_token_returned: None,
                 retired_at: None,
                 deregistered_at: None,
             },

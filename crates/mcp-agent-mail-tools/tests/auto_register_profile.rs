@@ -1793,6 +1793,7 @@ fn macro_prepare_thread_keeps_the_running_agents_token() {
                 None,
                 None,
                 None,
+                None,
             )
             .await
             .expect("macro_prepare_thread"),

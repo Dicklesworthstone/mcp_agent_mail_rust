@@ -3433,6 +3433,9 @@ pub enum MacroCommand {
         /// TTL for file reservations in seconds.
         #[arg(long, default_value_t = 3600)]
         reserve_ttl: i64,
+        /// Print the newly saved registration token. Use only for private export.
+        #[arg(long)]
+        show_token: bool,
         /// Max inbox messages to fetch.
         #[arg(long, default_value_t = 10)]
         inbox_limit: i32,
@@ -3479,6 +3482,9 @@ pub enum MacroCommand {
         /// Include message bodies in inbox.
         #[arg(long, default_value_t = false)]
         inbox_bodies: bool,
+        /// Print a newly issued registration token. Existing tokens stay private.
+        #[arg(long)]
+        show_token: bool,
         /// Max inbox messages to fetch.
         #[arg(long, default_value_t = 10)]
         inbox_limit: i32,
@@ -44641,30 +44647,41 @@ fn agent_payload_i64(payload: &serde_json::Value, key: &str) -> i64 {
         .unwrap_or_default()
 }
 
-/// The native tool's token has already been saved to private sender state.
-/// Redact before selecting the output format so JSON and TOON are just as
-/// safe to log as the human-readable table (GH#396).
+/// Run after saving private sender state and before selecting any output
+/// format. A macro wraps the registration in an agent object (GH#396).
+fn redact_registration_token(payload: &mut serde_json::Value) {
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("registration_token");
+        if let Some(serde_json::Value::Object(agent)) = object.get_mut("agent") {
+            agent.remove("registration_token");
+            agent.insert("registration_token_returned".into(), false.into());
+        } else {
+            object.insert("registration_token_returned".into(), false.into());
+        }
+    }
+}
+
+fn print_registration_token(agent: &serde_json::Value) {
+    if let Some(token) = agent
+        .get("registration_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.is_empty())
+    {
+        output::kv("Registration Token", token);
+    }
+}
+
 fn render_agent_registration_payload(
     mut payload: serde_json::Value,
     format: output::CliOutputFormat,
     show_token: bool,
 ) {
-    if !show_token && let Some(agent) = payload.as_object_mut() {
-        agent.remove("registration_token");
-        agent.insert(
-            "registration_token_returned".into(),
-            serde_json::Value::Bool(false),
-        );
+    if !show_token {
+        redact_registration_token(&mut payload);
     }
     render_agent_payload(&payload, format);
-    if show_token
-        && format == output::CliOutputFormat::Table
-        && let Some(token) = payload
-            .get("registration_token")
-            .and_then(serde_json::Value::as_str)
-            .filter(|token| !token.is_empty())
-    {
-        output::kv("Registration Token", token);
+    if show_token && format == output::CliOutputFormat::Table {
+        print_registration_token(&payload);
     }
 }
 
@@ -44725,20 +44742,27 @@ fn json_path_array_len(payload: &serde_json::Value, path: &[&str]) -> usize {
 }
 
 fn render_macro_start_session_payload(
-    payload: &serde_json::Value,
+    mut payload: serde_json::Value,
     format: output::CliOutputFormat,
     program: &str,
     model: &str,
+    show_token: bool,
 ) {
-    output::emit_output(payload, format, || {
+    if !show_token {
+        redact_registration_token(&mut payload);
+    }
+    output::emit_output(&payload, format, || {
         output::success(&format!(
             "Session started for project: {}",
-            json_path_string(payload, &["project", "slug"])
+            json_path_string(&payload, &["project", "slug"])
         ));
-        output::kv("Agent", json_path_string(payload, &["agent", "name"]));
+        output::kv("Agent", json_path_string(&payload, &["agent", "name"]));
+        if show_token {
+            print_registration_token(&payload["agent"]);
+        }
         output::kv("Program", program);
         output::kv("Model", model);
-        let reservation_count = json_path_array_len(payload, &["file_reservations", "granted"]);
+        let reservation_count = json_path_array_len(&payload, &["file_reservations", "granted"]);
         if reservation_count > 0 {
             output::kv(
                 "Reservations",
@@ -44747,21 +44771,28 @@ fn render_macro_start_session_payload(
         }
         output::kv(
             "Inbox",
-            &format!("{} message(s)", json_path_array_len(payload, &["inbox"])),
+            &format!("{} message(s)", json_path_array_len(&payload, &["inbox"])),
         );
     });
 }
 
 fn render_macro_prepare_thread_payload(
-    payload: &serde_json::Value,
+    mut payload: serde_json::Value,
     format: output::CliOutputFormat,
+    show_token: bool,
 ) {
-    output::emit_output(payload, format, || {
+    if !show_token {
+        redact_registration_token(&mut payload);
+    }
+    output::emit_output(&payload, format, || {
         output::success(&format!(
             "Thread prepared: {}",
-            json_path_string(payload, &["thread", "thread_id"])
+            json_path_string(&payload, &["thread", "thread_id"])
         ));
-        output::kv("Agent", json_path_string(payload, &["agent", "name"]));
+        output::kv("Agent", json_path_string(&payload, &["agent", "name"]));
+        if show_token {
+            print_registration_token(&payload["agent"]);
+        }
         output::kv("Messages", &payload["thread"]["total_messages"].to_string());
         if let Some(participants) = payload
             .pointer("/thread/summary/participants")
@@ -44790,7 +44821,7 @@ fn render_macro_prepare_thread_payload(
         }
         output::kv(
             "Inbox",
-            &format!("{} message(s)", json_path_array_len(payload, &["inbox"])),
+            &format!("{} message(s)", json_path_array_len(&payload, &["inbox"])),
         );
     });
 }
@@ -44875,6 +44906,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             reserve_paths,
             reserve_reason,
             reserve_ttl,
+            show_token,
             inbox_limit,
             format,
             json,
@@ -44922,7 +44954,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                         &human_key,
                         &payload,
                     )?;
-                    render_macro_start_session_payload(&payload, fmt, &program, &model);
+                    render_macro_start_session_payload(payload, fmt, &program, &model, show_token);
                     return Ok(());
                 }
                 ServerToolCall::Unavailable(message) => {
@@ -44967,12 +44999,13 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                 None,
                 None,
                 None,
+                Some(true),
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
             let payload = parse_tool_json_payload("macro_start_session", &result)?;
             persist_sender_identity_token_from_agent_payload(&server_config, &human_key, &payload)?;
-            render_macro_start_session_payload(&payload, fmt, &program, &model);
+            render_macro_start_session_payload(payload, fmt, &program, &model, show_token);
             Ok(())
         }
 
@@ -44988,6 +45021,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
             examples,
             no_examples,
             inbox_bodies,
+            show_token,
             inbox_limit,
             format,
             json,
@@ -45042,7 +45076,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     &project_key,
                     &payload,
                 )?;
-                render_macro_prepare_thread_payload(&payload, fmt);
+                render_macro_prepare_thread_payload(payload, fmt, show_token);
                 return Ok(());
             }
             if should_register {
@@ -45072,6 +45106,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                     CliError::InvalidArgument("inbox limit exceeds supported range".into())
                 })?),
                 None,
+                Some(true),
             )
             .await
             .map_err(mcp_error_to_cli_error)?;
@@ -45081,7 +45116,7 @@ async fn handle_macros_async(action: MacroCommand) -> CliResult<()> {
                 &project_key,
                 &payload,
             )?;
-            render_macro_prepare_thread_payload(&payload, fmt);
+            render_macro_prepare_thread_payload(payload, fmt, show_token);
             Ok(())
         }
 
@@ -46200,18 +46235,27 @@ mod mail_server_cli_bridge_tests {
         let td = tempfile::tempdir().unwrap();
         let config = config_with_storage_root(td.path());
         // Flat agent object (register_agent shape).
-        let flat = serde_json::json!({ "name": "FlatAgent", "registration_token": "flat-tok" });
+        let mut flat = serde_json::json!({ "name": "FlatAgent", "registration_token": "flat-tok" });
         persist_sender_identity_token_from_agent_payload(&config, "/flat", &flat).unwrap();
+        redact_registration_token(&mut flat);
+        assert!(flat.get("registration_token").is_none());
+        assert_eq!(flat["registration_token_returned"], false);
         assert_eq!(
             load_sender_identity_token(&config, "/flat", "FlatAgent").as_deref(),
             Some("flat-tok")
         );
         // Nested under `agent` (macro_start_session shape).
-        let nested = serde_json::json!({
+        let mut nested = serde_json::json!({
             "agent": { "name": "NestedAgent", "registration_token": "nested-tok" },
+            "registration_token": "unexpected-top-level-token",
             "project": { "slug": "x" }
         });
         persist_sender_identity_token_from_agent_payload(&config, "/nested", &nested).unwrap();
+        redact_registration_token(&mut nested);
+        assert!(nested.get("registration_token").is_none());
+        assert!(nested["agent"].get("registration_token").is_none());
+        assert_eq!(nested["agent"]["registration_token_returned"], false);
+        assert_eq!(nested["project"]["slug"], "x");
         assert_eq!(
             load_sender_identity_token(&config, "/nested", "NestedAgent").as_deref(),
             Some("nested-tok")
@@ -85142,6 +85186,7 @@ startup_timeout_sec = 42
             "--model",
             "--reserve",
             "--inbox-limit",
+            "--show-token",
             "--json",
         ] {
             assert!(

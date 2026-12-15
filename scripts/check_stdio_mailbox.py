@@ -23,6 +23,8 @@ from contextlib import ExitStack, closing, contextmanager
 ATTACHMENT = b"Synthetic delivery attachment\n"
 LEASE = "src/alpha.rs"
 CONTACT = "Contact approved: GreenLake -> RedStone"
+SUPPRESSION_TOOLS = ("register_agent", "create_agent_identity", "macro_start_session",
+                     "macro_prepare_thread", "rotate_agent_token")
 REFUSALS = {
     "missing-parent": (b"does not exist", b"no such file or directory"),
     "directory-alias": (b"symlink", b"not a directory"),
@@ -43,12 +45,22 @@ def contains_credential(value):
         return "registration_token" in value or any(map(contains_credential, value.values()))
     if isinstance(value, list):
         return any(map(contains_credential, value))
-    if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
-        try:
-            return contains_credential(json.loads(value))
-        except ValueError:
-            return "registration_token" in value
+    if isinstance(value, str):
+        if value.lstrip().startswith(("{", "[", '"')):
+            try:
+                return contains_credential(json.loads(value))
+            except ValueError:
+                pass
+        return re.search(r"\bregistration_token\b", value) is not None
     return False
+
+
+def verify_omission(tool, reply, result):
+    require(not contains_credential(reply), "unexpected credential in a private-only reply")
+    nested = tool in ("macro_start_session", "macro_prepare_thread")
+    agent = result.get("agent") if nested else result
+    require(isinstance(agent, dict) and agent.get("registration_token_returned") is False,
+            "token omission marker missing")
 
 
 def record_startup(report, sample):
@@ -224,10 +236,8 @@ def session(command, project, env, report):
                 return None
             require(not reply.get("isError"), f"{tool} failed")
             result = json.loads(reply["content"][0]["text"])
-            if args.get("return_registration_token") is False:
-                require(not contains_credential(reply)
-                        and result.get("registration_token_returned") is False,
-                        "token suppression contract failed")
+            if args.get("return_registration_token") is False or tool == "revoke_agent_token":
+                verify_omission(tool, reply, result)
             return result
 
         info = request("initialize", protocolVersion="2024-11-05", capabilities={},
@@ -253,6 +263,243 @@ def read_catalog(request):
                 "tools/list pagination stopped making progress")
         cursors.add(cursor)
         page = request("tools/list", cursor=cursor)
+
+
+def supports_suppression(catalog, tool):
+    """Accept only the boolean and nullable boolean shapes used by this server."""
+    properties = catalog.get(tool)
+    if not isinstance(properties, dict):
+        return False
+    option = properties.get("return_registration_token")
+    if not isinstance(option, dict) or option.keys() - {"type", "description", "title", "default"}:
+        return False
+    return option.get("type") in ("boolean", ["boolean"], ["boolean", "null"], ["null", "boolean"])
+
+
+def call_suppressed(call, catalog, tool, **args):
+    require(supports_suppression(catalog, tool), f"{tool} suppression unavailable on this build")
+    return call(tool, return_registration_token=False, **args)
+
+
+def check_identity(request, call, catalog, project, report):
+    """Never expose raw replies. Even the legacy negative control stays in memory."""
+    supported = report["suppression"]
+    key = str(project)
+    identity = dict(program="codex-cli", model="test")
+    options = dict(project_key=key, **identity)
+    name = "GreenLake"
+    call("ensure_project", human_key=key)
+    if supported["register_agent"]:
+        first = call_suppressed(call, catalog, "register_agent", name=name, **options)
+        updated = call_suppressed(call, catalog, "register_agent", name=name,
+                                  task_description="updated", **options)
+        require(first["id"] == updated["id"] and updated["task_description"] == "updated",
+                "registration did not update the same agent")
+        report["register_create_update"] = True
+    else:
+        # Separate, private compatibility probe. An old server can accept an
+        # unknown false option and still put a bearer credential in its reply.
+        reply = request("tools/call", name="register_agent",
+                        arguments=dict(name=name, return_registration_token=False, **options))
+        report["legacy_returned_credential"] = contains_credential(reply)
+        report["legacy_rejected"] = bool(reply.get("isError"))
+    if supported["create_agent_identity"]:
+        created = call_suppressed(call, catalog, "create_agent_identity",
+                                  name_hint="RedStone", **options)
+        require(created["name"] == "RedStone", "wrong created agent")
+        report["create_omitted"] = True
+    if supported["macro_start_session"]:
+        session_payload = call_suppressed(call, catalog, "macro_start_session", human_key=key,
+                                          agent_name="BlueLake", **identity)
+        require(session_payload["agent"]["name"] == "BlueLake", "wrong session agent")
+        report["session_omitted"] = True
+    if supported["macro_prepare_thread"]:
+        for register in [True, False]:
+            thread = call_suppressed(call, catalog, "macro_prepare_thread", thread_id="test-thread",
+                                     agent_name="GreenCastle", register_if_missing=register,
+                                     llm_mode=False, **options)
+            require(thread["agent"]["name"] == "GreenCastle", "wrong thread agent")
+        report["thread_omitted"] = True
+    report["revoke_available"] = "revoke_agent_token" in catalog
+    if supported["rotate_agent_token"] and report["revoke_available"]:
+        # Only this private client handles current tokens. Re-register after
+        # suppression so the replacement need not be read from the database.
+        target = dict(project_key=key, agent_name=name)
+        original = call("register_agent", name=name, **options)["registration_token"]
+        rotated = call_suppressed(call, catalog, "rotate_agent_token",
+                                  registration_token=original, **target)
+        require(rotated["token_status"] == "rotated", "rotation failed")
+        current = call("register_agent", name=name, **options)["registration_token"]
+        exported = call("rotate_agent_token", registration_token=current,
+                        return_registration_token=True, **target)
+        token = exported["registration_token"]
+        require(exported["registration_token_returned"] is True and token
+                and token not in (original, current), "missing replacement credential")
+        revoked = call("revoke_agent_token", registration_token=token, **target)
+        require(revoked["token_status"] == "revoked", "revocation failed")
+        report["rotated_and_revoked"] = True
+    require(all(supported.values()) and report["revoke_available"],
+            "incomplete credential operation support")
+
+
+def check_cli_help(executable, project, env, report):
+    flags = {}
+    for command, option in [
+        ("agents register", "--show-token"), ("agents create", "--show-token"),
+        ("macros start-session", "--show-token"), ("macros prepare-thread", "--show-token"),
+        ("agents rotate-token", "--show-token"), ("agents revoke-token", "--agent"),
+        ("inbox-events", "--timeout-seconds"),
+    ]:
+        help_page = subprocess.run([executable, *command.split(), "--help"], cwd=project, env=env,
+                                   capture_output=True, timeout=20)
+        flags[command] = help_page.returncode == 0 and option.encode() in help_page.stdout.split()
+    report["help_flags"] = flags
+    return flags
+
+
+def check_private_cli(executable, project, env, root, report):
+    flags = check_cli_help(executable, project, env, report)
+    states = report["cli_output"] = {}
+    # A bound, non-listening port prevents fallback to an operator's daemon.
+    with socket.socket() as reserved:
+        reserved.bind(("127.0.0.1", 0))
+        local = dict(env, HTTP_HOST="127.0.0.1", HTTP_PORT=str(reserved.getsockname()[1]),
+                     STORAGE_ROOT=str(root), DATABASE_URL=f"sqlite:///{root}/storage.sqlite3",
+                     MESSAGING_FAIL_CLOSED_SEND_PROFILE="true")
+
+        def run(args, **overrides):
+            return subprocess.run([executable, *args, "--project", str(project), "--json"],
+                                  env=dict(local, **overrides), cwd=project,
+                                  capture_output=True, timeout=45)
+
+        def saved(name):
+            records = []
+            for path in (root / ".identity").glob("*.json"):
+                require(not path.is_symlink() and path.stat().st_mode & 0o077 == 0,
+                        "sender state permissions are not private")
+                record = json.loads(path.read_bytes())
+                if record["agent_name"].lower() == name.lower():
+                    records.append(record["sender_token"])
+            require(len(records) == 1 and records[0], "missing private sender credential")
+            return records[0]
+
+        def register(verb, name, label, show=False):
+            args = [*verb.split(), "-n", name, "--program", "codex-cli", "--model", "test"]
+            if verb == "macros prepare-thread":
+                args.extend(["--thread-id", "test-thread"])
+            if show:
+                args.append("--show-token")
+            result = run(args)
+            require(result.returncode == 0, f"{label} failed")
+            payload = json.loads(result.stdout)
+            agent = payload.get("agent", payload)
+            require(agent["name"] == name, f"{label} wrong identity")
+            present = contains_credential(payload)
+            omitted = agent.get("registration_token_returned") is False
+            states[label] = dict(present=present, omitted=omitted)
+            if not flags[verb]:
+                return None
+            token = saved(name)
+            require(present == show and omitted != show and token.encode() not in result.stderr
+                    and (token.encode() in result.stdout) == show
+                    and (not show or agent.get("registration_token") == token),
+                    f"{label} credential output mismatch")
+            return token
+
+        first = register("agents register", "GreenLake", "register")
+        second = register("agents register", "GreenLake", "update")
+        register("agents create", "RedStone", "create")
+        if first and second:
+            require(first != second, "repeat registration did not rotate the token")
+            send = ["mail", "send", "--from", "GreenLake", "--to", "GreenLake",
+                    "--subject", "test", "--body", "test delivery"]
+            denied = run(send, AGENT_MAIL_SENDER_TOKEN=first)
+            accepted = run(send)
+            for result in [denied, accepted]:
+                require(all(t.encode() not in result.stdout + result.stderr for t in (first, second)),
+                        "sender credential visible in send output")
+            require(denied.returncode != 0 and accepted.returncode == 0
+                    and json.loads(accepted.stdout).get("verified_sender") is True,
+                    "stale or persisted sender proof misclassified")
+            report["private_send"] = True
+            register("agents register", "GreenLake", "register_export", True)
+        if flags["agents create"]:
+            register("agents create", "BlueLake", "create_export", True)
+        for verb, name, other in [("start-session", "GreenCastle", "RedLake"),
+                                  ("prepare-thread", "BlueCastle", "RedPeak")]:
+            if flags[f"macros {verb}"]:
+                register(f"macros {verb}", name, verb)
+                register(f"macros {verb}", other, f"{verb}_export", True)
+    require(all(flags.values()), "missing command or option in CLI help")
+
+
+def check_archive(command, project, env, home, root, report):
+    """Restore committed messages from two projects without using the live working tree."""
+    sibling = home / "second"
+    sibling.mkdir()
+    sent = {}
+    with session(command, project, env, report) as (request, call):
+        catalog = read_catalog(request)
+        for location in [project, sibling]:
+            slug = call("ensure_project", human_key=str(location))["slug"]
+            require(slug not in sent, "two projects resolved to one slug")
+            for name in ["GreenLake", "RedStone"]:
+                # A legacy reply stays in the private sink, including on old builds.
+                args = dict(project_key=slug, program="codex-cli", model="test", name=name)
+                if supports_suppression(catalog, "register_agent"):
+                    call_suppressed(call, catalog, "register_agent", **args)
+                else:
+                    call("register_agent", **args)
+            delivery = call("send_message", project_key=slug, sender_name="GreenLake",
+                            to=["RedStone"], subject="Archive probe", body_md=location.name)
+            sent[slug] = (location, delivery["deliveries"][0]["payload"]["id"])
+
+        def roster(unread):
+            uri = f"resource://agents/{slug}?unread={unread}&format=json"
+            payload = request("resources/read", uri=uri)["contents"][0]["text"]
+            return {row["name"]: row for row in json.loads(payload)["agents"]}
+
+        counted, omitted = roster("true"), roster("false")
+        report["unread"] = (counted.keys() == omitted.keys() == {"GreenLake", "RedStone"}
+                            and counted["RedStone"].get("unread_count", 0) > 0
+                            and counted["GreenLake"].get("unread_count") == 0
+                            and all("unread_count" not in agent for agent in omitted.values()))
+
+    def git(directory, *args):
+        return subprocess.check_output(["git", "-C", directory, *args], env=env,
+                                       stderr=subprocess.PIPE, timeout=30).decode().strip()
+
+    restored = home / "restored"
+    require(Path(git(root, "rev-parse", "--show-toplevel")).resolve() == root,
+            "wrong archive top level")
+    commit = git(root, "rev-parse", "HEAD")
+    git(home, "clone", "--quiet", "--no-local", str(root), str(restored))
+    require(git(restored, "rev-parse", "HEAD") == commit, "restore lost archive history")
+    paths = set(git(restored, "ls-tree", "-r", "--name-only", "HEAD").splitlines())
+    require(not (restored / "storage.sqlite3").exists(), "archive unexpectedly includes database")
+    require({path for path in paths if path.endswith("/project.json")}
+            == {f"projects/{slug}/project.json" for slug in sent}, "wrong committed project set")
+    url = (root / "storage.sqlite3").as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(url, uri=True)) as db:
+        for slug, (location, mid) in sent.items():
+            prefix = f"projects/{slug}"
+            top = git(root / prefix, "rev-parse", "--show-toplevel")
+            require(Path(top).resolve() == root, "project has a separate history")
+            metadata = json.loads((restored / prefix / "project.json").read_bytes())
+            require(metadata["human_key"] == str(location), "restored the wrong project")
+            rows = db.execute("SELECT m.body_md FROM messages m JOIN projects p ON p.id=m.project_id "
+                              "WHERE p.slug=? AND m.id=?", (slug, mid)).fetchall()
+            require(rows == [(location.name,)], "database delivery mismatch")
+            for folder in ("messages", "agents/GreenLake/outbox", "agents/RedStone/inbox"):
+                copies = [path for path in paths if path.startswith(f"{prefix}/{folder}/")
+                          and path.endswith(f"__{mid}.md")]
+                require(len(copies) == 1, "missing or duplicate restored message")
+                header, _, body = (restored / copies[0]).read_bytes().partition(b"\n---\n")
+                envelope = json.loads(header.removeprefix(b"---json\n"))
+                require(envelope["id"] == mid and envelope["project_slug"] == slug
+                        and body.strip() == location.name.encode(), "restored message mismatch")
+    report.update(commit=commit, restored_projects=len(sent), shared_history=True)
+    require(report["unread"], "unread projection ignored or wrong counts")
 
 
 def check_tooling(request, catalog, report):
@@ -632,7 +879,8 @@ def check_refusal(command, project, env, root, report):
 
 
 def exercise(command, case, report, full=False):
-    neutral = case in REFUSALS or case in ("cold", "empty", "diagnostic", "diagnostic-damaged")
+    neutral = case in REFUSALS or case in ("cold", "empty", "diagnostic", "diagnostic-damaged",
+                                          "identity", "archive", "cli-private")
     parent = ordinary_parent() if full or neutral else None
     home = Path(tempfile.mkdtemp(prefix="am-session-", dir=parent)).resolve()
     report["fixture"] = home.name
@@ -661,6 +909,12 @@ def exercise(command, case, report, full=False):
             check_refusal(command, project, env, default, report)
             return
         check_initial_state(home, default, not precreate, report)
+        if case == "cli-private":
+            check_private_cli(command[0], project, env, root, report)
+            return
+        if case == "archive":
+            check_archive(command, project, env, home, root, report)
+            return
         if case in ("diagnostic", "diagnostic-damaged"):
             if case == "diagnostic-damaged":
                 (default / "storage.sqlite3").write_bytes(b"invalid fixture" * 300)
@@ -699,10 +953,10 @@ def exercise(command, case, report, full=False):
     with session(command, project, env, report) as (request, call):
         catalog = read_catalog(request)
         report["tools"] = len(catalog)
-        report["suppression"] = {
-            tool: "return_registration_token" in catalog[tool]
-            for tool in ["register_agent", "create_agent_identity"]
-        }
+        report["suppression"] = {tool: supports_suppression(catalog, tool) for tool in SUPPRESSION_TOOLS}
+        if case == "identity":
+            check_identity(request, call, catalog, project, report)
+            return
         identity = dict(program="codex-cli", model="test")
         if case == "deny":
             call("ensure_project", reject=True, human_key=str(project))
@@ -734,9 +988,11 @@ def exercise(command, case, report, full=False):
                         "registration suppression unavailable on this build")
             for name, key in [("GreenLake", str(project)), ("RedStone", slug)]:
                 # Legacy responses stay in this private process and never enter the report.
-                if report["suppression"]["register_agent"]:
-                    identity["return_registration_token"] = False
-                result = call("register_agent", project_key=key, name=name, **identity)
+                if full or report["suppression"]["register_agent"]:
+                    result = call_suppressed(call, catalog, "register_agent", project_key=key,
+                                             name=name, **identity)
+                else:
+                    result = call("register_agent", project_key=key, name=name, **identity)
                 require(result["name"] == name, "unexpected registration")
             send = dict(project_key=slug, sender_name="GreenLake", to=["RedStone"],
                         subject="Citrine", body_md="Synthetic delivery")
@@ -836,19 +1092,28 @@ def select_command(argv):
 def main(argv):
     full = argv[:1] == ["--full"]
     startup = argv[:1] == ["--startup"]
-    if full or startup:
+    identity = argv[:1] == ["--identity"]
+    if full or startup or identity:
         argv = argv[1:]
     if not argv:
-        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup] /path/to/mcp-agent-mail [serve] | /path/to/am serve-stdio")
+        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup|--identity] /path/to/mcp-agent-mail [serve] | /path/to/am serve-stdio")
     command = select_command(argv)
     executable = Path(command[0])
+    before = executable.stat()
     checksum = hashlib.sha256()
     with executable.open("rb") as binary:
         for chunk in iter(lambda: binary.read(1024 * 1024), b""):
             checksum.update(chunk)
     digest = checksum.hexdigest()
+    expected = os.environ.get("AM_EXPECT_BINARY_SHA256")
+    if expected is not None and expected != digest:
+        raise SystemExit("requested binary digest mismatch")
     failures = 0
     cases = [] if startup else ["explicit", "share", "auto", "force", "deny", "fresh"]
+    if identity:
+        cases = ["identity", "archive"]
+        if executable.name == "am":
+            cases.append("cli-private")
     if full:
         cases.append("ordinary")
     if startup or full:
@@ -860,7 +1125,11 @@ def main(argv):
                       transport="http" if command[1:] == ["serve"] else "stdio")
         started = time.monotonic()
         try:
+            require(os.path.samestat(before, executable.stat()), "executable replaced before probe")
             exercise(command, case, report, full)
+            after = executable.stat()
+            require(os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns
+                    and before.st_size == after.st_size, "executable changed during probe")
             report["status"] = "pass"
         except (AssertionError, OSError, ValueError, KeyError, IndexError,
                 TypeError, sqlite3.Error, subprocess.SubprocessError, http.client.HTTPException) as error:
@@ -868,6 +1137,8 @@ def main(argv):
             report["status"] = "fail"
             report["reason"] = str(error) if isinstance(error, AssertionError) else type(error).__name__
         report["seconds"] = round(time.monotonic() - started, 3)
+        if identity:
+            report.pop("fixture", None)
         print(json.dumps(report), flush=True)
     return int(failures != 0)
 

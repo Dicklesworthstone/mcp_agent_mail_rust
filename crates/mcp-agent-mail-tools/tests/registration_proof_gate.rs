@@ -250,6 +250,7 @@ fn disabled_gate_registers_without_proof() {
             None,
             None,
             None,
+            Some(false),
         )
         .await
         .expect("macro_start_session should succeed with gate disabled");
@@ -325,6 +326,7 @@ fn enabled_gate_blocks_every_entry_point_without_proof() {
                 None,
                 None,
                 None,
+                Some(false),
             )
             .await
             .expect_err("macro_start_session must fail closed without proof");
@@ -346,6 +348,7 @@ fn enabled_gate_blocks_every_entry_point_without_proof() {
                 None,
                 None,
                 None,
+                Some(false),
             )
             .await
             .expect_err("macro_prepare_thread must fail closed without proof");
@@ -428,6 +431,7 @@ fn enabled_gate_allows_valid_proof_through_tool_and_macro() {
                 None,
                 None,
                 Some(macro_proof),
+                Some(false),
             )
             .await
             .expect("macro_start_session should succeed with a valid proof");

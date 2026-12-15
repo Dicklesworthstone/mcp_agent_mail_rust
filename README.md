@@ -454,13 +454,18 @@ acknowledge_message(project_key="/abs/path/to/repo", agent_name="BlueLake", mess
 
 ### 3. Use macros for common flows
 
+Before using either registration macro in a visible transcript, check its own
+`tools/list` entry for a boolean `return_registration_token` option. If it
+is missing, use a private response channel or skip the call.
+
 ```
 # Boot a full session (ensure project + register agent + reserve files + fetch inbox)
-macro_start_session(human_key="/abs/path/to/repo", program="claude-code", model="opus-4.6")
+macro_start_session(human_key="/abs/path/to/repo", program="claude-code", model="opus-4.6",
+                    return_registration_token=false)
 
 # Prepare for a thread (fetch context + recent messages)
 macro_prepare_thread(project_key="/abs/path/to/repo", thread_id="FEAT-123",
-                     program="claude-code", model="opus-4.6")
+                     program="claude-code", model="opus-4.6", return_registration_token=false)
 
 # Reserve, work, release cycle
 macro_file_reservation_cycle(project_key="/abs/path/to/repo", agent_name="GreenCastle",
@@ -664,18 +669,20 @@ project and user-level URLs. Use `am setup run` to configure clients separately,
 or `am serve-http --setup` to update detected clients to that launch's endpoint.
 The setup flag can rewrite existing entries; omit it for temporary test servers.
 
-Check `am agents register --help` and `am agents create --help` separately.
-An installed 0.3.41 pair lacked `--show-token` and printed credentials by
-default in JSON. Keep output private on unknown builds. In this checkout,
-`am agents register` and `am agents create` save the registration token privately
-for subsequent `am mail send` calls. Their table, JSON, and TOON output omits the
-token by default; structured output includes `registration_token_returned: false`.
+Check each command's help for `--show-token` before relying on these defaults.
+The signed Linux x86-64 GNU release v0.3.41 and an installed build with the
+same version printed credentials by default in JSON for agent registration
+and creation. Keep output private on unknown builds. In this checkout,
+`am agents register`, `am agents create`, `am macros start-session` and
+`am macros prepare-thread` save newly issued credentials privately for subsequent
+`am mail send` calls. Table, JSON, and TOON output omits the token by default.
+Structured output includes `registration_token_returned: false` on the agent
+object, nested under `agent` for macros.
 Use `--show-token` only when intentionally exporting the credential, for example
 `am agents register --project /abs/path --name BlueLake --program codex-cli --model gpt-5 --json --show-token`.
 Re-registering the same identity rotates its token and updates the CLI's saved
 credential without printing either token. The previous token stops authorizing
-sends. This CLI output policy does not change MCP tool responses or the
-`am macros start-session` response.
+sends. Preparing a thread preserves an existing token, even with `--show-token`.
 
 Use the explicit lifecycle commands to replace or revoke only an existing
 agent's sender credential, preserving its profile, activity timestamps, and mail:
@@ -967,12 +974,14 @@ The original grants remain unchanged; inspect them before making a new attempt.
 **Check the specific operation before a transcript-visible registration.**
 After MCP initialization, use `tools/list` and follow any `nextCursor`.
 Find the exact tool by name and inspect `inputSchema.properties` for
-`return_registration_token`. If missing, decline the call or use a trusted
-private response channel with transcript and raw RPC logging disabled.
-An installed 0.3.41 server accepted the unknown option on `register_agent`
-and still returned credentials. The same server advertised and honored it
-on `create_agent_identity`. Creation cannot update an existing agent.
-Check for `rotate_agent_token` and `revoke_agent_token` individually too.
+a boolean `return_registration_token` option. If missing, decline the call or
+use a trusted private response channel with transcript and raw RPC logging
+disabled. The signed v0.3.41 Linux x86-64 GNU server accepted the unknown
+option on `register_agent` and still returned credentials over stdio and
+HTTP. It advertised and honored the option on `create_agent_identity`.
+Creation cannot update an existing agent.
+Check `macro_start_session`, `macro_prepare_thread`, `rotate_agent_token` and
+`revoke_agent_token` individually too.
 See the [operator checks](docs/OPERATOR_COOKBOOK.md#check-the-connected-build-before-registering).
 
 Omit `name` from `register_agent` (or `name_hint` from `create_agent_identity`)
@@ -1003,8 +1012,10 @@ updates the same identity and returns its original canonical spelling.
 
 In this checkout, both `register_agent` and `create_agent_identity` accept
 `return_registration_token: false` to omit the credential from the MCP result
-and return `registration_token_returned: false`. The default remains `true`.
-The token is still issued and stored; session-bound identities can send without
+and return `registration_token_returned: false`. The two registration macros
+accept the same option and return `agent.registration_token_returned: false`.
+All four operations default to returning newly issued tokens.
+The token is still issued and stored. Session-bound identities can send without
 echoing it when `MESSAGING_SESSION_IDENTITY=true`.
 
 `rotate_agent_token` and `revoke_agent_token` operate on an existing identity
@@ -2423,6 +2434,9 @@ This is what a realistic agent-to-agent coordination flow looks like on the wire
 
 ### 1. Boot a session
 
+First verify that `macro_start_session` advertises boolean token suppression
+in `tools/list`.
+
 ```json
 {"jsonrpc":"2.0","id":"1","method":"tools/call","params":{"name":"macro_start_session","arguments":{
   "human_key":"/data/projects/acme-api",
@@ -2432,6 +2446,7 @@ This is what a realistic agent-to-agent coordination flow looks like on the wire
   "task_description":"Auth refactor",
   "file_reservation_paths":["src/auth/**"],
   "file_reservation_reason":"br-123",
+  "return_registration_token":false,
   "inbox_limit":10
 }}}
 ```
@@ -2441,7 +2456,7 @@ Representative response shape:
 ```json
 {
   "project":{"slug":"data-projects-acme-api","human_key":"/data/projects/acme-api"},
-  "agent":{"name":"BlueLake","program":"codex-cli","model":"gpt-5"},
+  "agent":{"name":"BlueLake","program":"codex-cli","model":"gpt-5","registration_token_returned":false},
   "file_reservations":{"granted":[{"path_pattern":"src/auth/**","exclusive":true}]},
   "inbox":[]
 }

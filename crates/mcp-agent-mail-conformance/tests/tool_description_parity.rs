@@ -270,6 +270,30 @@ fn normalized_property_type(prop: &Value) -> Option<String> {
 }
 
 #[test]
+fn registration_tools_advertise_optional_boolean_suppression_individually() {
+    let _guard = env_lock()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tools = get_rust_tools();
+    for name in [
+        "register_agent",
+        "create_agent_identity",
+        "macro_start_session",
+        "macro_prepare_thread",
+        "rotate_agent_token",
+    ] {
+        let tool = tools.iter().find(|tool| tool.name == name).unwrap();
+        let option = "return_registration_token";
+        assert_eq!(
+            normalized_property_type(&tool.input_schema["properties"][option]).as_deref(),
+            Some("boolean"),
+            "{name}"
+        );
+        assert!(!normalized_required(&tool.input_schema).contains(option));
+    }
+}
+
+#[test]
 fn normalized_property_type_reads_nullable_type_arrays_as_base_type() {
     assert_eq!(
         normalized_property_type(&serde_json::json!({"type": ["integer", "null"]})),

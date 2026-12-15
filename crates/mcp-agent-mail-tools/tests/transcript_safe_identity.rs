@@ -21,10 +21,10 @@ use fastmcp::{CallToolParams, Router};
 use fastmcp_core::SessionState;
 use mcp_agent_mail_core::{Config, config::with_process_env_overrides_for_test};
 use mcp_agent_mail_tools::{
-    CreateAgentIdentity, EnsureProject, RegisterAgent, RevokeAgentToken, RotateAgentToken,
-    SendMessage, create_agent_identity, ensure_project, register_agent, reply_message,
-    retire_agent, revoke_agent_token, rotate_agent_token, send_message, tool_error_code,
-    tool_util::get_db_pool,
+    CreateAgentIdentity, EnsureProject, MacroPrepareThread, MacroStartSession, RegisterAgent,
+    RevokeAgentToken, RotateAgentToken, SendMessage, create_agent_identity, ensure_project,
+    register_agent, reply_message, retire_agent, revoke_agent_token, rotate_agent_token,
+    send_message, tool_error_code, tool_util::get_db_pool,
 };
 use serde_json::{Value, json};
 use std::sync::Mutex;
@@ -413,6 +413,87 @@ fn register_dispatch_can_suppress_token_on_creation_and_update() {
                 assert_eq!(payload["registration_token_returned"], false);
             }
             previous = Some(token);
+        }
+    });
+}
+
+#[test]
+fn macro_dispatch_controls_echo_independently_of_rotation() {
+    run_isolated(|cx| async move {
+        let ctx = McpContext::new(cx, 1);
+        let project = "/tmp/transcript-safe-macros";
+        let router = fastmcp_server::ServerBuilder::new("macro-echo-test", "0")
+            .tool(MacroStartSession)
+            .tool(MacroPrepareThread)
+            .build()
+            .into_router();
+        let mut previous = None;
+        for (start, name, echo, register) in [
+            (true, "BlueLake", Some(false), true),
+            (true, "BlueLake", None, true),
+            (true, "BlueLake", Some(false), true),
+            (false, "BlueLake", Some(false), true),
+            (false, "BlueLake", Some(false), false),
+            (false, "GreenCastle", Some(false), true),
+            (false, "RedStone", Some(true), true),
+        ] {
+            let mut args = json!({"agent_name": name, "program": "codex-cli", "model": "gpt-5"});
+            let tool = if start {
+                args["human_key"] = json!(project);
+                "macro_start_session"
+            } else {
+                args["project_key"] = json!(project);
+                args["thread_id"] = json!("test-thread");
+                args["register_if_missing"] = json!(register);
+                args["llm_mode"] = json!(false);
+                "macro_prepare_thread"
+            };
+            if let Some(echo) = echo {
+                args["return_registration_token"] = json!(echo);
+            }
+            let result = router
+                .handle_tools_call(
+                    &ctx,
+                    CallToolParams {
+                        name: tool.to_string(),
+                        arguments: Some(args),
+                        meta: None,
+                    },
+                    SessionState::new(),
+                    None,
+                    None,
+                )
+                .await
+                .expect("macro dispatch");
+            let text = tool_result_text(&result.content);
+            let payload = parse(&text);
+            let agent = &payload["agent"];
+            assert_eq!(agent["name"], name);
+            let pool = get_db_pool().unwrap();
+            let row = mcp_agent_mail_db::queries::get_agent_by_id_fresh(
+                ctx.cx(),
+                &pool,
+                agent["id"].as_i64().unwrap(),
+            )
+            .await
+            .into_result()
+            .unwrap();
+            let token = row.registration_token.expect("persisted token");
+            assert!(!token.is_empty());
+            if echo == Some(false) {
+                assert!(agent.get("registration_token").is_none());
+                assert_eq!(agent["registration_token_returned"], false);
+                assert!(!text.contains(&token));
+            } else {
+                assert!(agent["registration_token"].as_str() == Some(token.as_str()));
+                assert!(agent.get("registration_token_returned").is_none());
+            }
+            if name == "BlueLake" {
+                if let Some(old) = previous {
+                    assert_eq!(old != token, start, "only session start rotates");
+                }
+                previous = Some(token);
+            }
         }
     });
 }

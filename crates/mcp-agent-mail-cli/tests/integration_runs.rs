@@ -3389,6 +3389,71 @@ fn macros_start_session_json_smoke() {
         value["inbox"].is_array(),
         "expected inbox array in start-session response"
     );
+    assert!(value["agent"].get("registration_token").is_none());
+    assert_eq!(value["agent"]["registration_token_returned"], false);
+}
+
+#[test]
+fn macros_save_tokens_privately_before_rendering_all_formats() {
+    let env = TestEnv::new();
+    let project = env.hostile_repo().to_str().unwrap();
+    let vars = env.isolated_env();
+    let run = |args: &[&str]| run_am_hermetic(&vars, Some(env.hostile_repo()), args);
+    for verb in ["start-session", "prepare-thread"] {
+        for format in ["json", "toon", "table"] {
+            for show in [false, true] {
+                let name = format!("{verb}-{format}-{show}");
+                let mut args = vec![
+                    "macros",
+                    verb,
+                    "--project",
+                    project,
+                    "--program",
+                    "codex-cli",
+                    "--model",
+                    "test",
+                    "--agent-name",
+                    &name,
+                    "--format",
+                    format,
+                ];
+                if verb == "prepare-thread" {
+                    args.extend(["--thread-id", "test-thread"]);
+                }
+                if show {
+                    args.push("--show-token");
+                }
+                let out = run(&args);
+                assert!(out.status.success(), "{verb} failed in {format}");
+                let token = stored_registration_token(&env, &name);
+                assert!(!String::from_utf8_lossy(&out.stderr).contains(&token));
+                assert_eq!(
+                    String::from_utf8_lossy(&out.stdout).contains(&token),
+                    show,
+                    "{verb} in {format}"
+                );
+                if format == "json" && !show {
+                    let value: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    assert!(value["agent"].get("registration_token").is_none());
+                    assert_eq!(value["agent"]["registration_token_returned"], false);
+                }
+                // A second process must be able to use the privately saved
+                // credential even when it was omitted from the macro output.
+                let revoked = run(&[
+                    "agents",
+                    "revoke-token",
+                    "--project",
+                    project,
+                    "--agent",
+                    &name,
+                    "--json",
+                ]);
+                assert!(revoked.status.success(), "missing saved token for {name}");
+                assert!(!String::from_utf8_lossy(&revoked.stdout).contains(&token));
+                assert!(!String::from_utf8_lossy(&revoked.stderr).contains(&token));
+            }
+        }
+    }
 }
 
 #[test]
@@ -4553,12 +4618,17 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
         &format!("sqlite:///{}", forbidden_local_db.display()),
     );
 
-    for command in ["register", "create"] {
+    for (family, command) in [
+        ("agents", "register"),
+        ("agents", "create"),
+        ("macros", "start-session"),
+        ("macros", "prepare-thread"),
+    ] {
         for format in ["table", "json", "toon"] {
             for show_token in [false, true] {
                 let name = format!("output-{command}-{format}-{show_token}");
                 let mut args = vec![
-                    "agents",
+                    family,
                     command,
                     "--project",
                     project,
@@ -4571,6 +4641,9 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
                     "--format",
                     format,
                 ];
+                if command == "prepare-thread" {
+                    args.extend(["--thread-id", "test-thread"]);
+                }
                 if show_token {
                     args.push("--show-token");
                 }
@@ -4608,8 +4681,13 @@ fn agent_registration_real_server_keeps_tokens_private_in_all_output_formats() {
                 assert!(!String::from_utf8_lossy(&out.stderr).contains(token));
                 if format == "json" {
                     let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+                    let payload = if family == "macros" {
+                        &payload["agent"]
+                    } else {
+                        &payload
+                    };
                     if show_token {
-                        assert_eq!(payload["registration_token"], token);
+                        assert!(payload["registration_token"] == token);
                     } else {
                         assert!(payload.get("registration_token").is_none());
                         assert_eq!(payload["registration_token_returned"], false);
@@ -10349,20 +10427,12 @@ fn check_explicit_sender_token_mode(direct_registration: bool) {
     } else {
         &identity["agent"]
     };
-    let registration_token = if direct_registration {
-        assert!(agent.get("registration_token").is_none());
-        assert_eq!(agent["registration_token_returned"], false);
-        let token = stored_registration_token(&env, "BlueLake");
-        assert!(!String::from_utf8_lossy(&registration.stdout).contains(&token));
-        assert!(!String::from_utf8_lossy(&registration.stderr).contains(&token));
-        token
-    } else {
-        agent["registration_token"]
-            .as_str()
-            .expect("real registration token")
-            .to_string()
-    };
+    assert!(agent.get("registration_token").is_none());
+    assert_eq!(agent["registration_token_returned"], false);
+    let registration_token = stored_registration_token(&env, "BlueLake");
     let token = registration_token.as_str();
+    assert!(!String::from_utf8_lossy(&registration.stdout).contains(token));
+    assert!(!String::from_utf8_lossy(&registration.stderr).contains(token));
     let send = [
         "mail",
         "send",

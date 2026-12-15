@@ -8,6 +8,41 @@ mod doc_consistency;
 #[path = "../crates/mcp-agent-mail-conformance/tests/resource_coverage_guard.rs"]
 mod resource_coverage_guard;
 
+#[test]
+fn registration_examples_match_the_live_private_output_controls() {
+    use clap::CommandFactory;
+
+    let cli = mcp_agent_mail_cli::Cli::command();
+    let readme = include_str!("../README.md");
+    let cookbook = include_str!("../docs/OPERATOR_COOKBOOK.md");
+    for (family, verb) in [
+        ("agents", "register"),
+        ("agents", "create"),
+        ("macros", "start-session"),
+        ("macros", "prepare-thread"),
+    ] {
+        let command = cli
+            .find_subcommand(family)
+            .and_then(|cmd| cmd.find_subcommand(verb))
+            .expect("documented registration command");
+        let flag = command
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some("show-token"))
+            .expect("registration must have an explicit export flag");
+        assert!(matches!(flag.get_action(), clap::ArgAction::SetTrue));
+        assert!(cookbook.contains(&format!("am {family} {verb} --help")));
+    }
+    for tool in ["macro_start_session", "macro_prepare_thread"] {
+        let (before, call) = readme
+            .split_once(&format!("{tool}("))
+            .expect("copyable macro example");
+        assert!(before.contains("tools/list"));
+        let (args, _) = call.split_once(')').unwrap();
+        assert!(args.contains("return_registration_token=false"), "{tool}");
+        assert!(cookbook.contains(tool));
+    }
+}
+
 mod container_release_contract {
     use std::fs;
     use std::path::{Path, PathBuf};
