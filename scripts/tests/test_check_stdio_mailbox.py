@@ -166,13 +166,14 @@ class MailboxInspectorTests(unittest.TestCase):
     def test_diagnostics_flag_false_repair_advice_without_logging_private_values(self):
         report = {"case": "permission"}
         sentinel = secrets.token_hex(16)
-        record_startup(report, b'INFO startup_phase_finished phase="database"\n'
+        record_startup(report, b'INFO startup_phase_finished \x1b[3mphase\x1b[0m="database"\n'
                        b'Permission denied. Phase: corrupt_no_lock\n'
                        b'Run am doctor repair --yes\n' + sentinel.encode())
         self.assertTrue(report["diagnosed"])
         self.assertTrue(report["reported_corruption"])
         self.assertTrue(report["unsafe_advice"])
         self.assertEqual(report["phases"], [["database"]])
+        self.assertEqual(report["console_signals"], [["permission denied", "corrupt_no_lock"]])
         self.assertNotIn(sentinel, json.dumps(report))
 
     def test_rejects_executable_outside_trusted_search_path_and_extra_flags(self):

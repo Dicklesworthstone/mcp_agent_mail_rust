@@ -63,10 +63,21 @@ def verify_omission(tool, reply, result):
             "token omission marker missing")
 
 
+def error_signals(sample):
+    text = sample.lower()
+    return [tag for tag in ("timed out", "timeout", "deadline", "pool exhausted",
+                            "busy", "overload", "load shedding", "cancelled", "pressure",
+                            "permission denied", "disk full", "corrupt_no_lock", "panic",
+                            "database is locked", "too many open files", "not initialized")
+            if tag.encode() in text]
+
+
 def record_startup(report, sample):
     # Never persist console bytes, command lines, or RPC error text.
+    sample = re.sub(rb"\x1b\[[0-9;]*m", b"", sample)
     phases = re.findall(rb'startup_phase_finished phase="([a-z-]{1,40})"', sample)
     report.setdefault("phases", []).append([phase.decode("ascii") for phase in phases])
+    report.setdefault("console_signals", []).append(error_signals(sample))
     if report["case"] in REFUSALS:
         text = sample.lower()
         report["diagnosed"] = any(marker in text for marker in REFUSALS[report["case"]])
@@ -234,7 +245,9 @@ def session(command, project, env, report):
                 require(reply.get("isError") and "isolated mailbox" in str(reply),
                         f"{tool} did not refuse a shared write")
                 return None
-            require(not reply.get("isError"), f"{tool} failed")
+            if reply.get("isError"):
+                report["tool_error_signals"] = error_signals(json.dumps(reply).encode())
+                raise AssertionError(f"{tool} failed")
             result = json.loads(reply["content"][0]["text"])
             if args.get("return_registration_token") is False or tool == "revoke_agent_token":
                 verify_omission(tool, reply, result)
@@ -334,7 +347,8 @@ def check_identity(request, call, catalog, project, report):
                         return_registration_token=True, **target)
         token = exported["registration_token"]
         require(exported["registration_token_returned"] is True and token
-                and token not in (original, current), "missing replacement credential")
+                and not any(secrets.compare_digest(token, old) for old in (original, current)),
+                "missing replacement credential")
         revoked = call("revoke_agent_token", registration_token=token, **target)
         require(revoked["token_status"] == "revoked", "revocation failed")
         report["rotated_and_revoked"] = True
@@ -400,17 +414,21 @@ def check_private_cli(executable, project, env, root, report):
             if not flags[verb]:
                 return None
             token = saved(name)
-            require(present == show and omitted != show and token.encode() not in result.stderr
-                    and (token.encode() in result.stdout) == show
-                    and (not show or agent.get("registration_token") == token),
-                    f"{label} credential output mismatch")
+            require(token.encode() not in result.stderr, f"{label} credential in stderr")
+            if show:
+                require(present and not omitted and token.encode() in result.stdout
+                        and secrets.compare_digest(agent.get("registration_token", ""), token),
+                        f"{label} exported the wrong credential")
+            else:
+                require(omitted and not present and token.encode() not in result.stdout,
+                        f"{label} credential output mismatch")
             return token
 
         first = register("agents register", "GreenLake", "register")
         second = register("agents register", "GreenLake", "update")
         register("agents create", "RedStone", "create")
         if first and second:
-            require(first != second, "repeat registration did not rotate the token")
+            require(not secrets.compare_digest(first, second), "repeat registration did not rotate the token")
             send = ["mail", "send", "--from", "GreenLake", "--to", "GreenLake",
                     "--subject", "test", "--body", "test delivery"]
             denied = run(send, AGENT_MAIL_SENDER_TOKEN=first)
