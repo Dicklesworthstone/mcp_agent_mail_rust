@@ -612,27 +612,10 @@ fn embedded_metadata_waits_for_a_short_publication_but_defers_behind_a_stalled_o
         assert!(!path.exists());
         assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
 
-        // Release on an actual waiting publisher, without guessing how long
-        // it takes the caller to reach admission.
-        let (ready_tx, ready_rx) = mpsc::channel();
-        let owner = std::thread::spawn(move || {
-            crate::with_archive_snapshot_publication_fence(|| {
-                ready_tx.send(()).unwrap();
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) == 0 {
-                    assert!(Instant::now() < deadline, "metadata never requested a turn");
-                    std::thread::yield_now();
-                }
-            });
-        });
-        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let result = publish();
-        owner.join().unwrap();
-        result.unwrap();
+        crate::recovery::with_competing_publisher(publish).unwrap();
         let metadata: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(metadata["id"], 101);
         assert_eq!(metadata["human_key"], "/project");
-        assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
     });
 }
 

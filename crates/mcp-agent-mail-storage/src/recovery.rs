@@ -34,6 +34,31 @@ use std::path::Path;
 
 use git2::{ErrorCode, ObjectType, Oid, Repository};
 
+/// In an isolated test, release a real background publisher only when the
+/// foreground repair requests a turn. No sleep determines who wins the fence.
+#[cfg(test)]
+fn with_competing_publisher<T>(publish: impl FnOnce() -> T) -> T {
+    use std::sync::{atomic::Ordering, mpsc};
+    use std::time::{Duration, Instant};
+
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let owner = std::thread::spawn(move || {
+        crate::with_archive_snapshot_publication_fence(|| {
+            ready_tx.send(()).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire) == 0 {
+                assert!(Instant::now() < deadline, "repair never requested a turn");
+                std::thread::yield_now();
+            }
+        });
+    });
+    ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let result = publish();
+    owner.join().unwrap();
+    assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
+    result
+}
+
 /// Observed canonical artifact state, never publication authority. Keep missing
 /// evidence distinct from a read that failed or was never admitted. Reusable
 /// aliases do not replace these observations of the generation-stamped target.

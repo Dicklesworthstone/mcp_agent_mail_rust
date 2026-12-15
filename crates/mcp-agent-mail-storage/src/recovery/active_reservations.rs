@@ -293,9 +293,9 @@ struct Source {
     slug: String,
     generation: String,
     artifact: Value,
-    // Explicit embedded grants need immediate coverage. This scheduling flag
-    // bypasses only maintenance's grace, never lifecycle or source rechecks.
-    admit_recent: bool,
+    // A foreground grant bypasses maintenance's grace and gets one bounded
+    // turn at publication. All lifecycle and identity checks still apply.
+    embedded_grant: bool,
 }
 
 fn invalid(message: impl Into<String>) -> crate::StorageError {
@@ -465,7 +465,7 @@ fn read_source_connection_with_recent(
         agent_id: integer("agent_id")?,
         slug,
         generation: generation.clone(),
-        admit_recent,
+        embedded_grant: admit_recent,
         artifact: json!({
             "id": id, "project": key, "agent": name, "path_pattern": pattern.trim(),
             "exclusive": exclusive != 0, "reason": text("reason")?, "revision": revision,
@@ -566,9 +566,12 @@ fn repair_one(
     // Keep the source lease out of an unbounded archive wait. Use the same
     // native fence and project locks as terminal/message recovery, not a
     // second publication protocol or a detached writer.
-    let mutation = crate::ArchiveMutationGuard::try_begin_repair(&config.storage_root, || {
-        stop.load(Ordering::Acquire) || cx.checkpoint().is_err()
-    })
+    let cancelled = || stop.load(Ordering::Acquire) || cx.checkpoint().is_err();
+    let mutation = if original.embedded_grant {
+        crate::ArchiveMutationGuard::begin_repair(&config.storage_root, cancelled)
+    } else {
+        crate::ArchiveMutationGuard::try_begin_repair(&config.storage_root, cancelled)
+    }
     .map_err(RepairFailure::from)?;
     let archive = crate::ensure_archive(config, &original.slug).map_err(RepairFailure::from)?;
     // The project-lock closure returns StorageError. Retain the classification
@@ -580,7 +583,7 @@ fn repair_one(
         if read_source_connection_with_recent(
             conn.as_ref().expect("retained source connection"),
             original.id,
-            original.admit_recent,
+            original.embedded_grant,
         )
         .map_err(|error| {
             source_transient |= error.transient;
@@ -699,7 +702,7 @@ fn repair_one(
         if read_source_connection_with_recent(
             conn.as_ref().expect("retained source connection"),
             original.id,
-            original.admit_recent,
+            original.embedded_grant,
         )
         .map_err(|error| {
             source_transient |= error.transient;
@@ -1296,12 +1299,19 @@ mod tests {
 
     #[test]
     fn active_checkout_contention_revalidates_release_renewal_and_generation() {
-        for change in [
+        for (index, change) in [
             "INSERT INTO file_reservation_releases(reservation_id,released_ts) VALUES(401,5000000)",
             "UPDATE file_reservations SET expires_ts=expires_ts+1000000 WHERE id=401",
             "UPDATE file_reservations SET revision=revision+1 WHERE id=401",
             "UPDATE db_identity SET generation_id='ccdd' WHERE singleton=0",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // Each child owns one independent database and runs only its change.
+            if isolated(Some(index)) {
+                continue;
+            }
             checkout_contention(Some(change), false);
         }
     }
@@ -1443,10 +1453,10 @@ mod tests {
             );
             assert!(!target(config).exists());
 
-            assert_eq!(
-                reconcile_mailbox_reservation(cx, pool, config, &captured, "aabb").unwrap(),
-                Some(true)
-            );
+            let publication = crate::recovery::with_competing_publisher(|| {
+                reconcile_mailbox_reservation(cx, pool, config, &captured, "aabb")
+            });
+            assert_eq!(publication.unwrap(), Some(true));
             let bytes = fs::read(target(config)).unwrap();
             let artifact: Value = serde_json::from_slice(&bytes).unwrap();
             assert_eq!(artifact["id"], 401);
