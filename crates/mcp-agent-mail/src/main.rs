@@ -764,7 +764,7 @@ fn main() {
         None => {
             // Default: start MCP server in stdio mode
             if let Err(err) = mcp_agent_mail_cli::prepare_runtime_server_startup(&config) {
-                tracing::error!("startup preparation failed: {err}");
+                eprintln!("Startup preparation failed: {err}");
                 std::process::exit(1);
             }
             tracing::info!("Starting MCP Agent Mail server (stdio mode)");
@@ -877,7 +877,8 @@ fn main() {
             }
 
             if let Err(err) = mcp_agent_mail_cli::prepare_runtime_server_startup(&config) {
-                tracing::error!("startup preparation failed: {err}");
+                // The TUI log sink may be suppressed before the console exists.
+                eprintln!("Startup preparation failed: {err}");
                 std::process::exit(1);
             }
             // Build and display startup diagnostics

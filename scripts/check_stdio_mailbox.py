@@ -6,6 +6,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import select
 import shutil
@@ -16,12 +17,20 @@ import sys
 import tempfile
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 
 
 ATTACHMENT = b"Synthetic delivery attachment\n"
 LEASE = "src/alpha.rs"
 CONTACT = "Contact approved: GreenLake -> RedStone"
+REFUSALS = {
+    "missing-parent": (b"does not exist", b"no such file or directory"),
+    "directory-alias": (b"symlink", b"not a directory"),
+    "permission": (b"permission denied", b"read-only", b"not writable"),
+    "inaccessible": (b"permission denied", b"access denied"),
+    "locked": (b"[db-lock]", b"exclusively locked"),
+    "damaged": (b"corrupt", b"not a database", b"integrity check failed", b"malformed"),
+}
 
 
 def require(condition, message):
@@ -42,12 +51,34 @@ def contains_credential(value):
     return False
 
 
+def record_startup(report, sample):
+    # Never persist console bytes, command lines, or RPC error text.
+    phases = re.findall(rb'startup_phase_finished phase="([a-z-]{1,40})"', sample)
+    report.setdefault("phases", []).append([phase.decode("ascii") for phase in phases])
+    if report["case"] in REFUSALS:
+        text = sample.lower()
+        report["diagnosed"] = any(marker in text for marker in REFUSALS[report["case"]])
+        report["unsafe_advice"] = any(marker in text for marker in (
+            b"doctor repair --yes", b"kill ", b"stop the process holding",
+        ))
+        report["reported_corruption"] = b"corrupt_no_lock" in text
+
+
 @contextmanager
 def stdio_exchange(command, project, env, report):
     process = subprocess.Popen(
         command, cwd=project, env=env, stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
     )
+    sample = bytearray()
+
+    def drain():
+        while chunk := process.stderr.read(16384):
+            if len(sample) < 65536:
+                sample.extend(chunk)
+
+    reader = threading.Thread(target=drain, daemon=True)
+    reader.start()
 
     def exchange(payload):
         process.stdin.write(json.dumps(payload).encode() + b"\n")
@@ -65,6 +96,10 @@ def stdio_exchange(command, project, env, report):
         process.stdin.close()
         exit_code = process.wait(timeout=30)
         process.stdout.close()
+        reader.join(timeout=2)
+        require(not reader.is_alive(), "stdio diagnostics did not drain")
+        process.stderr.close()
+        record_startup(report, sample)
         report.setdefault("exits", []).append(exit_code)
         require(exit_code == 0, f"stdio exit {exit_code}")
 
@@ -104,11 +139,13 @@ def http_exchange(command, project, env, report):
         os.close(slave)
 
     read_errors = []
+    sample = bytearray()
 
     def drain():
         try:
-            while os.read(terminal, 65536):
-                pass
+            while chunk := os.read(terminal, 16384):
+                if len(sample) < 65536:
+                    sample.extend(chunk)
         except OSError as error:
             # A closed PTY reports EIO on Linux.
             if error.errno != errno.EIO:
@@ -160,8 +197,9 @@ def http_exchange(command, project, env, report):
             report.setdefault("exits", []).append(code)
             require(code == 0, f"HTTP exit {code}")
         finally:
-            os.close(terminal)
             reader.join(timeout=2)
+            os.close(terminal)
+            record_startup(report, sample)
             require(not reader.is_alive() and not read_errors, "HTTP console did not drain")
 
 
@@ -195,6 +233,7 @@ def session(command, project, env, report):
         info = request("initialize", protocolVersion="2024-11-05", capabilities={},
                        clientInfo=dict(name="mailbox-test", version="1"))
         report["version"] = info["serverInfo"]["version"]
+        report["first_response"] = "initialize"
         exchange(dict(jsonrpc="2.0", method="notifications/initialized"))
         yield request, call
 
@@ -432,15 +471,96 @@ def check_inbox(call, slug, message_id, report, layer):
             check_ids(report, layer, actual, report["ids"]["inbox"])
 
 
+def check_initial_state(home, root, fresh, report):
+    parents = [home / "data", root.parent, root]
+    modes = {str(p.relative_to(home)): p.lstat().st_mode & 0o777 for p in parents if p.exists()}
+    report["initial_modes"] = modes
+    if fresh:
+        require(not modes and not any(p.is_symlink() for p in parents),
+                "fresh fixture already contains a mailbox parent")
+    else:
+        require(root.is_dir() and not root.is_symlink() and not any(root.iterdir()),
+                "expected an empty mailbox")
+
+
+def snapshot(root):
+    if not root.exists() and not root.is_symlink():
+        return {}
+    state = {}
+    for path in [root, *root.rglob("*")]:
+        item = {"mode": oct(path.lstat().st_mode & 0o777)}
+        if path.is_symlink():
+            item["link"] = str(path.readlink())
+        elif path.is_file():
+            item["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        state[str(path.relative_to(root))] = item
+    return state
+
+
+def check_refusal(command, project, env, root, report):
+    import fcntl
+
+    case = report["case"]
+    db = root / "storage.sqlite3"
+    home = Path(env["HOME"])
+    with ExitStack() as stack:
+        if case == "missing-parent":
+            env.update(STORAGE_ROOT=str(root), DATABASE_URL=f"sqlite:///{home}/missing/mail.sqlite3")
+        elif case == "directory-alias":
+            root.parent.mkdir(parents=True)
+            root.symlink_to(home / "missing", target_is_directory=True)
+        elif case in ("permission", "inaccessible"):
+            require(os.geteuid() != 0, "permission probe requires a non-root process")
+            if case == "permission":
+                root.chmod(0o500)
+        elif case == "locked":
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE owner_marker (id INTEGER)")
+            owner = stack.enter_context(db.open("rb"))
+            fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif case == "damaged":
+            db.write_bytes(b"invalid fixture" * 300)
+        before = snapshot(root)
+        report["before"] = before
+        if case == "inaccessible":
+            ancestor_mode = root.parent.stat().st_mode & 0o777
+            root.parent.chmod(0)
+        try:
+            with session(command, project, env, report):
+                raise AssertionError("unsafe mailbox reached initialize")
+        except (AssertionError, BrokenPipeError, ConnectionResetError):
+            if report.get("exits") != [1] or "first_response" in report:
+                raise
+        finally:
+            if case == "inaccessible":
+                observed = root.parent.stat().st_mode & 0o777
+                root.parent.chmod(ancestor_mode)
+                require(observed == 0, "startup changed ancestor permissions")
+        report["first_response"] = "refused"
+        after = snapshot(root)
+        report["added"] = sorted(after.keys() - before.keys())
+        report["changed"] = sorted(p for p, state in before.items() if after.get(p) != state)
+        require(not report["changed"], "startup changed the original fixture")
+        # Genuine damage may create diagnostic evidence and a durable breaker.
+        if case != "damaged":
+            require(not report["added"] and not (home / "missing").exists(),
+                    "startup created artifacts before refusal")
+            require(not report["reported_corruption"], "preflight error misreported as corruption")
+        require(report["diagnosed"], "startup did not explain the refusal")
+        require(not report["unsafe_advice"], "unsafe remediation advice")
+
+
 def exercise(command, case, report, full=False):
-    home = Path(tempfile.mkdtemp(prefix="am-session-", dir=ordinary_parent() if full else None)).resolve()
+    neutral = case in REFUSALS or case in ("cold", "empty", "diagnostic", "diagnostic-damaged")
+    parent = ordinary_parent() if full or neutral else None
+    home = Path(tempfile.mkdtemp(prefix="am-session-", dir=parent)).resolve()
     report["fixture"] = home.name
-    scratch = home / "scratch" if full else home
+    scratch = home / "scratch" if full or neutral else home
     ordinary = home / "ordinary"
     temporary = scratch / "alpha"
     temporary.mkdir(parents=True)
     ordinary.mkdir()
-    project = ordinary if case == "ordinary" else temporary
+    project = ordinary if case == "ordinary" or neutral else temporary
     default = home / "data/mcp-agent-mail/git_mailbox_repo"
     private = home / "private"
     root = default
@@ -449,17 +569,34 @@ def exercise(command, case, report, full=False):
                AM_NO_UPDATE_CHECK="1", GIT_CONFIG_NOSYSTEM="1")
     for key in ["DATA", "CONFIG", "STATE", "CACHE"]:
         env[f"XDG_{key}_HOME"] = str(home / key.lower())
-    if case != "fresh":
+    precreate = case not in ("fresh", "cold", "directory-alias", "diagnostic")
+    if precreate:
         default.mkdir(parents=True)
-    require(default.exists() == (case != "fresh"), "incorrect initial mailbox state")
+    require(default.exists() == precreate, "incorrect initial mailbox state")
     report["preexisting_default"] = default.exists()
+    if neutral:
+        report["fixture"] = str(home)
+        if case in REFUSALS:
+            check_refusal(command, project, env, default, report)
+            return
+        check_initial_state(home, default, not precreate, report)
+        if case in ("diagnostic", "diagnostic-damaged"):
+            if case == "diagnostic-damaged":
+                (default / "storage.sqlite3").write_bytes(b"invalid fixture" * 300)
+            before = snapshot(home / "data")
+            diagnostic = subprocess.run([command[0], "doctor", "locks", "--json"], cwd=project,
+                                        env=env, capture_output=True, check=True, timeout=30)
+            require(isinstance(json.loads(diagnostic.stdout), dict), "missing diagnostic response")
+            report["exits"] = [diagnostic.returncode]
+            require(snapshot(home / "data") == before, "read-only inspection changed mailbox")
+            return
     if case in ("share", "fresh"):
         env["ALLOW_EPHEMERAL_PROJECTS_IN_DEFAULT_STORAGE"] = "1"
     elif case == "explicit":
         root = home / "chosen"
         root.mkdir()
         env.update(STORAGE_ROOT=str(root), DATABASE_URL=f"sqlite:///{root}/storage.sqlite3")
-    elif case != "ordinary":
+    elif case in ("auto", "force", "deny"):
         env["AM_EPHEMERAL_MODE"] = case
     if full:
         require(temporary.is_relative_to(scratch) and not ordinary.is_relative_to(scratch),
@@ -498,6 +635,7 @@ def exercise(command, case, report, full=False):
             call("register_agent", reject=True, project_key=str(project), name="GreenLake", **identity)
         else:
             slug = call("ensure_project", human_key=str(project))["slug"]
+            report["first_write"] = "ensure_project"
             if case in ("auto", "force"):
                 roots = list(private.iterdir()) if private.is_dir() else []
                 require(len(roots) == 1, "expected one isolated store")
@@ -579,6 +717,14 @@ def exercise(command, case, report, full=False):
                 metadata = json.loads(resource["contents"][0]["text"])["project"]
                 require(metadata["human_key"] == str(ordinary), "ordinary project lost at restart")
     inspect_store(home, root, project, slug, message_id, env, report)
+    if neutral:
+        report["modes"] = {str(p.relative_to(home)): oct(p.stat().st_mode & 0o777)
+                           for p in [home / "data", root.parent, root, root / "storage.sqlite3"]}
+        require((root / "storage.sqlite3").stat().st_mode & 0o077 == 0,
+                "new database accessible to group or other users")
+        if case == "cold":
+            require(all(p.stat().st_mode & 0o777 == 0o700 for p in [home / "data", root.parent, root]),
+                    "fresh mailbox directories are not private")
     if root != default:
         require(not list(default.iterdir()), "default store changed")
 
@@ -608,10 +754,11 @@ def select_command(argv):
 
 def main(argv):
     full = argv[:1] == ["--full"]
-    if full:
+    startup = argv[:1] == ["--startup"]
+    if full or startup:
         argv = argv[1:]
     if not argv:
-        raise SystemExit("usage: check_stdio_mailbox.py [--full] /path/to/mcp-agent-mail [serve] | /path/to/am serve-stdio")
+        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup] /path/to/mcp-agent-mail [serve] | /path/to/am serve-stdio")
     command = select_command(argv)
     executable = Path(command[0])
     checksum = hashlib.sha256()
@@ -620,9 +767,13 @@ def main(argv):
             checksum.update(chunk)
     digest = checksum.hexdigest()
     failures = 0
-    cases = ["explicit", "share", "auto", "force", "deny", "fresh"]
+    cases = [] if startup else ["explicit", "share", "auto", "force", "deny", "fresh"]
     if full:
         cases.append("ordinary")
+    if startup or full:
+        cases.extend(["cold", "empty", *REFUSALS])
+        if executable.name == "am":
+            cases.extend(["diagnostic", "diagnostic-damaged"])
     for case in cases:
         report = dict(case=case, binary_sha256=digest, full=full,
                       transport="http" if command[1:] == ["serve"] else "stdio")

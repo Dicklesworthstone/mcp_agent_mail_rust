@@ -11,8 +11,8 @@ import tempfile
 import unittest
 
 from scripts.check_stdio_mailbox import (
-    CONTACT, LEASE, check_ids, contains_credential, empty_recovery_state, inspect_store,
-    inventory, select_command, verify_sql_state,
+    CONTACT, LEASE, check_ids, check_initial_state, contains_credential, empty_recovery_state,
+    inspect_store, inventory, record_startup, select_command, verify_sql_state,
 )
 
 
@@ -52,6 +52,29 @@ class MailboxInspectorTests(unittest.TestCase):
         self.publish()
         with self.assertRaisesRegex(AssertionError, "database outside"):
             self.inspect()
+
+    def test_precreated_parent_invalidates_first_use_even_without_database(self):
+        root = self.home / "data/mcp-agent-mail/git_mailbox_repo"
+        check_initial_state(self.home, root, True, {})
+        root.parent.mkdir(parents=True)
+        with self.assertRaisesRegex(AssertionError, "already contains"):
+            check_initial_state(self.home, root, True, {})
+        root.mkdir()
+        check_initial_state(self.home, root, False, {})
+        with self.assertRaisesRegex(AssertionError, "already contains"):
+            check_initial_state(self.home, root, True, {})
+
+    def test_diagnostics_flag_false_repair_advice_without_logging_private_values(self):
+        report = {"case": "permission"}
+        sentinel = secrets.token_hex(16)
+        record_startup(report, b'INFO startup_phase_finished phase="database"\n'
+                       b'Permission denied. Phase: corrupt_no_lock\n'
+                       b'Run am doctor repair --yes\n' + sentinel.encode())
+        self.assertTrue(report["diagnosed"])
+        self.assertTrue(report["reported_corruption"])
+        self.assertTrue(report["unsafe_advice"])
+        self.assertEqual(report["phases"], [["database"]])
+        self.assertNotIn(sentinel, json.dumps(report))
 
     def test_rejects_executable_outside_trusted_search_path_and_extra_flags(self):
         other = self.home / "am"

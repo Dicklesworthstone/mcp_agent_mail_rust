@@ -9174,6 +9174,8 @@ pub fn prepare_runtime_server_startup_with_takeover(
 ) -> CliResult<()> {
     config.validate_user_env_authority()?;
     raise_server_fd_soft_limit();
+    mcp_agent_mail_server::startup_checks::preflight_mailbox_recovery(config)
+        .map_err(|failure| CliError::Other(failure.to_string()))?;
     ensure_startup_staging_root(config)?;
     run_runtime_server_startup_prep_with(
         config,
@@ -72649,6 +72651,29 @@ startup_timeout_sec = 42
             !reconstruct_called.get(),
             "healthy db should not trigger reconstruction"
         );
+    }
+
+    #[test]
+    fn prepare_runtime_server_startup_preserves_exclusively_locked_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("storage.sqlite3");
+        let bytes = b"held by an independent writer";
+        std::fs::write(&db, bytes).unwrap();
+        let owner = std::fs::File::open(&db).unwrap();
+        fs2::FileExt::lock_exclusive(&owner).unwrap();
+        let config = Config {
+            storage_root: dir.path().to_owned(),
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&db),
+            ..Config::default()
+        };
+        let error = prepare_runtime_server_startup(&config)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("[db-lock]"), "{error}");
+        assert!(error.contains("am doctor locks"), "{error}");
+        assert!(!error.contains("repair"), "{error}");
+        assert_eq!(std::fs::read(&db).unwrap(), bytes);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

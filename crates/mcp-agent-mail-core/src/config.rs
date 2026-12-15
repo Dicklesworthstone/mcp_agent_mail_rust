@@ -3257,11 +3257,23 @@ impl Config {
                 .is_ephemeral()
     }
 
-    /// Select a single private mailbox for an ephemeral server launch. Call
-    /// once in the executable, before owner checks, setup or worker startup.
-    /// Embedders retain their caller-supplied mailbox.
+    /// Select the server mailbox and restrict new server files to their owner.
+    /// Call once in the executable before owner checks, setup or worker startup.
+    /// On Unix this tightens the process umask for the lifetime of the server.
+    /// Embedders retain their caller-supplied mailbox and creation policy.
     pub fn isolate_server_mailbox(&mut self) -> io::Result<()> {
         self.validate_user_env_authority()?;
+        #[cfg(unix)]
+        {
+            use nix::sys::stat::{Mode, umask};
+
+            // SQLite and Git create their own files. Restrict the initial inode
+            // mode, including sidecars, without chmod or a placeholder database
+            // that could mask a missing primary during recovery.
+            let private = Mode::S_IRWXG | Mode::S_IRWXO;
+            let inherited = umask(Mode::S_IRWXU | private);
+            umask(inherited | private);
+        }
         if let Some(pinned) = SERVER_EPHEMERAL_ROOT.get() {
             if pinned != &self.storage_root
                 || self.database_url
@@ -8934,8 +8946,18 @@ fn after() { var("KEEP_AFTER"); }
             assert!(!original.storage_root.exists());
             return;
         }
+        // Only this fixture's subprocess changes its creation mask.
+        #[cfg(unix)]
+        nix::sys::stat::umask(nix::sys::stat::Mode::empty());
         config.isolate_server_mailbox().unwrap();
         config.isolate_server_mailbox().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let file = std::fs::File::create_new("new-mailbox-file").unwrap();
+            assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
         if matches!(case, "deny" | "share" | "explicit" | "storage") {
             assert_eq!(config.storage_root, original.storage_root);
             assert_eq!(config.database_url, original.database_url);

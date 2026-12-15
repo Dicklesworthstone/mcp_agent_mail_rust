@@ -552,6 +552,20 @@ fn shell_words(command: &str) -> Vec<(String, bool)> {
 /// as `1` so it satisfies a string, path, or numeric value alike. An example
 /// that elides arguments with `...` cannot be checked and is skipped.
 fn validate_cli_recipes(doc: &str, prefixes: &[&str]) -> Result<usize, String> {
+    // Building the full clap tree in an unoptimized build can overflow the
+    // default libtest stack before clap gets to the first argument.
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("cli-recipe-parser".into())
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || parse_cli_recipes(doc, prefixes))
+            .expect("start CLI recipe parser")
+            .join()
+            .expect("CLI recipe parser panicked")
+    })
+}
+
+fn parse_cli_recipes(doc: &str, prefixes: &[&str]) -> Result<usize, String> {
     use clap::CommandFactory;
 
     let lines: Vec<&str> = doc.lines().collect();
