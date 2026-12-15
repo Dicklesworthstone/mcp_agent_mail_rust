@@ -214,9 +214,10 @@ fn normalize_fixture_resource_uri(uri: &str) -> String {
 }
 
 fn collect_runtime_resources() -> BTreeSet<String> {
-    let mut config = mcp_agent_mail_core::Config::from_env();
-    config.tool_filter.enabled = false;
-    config.worktrees_enabled = true;
+    let config = mcp_agent_mail_core::Config {
+        worktrees_enabled: true,
+        ..mcp_agent_mail_core::Config::default()
+    };
 
     let router = mcp_agent_mail_server::build_server(&config).into_router();
     let mut resources = BTreeSet::new();
@@ -357,11 +358,16 @@ fn audit_doc_matches_live_inventory() {
                 fixture_file: "crates/mcp-agent-mail-conformance/tests/conformance/fixtures/python_reference.json".to_string(),
             }
         } else {
+            assert!(
+                crate::tool_description_parity::NATIVE_RESOURCE_URIS.contains(&resource.as_str()),
+                "missing conformance coverage for {resource}"
+            );
             AuditRow {
                 name: resource.clone(),
-                has_fixture: "no".to_string(),
+                has_fixture: "yes".to_string(),
                 classification: "rust-native".to_string(),
-                fixture_file: "none".to_string(),
+                fixture_file: "crates/mcp-agent-mail-conformance/tests/tool_description_parity.rs"
+                    .to_string(),
             }
         };
 
@@ -369,12 +375,6 @@ fn audit_doc_matches_live_inventory() {
             "conformance.audit.resource_classified {{ template: {}, classification: {}, source_evidence: {} }}",
             expected.name, expected.classification, expected.fixture_file
         );
-        if expected.classification != "python-parity" {
-            eprintln!(
-                "conformance.audit.mystery_flagged {{ kind: resource, details: {}, followup_bead_proposed: br-a2k3h.4/br-a2k3h.6 }}",
-                expected.name
-            );
-        }
         expected_resource_rows.insert(resource.clone(), expected);
     }
 
@@ -393,10 +393,6 @@ fn audit_doc_matches_live_inventory() {
     let tool_mystery_count = expected_tool_rows
         .values()
         .filter(|row| row.classification == "unknown")
-        .count();
-    let resource_mystery_count = expected_resource_rows
-        .values()
-        .filter(|row| row.classification != "python-parity")
         .count();
     let mut expected_blocker_markers = vec![
         "list_agents",
@@ -417,10 +413,10 @@ fn audit_doc_matches_live_inventory() {
     }
 
     eprintln!(
-        "conformance.audit.complete {{ total_tools: {}, total_resources: {}, mysteries: {}, followups_proposed: br-a2k3h.4/br-a2k3h.6 }}",
+        "conformance.audit.complete {{ total_tools: {}, total_resources: {}, unknown_tools: {} }}",
         expected_tool_rows.len(),
         expected_resource_rows.len(),
-        tool_mystery_count + resource_mystery_count
+        tool_mystery_count
     );
 }
 
@@ -429,8 +425,10 @@ fn crate_readme_current_coverage_matches_audit_summary() {
     let readme = read_file(crate_root().join(README_RELATIVE));
     for needle in [
         "# mcp-agent-mail-conformance",
-        "## Current coverage (as of 2026-08-27)",
-        "44 tools",
+        "## Current coverage (as of 2026-12-15)",
+        "47 tools",
+        "9 Rust-native tools",
+        "2 Rust-only resources",
         "37 tools have Python behavior fixtures",
         "resolve_pane_identity",
         "cleanup_pane_identities",

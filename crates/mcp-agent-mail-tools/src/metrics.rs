@@ -317,6 +317,12 @@ pub struct MetricsSnapshotEntry {
     pub latency: Option<LatencySnapshot>,
 }
 
+impl MetricsSnapshotEntry {
+    pub(crate) fn is_slow(&self) -> bool {
+        self.latency.as_ref().is_some_and(|latency| latency.is_slow)
+    }
+}
+
 /// Convert microseconds to milliseconds as f64.
 #[inline]
 #[allow(clippy::cast_precision_loss)] // microsecond values fit comfortably in f64
@@ -416,7 +422,7 @@ pub fn tool_metrics_snapshot_full() -> Vec<MetricsSnapshotEntry> {
 pub fn slow_tools() -> Vec<MetricsSnapshotEntry> {
     tool_metrics_snapshot()
         .into_iter()
-        .filter(|e| e.latency.as_ref().is_some_and(|l| l.is_slow))
+        .filter(MetricsSnapshotEntry::is_slow)
         .collect()
 }
 

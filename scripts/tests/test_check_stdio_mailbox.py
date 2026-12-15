@@ -11,9 +11,78 @@ import tempfile
 import unittest
 
 from scripts.check_stdio_mailbox import (
-    CONTACT, LEASE, check_ids, check_initial_state, contains_credential, empty_recovery_state,
-    inspect_store, inventory, record_startup, select_command, verify_sql_state,
+    CONTACT, LEASE, check_ids, check_initial_state, check_tooling, contains_credential,
+    empty_recovery_state, inspect_store, inventory, read_catalog, record_startup, select_command,
+    verify_sql_state,
 )
+
+
+class ToolingInspectorTests(unittest.TestCase):
+    def test_catalog_rejects_cycles_and_duplicate_tool_names(self):
+        def page(name, cursor):
+            return {"tools": [{"name": name, "inputSchema": {}}], "nextCursor": cursor}
+
+        for last, failure in [(page("two", "a"), "pagination"), (page("one", None), "duplicate")]:
+            pages = iter([page("one", "a"), last])
+            with self.assertRaisesRegex(AssertionError, failure):
+                read_catalog(lambda *args, **kwargs: next(pages))
+
+    def setUp(self):
+        row = dict(name="ensure_project", calls=1, latency={"is_slow": True})
+        self.resources = {
+            "directory": dict(clusters=[dict(name="Setup", tools=[
+                dict(name="ensure_project", related=[])])], playbooks=[]),
+            "metrics": dict(tools=[dict(name="ensure_project", calls=1)]),
+            "metrics_core": dict(health_level="green", read_cache=dict(entry_counts=dict(inbox_stats=0))),
+            "diagnostics": dict(tools_detail=[row], slow_tools=[row]),
+        }
+        self.report = {}
+
+    def inspect(self):
+        def request(method, *, uri):
+            self.assertEqual(method, "resources/read")
+            data = self.resources[uri.removeprefix("resource://tooling/")]
+            return {"contents": [{"text": json.dumps(data)}]}
+
+        check_tooling(request, {"ensure_project": {}}, self.report)
+
+    def test_missing_detail_or_slow_sample_fails(self):
+        self.inspect()
+        self.assertEqual(self.report["tooling"]["project_calls"], 1)
+        diagnostics = self.resources["diagnostics"]
+        diagnostics["slow_tools"] = []
+        with self.assertRaisesRegex(AssertionError, "slow tools"):
+            self.inspect()
+        diagnostics["tools_detail"] = []
+        with self.assertRaisesRegex(AssertionError, "called tools"):
+            self.inspect()
+
+    def test_malformed_telemetry_stays_out_of_report(self):
+        core = self.resources["metrics_core"]
+        core["health_level"] = {"registration_token": secrets.token_hex(16)}
+        with self.assertRaisesRegex(AssertionError, "core metrics"):
+            self.inspect()
+        self.assertEqual(self.report, {})
+        core["health_level"] = "green"
+        core["read_cache"]["entry_counts"]["inbox_stats"] = True
+        with self.assertRaisesRegex(AssertionError, "core metrics"):
+            self.inspect()
+        core["read_cache"]["entry_counts"]["inbox_stats"] = 0
+        self.resources["metrics"]["tools"][0]["calls"] = True
+        with self.assertRaisesRegex(AssertionError, "tool counter"):
+            self.inspect()
+        self.assertEqual(self.report, {})
+
+    def test_unavailable_recommendations_fail(self):
+        directory = self.resources["directory"]
+        tool = directory["clusters"][0]["tools"][0]
+        tool["related"] = ["hidden"]
+        with self.assertRaisesRegex(AssertionError, "unavailable tool"):
+            self.inspect()
+        tool["related"] = []
+        directory["playbooks"] = [{"sequence": ["ensure_project", "hidden"]}]
+        with self.assertRaisesRegex(AssertionError, "incomplete workflow"):
+            self.inspect()
 
 
 class MailboxInspectorTests(unittest.TestCase):

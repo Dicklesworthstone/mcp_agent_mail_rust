@@ -1,13 +1,10 @@
-// Note: unsafe required for env::set_var in Rust 2024
-#![allow(unsafe_code)]
-
 //! Supported resource-inventory and Rust-owned description checks.
 //!
 //! Historical Python resource prose is not a product contract. Rust may improve
 //! wording freely, while these tests keep the supported resource inventory and
 //! important operator guidance from disappearing accidentally.
 
-use std::sync::Mutex;
+use std::collections::BTreeSet;
 
 /// A unified (uri, description) from both resources and resource templates.
 struct ResourceEntry {
@@ -15,56 +12,15 @@ struct ResourceEntry {
     description: Option<String>,
 }
 
-fn env_lock() -> &'static Mutex<()> {
-    crate::process_env_lock()
-}
-
-struct EnvVarGuard {
-    previous: Vec<(String, Option<String>)>,
-}
-
-impl EnvVarGuard {
-    fn set(vars: &[(&str, &str)]) -> Self {
-        crate::settle_shared_storage();
-        let mut previous = Vec::new();
-        for (key, value) in vars {
-            let old = std::env::var(*key).ok();
-            previous.push(((*key).to_string(), old));
-            unsafe {
-                std::env::set_var(key, value);
-            }
-        }
-        mcp_agent_mail_core::Config::reset_cached();
-        Self { previous }
-    }
-}
-
-impl Drop for EnvVarGuard {
-    fn drop(&mut self) {
-        crate::drain_shared_storage();
-        for (key, value) in self.previous.drain(..) {
-            match value {
-                Some(v) => unsafe {
-                    std::env::set_var(&key, v);
-                },
-                None => unsafe {
-                    std::env::remove_var(&key);
-                },
-            }
-        }
-        mcp_agent_mail_core::Config::reset_cached();
-    }
-}
-
 fn collect_all_resources() -> Vec<ResourceEntry> {
-    let _lock = env_lock()
+    let _lock = crate::process_env_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _guard = EnvVarGuard::set(&[
-        ("WORKTREES_ENABLED", "true"),
-        ("TOOL_FILTER_PROFILE", "full"),
-    ]);
-    let config = mcp_agent_mail_core::Config::from_env();
+    // Registration takes its configuration directly. No handlers run here.
+    let config = mcp_agent_mail_core::Config {
+        worktrees_enabled: true,
+        ..mcp_agent_mail_core::Config::default()
+    };
     let router = mcp_agent_mail_server::build_server(&config).into_router();
 
     let mut entries = Vec::new();
@@ -94,7 +50,11 @@ const SUPPORTED_RESOURCE_URIS: &[&str] = &[
     "resource://tooling/directory",
     "resource://tooling/schemas",
     "resource://tooling/metrics",
+    "resource://tooling/metrics_core",
+    "resource://tooling/diagnostics",
     "resource://tooling/locks",
+    "resource://tooling/capabilities/{agent}",
+    "resource://tooling/recent/{window_seconds}",
     "resource://projects",
     "resource://project/{slug}",
     "resource://agents/{project_key}",
@@ -115,6 +75,21 @@ const SUPPORTED_RESOURCE_URIS: &[&str] = &[
 #[test]
 fn supported_resources_have_rust_owned_descriptions() {
     let all = collect_all_resources();
+    let mut raw_uris = BTreeSet::new();
+    for entry in &all {
+        assert!(raw_uris.insert(&entry.uri), "duplicate URI: {}", entry.uri);
+    }
+    let registered: BTreeSet<_> = all
+        .iter()
+        .map(|entry| entry.uri.as_str())
+        .filter(|uri| !uri.contains('?'))
+        .collect();
+    assert_eq!(registered.len(), 25);
+    assert_eq!(SUPPORTED_RESOURCE_URIS.len(), registered.len());
+    assert_eq!(
+        registered,
+        SUPPORTED_RESOURCE_URIS.iter().copied().collect()
+    );
 
     eprintln!(
         "Checking {} supported resources against {} entries (resources + templates)",

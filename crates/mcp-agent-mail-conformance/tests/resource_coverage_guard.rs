@@ -145,9 +145,10 @@ fn normalize_fixture_resource_uri(uri: &str) -> String {
 }
 
 fn collect_runtime_resources() -> BTreeSet<String> {
-    let mut config = mcp_agent_mail_core::Config::from_env();
-    config.tool_filter.enabled = false;
-    config.worktrees_enabled = true;
+    let config = mcp_agent_mail_core::Config {
+        worktrees_enabled: true,
+        ..mcp_agent_mail_core::Config::default()
+    };
 
     let router = mcp_agent_mail_server::build_server(&config).into_router();
     let mut resources = BTreeSet::new();
@@ -179,6 +180,7 @@ fn resource_coverage_audit_matches_live_inventory() {
 
     let rows = parse_resource_coverage_table(&audit_doc);
     let runtime_resources = collect_runtime_resources();
+    assert_eq!(rows.len(), runtime_resources.len(), "duplicate audit row");
     assert_eq!(
         runtime_resources.len(),
         25,
@@ -206,29 +208,22 @@ fn resource_coverage_audit_matches_live_inventory() {
         "covered resource set drifted from the Python-parity fixture inventory"
     );
 
-    let gap_resources: BTreeSet<String> = rows
+    assert_eq!(python_resources.len(), 23);
+    let native_resources: BTreeSet<String> = rows
         .iter()
-        .filter(|row| row.fixture_status == "gap")
+        .filter(|row| row.fixture_status == "rust-native")
         .map(|row| row.name.clone())
         .collect();
-    let expected_gaps: BTreeSet<String> = runtime_resources
-        .difference(&python_resources)
-        .cloned()
-        .collect();
+    let exercised = crate::tool_description_parity::NATIVE_RESOURCE_URIS.map(str::to_string);
     assert_eq!(
-        gap_resources, expected_gaps,
-        "resource gap set drifted from the live resource minus fixture inventory"
+        native_resources,
+        BTreeSet::from(exercised),
+        "Rust coverage must match the resources read by the router test"
     );
-
-    let expected_gap_baseline: BTreeSet<String> = [
-        "resource://tooling/diagnostics",
-        "resource://tooling/metrics_core",
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
+    assert!(native_resources.is_disjoint(&python_resources));
     assert_eq!(
-        gap_resources, expected_gap_baseline,
-        "resource audit baseline changed; add or remove fixture coverage intentionally and update the audit"
+        runtime_resources,
+        &python_resources | &native_resources,
+        "every resource needs a Python fixture or a Rust router case"
     );
 }

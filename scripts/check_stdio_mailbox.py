@@ -238,6 +238,87 @@ def session(command, project, env, report):
         yield request, call
 
 
+def read_catalog(request):
+    catalog = {}
+    cursors = set()
+    page = request("tools/list")
+    while True:
+        for tool in page["tools"]:
+            require(tool["name"] not in catalog, "duplicate tool in tools/list")
+            catalog[tool["name"]] = tool["inputSchema"].get("properties", {})
+        cursor = page.get("nextCursor")
+        if not cursor:
+            return catalog
+        require(isinstance(cursor, str) and cursor not in cursors and page["tools"],
+                "tools/list pagination stopped making progress")
+        cursors.add(cursor)
+        page = request("tools/list", cursor=cursor)
+
+
+def check_tooling(request, catalog, report):
+    """Compare the advertised tools with the resources delivered on this connection."""
+    def read(name):
+        contents = request("resources/read", uri=f"resource://tooling/{name}")["contents"]
+        require(len(contents) == 1, f"{name} returned multiple or missing payloads")
+        return json.loads(contents[0]["text"])
+
+    directory = read("directory")
+    metrics = read("metrics")["tools"]
+    core = read("metrics_core")
+    diagnostics = read("diagnostics")
+    groups = directory["clusters"]
+    entries = [tool for group in groups for tool in group["tools"]]
+    names = set(catalog)
+    counts = {group["name"]: len(group["tools"]) for group in groups}
+    require(len(counts) == len(groups), "duplicate directory section")
+    for label, rows in [("directory", entries), ("metrics", metrics)]:
+        require(len(rows) == len(names) and {row["name"] for row in rows} == names,
+                f"{label} differs from tools/list")
+    require(all(set(tool["related"]) <= names for tool in entries),
+            "directory suggests an unavailable tool")
+    require(all(book["sequence"] and set(book["sequence"]) <= names
+                for book in directory["playbooks"]),
+            "directory suggests an incomplete workflow")
+    cached = core["read_cache"]["entry_counts"]["inbox_stats"]
+    require(core["health_level"] in ("green", "yellow", "red")
+            and type(cached) is int and cached >= 0,
+            "invalid core metrics")
+    by_name = {tool["name"]: tool for tool in metrics}
+    detail = diagnostics["tools_detail"]
+    slow = diagnostics["slow_tools"]
+    require(isinstance(detail, list) and isinstance(slow, list),
+            "invalid diagnostic tool lists")
+    # This private server receives no other tool calls between these reads.
+    # Comparing the two inventories catches missing, duplicate and hidden rows.
+    require(all(type(row["calls"]) is int and row["calls"] >= 0
+                for rows in (metrics, detail) for row in rows), "invalid tool counter")
+    called = {name: row["calls"] for name, row in by_name.items() if row["calls"]}
+    require(len(detail) == len(called)
+            and {row["name"]: row["calls"] for row in detail} == called,
+            "diagnostics differs from called tools")
+    require(all("latency" not in row or (isinstance(row["latency"], dict)
+                and type(row["latency"].get("is_slow")) is bool) for row in detail),
+            "invalid diagnostic latency")
+    require(slow == [row for row in detail if row.get("latency", {}).get("is_slow") is True],
+            "slow tools differ from diagnostics")
+    for name in ("rotate_agent_token", "revoke_agent_token"):
+        if name in names:
+            entry = by_name[name]
+            require(entry["cluster"] == "identity" and entry["complexity"] == "medium"
+                    and entry["capabilities"] == ["identity", "write"], f"{name} metadata drift")
+    if "set_contact_policy" in names:
+        require(any(group["name"] == "Contact Governance" and
+                    any(tool["name"] == "set_contact_policy" for tool in group["tools"])
+                    for group in groups), "contact policy in wrong directory section")
+    # Only write validated values to the report, even on a failed probe.
+    report["tooling"] = dict(directory=len(entries), metrics=len(metrics),
+                             identity=counts.get("Identity & Directory", 0),
+                             contacts=counts.get("Contact Governance", 0),
+                             playbooks=len(directory["playbooks"]),
+                             health=core["health_level"], slow=len(slow),
+                             project_calls=called.get("ensure_project", 0))
+
+
 def empty_recovery_state(root):
     """A database with no projects has recovery metadata but no Git repository yet."""
     state = root / "recovery-state"
@@ -616,14 +697,7 @@ def exercise(command, case, report, full=False):
             empty_start = empty_recovery_state(default)
 
     with session(command, project, env, report) as (request, call):
-        catalog = {}
-        page = request("tools/list")
-        while True:
-            catalog.update((tool["name"], tool["inputSchema"].get("properties", {}))
-                           for tool in page["tools"])
-            if not page.get("nextCursor"):
-                break
-            page = request("tools/list", cursor=page["nextCursor"])
+        catalog = read_catalog(request)
         report["tools"] = len(catalog)
         report["suppression"] = {
             tool: "return_registration_token" in catalog[tool]
@@ -636,6 +710,13 @@ def exercise(command, case, report, full=False):
         else:
             slug = call("ensure_project", human_key=str(project))["slug"]
             report["first_write"] = "ensure_project"
+            if full and case == "ordinary":
+                check_tooling(request, catalog, report)
+                require(report["tooling"]["project_calls"] == 1, "missing first project call")
+                require(len(catalog) == 47 and report["tooling"]["identity"] == 11
+                        and report["tooling"]["contacts"] == 4, "full tool inventory drift")
+                require({"set_contact_policy", "rotate_agent_token", "revoke_agent_token"}
+                        <= catalog.keys(), "missing contact or credential tools")
             if case in ("auto", "force"):
                 roots = list(private.iterdir()) if private.is_dir() else []
                 require(len(roots) == 1, "expected one isolated store")

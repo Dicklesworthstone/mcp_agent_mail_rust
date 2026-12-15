@@ -619,7 +619,7 @@ fn workspace_root_from(start: &Path) -> Option<PathBuf> {
 }
 
 fn tool_filter_allows(config: &Config, tool_name: &str) -> bool {
-    tool_cluster(tool_name).is_none_or(|cluster| config.should_expose_tool(tool_name, cluster))
+    tool_cluster(tool_name).is_some_and(|cluster| config.should_expose_tool(tool_name, cluster))
 }
 
 /// Every caller reads mail as this agent. Apply the same session identity
@@ -1871,14 +1871,18 @@ fn build_tool_directory(config: &Config) -> McpResult<ToolDirectory> {
 
     if config.tool_filter.enabled {
         for cluster in &mut clusters {
-            cluster
-                .tools
-                .retain(|tool| tool_filter_allows(config, &tool.name));
+            cluster.tools.retain_mut(|tool| {
+                if !tool_filter_allows(config, &tool.name) {
+                    return false;
+                }
+                tool.related.retain(|name| tool_filter_allows(config, name));
+                true
+            });
         }
         clusters.retain(|cluster| !cluster.tools.is_empty());
     }
 
-    let playbooks = vec![
+    let mut playbooks = vec![
         Playbook {
             workflow: "Kick off new agent session (macro)".to_string(),
             sequence: vec![
@@ -1924,6 +1928,15 @@ fn build_tool_directory(config: &Config) -> McpResult<ToolDirectory> {
             ],
         },
     ];
+
+    if config.tool_filter.enabled {
+        // Dropping individual steps could turn a workflow into unsafe advice.
+        playbooks.retain(|book| {
+            book.sequence
+                .iter()
+                .all(|name| tool_filter_allows(config, name))
+        });
+    }
 
     Ok(ToolDirectory {
         generated_at: None,
@@ -2291,14 +2304,23 @@ pub fn tooling_metrics_core_query(ctx: &McpContext, query: String) -> McpResult<
     description = "Comprehensive diagnostic report with health metrics and recommendations"
 )]
 pub fn tooling_diagnostics(_ctx: &McpContext) -> McpResult<String> {
-    let tools_detail: Vec<serde_json::Value> = crate::metrics::tool_metrics_snapshot()
-        .into_iter()
-        .filter_map(|e| serde_json::to_value(e).ok())
-        .collect();
-    let slow: Vec<serde_json::Value> = crate::metrics::slow_tools()
-        .into_iter()
-        .filter_map(|e| serde_json::to_value(e).ok())
-        .collect();
+    // Read counters once so slow tools are a subset of this profile's detail
+    // rows even if another request records a call while we build the report.
+    let config = Config::get();
+    let mut tools_detail = Vec::new();
+    let mut slow = Vec::new();
+    for entry in crate::metrics::tool_metrics_snapshot() {
+        if config.tool_filter.enabled && !tool_filter_allows(&config, &entry.name) {
+            continue;
+        }
+        let is_slow = entry.is_slow();
+        let row = serde_json::to_value(entry)
+            .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))?;
+        if is_slow {
+            slow.push(row.clone());
+        }
+        tools_detail.push(row);
+    }
 
     let report = mcp_agent_mail_core::DiagnosticReport::build(tools_detail, slow);
     Ok(report.to_json())
@@ -14249,6 +14271,37 @@ mod resource_shape_tests {
                 tool.name
             );
         }
+    }
+
+    #[test]
+    fn minimal_directory_retains_only_complete_workflows_and_available_links() {
+        let config = Config {
+            tool_filter: mcp_agent_mail_core::config::ToolFilterSettings {
+                enabled: true,
+                profile: "minimal".to_string(),
+                ..Default::default()
+            },
+            ..Config::default()
+        };
+        let directory = build_tool_directory(&config).expect("filtered directory");
+        assert_eq!(directory.playbooks.len(), 1);
+        assert_eq!(
+            directory.playbooks[0].sequence,
+            [
+                "health_check",
+                "ensure_project",
+                "register_agent",
+                "fetch_inbox"
+            ]
+        );
+        let ensure = directory
+            .clusters
+            .iter()
+            .flat_map(|cluster| &cluster.tools)
+            .find(|tool| tool.name == "ensure_project")
+            .expect("ensure_project in minimal profile");
+        assert_eq!(ensure.related, ["register_agent"]);
+        assert!(!tool_filter_allows(&config, "unregistered_tool"));
     }
 
     #[test]

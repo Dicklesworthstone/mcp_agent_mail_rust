@@ -160,6 +160,11 @@ fn tool_surface_errors(
     let mut directory_names = BTreeSet::new();
     for cluster in &directory.clusters {
         for tool in &cluster.tools {
+            for name in &tool.related {
+                if !registered.contains(name.as_str()) {
+                    errors.push(format!("[{}] unavailable related tool {name}", tool.name));
+                }
+            }
             if !directory_names.insert(tool.name.as_str()) {
                 errors.push(format!("[{}] duplicated directory entry", tool.name));
             }
@@ -172,6 +177,16 @@ fn tool_surface_errors(
     }
     if directory_names != registered {
         errors.push("directory inventory differs from registered tools".to_string());
+    }
+    for book in &directory.playbooks {
+        for name in &book.sequence {
+            if !registered.contains(name.as_str()) {
+                errors.push(format!(
+                    "[{}] unavailable playbook step {name}",
+                    book.workflow
+                ));
+            }
+        }
     }
     errors
 }
@@ -642,17 +657,110 @@ fn rust_tool_count_matches_expected() {
 // Per-cluster tests for granular reporting
 // ──────────────────────────────────────────────────────────────────────────────
 
+pub(crate) const NATIVE_RESOURCE_URIS: [&str; 2] = [
+    "resource://tooling/metrics_core",
+    "resource://tooling/diagnostics",
+];
+
+// These are live counters. Assert wire types and relationships rather than
+// comparing an uptime, latency or a pressure reading to a golden number.
+fn check_native_resources(read: impl Fn(&str) -> Value, tools: &[Tool]) {
+    let [core_uri, diagnostics_uri] = NATIVE_RESOURCE_URIS;
+    let core = read(core_uri);
+    assert_eq!(core.get("generated_at"), Some(&Value::Null));
+    assert!(matches!(
+        core["health_level"].as_str(),
+        Some("green" | "yellow" | "red")
+    ));
+    for key in ["http", "tools", "db", "storage", "system", "search"] {
+        assert!(core["metrics"][key].is_object(), "{core_uri}: {key}");
+    }
+    assert!(core["lock_contention"].is_array());
+    assert!(core["read_cache"]["metrics"]["inbox_stats_hits"].is_u64());
+    assert!(core["read_cache"]["entry_counts"]["inbox_stats"].is_u64());
+    assert!(core.get("window_seconds").is_none());
+    let window = read(&format!("{core_uri}?window=60"));
+    assert_eq!(window["window_seconds"], 60);
+    assert_eq!(window["window_applied"], false);
+    let note = window["window_note"].as_str().expect("window note");
+    assert!(note.contains("cumulative"));
+
+    for report in [
+        read(diagnostics_uri),
+        read(&format!("{diagnostics_uri}?format=json")),
+    ] {
+        assert!(report["generated_at"].is_string());
+        assert!(report["system"]["uptime_secs"].is_u64());
+        assert!(report["system"]["cpu_count"].as_u64().unwrap() > 0);
+        assert!(matches!(
+            report["health"]["level"].as_str(),
+            Some("green" | "yellow" | "red")
+        ));
+        assert!(report["health"]["signals"].is_object());
+        for key in ["http", "database", "storage", "tools_aggregate", "search"] {
+            assert!(report[key].is_object(), "{diagnostics_uri}: {key}");
+        }
+        assert!(report["locks"].is_array());
+        assert!(report["recommendations"].is_array());
+        let detail = report["tools_detail"].as_array().expect("tools_detail");
+        let slow = report["slow_tools"].as_array().expect("slow_tools");
+        for row in detail {
+            let name = row["name"].as_str().unwrap();
+            assert!(tools.iter().any(|tool| tool.name == name), "{name} hidden");
+            assert!(row["calls"].as_u64().unwrap() > 0);
+        }
+        let expected: Vec<_> = detail
+            .iter()
+            .filter(|row| row["latency"]["is_slow"] == true)
+            .collect();
+        assert!(slow.iter().eq(expected), "slow tools differ from detail");
+        for name in ["rotate_agent_token", "set_contact_policy"] {
+            assert_eq!(
+                slow.iter().any(|row| row["name"] == name),
+                tools.iter().any(|tool| tool.name == name),
+                "sampled slow tool {name} must follow tools/list"
+            );
+        }
+    }
+}
+
 /// Read registered resources and tools/list under the same configuration,
 /// including both sides of custom cluster filtering.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn router_tool_inventory_metrics_and_directory_agree_across_profiles() {
+    // Isolate the process-global latency samples from every other fixture,
+    // including under cargo test where all modules share one executable.
+    const CHILD: &str = "AM_CONFORMANCE_TOOLING_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tool_description_parity::router_tool_inventory_metrics_and_directory_agree_across_profiles",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("run isolated tooling fixture");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        eprintln!("{stderr}");
+        assert!(
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "isolated tooling fixture failed: {stdout}"
+        );
+        return;
+    }
     let _lock = env_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let temp = tempfile::tempdir().expect("private tooling resource fixture");
     let database_url = format!("sqlite://{}", temp.path().join("mail.sqlite3").display());
     let storage_root = temp.path().join("archive").display().to_string();
+    for name in ["rotate_agent_token", "set_contact_policy"] {
+        mcp_agent_mail_tools::metrics::record_call(name);
+        mcp_agent_mail_tools::metrics::record_latency(name, 2_000_000);
+    }
     for (profile, mode, clusters, selected_tools) in [
         ("full", "include", "", ""),
         ("core", "include", "", ""),
@@ -681,8 +789,8 @@ fn router_tool_inventory_metrics_and_directory_agree_across_profiles() {
                     .handle_tools_list(&context, ListToolsParams::default(), None)
                     .expect("list filtered tools")
                     .tools;
-                let read_resource = |uri: &str| -> Value {
-                    let result = fastmcp_core::block_on(router.handle_resources_read(
+                let read = |uri: &str| {
+                    fastmcp_core::block_on(router.handle_resources_read(
                         &context,
                         &ReadResourceParams {
                             uri: uri.to_string(),
@@ -692,7 +800,24 @@ fn router_tool_inventory_metrics_and_directory_agree_across_profiles() {
                         None,
                         None,
                     ))
-                    .unwrap_or_else(|error| panic!("{uri}: {error}"));
+                };
+                if profile == "full" {
+                    for (uri, reason) in [
+                        (
+                            "resource://tooling/metrics_core?window=0",
+                            "positive integer",
+                        ),
+                        (
+                            "resource://tooling/diagnostics?window=60",
+                            "does not accept",
+                        ),
+                    ] {
+                        let error = read(uri).expect_err("unsupported query succeeded");
+                        assert!(error.message.contains(reason), "{uri}: {error}");
+                    }
+                }
+                let read_resource = |uri: &str| -> Value {
+                    let result = read(uri).unwrap_or_else(|error| panic!("{uri}: {error}"));
                     assert_eq!(result.contents.len(), 1, "{uri}");
                     let LegacyResourceContent::Text { text, .. } = &result.contents[0] else {
                         panic!("{uri}: expected JSON text");
@@ -705,6 +830,7 @@ fn router_tool_inventory_metrics_and_directory_agree_across_profiles() {
                 let metrics: ToolMetricsResponse =
                     serde_json::from_value(read_resource("resource://tooling/metrics"))
                         .expect("metrics wire shape");
+                check_native_resources(read_resource, &tools);
                 let errors = tool_surface_errors(&config, &tools, &directory, &metrics);
                 assert!(
                     errors.is_empty(),
@@ -717,6 +843,19 @@ fn router_tool_inventory_metrics_and_directory_agree_across_profiles() {
 
                 if profile == "full" {
                     assert_eq!(tools.len(), 47);
+                    assert_eq!(directory.playbooks.len(), 5);
+                    let rotation = directory
+                        .clusters
+                        .iter()
+                        .flat_map(|cluster| &cluster.tools)
+                        .find(|tool| tool.name == "rotate_agent_token")
+                        .unwrap();
+                    assert!(
+                        rotation
+                            .related
+                            .iter()
+                            .any(|name| name == "revoke_agent_token")
+                    );
                     let mut missing_metadata = metrics.clone();
                     missing_metadata
                         .tools
@@ -776,137 +915,64 @@ fn router_tool_inventory_metrics_and_directory_agree_across_profiles() {
     }
 }
 
-/// Infrastructure cluster: `health_check`, `ensure_project`, `install_precommit_guard`, `uninstall_precommit_guard`
 #[test]
 fn cluster_infrastructure_descriptions() {
-    let _lock = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&[
-        "health_check",
-        "ensure_project",
-        "install_precommit_guard",
-        "uninstall_precommit_guard",
-    ]);
+    check_cluster_descriptions("infrastructure", 4);
 }
 
-/// Identity cluster: registration, lifecycle, lookup, and roster tools.
 #[test]
 fn cluster_identity_descriptions() {
-    let _lock = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&[
-        "register_agent",
-        "create_agent_identity",
-        "rotate_agent_token",
-        "revoke_agent_token",
-        "retire_agent",
-        "unretire_agent",
-        "deregister_agent",
-        "whois",
-    ]);
+    check_cluster_descriptions("identity", 11);
 }
 
-/// Messaging cluster: `send_message`, `reply_message`, `fetch_inbox`, `fetch_inbox_events`,
-/// `get_message_delivery_receipt`, `mark_message_read`, `acknowledge_message`
 #[test]
 fn cluster_messaging_descriptions() {
-    let _lock = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&[
-        "send_message",
-        "reply_message",
-        "fetch_inbox",
-        "fetch_inbox_events",
-        "get_message_delivery_receipt",
-        "mark_message_read",
-        "acknowledge_message",
-    ]);
+    check_cluster_descriptions("messaging", 9);
 }
 
-/// Contacts cluster: `request_contact`, `respond_contact`, `list_contacts`, `set_contact_policy`
 #[test]
 fn cluster_contacts_descriptions() {
-    let _lock = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&[
-        "request_contact",
-        "respond_contact",
-        "list_contacts",
-        "set_contact_policy",
-    ]);
+    check_cluster_descriptions("contact", 4);
 }
 
-/// File reservations cluster: `file_reservation_paths`, `release_file_reservations`, `renew_file_reservations`, `force_release_file_reservation`
 #[test]
 fn cluster_file_reservations_descriptions() {
-    let _lock = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&[
-        "file_reservation_paths",
-        "release_file_reservations",
-        "renew_file_reservations",
-        "force_release_file_reservation",
-    ]);
+    check_cluster_descriptions("file_reservations", 5);
 }
 
-/// Search cluster: `search_messages`, `summarize_thread`
 #[test]
 fn cluster_search_descriptions() {
-    let _lock = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&["search_messages", "summarize_thread"]);
+    check_cluster_descriptions("search", 2);
 }
 
-/// Macros cluster: `macro_start_session`, `macro_prepare_thread`, `macro_file_reservation_cycle`, `macro_contact_handshake`
 #[test]
 fn cluster_macros_descriptions() {
-    let _lock = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&[
-        "macro_start_session",
-        "macro_prepare_thread",
-        "macro_file_reservation_cycle",
-        "macro_contact_handshake",
-    ]);
+    check_cluster_descriptions("workflow_macros", 4);
 }
 
-/// Product bus cluster: `ensure_product`, `products_link`, `search_messages_product`, `fetch_inbox_product`, `summarize_thread_product`
 #[test]
 fn cluster_product_bus_descriptions() {
-    let _lock = env_lock()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&[
-        "ensure_product",
-        "products_link",
-        "search_messages_product",
-        "fetch_inbox_product",
-        "summarize_thread_product",
-    ]);
+    check_cluster_descriptions("product_bus", 5);
 }
 
-/// Build slots cluster: `acquire_build_slot`, `renew_build_slot`, `release_build_slot`
 #[test]
 fn cluster_build_slots_descriptions() {
+    check_cluster_descriptions("build_slots", 3);
+}
+
+fn check_cluster_descriptions(cluster: &str, expected_count: usize) {
     let _lock = env_lock()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    check_cluster_descriptions(&[
-        "acquire_build_slot",
-        "renew_build_slot",
-        "release_build_slot",
-    ]);
-}
-
-/// Helper: check tool descriptions for a set of tools in one cluster.
-fn check_cluster_descriptions(tool_names: &[&str]) {
+    let tool_names: BTreeSet<_> = mcp_agent_mail_tools::TOOL_CLUSTER_MAP
+        .iter()
+        .filter_map(|&(name, group)| (group == cluster).then_some(name))
+        .collect();
+    assert_eq!(
+        tool_names.len(),
+        expected_count,
+        "{cluster}: {tool_names:?}"
+    );
     let fixture = load_fixture();
     let rust_tools = get_rust_tools();
 
@@ -917,14 +983,10 @@ fn check_cluster_descriptions(tool_names: &[&str]) {
 
     let mut failures: Vec<String> = Vec::new();
 
-    for &name in tool_names {
-        // Rust-native tools intentionally have no Python description baseline.
-        // Registration is asserted by the inventory test above instead.
-        if TOOLS_WITHOUT_SHARED_DESCRIPTION_FIXTURE.contains(&name) {
-            continue;
-        }
-
-        if !fixture_by_name.contains_key(name) {
+    for name in tool_names {
+        if !TOOLS_WITHOUT_SHARED_DESCRIPTION_FIXTURE.contains(&name)
+            && !fixture_by_name.contains_key(name)
+        {
             failures.push(format!("[{name}] not found in supported fixture"));
             continue;
         }
@@ -933,13 +995,7 @@ fn check_cluster_descriptions(tool_names: &[&str]) {
             continue;
         };
 
-        if rust_tool
-            .description
-            .as_deref()
-            .is_none_or(|description| description.trim().is_empty())
-        {
-            failures.push(format!("[{name}] Rust description is empty"));
-        }
+        failures.extend(tool_contract_errors(rust_tool));
     }
 
     assert!(

@@ -1466,21 +1466,32 @@ impl DiagnosticReport {
         match serde_json::to_string_pretty(self) {
             Ok(json) if json.len() <= MAX_REPORT_BYTES => json,
             Ok(json) => {
-                // Truncate tools_detail to fit within budget.
+                // Check the bytes we actually return. Whitespace alone can
+                // push a complete report over the limit.
                 let mut truncated = self.clone();
                 let mut tools_truncated = false;
-                let mut locks_truncated = false;
-                while serde_json::to_string(&truncated).map_or(0, |s| s.len()) > MAX_REPORT_BYTES {
+                loop {
+                    let Ok(compact) = serde_json::to_string(&truncated) else {
+                        return r#"{"error":"failed to serialize diagnostic report"}"#.to_string();
+                    };
+                    if compact.len() <= MAX_REPORT_BYTES {
+                        return compact;
+                    }
                     if !tools_truncated && truncated.tools_detail.len() > 5 {
-                        truncated.tools_detail.truncate(5);
+                        // Keep the sampled slow tools visible in both lists.
+                        let slow = &truncated.slow_tools;
+                        let mut index = 0;
+                        truncated.tools_detail.retain(|row| {
+                            index += 1;
+                            index <= 5 || slow.contains(row)
+                        });
                         truncated.tools_detail.push(serde_json::json!({
                             "_truncated": true,
                             "_message": "tools_detail truncated to fit 100KB report limit"
                         }));
                         tools_truncated = true;
-                    } else if !locks_truncated && truncated.locks.len() > 5 {
+                    } else if truncated.locks.len() > 5 {
                         truncated.locks.truncate(5);
-                        locks_truncated = true;
                     } else {
                         // Give up. Return a valid JSON error object instead of broken JSON.
                         return serde_json::json!({
@@ -1491,7 +1502,6 @@ impl DiagnosticReport {
                         .to_string();
                     }
                 }
-                serde_json::to_string_pretty(&truncated).unwrap_or(json)
             }
             Err(_) => r#"{"error":"failed to serialize diagnostic report"}"#.to_string(),
         }
@@ -1542,6 +1552,21 @@ mod tests {
     }
 
     #[test]
+    fn report_at_compact_limit_keeps_all_data() {
+        let mut report = DiagnosticReport::build(vec![serde_json::json!({"padding": ""})], vec![]);
+        let room = MAX_REPORT_BYTES - serde_json::to_string(&report).unwrap().len();
+        report.tools_detail[0]["padding"] = serde_json::Value::String("x".repeat(room));
+        assert!(serde_json::to_string_pretty(&report).unwrap().len() > MAX_REPORT_BYTES);
+        let json = report.to_json();
+        assert_eq!(json.len(), MAX_REPORT_BYTES);
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(
+            parsed["tools_detail"][0]["padding"].as_str().unwrap().len(),
+            room
+        );
+    }
+
+    #[test]
     fn report_respects_size_limit() {
         // Build a report with lots of tool detail to test truncation.
         let big_tools: Vec<serde_json::Value> = (0..1000)
@@ -1555,13 +1580,19 @@ mod tests {
                 })
             })
             .collect();
-        let report = DiagnosticReport::build(big_tools, vec![]);
+        let slow = big_tools.last().unwrap().clone();
+        let report = DiagnosticReport::build(big_tools, vec![slow.clone()]);
         let json = report.to_json();
         assert!(
-            json.len() <= MAX_REPORT_BYTES + 1024, // small grace for truncation boundary
+            json.len() <= MAX_REPORT_BYTES,
             "report too large: {} bytes",
             json.len()
         );
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let detail = parsed["tools_detail"].as_array().unwrap();
+        assert!(detail.contains(&slow));
+        assert_eq!(parsed["slow_tools"][0], slow);
+        assert_eq!(detail.last().unwrap()["_truncated"], true);
     }
 
     #[test]

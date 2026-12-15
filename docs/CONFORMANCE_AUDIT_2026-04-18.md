@@ -13,7 +13,7 @@ Scope:
 
 Headline counts:
 - Tools: 47 total = 38 supported-compatibility + 9 Rust-native (`fetch_topic` added as the supplemental compatibility tool on 2026-08-27 for GH#259; lifecycle compatibility tools added for GH#255; `get_message_delivery_receipt` registered 2026-08-13 for GH#218; `mark_all_read` added 2026-08-31 for GH#273; bearer credential rotation/revocation added for GH#396). The sequential captured behavior fixture covers 37 compatibility tools; `fetch_topic` has a retained schema/description contract and topic-bearing router coverage. The Rust implementation is authoritative over legacy fixtures.
-- Resources: 25 logical templates = 23 python-parity + 2 rust-native uncovered (`resource://tooling/metrics_core`, `resource://tooling/diagnostics`)
+- The 25 logical resources have 23 captured Python fixtures and 2 Rust router cases for `resource://tooling/metrics_core` and `resource://tooling/diagnostics`.
 - Current suite state: the pre-`3813da8f` full-suite audit still records failures in `tests/conformance.rs`, and the dedicated Rust-native fixture lane now exists. A targeted `rch` verification attempt on 2026-04-18T09:59Z did not reach assertions because the remote worker ran out of disk space while compiling (`No space left on device`).
 
 ## Tool coverage table
@@ -78,8 +78,8 @@ Headline counts:
 | resource://tooling/directory | yes | yes | python-parity | crates/mcp-agent-mail-conformance/tests/conformance/fixtures/python_reference.json | 2 fixture URI(s): resource://tooling/directory; resource://tooling/directory?format=json |
 | resource://tooling/schemas | yes | yes | python-parity | crates/mcp-agent-mail-conformance/tests/conformance/fixtures/python_reference.json | 2 fixture URI(s): resource://tooling/schemas; resource://tooling/schemas?format=json |
 | resource://tooling/metrics | yes | yes | python-parity | crates/mcp-agent-mail-conformance/tests/conformance/fixtures/python_reference.json | 2 fixture URI(s): resource://tooling/metrics; resource://tooling/metrics?format=json |
-| resource://tooling/metrics_core | no | no | rust-native | none | Registered in Rust and unit-tested in `mcp-agent-mail-tools/src/resources.rs`, but missing conformance fixture coverage. Follow-up: `br-a2k3h.4` and `br-a2k3h.6`. |
-| resource://tooling/diagnostics | no | no | rust-native | none | Registered in Rust and unit-tested in `mcp-agent-mail-tools/src/resources.rs`, but missing conformance fixture coverage. Follow-up: `br-a2k3h.4` and `br-a2k3h.6`. |
+| resource://tooling/metrics_core | yes | pending | rust-native | crates/mcp-agent-mail-conformance/tests/tool_description_parity.rs | Live cache and pressure metrics, including the cumulative response to a window request. |
+| resource://tooling/diagnostics | yes | pending | rust-native | crates/mcp-agent-mail-conformance/tests/tool_description_parity.rs | Live health and profiled tool diagnostics with slow latency samples. |
 | resource://tooling/locks | yes | yes | python-parity | crates/mcp-agent-mail-conformance/tests/conformance/fixtures/python_reference.json | 2 fixture URI(s): resource://tooling/locks; resource://tooling/locks?format=json |
 | resource://tooling/capabilities/{agent} | yes | yes | python-parity | crates/mcp-agent-mail-conformance/tests/conformance/fixtures/python_reference.json | 1 fixture URI(s): resource://tooling/capabilities/BlueLake?project=abs-path-backend |
 | resource://tooling/recent/{window_seconds} | yes | yes | python-parity | crates/mcp-agent-mail-conformance/tests/conformance/fixtures/python_reference.json | 1 fixture URI(s): resource://tooling/recent/60?agent=BlueLake&project=abs-path-backend |
@@ -174,7 +174,7 @@ Timing per test / slow outliers:
 ## Mystery states
 
 - `list_agents` is no longer an uncovered mystery state: `3813da8f` added dedicated Rust-native fixtures for it under `tests/conformance/fixtures/rust_native/`. Remaining follow-up is the drift-guard work in `br-a2k3h.6`.
-- `resource://tooling/metrics_core` and `resource://tooling/diagnostics` are registered by the live router and have Rust unit tests in `mcp-agent-mail-tools/src/resources.rs:5114-5131`, but neither has behavior fixtures in the conformance crate. Follow-up: `br-a2k3h.4` and `br-a2k3h.6`.
+- The two Rust-only resources tracked by `br-a2k3h.4` and `br-a2k3h.6` have explicit router checks in `check_native_resources`. The historical runs above predate those checks.
 - The supported tool-inventory and input-schema compatibility checks now recognize the dedicated Rust-native Identity fixture lane; historical Python prose is diagnostic rather than authoritative. Follow-up `br-a2k3h.6` retains the broader resource-fixture accounting work.
-- Earlier same-day crate-doc count drift was folded into the documentation-alignment sweep; the live surface is now 44 tools / 25 resources (`fetch_topic`, `retire_agent`, `unretire_agent`, and `deregister_agent` added 2026-08-27; `get_message_delivery_receipt` added 2026-08-13).
+- The current inventory contains 47 tools and 25 resources.
 - Not worth tracking as a separate bead: the apparent `tests/conformance/fixtures/python_reference.json` mismatch is only a package-root vs workspace-root path confusion. The tracked fixture is present where the package test binary expects it.
