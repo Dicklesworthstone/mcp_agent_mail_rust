@@ -46,10 +46,6 @@ frankensearch-index = { workspace = true, optional = true }
 
 # Two-tier semantic search dependencies (optional, enabled by "hybrid" feature)
 half = { workspace = true, optional = true }
-wide = { workspace = true, optional = true }
-safetensors = { workspace = true, optional = true }
-tokenizers = { workspace = true, optional = true }
-rayon = { workspace = true, optional = true }
 dirs = { workspace = true, optional = true }
 
 # sqlmodel dependencies
@@ -108,10 +104,6 @@ hybrid = [
     "dep:frankensearch-fusion",
     "dep:frankensearch-index",
     "dep:half",
-    "dep:wide",
-    "dep:safetensors",
-    "dep:tokenizers",
-    "dep:rayon",
     "dep:dirs",
 ]
 # Enable loom model-checking tests (run with `cargo test --features loom-tests`)

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import importlib.util
-import pathlib
-import sys
-import unittest
 import json
+import pathlib
+import subprocess
+import sys
+import tomllib
+import unittest
 
 SCRIPT = pathlib.Path(__file__).resolve().parents[1] / "check_coordinated_release_risk.py"
 SPEC = importlib.util.spec_from_file_location("release_risk", SCRIPT)
@@ -14,6 +16,77 @@ assert SPEC and SPEC.loader
 monitor = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = monitor
 SPEC.loader.exec_module(monitor)
+
+
+ROOT = SCRIPT.parents[1]
+DASHBOARD = "crates/mcp-agent-mail-dashboard-wasm/Cargo.toml"
+# The independently built browser dashboard uses the six 0.5 crates from
+# DASHBOARD_FRANKENTUI_REVISION in ci.yml. The server uses registry 0.7.
+DASHBOARD_PATHS = {
+    name: f"../../../frankentui/crates/{name}"
+    for name in ("ftui", "ftui-runtime", "ftui-render", "ftui-web", "ftui-widgets", "ftui-extras")
+}
+FORBIDDEN = ("tokio", "hyper", "reqwest", "axum", "tower", "async-std", "smol")
+
+
+def cargo_violations(filename, data):
+    if filename.endswith("Cargo.lock"):
+        for package in data["package"]:
+            name = package["name"]
+            if any(name == base or name.startswith(base + "-") for base in FORBIDDEN):
+                yield f"{filename} contains {name}"
+        return
+
+    def visit(table, keys):
+        if isinstance(table, list):
+            for item in table:
+                yield from visit(item, keys)
+        elif isinstance(table, dict):
+            for key, value in table.items():
+                if key == "path" and isinstance(value, str):
+                    if (filename == DASHBOARD and len(keys) == 2 and keys[0] == "dependencies"
+                            and DASHBOARD_PATHS.get(keys[1]) == value):
+                        continue
+                    path = (ROOT / filename).parent / value
+                    if pathlib.Path(value).is_absolute() or not path.resolve().is_relative_to(ROOT):
+                        yield f"{filename} {'.'.join(keys)} points outside the checkout at {value}"
+                else:
+                    yield from visit(value, (*keys, key))
+
+    yield from visit(data, ())
+
+
+class CargoGraphTests(unittest.TestCase):
+    def test_all_tracked_workspaces(self):
+        files = subprocess.check_output(
+            ["git", "ls-files", "-z", "--", "*Cargo.toml", "*Cargo.lock"], cwd=ROOT, timeout=30,
+        ).decode().split("\0")
+        documents = {path: tomllib.loads((ROOT / path).read_text()) for path in files if path}
+        self.assertIn("Cargo.lock", documents)
+        for crate in ("storage", "guard"):
+            self.assertIn(f"crates/mcp-agent-mail-{crate}/fuzz/Cargo.lock", documents)
+        errors = [message for path, data in documents.items() for message in cargo_violations(path, data)]
+        self.assertEqual(errors, [])
+        # A nested workspace does not inherit the root's runtime patches.
+        storage = documents["crates/mcp-agent-mail-storage/fuzz/Cargo.toml"]
+        self.assertEqual(storage["patch"]["crates-io"], documents["Cargo.toml"]["patch"]["crates-io"])
+
+    def test_forbidden_runtime_in_nested_lock(self):
+        for name in ("tokio", "reqwest", "hyper-util", "tower-service", "tokio-rustls"):
+            with self.subTest(package=name):
+                lock = tomllib.loads(f'[[package]]\nname = "{name}"\nversion = "1.0.0"')
+                self.assertEqual(list(cargo_violations("nested/Cargo.lock", lock)),
+                                 [f"nested/Cargo.lock contains {name}"])
+
+    def test_sibling_path_in_target_patch_or_workspace(self):
+        for table in ("dependencies", "target.'cfg(unix)'.build-dependencies",
+                      "patch.crates-io", "workspace.dependencies"):
+            with self.subTest(table=table):
+                data = tomllib.loads(f'[{table}]\nlocal = {{ path = "../sibling" }}')
+                self.assertTrue(list(cargo_violations("Cargo.toml", data)))
+                self.assertFalse(list(cargo_violations("crates/example/Cargo.toml", data)))
+        other = tomllib.loads('[dependencies]\nftui = { path = "../../../other" }')
+        self.assertTrue(list(cargo_violations(DASHBOARD, other)))
 
 
 class RequirementTests(unittest.TestCase):

@@ -155,17 +155,10 @@ frankensearch-embed = { version = "0.3.1", git = "https://github.com/Dickleswort
 frankensearch-index = { version = "0.3.1", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "616c9a7a6bdada97d81f760808996911ba3be294" }
 frankensearch-fusion = { version = "0.3.1", git = "https://github.com/Dicklesworthstone/frankensearch", rev = "616c9a7a6bdada97d81f760808996911ba3be294" }
 
-# Two-tier search dependencies (legacy, being replaced by frankensearch)
+# Local vector storage and model discovery
 half = "2"
-wide = "1.5.0"
-safetensors = "0.8"
-tokenizers = "0.23.1"
-rayon = "1"
 dirs = "7"
 smallvec = { version = "1", features = ["serde"] }
-
-# WASM dependencies
-serde-wasm-bindgen = "0.6"
 
 [workspace.lints.rust]
 # Every crate root still carries `#![forbid(unsafe_code)]`, which is what keeps

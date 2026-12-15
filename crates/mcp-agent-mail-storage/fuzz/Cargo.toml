@@ -12,35 +12,14 @@ arbitrary = { version = "1.4.2", features = ["derive"] }
 libfuzzer-sys = "0.4.12"
 mcp-agent-mail-storage = { path = ".." }
 
+# This independent Cargo workspace must use the same runtime and database
+# revisions as the mailbox. Cargo ignores patches in a dependency's workspace.
 [patch.crates-io]
-fastmcp-rust = { path = "../../../../fastmcp_rust/crates/fastmcp" }
-fastmcp-core = { path = "../../../../fastmcp_rust/crates/fastmcp-core" }
-fastmcp-server = { path = "../../../../fastmcp_rust/crates/fastmcp-server" }
-fastmcp-transport = { path = "../../../../fastmcp_rust/crates/fastmcp-transport" }
-fastmcp-protocol = { path = "../../../../fastmcp_rust/crates/fastmcp-protocol" }
-sqlmodel = { path = "../../../../sqlmodel_rust/crates/sqlmodel" }
-sqlmodel-core = { path = "../../../../sqlmodel_rust/crates/sqlmodel-core" }
-sqlmodel-macros = { path = "../../../../sqlmodel_rust/crates/sqlmodel-macros" }
-sqlmodel-query = { path = "../../../../sqlmodel_rust/crates/sqlmodel-query" }
-sqlmodel-schema = { path = "../../../../sqlmodel_rust/crates/sqlmodel-schema" }
-sqlmodel-session = { path = "../../../../sqlmodel_rust/crates/sqlmodel-session" }
-sqlmodel-pool = { path = "../../../../sqlmodel_rust/crates/sqlmodel-pool" }
-sqlmodel-frankensqlite = { path = "../../../../sqlmodel_rust/crates/sqlmodel-frankensqlite" }
-sqlmodel-sqlite = { path = "../../../../sqlmodel_rust/crates/sqlmodel-sqlite" }
-fsqlite = { path = "../../../../frankensqlite/crates/fsqlite" }
-fsqlite-core = { path = "../../../../frankensqlite/crates/fsqlite-core" }
-fsqlite-types = { path = "../../../../frankensqlite/crates/fsqlite-types" }
-fsqlite-error = { path = "../../../../frankensqlite/crates/fsqlite-error" }
-fsqlite-vfs = { path = "../../../../frankensqlite/crates/fsqlite-vfs" }
-fsqlite-wal = { path = "../../../../frankensqlite/crates/fsqlite-wal" }
-fsqlite-pager = { path = "../../../../frankensqlite/crates/fsqlite-pager" }
-fsqlite-mvcc = { path = "../../../../frankensqlite/crates/fsqlite-mvcc" }
-fsqlite-btree = { path = "../../../../frankensqlite/crates/fsqlite-btree" }
-fsqlite-ast = { path = "../../../../frankensqlite/crates/fsqlite-ast" }
-fsqlite-parser = { path = "../../../../frankensqlite/crates/fsqlite-parser" }
-fsqlite-planner = { path = "../../../../frankensqlite/crates/fsqlite-planner" }
-fsqlite-vdbe = { path = "../../../../frankensqlite/crates/fsqlite-vdbe" }
-fsqlite-func = { path = "../../../../frankensqlite/crates/fsqlite-func" }
+asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2946438a5d2bd164c9aee73a5ea079afe0c13907" }
+fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f" }
+sqlmodel-pool = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
+sqlmodel-core = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
+sqlmodel-frankensqlite = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
 
 [[bin]]
 name = "storage_wbq_enqueue"

@@ -43,10 +43,6 @@ tantivy = { workspace = true, optional = true }
 
 # Two-tier semantic search dependencies (all optional, enabled by "semantic" feature)
 half = { workspace = true, optional = true }
-wide = { workspace = true, optional = true }
-safetensors = { workspace = true, optional = true }
-tokenizers = { workspace = true, optional = true }
-rayon = { workspace = true, optional = true }
 dirs = { workspace = true, optional = true }
 
 [features]
@@ -66,10 +62,6 @@ semantic = [
     "frankensearch-embed/model2vec",
     "dep:frankensearch-fusion",
     "dep:half",
-    "dep:wide",
-    "dep:safetensors",
-    "dep:tokenizers",
-    "dep:rayon",
     "dep:dirs",
 ]
 # Enable hybrid fusion (requires both tantivy and semantic)
