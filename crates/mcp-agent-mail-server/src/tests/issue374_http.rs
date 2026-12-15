@@ -25,12 +25,16 @@ struct NativeServer {
 }
 
 impl NativeServer {
-    fn start(config: Config) -> Self {
+    fn start(config: Config, startup: Option<&Arc<tui_bridge::TuiSharedState>>) -> Self {
         // The real multithread runtime continues serving while this test uses
         // blocking TCP clients, exactly as the headless supervisor does.
         let runtime = build_http_runtime().expect("native HTTP runtime");
         let (config, instance) = runtime
-            .block_on(spawn_http_server_instance(&runtime.handle(), config))
+            .block_on(spawn_http_server_instance(
+                &runtime.handle(),
+                config,
+                startup,
+            ))
             .expect("bind native HTTP server");
         Self {
             runtime,
@@ -65,7 +69,7 @@ fn gh332_http_raw_header_probe_initializes_and_rejects_all_22_cases() {
     let mut config = prepared_http_test_config();
     config.http_path = "/mcp/".into();
     config.http_rate_limit_enabled = false;
-    let mut server = NativeServer::start(config);
+    let mut server = NativeServer::start(config, None);
     let probe =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/repro_http_empty_headers.py");
     let output = Command::new("python3")
@@ -93,7 +97,7 @@ fn gh332_http_head_errors_close_before_pipelined_request_and_preserve_listener()
     let mut config = prepared_http_test_config();
     config.http_path = "/mcp/".into();
     config.http_rate_limit_enabled = false;
-    let mut server = NativeServer::start(config);
+    let mut server = NativeServer::start(config, None);
     let oversized = format!("X-Pad: {}", "x".repeat(33 * 1024));
     let mut cases = vec![
         ("Content-Length:", 400),
@@ -501,7 +505,7 @@ fn gh374_http_inbox_stays_responsive_during_reconciliation() {
             repo.index().unwrap().write().unwrap();
             let mut git = GitWriter::start(&config.storage_root);
             let held_index = std::fs::read(repo.path().join("index")).unwrap();
-            let mut server = NativeServer::start(config.clone());
+            let mut server = NativeServer::start(config.clone(), None);
             let stop = AtomicBool::new(false);
             let reads = AtomicU64::new(0);
             let cx = runtime_request_cx(Budget::INFINITE);
@@ -678,6 +682,34 @@ fn gh374_http_inbox_stays_responsive_during_reconciliation() {
 }
 
 #[test]
+fn mailbox_startup_bounds_a_pending_inbox_then_serves_the_same_request() {
+    if run_prepared_http_test_in_child(
+        "tests::issue374_http::mailbox_startup_bounds_a_pending_inbox_then_serves_the_same_request",
+    ) {
+        return;
+    }
+    let (config, pool) = seed_mailbox(8);
+    let startup = tui_bridge::TuiSharedState::new(&config);
+    let mut server = NativeServer::start(config, Some(&startup));
+    let (pending, start, end) = read_inbox(server.port, "RedFox", true);
+    assert!(end - start >= TUI_DEFERRED_WORKER_DB_GRACE && end - start < WAIT_BOUND);
+    assert!(pending.get("result").is_none(), "{pending:#}");
+    let error = &pending["error"]["data"]["error"];
+    assert_eq!(error["type"], "RESOURCE_BUSY", "{pending:#}");
+    assert_eq!(error["recoverable"], true);
+    assert_eq!(error["data"]["reason"], "database_initializing");
+    wait_for_dispatch_drain();
+    assert_receipts_unchanged(&pool, 8);
+
+    handle_tui_readiness_warmup_result(Some(&startup), Ok(()));
+    let (ready, _, _) = read_inbox(server.port, "RedFox", true);
+    assert_inbox(&ready, "RedFox", true, 8);
+    wait_for_dispatch_drain();
+    assert_receipts_unchanged(&pool, 8);
+    server.stop().expect("stop listener after warmup");
+}
+
+#[test]
 fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
     if run_prepared_http_test_in_child(
         "tests::issue374_http::gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit",
@@ -692,7 +724,7 @@ fn gh374_http_cancelled_inbox_releases_waiter_and_dispatch_permit() {
         ],
         || {
             let (config, pool) = seed_mailbox(8);
-            let mut server = NativeServer::start(config);
+            let mut server = NativeServer::start(config, None);
             let (warm, _, _) = read_inbox(server.port, "GreenStone", true);
             assert_inbox(&warm, "GreenStone", true, 8);
             let read_config = DbPoolConfig {
