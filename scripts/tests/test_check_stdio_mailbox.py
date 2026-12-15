@@ -7,13 +7,15 @@ from pathlib import Path
 import secrets
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 
 from scripts.check_stdio_mailbox import (
     CONTACT, LEASE, call_suppressed, check_ids, check_inbox, check_initial_state, check_tooling,
     contains_credential, empty_recovery_state, inspect_store, inventory, read_catalog,
-    record_startup, select_command, supports_suppression, verify_omission, verify_sql_state,
+    record_startup, select_command, stdio_exchange, supports_suppression, verify_omission,
+    verify_sql_state,
 )
 
 
@@ -151,6 +153,29 @@ class MailboxInspectorTests(unittest.TestCase):
         self.publish()
         with self.assertRaisesRegex(AssertionError, "database outside"):
             self.inspect()
+
+    def test_closed_stdio_peer_still_records_refusal_and_reaps_process(self):
+        # The reply synchronizes the second write with an already closed pipe.
+        program = """
+import os, sys
+sys.stdin.readline()
+os.close(0)
+print("permission denied", file=sys.stderr)
+print('{"id": 1}', flush=True)
+sys.exit(int(sys.argv[1]))
+"""
+        for code in (1, 0):
+            report = {"case": "permission"}
+            command = [sys.executable, "-B", "-c", program, str(code)]
+            with self.assertRaises(AssertionError if code else BrokenPipeError) as failure:
+                with stdio_exchange(command, self.home, self.env, report) as exchange:
+                    reply = exchange({"method": "ping", "id": 1})
+                    exchange({"method": "ping", "id": 2})
+            self.assertEqual(reply, {"id": 1})
+            if code:
+                self.assertEqual(str(failure.exception), "stdio exit 1")
+            self.assertEqual(report["exits"], [code])
+            self.assertTrue(report["diagnosed"])
 
     def test_precreated_parent_invalidates_first_use_even_without_database(self):
         root = self.home / "data/mcp-agent-mail/git_mailbox_repo"

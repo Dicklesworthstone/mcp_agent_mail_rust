@@ -116,15 +116,20 @@ def stdio_exchange(command, project, env, report):
     try:
         yield exchange
     finally:
-        process.stdin.close()
-        exit_code = process.wait(timeout=30)
-        process.stdout.close()
-        reader.join(timeout=2)
-        require(not reader.is_alive(), "stdio diagnostics did not drain")
-        process.stderr.close()
-        record_startup(report, sample)
-        report.setdefault("exits", []).append(exit_code)
-        require(exit_code == 0, f"stdio exit {exit_code}")
+        # A preflight refusal can close the pipe before initialize is flushed.
+        # Even when close retries that write, collect the actual exit and
+        # diagnostics. A broken pipe alone is never proof of a safe refusal.
+        try:
+            process.stdin.close()
+        finally:
+            exit_code = process.wait(timeout=30)
+            process.stdout.close()
+            reader.join(timeout=2)
+            require(not reader.is_alive(), "stdio diagnostics did not drain")
+            process.stderr.close()
+            record_startup(report, sample)
+            report.setdefault("exits", []).append(exit_code)
+            require(exit_code == 0, f"stdio exit {exit_code}")
 
 
 @contextmanager

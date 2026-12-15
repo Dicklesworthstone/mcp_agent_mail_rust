@@ -45606,7 +45606,7 @@ mod mail_server_cli_bridge_tests {
         pending_send_discard_receipt_path, pending_send_failure_from_error,
         pending_send_is_consumed, pending_send_queued_age_seconds, pending_send_receipt_path,
         persist_sender_identity_token, persist_sender_identity_token_from_agent_payload,
-        post_jsonrpc_request_blocking_http, product_inbox_row_to_json,
+        post_jsonrpc_request_blocking_http, product_inbox_row_to_json, redact_registration_token,
         reject_local_fallback_with_ownership_probe, reject_local_registration_when_gate,
         resolve_mailbox_activity_sqlite_path, resolve_pending_send_discard_actor,
         resolve_sender_token, server_inbox_payload_to_cli_json, server_message_payload_to_cli_json,
