@@ -520,6 +520,7 @@ pub(crate) fn read_server(
     config: &Config,
     project_key: &str,
     active_only: bool,
+    agent: Option<&str>,
 ) -> CliResult<ServerReservationRead> {
     let project_key = project_key.trim();
     if project_key.is_empty() {
@@ -543,6 +544,7 @@ pub(crate) fn read_server(
         &selection,
         &project_uri,
         active_only,
+        agent,
     ))
 }
 
@@ -552,6 +554,7 @@ pub(crate) fn try_read_local_mailbox(
     config: &Config,
     selection: &ProjectSelection,
     active_only: bool,
+    agent: Option<&str>,
 ) -> CliResult<Option<ServerReservationRead>> {
     if !selection.permits_automatic_read(config) {
         return Ok(None);
@@ -565,7 +568,8 @@ pub(crate) fn try_read_local_mailbox(
             return Ok(None);
         }
         let result =
-            read_reservations_session(&session, selection, &project_uri, active_only).await?;
+            read_reservations_session(&session, selection, &project_uri, active_only, agent)
+                .await?;
         session.verify_local_mailbox(config).await?;
         Ok(Some(result))
     })
@@ -576,17 +580,27 @@ async fn read_reservations_session(
     selection: &ProjectSelection,
     project_uri: &str,
     active_only: bool,
+    agent: Option<&str>,
 ) -> CliResult<ServerReservationRead> {
+    // Unscoped reads need the project's identity and the snapshot's holders.
+    // Agent selection also needs registered identities with no current lease.
+    let identity_uri;
+    let project_uri = if agent.is_none() {
+        identity_uri = format!("{project_uri}&identity_only=true");
+        &identity_uri
+    } else {
+        project_uri
+    };
     let (project, before) = read_project_descriptor(session, project_uri, selection).await?;
-    let agent_roster = validate_agent_roster(&before, project.id)?;
+    let agent_roster = reservation_directory(&before, project.id, agent.is_none())?;
 
     let (mut holder_roster, reservations) =
-        read_reservation_snapshot(session, &project, &agent_roster, active_only).await?;
+        read_reservation_snapshot(session, &project, agent_roster.as_ref(), active_only).await?;
     // Snapshot identities describe the returned holders, not the full project
     // directory. Keep registered agents without leases available to --agent,
     // and retired holders available through the atomic snapshot. An identity
     // present in both authorities must still have the same name.
-    holder_roster.extend_from_slice(&agent_roster);
+    holder_roster.extend_from_slice(agent_roster.as_deref().unwrap_or_default());
     holder_roster.sort();
     if holder_roster
         .windows(2)
@@ -602,7 +616,7 @@ async fn read_reservations_session(
     // creation epoch, and roster so recreation or a newly nearer project
     // cannot lend authority to a stale reservation response.
     let (after_project, after) = read_project_descriptor(session, project_uri, selection).await?;
-    let after_agent_roster = validate_agent_roster(&after, after_project.id)?;
+    let after_agent_roster = reservation_directory(&after, after_project.id, agent.is_none())?;
     if !same_project(&project, &after_project) || agent_roster != after_agent_roster {
         return Err(CliError::Other(
             "server project identity or agent roster changed during reservation read; refusing unverified reservation data"
@@ -617,10 +631,25 @@ async fn read_reservations_session(
     })
 }
 
+fn reservation_directory(
+    descriptor: &Value,
+    project_id: i64,
+    identity_requested: bool,
+) -> CliResult<Option<AgentRoster>> {
+    match descriptor.get("identity_only") {
+        // Older servers ignore the projection. Retain all directory checks.
+        None => validate_agent_roster(descriptor, project_id).map(Some),
+        Some(Value::Bool(true)) if identity_requested && descriptor.get("agents").is_none() => {
+            Ok(None)
+        }
+        _ => Err(invalid_response("invalid project identity projection")),
+    }
+}
+
 async fn read_reservation_snapshot(
     session: &ServerResourceSession,
     project: &ResolvedProject,
-    agent_roster: &AgentRoster,
+    agent_roster: Option<&AgentRoster>,
     active_only: bool,
 ) -> CliResult<(AgentRoster, Vec<ServerReservation>)> {
     let reservation_uri = format!(
@@ -660,6 +689,9 @@ async fn read_reservation_snapshot(
         // from the same authenticated authority. Do not negotiate after an
         // HTTP/RPC error, invalid envelope, or malformed snapshot object.
         validate_legacy_reservation_page(&payload, active_only)?;
+        let agent_roster = agent_roster.ok_or_else(|| {
+            invalid_response("legacy reservation pages require a verified project directory")
+        })?;
         let legacy_uri = format!(
             "resource://file_reservations/{}?active_only={active_only}&limit={LEGACY_RESOURCE_PAGE_MAX}&offset=0&format=json",
             encode_resource_component(&project.slug)
@@ -1945,7 +1977,7 @@ pub(crate) mod tests {
                 replies.push(TestReply::Resource(project()));
                 replies
             },
-            |config| read_server(config, "test-project", false),
+            |config| read_server(config, "test-project", false, None),
         );
         let read = result.unwrap();
         assert_eq!(read.reservations.len(), total);
@@ -2120,7 +2152,7 @@ pub(crate) mod tests {
                             ),
                         ]
                     },
-                    |config| read_server(config, "test-project", active_only),
+                    |config| read_server(config, "test-project", active_only, None),
                 );
                 let error = result.unwrap_err().to_string();
                 assert_eq!(requests.len(), 2);
@@ -2173,7 +2205,7 @@ pub(crate) mod tests {
                     ),
                 ]
             },
-            |config| read_server(config, "test-project", false),
+            |config| read_server(config, "test-project", false, None),
         );
         assert!(
             result
@@ -2201,7 +2233,7 @@ pub(crate) mod tests {
                         ),
                     ]
                 },
-                |config| read_server(config, "test-project", false),
+                |config| read_server(config, "test-project", false, None),
             );
             let error = result.unwrap_err().to_string();
             assert_eq!(requests.len(), 4);
@@ -2257,7 +2289,7 @@ pub(crate) mod tests {
                 replies.push(TestReply::Resource(project()));
                 replies
             },
-            |config| read_server(config, "test-project", true),
+            |config| read_server(config, "test-project", true, None),
         );
         let read = result.unwrap();
         assert_eq!(read.reservations.len(), total);
@@ -2309,7 +2341,7 @@ pub(crate) mod tests {
                         })),
                     ]
                 },
-                |config| read_server(config, "test-project", true),
+                |config| read_server(config, "test-project", true, None),
             );
             let error = result.unwrap_err().to_string();
             assert!(error.contains("10000-row"), "{failure}: {error}");
@@ -2353,7 +2385,7 @@ pub(crate) mod tests {
                     replies.push(TestReply::Resource(project()));
                     replies
                 },
-                |config| read_server(config, "test-project", false),
+                |config| read_server(config, "test-project", false, None),
             );
             assert_eq!(result.unwrap().reservations.len(), total);
             let release_uri = requests[requests.len() - 2]["params"]["uri"]
@@ -2388,7 +2420,7 @@ pub(crate) mod tests {
                         TestReply::Resource(project()),
                     ]
                 },
-                |config| read_server(config, "test-project", false),
+                |config| read_server(config, "test-project", false, None),
             );
             assert_eq!(result.unwrap().reservations.len(), 1);
             assert_eq!(requests.len(), 5);
@@ -2425,7 +2457,7 @@ pub(crate) mod tests {
                         TestReply::Raw(503, serde_json::json!({"error":"cleanup unavailable"})),
                     ]
                 },
-                |config| read_server(config, "test-project", false),
+                |config| read_server(config, "test-project", false, None),
             );
             let error = result.unwrap_err().to_string();
             assert!(error.contains("10000-row"));
@@ -2515,7 +2547,7 @@ pub(crate) mod tests {
                     TestReply::Resource(serde_json::json!([reservation(1)])),
                 ]
             },
-            |config| read_server(config, "test-project", false),
+            |config| read_server(config, "test-project", false, None),
         );
         let error = result.unwrap_err().to_string();
         assert!(error.contains("10000-row or 4 MiB"));
@@ -2532,6 +2564,78 @@ pub(crate) mod tests {
         let mut snapshot = snapshot(vec![reservation(1)], true);
         snapshot["project"] = project.clone();
         (project, snapshot)
+    }
+
+    #[test]
+    fn reservation_identity_only_requires_stable_project_and_atomic_holders() {
+        let (directory, snapshot) = reservation_read_fixture();
+        let mut identity = directory.clone();
+        identity.as_object_mut().unwrap().remove("agents");
+        identity["identity_only"] = true.into();
+        let (result, requests) = with_test_server(
+            |_| {
+                vec![
+                    TestReply::Resource(identity.clone()),
+                    TestReply::Resource(snapshot.clone()),
+                    TestReply::Resource(identity.clone()),
+                ]
+            },
+            |config| read_server(config, "test-project", true, None),
+        );
+        let read = result.unwrap();
+        assert_eq!(read.agent_names, ["BlueLake"]);
+        assert_eq!(read.reservations[0].id, 1);
+        assert_eq!(requests.len(), 3);
+        assert_eq!(
+            requests[0]["params"]["uri"],
+            "resource://project/test-project?format=json&identity_only=true"
+        );
+        assert_eq!(requests[0]["params"], requests[2]["params"]);
+
+        let mut recreated = identity.clone();
+        recreated["created_at"] = "2024-01-01T00:00:00Z".into();
+        for after in [recreated, directory] {
+            let (result, requests) = with_test_server(
+                |_| {
+                    vec![
+                        TestReply::Resource(identity.clone()),
+                        TestReply::Resource(snapshot.clone()),
+                        TestReply::Resource(after),
+                    ]
+                },
+                |config| read_server(config, "test-project", true, None),
+            );
+            assert!(result.unwrap_err().to_string().contains("changed"));
+            assert_eq!(requests.len(), 3);
+        }
+        let (legacy, requests) = with_test_server(
+            |_| {
+                vec![
+                    TestReply::Resource(identity.clone()),
+                    TestReply::Resource(serde_json::json!([])),
+                ]
+            },
+            |config| read_server(config, "test-project", true, None),
+        );
+        assert!(
+            legacy
+                .unwrap_err()
+                .to_string()
+                .contains("verified project directory")
+        );
+        assert_eq!(requests.len(), 2);
+        let (scoped, requests) = with_test_server(
+            |_| vec![TestReply::Resource(identity.clone())],
+            |config| read_server(config, "test-project", true, Some("BlueLake")),
+        );
+        assert!(scoped.unwrap_err().to_string().contains("projection"));
+        assert_eq!(
+            requests[0]["params"]["uri"],
+            "resource://project/test-project?format=json"
+        );
+        identity["agents"] = serde_json::json!([]);
+        assert!(reservation_directory(&identity, 7, true).is_err());
+        assert!(reservation_directory(&serde_json::json!({}), 7, true).is_err());
     }
 
     #[test]
@@ -2557,6 +2661,7 @@ pub(crate) mod tests {
                     config,
                     &ProjectSelection::Exact("test-project".into()),
                     true,
+                    Some("IdleAgent"),
                 )
             },
         );
@@ -2602,7 +2707,7 @@ pub(crate) mod tests {
                             TestReply::Resource(project),
                         ]
                     },
-                    |config| read_server(config, "test-project", active_only),
+                    |config| read_server(config, "test-project", active_only, Some("IdleAgent")),
                 );
                 let read = result.unwrap();
                 let mut expected_names = vec!["BlueLake", "IdleAgent"];
@@ -2626,7 +2731,7 @@ pub(crate) mod tests {
         snapshot["reservations"][0]["agent"] = "ReboundHolder".into();
         let (result, requests) = with_test_server(
             |_| vec![TestReply::Resource(project), TestReply::Resource(snapshot)],
-            |config| read_server(config, "test-project", true),
+            |config| read_server(config, "test-project", true, Some("BlueLake")),
         );
         assert!(
             result
@@ -2664,17 +2769,20 @@ pub(crate) mod tests {
                     TestReply::Resource(ancestor_mailbox_payload(config)),
                 ]
             },
-            |config| try_read_local_mailbox(config, &selection, true),
+            |config| try_read_local_mailbox(config, &selection, true, None),
         );
         assert_eq!(result.unwrap().unwrap().project.human_key, root);
         assert_eq!(
             requests[1]["params"]["uri"],
-            project_resource_uri(&selection).unwrap()
+            format!(
+                "{}&identity_only=true",
+                project_resource_uri(&selection).unwrap()
+            )
         );
         assert_eq!(requests[1]["params"]["uri"], requests[3]["params"]["uri"]);
         let (result, requests) = with_test_server(
             |config| vec![TestReply::Resource(mailbox_payload(config))],
-            |config| try_read_local_mailbox(config, &selection, true),
+            |config| try_read_local_mailbox(config, &selection, true, None),
         );
         assert!(
             result.unwrap().is_none(),
@@ -2730,6 +2838,7 @@ pub(crate) mod tests {
                             config,
                             &ProjectSelection::Exact("test-project".into()),
                             true,
+                            None,
                         )
                     },
                 );
@@ -2769,6 +2878,7 @@ pub(crate) mod tests {
                         config,
                         &ProjectSelection::Exact("test-project".into()),
                         true,
+                        None,
                     )
                 },
             );

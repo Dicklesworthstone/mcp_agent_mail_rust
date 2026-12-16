@@ -540,7 +540,7 @@ mod tests {
                         );
                         assert!(
                             crate::reservation_read::try_read_local_mailbox(
-                                &config, &selection, true
+                                &config, &selection, true, None
                             )
                             .unwrap()
                             .is_none()

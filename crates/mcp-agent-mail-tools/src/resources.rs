@@ -3100,47 +3100,49 @@ async fn project_timeline_resource(
     Ok(json)
 }
 
+fn project_flag(query: &HashMap<String, String>, key: &str) -> McpResult<bool> {
+    match query.get(key).map(String::as_str) {
+        None | Some("false") => Ok(false),
+        Some("true") => Ok(true),
+        Some(_) => Err(McpError::invalid_params(format!(
+            "{key} must be true or false"
+        ))),
+    }
+}
+
+fn project_timeline_since(query: &HashMap<String, String>) -> McpResult<Option<i64>> {
+    if !project_flag(query, "timeline")? {
+        return Ok(None);
+    }
+    let since = query
+        .get("since_ts")
+        .and_then(|value| value.parse::<i64>().ok())
+        .ok_or_else(|| {
+            McpError::invalid_params("timeline requires since_ts in integer microseconds")
+        })?;
+    let timeline_kind = query.get("kind").map(String::as_str);
+    if timeline_kind.is_some_and(|kind| !matches!(kind, "message" | "reservation" | "agent")) {
+        return Err(McpError::invalid_params(
+            "timeline kind must be message, reservation, or agent",
+        ));
+    }
+    Ok(Some(since))
+}
+
 async fn project_details_impl(
     ctx: &McpContext,
     slug: String,
     query: HashMap<String, String>,
 ) -> McpResult<String> {
     ensure_request_live(ctx)?;
-    let timeline = match query.get("timeline").map(String::as_str) {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(_) => return Err(McpError::invalid_params("timeline must be true or false")),
-    };
-    let timeline_since = if timeline {
-        Some(
-            query
-                .get("since_ts")
-                .and_then(|value| value.parse::<i64>().ok())
-                .ok_or_else(|| {
-                    McpError::invalid_params("timeline requires since_ts in integer microseconds")
-                })?,
-        )
-    } else {
-        None
-    };
-    let timeline_kind = query.get("kind").map(String::as_str);
-    if timeline
-        && timeline_kind.is_some_and(|kind| !matches!(kind, "message" | "reservation" | "agent"))
-    {
+    let timeline_since = project_timeline_since(&query)?;
+    let include_retired = project_flag(&query, "include_retired")?;
+    let identity_only = project_flag(&query, "identity_only")?;
+    if identity_only && (timeline_since.is_some() || query.contains_key("include_retired")) {
         return Err(McpError::invalid_params(
-            "timeline kind must be message, reservation, or agent",
+            "identity_only cannot be combined with timeline or include_retired",
         ));
     }
-    let include_retired = match query.get("include_retired").map(String::as_str) {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(_) => {
-            return Err(McpError::new(
-                McpErrorCode::InvalidParams,
-                "include_retired must be true or false",
-            ));
-        }
-    };
     let ancestor_paths = match query.get("resolve").map(String::as_str) {
         None | Some("exact") => None,
         Some("ancestors") => Some(resource_project_ancestor_paths(&slug)?),
@@ -3171,6 +3173,24 @@ async fn project_details_impl(
 
     if let Some(since_ts) = timeline_since {
         return project_timeline_resource(ctx, &pool, &project, since_ts, &query).await;
+    }
+
+    // A reservation snapshot already proves the identity of every holder.
+    // Preserve the project epoch and path witness without scanning unrelated
+    // profiles. Omitting agents distinguishes this from an empty directory.
+    if identity_only {
+        ensure_request_live(ctx)?;
+        let mut identity = serde_json::json!({
+            "identity_only": true,
+            "id": project_id,
+            "slug": project.slug,
+            "human_key": project.human_key,
+            "created_at": micros_to_iso(project.created_at),
+        });
+        if let Some(resolution) = resolution {
+            identity["resolution"] = serde_json::json!(resolution);
+        }
+        return bounded_roster_json(&identity);
     }
 
     // Preserve canonical identity and deregistration rules in both modes.
@@ -10771,6 +10791,30 @@ mod resource_shape_tests {
                 assert_eq!(parent["id"], 101);
                 assert_eq!(parent["resolution"]["requested_path"], requested_key);
                 assert_eq!(parent["resolution"]["kind"], "nearest_ancestor");
+                let identity = parse_json(
+                    &project_details_query(
+                        &ctx,
+                        requested_key.clone(),
+                        format!("{query}&identity_only=true"),
+                    )
+                    .await
+                    .expect("project identity without a directory"),
+                );
+                assert_eq!(identity["identity_only"], true);
+                assert!(identity.get("agents").is_none());
+                for field in ["id", "slug", "human_key", "created_at", "resolution"] {
+                    assert_eq!(identity[field], parent[field], "{field}");
+                }
+                for invalid in [
+                    "identity_only=1",
+                    "identity_only=true&include_retired=true",
+                    "identity_only=true&timeline=true&since_ts=0",
+                ] {
+                    let error = project_details_query(&ctx, "parent".into(), invalid.into())
+                        .await
+                        .expect_err("ambiguous project projection");
+                    assert_eq!(error.code, McpErrorCode::InvalidParams);
+                }
 
                 insert_resource_project(&cx, &pool, 104, "nested", &nested_key).await;
                 let nearest = parse_json(

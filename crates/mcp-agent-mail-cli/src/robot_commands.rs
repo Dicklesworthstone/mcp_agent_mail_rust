@@ -10194,15 +10194,16 @@ fn build_reservations_with_snapshot_cache(
 
 fn resolve_server_reservation_agent(
     read: &crate::reservation_read::ServerReservationRead,
-    explicit_flag: Option<&str>,
+    selected: Option<&str>,
+    explicit: bool,
 ) -> Result<Option<String>, CliError> {
-    let Some(name) = resolved_agent_flag_or_env(explicit_flag) else {
+    let Some(name) = selected else {
         return Ok(None);
     };
     let mut matching = read
         .agent_names
         .iter()
-        .filter(|candidate| candidate.eq_ignore_ascii_case(&name));
+        .filter(|candidate| candidate.eq_ignore_ascii_case(name));
     let first = matching.next();
     if matching.next().is_some() {
         return Err(CliError::InvalidArgument(format!(
@@ -10211,7 +10212,7 @@ fn resolve_server_reservation_agent(
     }
     match first {
         Some(canonical) => Ok(Some(canonical.clone())),
-        None if explicit_flag.is_none() => Ok(None),
+        None if !explicit => Ok(None),
         None => Err(CliError::InvalidArgument(format!(
             "agent not found in server project roster: {name}"
         ))),
@@ -14020,6 +14021,7 @@ fn build_navigate_server_reservations(
         &mcp_agent_mail_core::Config::from_env(),
         &project_key,
         active_only,
+        None,
     )?;
     // A URI must not silently override a conflicting explicit/environment
     // project selector. Both slug and canonical human key can name the same
@@ -17089,6 +17091,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             server,
         } => {
             let agent_flag = agent_override.as_deref().or(args.agent.as_deref());
+            let selected = resolved_agent_flag_or_env(agent_flag);
             let config = mcp_agent_mail_core::Config::from_env();
             let server_read = if server {
                 let project_key = robot_server_project_key(args.project.as_deref())?;
@@ -17096,17 +17099,23 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                     &config,
                     &project_key,
                     true,
+                    selected.as_deref(),
                 )?)
             } else {
                 crate::reservation_read::try_read_local_mailbox(
                     &config,
                     &automatic_robot_project_selection(args.project.as_deref())?,
                     true,
+                    selected.as_deref(),
                 )?
             };
             let (data, actions, project_slug, read_attestation) =
                 if let Some(mut read) = server_read {
-                    let agent = resolve_server_reservation_agent(&read, agent_flag)?;
+                    let agent = resolve_server_reservation_agent(
+                        &read,
+                        selected.as_deref(),
+                        agent_flag.is_some(),
+                    )?;
                     let my_reservation_ids: HashSet<i64> = read
                         .reservations
                         .iter()

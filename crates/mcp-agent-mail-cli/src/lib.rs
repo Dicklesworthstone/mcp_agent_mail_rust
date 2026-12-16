@@ -21217,12 +21217,14 @@ fn handle_file_reservations(action: FileReservationsCommand) -> CliResult<()> {
                 &config,
                 project,
                 active_only,
+                None,
             )?)
         } else {
             reservation_read::try_read_local_mailbox(
                 &config,
                 &message_read::ProjectSelection::Exact(project.to_string()),
                 active_only,
+                None,
             )?
         };
         if let Some(read) = read {
