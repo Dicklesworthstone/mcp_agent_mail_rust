@@ -21,6 +21,33 @@ For the checkout comparison, run `cargo nextest run --locked -p mcp-agent-mail-d
 
 After lint cleanup, `0fb3e185` passed the same 92 selected tests in portable mode on a second host, with 9.14 s and 7.98 s in the paired comparison. In a separate serial portable run, the full cancellation-and-retry test took 9.96 s. Individual checkout timings remain sensitive to host load. Both feature selections passed workspace production and all-target checks and strict Clippy. These runs cover selected regressions and do not qualify the release.
 
+### Final recheck of the December 15 changes
+
+On `0fb3e185` the standard optimized test profile passed six checkout controls
+serially and in parallel. The paired shared and private migration times were
+2.119 s and 2.042 s serially, then 2.583 s and 2.197 s in parallel. On the
+client host, the release binaries passed all four one-slot stdio checks
+using fresh file and memory databases, 32/32 full stdio cases, 7/7 identity
+and archive cases, and 35/35 headless readiness cases including a real
+database outage and recovery. The one-slot timings include process startup.
+Separating file recovery and validation on the same host as the optimized
+tests remains open in .165.
+
+**HTTP passed 14/15, then 15/15.** One immediate inbox read on a fresh
+mailbox returned `RESOURCE_BUSY` with reason `database_initializing` after
+2.0114 s. The other 15 first reads took 78.6–355.3 ms. A separate restart
+of the failed fixture returned both expected IDs in 338.5 ms and passed
+the SQLite and Git checks. Four more fresh trials passed. Keep .166 open
+until we can explain the slow warmup. Preserve the first failure and the
+two-second guard. See the [operator guidance](../OPERATOR_COOKBOOK.md).
+
+The locked Linux release build used SHA-256
+`8b145074d70eea6a927fb4168e3c746d05a26a75e217d218099e0d13ce28b318`
+for `mcp-agent-mail` and
+`d7c668fc8109ddbb975c757645342a145a5f8146afa5f0443105c2c6ad376d33`
+for `am`. The validated headless report SHA-256 was
+`d0874917230e25a1c3655cd4e97e6adf9e27a0cc0c70a11e68954d86f334bafd`.
+
 ### Original assessment
 
 This expanded assessment covers **40 outcomes**. Two passed at their narrowly stated installed scope. Twenty-four are partial, nine lack decisive proof, two use an approach that conflicts with the goal and one regressed. Two optional requests account for one refused selector and one unstarted feature. Of 13 critical, 23 major and four minor outcomes, **11 had full task coverage, 20 had partial coverage and nine lacked a dedicated live item**. Each question counts once, regardless of the effort or risk involved. No candidate passed the full release gates here.
