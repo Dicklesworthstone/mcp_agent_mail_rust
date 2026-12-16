@@ -2401,6 +2401,7 @@ What `check` inspects:
 |---------|-----|
 | `"sender or recipients not registered"` | Register the sender and verify all recipient names are registered in the target `project_key` |
 | `"FILE_RESERVATION_CONFLICT"` | Adjust patterns, wait for TTL expiry, or use non-exclusive reservation |
+| `am robot health` still reports `commit_repair` after restart | [Inspect the retained repair files](docs/OPERATOR_COOKBOOK.md#inspect-parked-archive-commits). The queue can drain while Git still lacks a requested change. Check the affected paths against SQLite and Git before taking action. |
 | Auth errors with JWT | Include bearer token with matching `kid` in the request header |
 | Port 8765 already in use | `am serve-http --port 9000` or stop the existing server |
 | TUI not rendering | Check `TUI_ENABLED=true` and that your terminal supports 256 colors |

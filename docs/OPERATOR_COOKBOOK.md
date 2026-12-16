@@ -979,14 +979,25 @@ existing pressure thresholds remain yellow at 70% and red at 90% utilization.
 
 When `health_check` reports a nonzero `queues.commit_coalescer.retired_requests_total`,
 that many requests exhausted their retry budget and reached the repair journal
-during this server process. The counter restarts at zero with the daemon. Repair
-records remain in the affected repository's Git directory across restarts.
+during this server process. The counter restarts at zero with the daemon.
+
+Check `queues.commit_coalescer.repair_inventory` for evidence from earlier
+runs. `record_files` counts regular files with completed record names, including
+any written by this process. Never add it to the retirement counter. The scan
+examines up to 64 entries without reading their contents. If `complete` is false,
+the count is a lower bound, even when it is zero. Older servers may omit the
+inventory entirely.
+
+`am robot health --json` can report a degraded `commit_repair` probe even
+with the daemon stopped. Both retained files and an incomplete scan trigger
+the warning. A repaired archive can still have these records, so a healthy
+`am doctor check` and a repair warning can coexist.
 
 Run these read-only commands from the affected archive, including a linked worktree.
 
 ```bash
-repair_dir=$(git rev-parse --git-path agent-mail-commit-repair)
-find "$repair_dir" -maxdepth 1 -type f -name '*.json' -print
+repair_dir=$(git rev-parse --git-path agent-mail-commit-repair) &&
+  find "$repair_dir" -maxdepth 1 -type f -name '*.json' -print
 ```
 
 Each JSON record identifies the enqueue time, requested paths, and failure counts.
