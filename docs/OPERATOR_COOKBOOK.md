@@ -150,6 +150,21 @@ elapsed work. A finish event means the call returned; use the probe report to
 determine success. A start with no finish identifies an interrupted or still
 running phase. Work deferred during listener handoff has no phase events.
 
+With the TUI enabled, HTTP discovery can succeed while the database is still
+starting. If the first `fetch_inbox` fails, inspect `error.data.error` in the
+JSON-RPC response. A recoverable `RESOURCE_BUSY` with
+`data.reason = "database_initializing"` means the request stopped before
+opening the mailbox. Retry the read with a short backoff within the client's
+deadline. Keep the last known inbox until a read succeeds. An empty inbox
+and a failed read have different meanings.
+
+For `DATABASE_POOL_EXHAUSTED`, check `error_detail` before changing the pool
+size. The phrase `connection setup started after` means a slot was available.
+The first duration measures the wait before setup. Later durations cover
+completed stages such as file initialization or the in-memory schema. If
+setup consumed most of the deadline, inspect startup logs and run
+`am doctor health` against the same mailbox.
+
 If a live CLI operation holds a mailbox activity lock, server startup waits
 for its release. The `startup_mailbox_activity_lock_waiting` log names the
 startup phase, elapsed wait, and available owner details. A systemd
