@@ -1170,6 +1170,27 @@ pub mod tool_util {
                     ),
                 )
             }
+            // A checkout can fail before a connection is admitted, e.g. when
+            // recovery state prevents opening a live read-only handle. Keep the
+            // public retry advice consistent with the database classification.
+            DbError::Pool(message)
+                if classification.class
+                    == mcp_agent_mail_db::DbErrorClass::ConnectionOrConfigError =>
+            {
+                legacy_tool_error(
+                    "DATABASE_ERROR",
+                    format!(
+                        "Database connection setup failed. Run `{}` before retrying.",
+                        classification.recommended_command
+                    ),
+                    classification.safe_to_retry,
+                    db_error_data(
+                        classification,
+                        &failure_envelope,
+                        json!({ "error_detail": message }),
+                    ),
+                )
+            }
             DbError::Pool(message) => legacy_tool_error(
                 "DATABASE_POOL_EXHAUSTED",
                 pool_error_message(&message),
@@ -3587,6 +3608,26 @@ body
                 data["error"]["data"]["db_error_classification"]["class"],
                 "pool_exhaustion"
             );
+        }
+
+        #[test]
+        fn db_error_to_mcp_error_preserves_read_admission_refusal() {
+            let detail = "strict query-only pool connection: refusing live read-only FrankenSQLite \
+                          open for /private/mail.sqlite3 because durable recovery authority is nonclean \
+                          and cannot be fingerprinted without opening the live main inode";
+            let err = db_error_to_mcp_error(DbError::Pool(detail.into()));
+            let data = err.data.expect("expected error payload");
+            let error = &data["error"];
+            assert_eq!(error["type"], "DATABASE_ERROR");
+            assert_eq!(error["recoverable"], false);
+            let message = error["message"].as_str().unwrap();
+            assert!(message.contains("am doctor health"));
+            assert!(!message.contains("pool settings"));
+            assert_eq!(error["data"]["error_detail"], detail);
+            let policy = &error["data"]["db_error_classification"];
+            assert_eq!(policy["class"], "connection_or_config_error");
+            assert_eq!(policy["safe_to_retry"], false);
+            assert_eq!(policy["blocks_edits"], true);
         }
 
         #[test]
