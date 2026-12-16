@@ -69,7 +69,7 @@ def error_signals(sample):
                             "busy", "overload", "load shedding", "cancelled", "pressure",
                             "permission denied", "disk full", "corrupt_no_lock", "panic",
                             "database is locked", "too many open files", "not initialized",
-                            "database_initializing", "connection setup started",
+                            "database_initializing", "connection setup started", "nul_in_path",
                             "blocking_dispatch_unattributed")
             if tag.encode() in text]
 
@@ -251,7 +251,7 @@ def rpc_result(response, sequence, operation, report):
 
 @contextmanager
 def session(command, project, env, report):
-    transport = http_exchange if command[1:] == ["serve"] else stdio_exchange
+    transport = http_exchange if command[1:] in (["serve"], ["serve-http"]) else stdio_exchange
     with transport(command, project, env, report) as exchange:
         sequence = 0
 
