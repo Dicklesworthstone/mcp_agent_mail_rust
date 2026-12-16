@@ -2,6 +2,9 @@
 
 > Synthesized from 10 days of user direction (Feb 4-14, 2026).
 > Later statements override earlier ones where they conflict.
+> This document describes product goals. Current operating rules in
+> [AGENTS.md](AGENTS.md) and accepted architecture decisions take precedence.
+> See the [release checklist](docs/RELEASE_CHECKLIST.md) for qualification.
 
 ---
 
@@ -27,7 +30,9 @@ These principles are non-negotiable and override all other design considerations
 
 ### What Happens When You Type `am`
 
-Interactive `am` uses the loopback HTTP endpoint `127.0.0.1:8765` by default. It can attach to an existing Agent Mail endpoint. An unrelated listener is a startup error. Use `am serve-http --no-tui` for an intentional headless launch and `am serve-stdio` for stdio transport. See the [operator cookbook](docs/OPERATOR_COOKBOOK.md).
+Interactive `am` uses the loopback HTTP endpoint `127.0.0.1:8765` by default. An unrelated listener is a startup error. Use `am serve-http --no-tui` for an intentional headless launch and `am serve-stdio` for stdio transport. See the [operator cookbook](docs/OPERATOR_COOKBOOK.md).
+
+If a healthy service already owns the endpoint, the default interactive prompt (`AM_ATTACH_MODE=ask`) offers read-only attachment on Enter. Use `AM_ATTACH_MODE=attach` to attach without a prompt. Takeover requires an explicit choice through the prompt, `am serve-http --takeover` or `AM_ATTACH_MODE=takeover`. It can stop the existing server.
 
 ### Two Audiences, One Binary
 
@@ -42,7 +47,7 @@ Interactive `am` uses the loopback HTTP endpoint `127.0.0.1:8765` by default. It
 
 The TUI must be visually indistinguishable in quality from the frankentui demo showcase. Every screen must use frankentui's rich widget library natively — no ANSI string building, no manual cell rendering, no Paragraph widgets where Table/Sparkline/MiniBar should be used.
 
-### 16 Registered Screens
+### 16 Registered Screens and Their Intended Behavior
 
 | # | Screen | What It Shows | Key Widgets |
 |---|--------|---------------|-------------|
@@ -83,39 +88,24 @@ This was requested multiple times and must be implemented exactly like the frank
 2. **Global scope**: Searches across message subjects, bodies, agent names, thread IDs — everything.
 3. **Live preview**: Selected result shows full message body in adjacent preview panel.
 4. **Faceted filtering**: Filter by project, agent, date range, importance level.
-5. **Two-tier semantic search**: Fast potion-128M pass gives instant results; background MiniLM-L6 pass upgrades rankings with smooth visual re-ordering as better results arrive.
+5. **Progressive search** — The goal is a fast potion-128M pass followed by smooth refinement with MiniLM-L6. Portable releases use lexical Search V3. Model-based retrieval requires a build with `hybrid`, `AM_SEARCH_SEMANTIC_ENABLED=true` and an available model. A hash fallback does not demonstrate model inference.
 6. **Debounce**: Short debounce (50-100ms) to avoid hammering SQLite on every keystroke.
 
 ---
 
 ## Agent "Robot Mode" CLI
 
-For coding agents that interact with `am` programmatically. The interface an agent would design for itself.
+Use `am robot` for non-interactive inspection. Most commands default to TOON on a terminal and JSON when piped. Only `thread` and `message` accept Markdown (`md`), their default even when piped. Choose `--format json` explicitly for machine-readable output.
 
 ```bash
-# Inbox (default: JSON, compact)
-am robot inbox --agent BlueLake --limit 10 --format json
-am robot inbox --agent BlueLake --format toon    # Token-efficient toon format
-am robot inbox --agent BlueLake --format md       # Markdown for context injection
-
-# Search
+am robot status --project /backend --agent BlueLake --format json
+am robot inbox --project /backend --agent BlueLake --limit 10 --format toon
 am robot search "deployment failed" --project /backend --format json
-
-# Status (everything an agent needs to orient itself)
-am robot status --project /backend --format json
-# Returns: active agents, unread count, open reservations, recent activity
-
-# Reservations
-am robot reserve --paths "src/**" --ttl 3600 --exclusive
-am robot release --paths "src/**"
-
-# Thread operations
-am robot thread br-123 --include-bodies --format md
-
-# All am functionality accessible via robot subcommands
-# Output always structured (never interactive, never TUI)
-# Default format: JSON. Also supports: toon, md, yaml
+am robot thread br-123 --project /backend --agent BlueLake --format md
+am robot reservations --project /backend --agent BlueLake --conflicts
 ```
+
+The reservations view is read-only. To change a lease, use `am file_reservations reserve`, `renew` or `release`, or the corresponding MCP tools. See the [command reference](README.md#robot-mode-am-robot).
 
 ---
 
@@ -136,14 +126,19 @@ Setup merges Agent Mail entries with existing client configuration. It keeps the
 
 ### frankensqlite Integration (Implemented, Hardening Ongoing)
 
-**Current state.** Live mailbox queries use `DbConn` through `sqlmodel-frankensqlite`. The binaries also statically bundle C SQLite through `sqlmodel-sqlite` for independent checks in doctor, reconstruction, and legacy import (`CanonicalDbConn`). `FSQLITE_CONCURRENT_MODE` remains opt-in while MVCC hardening continues.
+The primary mailbox pool uses `DbConn` through `sqlmodel-frankensqlite`. The binaries also bundle C SQLite through `sqlmodel-sqlite` (`CanonicalDbConn`) for doctor, reconstruction and legacy import. ATC also uses `CanonicalDbConn` at runtime. For a file-backed mailbox, the experience ledger and rollups live in `atc.sqlite3` beside the primary database. See `open_canonical_atc_conn` in `crates/mcp-agent-mail-db/src/queries.rs` and `open_atc_sidecar_conn` in `pool.rs`.
 
-**Next hardening work:**
-- Keep closing any remaining engine feature gaps directly in FrankenSQLite rather than reintroducing C SQLite
-- Replace all `BEGIN IMMEDIATE` with `BEGIN CONCURRENT` for page-level MVCC (128 concurrent writers)
-- MVCC conflict detection already wired (`is_mvcc_conflict()` in error.rs)
+The runtime pool pins autocommit writes to concurrent MVCC. The `health_check` field `sqlite_autocommit_write_mode` reports the observed mode. Explicit transactions default to `BEGIN IMMEDIATE`. Eligible paths can opt into `BEGIN CONCURRENT` with `FSQLITE_CONCURRENT_MODE=true`.
 
-**Non-negotiable:** Never reintroduce a production/runtime dependency on C SQLite. The direction is forward — toward full FrankenSQLite ownership and hardening.
+The long-term goal is full FrankenSQLite ownership of runtime data with independent recovery checks. Qualify page-level concurrency, conflict handling, WAL durability and crash recovery before changing defaults. The target of 128 concurrent writers still needs workload evidence.
+
+### ATC decisions and learning
+
+The default executor mode is `shadow` and experience writes default to `off`. An active estimator alone grants no authority to send mail or release reservations.
+
+The [method ledger](crates/mcp-agent-mail-core/src/atc_transparency.rs) marks six families active. They update Bayesian beliefs, minimize expected loss, apply conformal risk checks, monitor calibration with an e-process, detect changes with CUSUM and adapt the work budget.
+
+Four families are marked inactive. Empirical Bayes shrinkage, regret-bounded policy adaptation and value-of-information optimization are Phase 3 proposals. Kaplan–Meier survival analysis collects observations, but its estimates do not drive liveness decisions. The [engine](crates/mcp-agent-mail-server/src/atc_engine.rs) already tracks regret and ranks probes using entropy and recency. The [assumptions registry](crates/mcp-agent-mail-core/src/atc_assumptions.rs) identifies the sequential probability ratio test (SPRT) as a placeholder. The engine resets `sprt_log_lr` and makes no decision from it.
 
 ### asupersync Everywhere
 
@@ -155,9 +150,9 @@ The workspace uses Asupersync for async work and HTTP. Its structured-concurrenc
 
 > "The documentation for each MCP tool, the way that incorrect tool calls are handled, etc. from the original Python project are MASTERPIECES OF ENGINEERING AND THE RESULT OF MONTHS OF WORK AND RESEARCH. EVERY SINGLE ELEMENT OF THEM — LITERALLY TO THE LAST PUNCTUATION MARKS — MUST BE PRESERVED EXACTLY IN THIS RUST VERSION."
 
-This is absolute. Tool descriptions, parameter names, error messages, help text — byte-for-byte parity with Python. Conformance tests enforce this.
+The original goal was exact preservation of Python documentation and error handling. The current compatibility contract allows Rust-specific wording while preserving the supported calls and useful guidance.
 
-> **Reality note (2026-09-01):** what the conformance suite actually enforces today is the tool inventory (38 compatibility + 7 Rust-native), parameter names and input-schema compatibility (required arguments may relax but never tighten), error-code envelopes, and resource coverage. Tool prose is Rust-owned: `crates/mcp-agent-mail-conformance/tests/tool_description_parity.rs` compares descriptions to the Python fixture but records a mismatch as `PASS (Rust wording revised)`. Byte-for-byte prose parity is therefore a policy statement, not a gate.
+The unfiltered server exposes 47 MCP tools and 25 logical resources. The inventory includes 38 compatibility tools plus 9 Rust-native tools. The [conformance suite](crates/mcp-agent-mail-conformance/README.md) checks names, input schemas, error envelopes and resource coverage. It rejects empty descriptions while allowing revised prose. Required arguments may be relaxed but cannot become stricter.
 
 ---
 
@@ -179,19 +174,18 @@ VS16 (U+FE0F) variation selectors must be stripped before width calculation in `
 
 ## Testing Philosophy
 
-- **Real tests, no mocks** — All tests use real SQLite databases, real git repos, real file I/O
-- **Conformance testing** against Python fixtures — 37 tools, 25 resources, byte-level output comparison
+- **Real dependencies** — Exercise actual databases, Git repositories, transports and file I/O on decisive paths. Document substitutes and compensating tests in the [verification coverage ledger](docs/VERIFICATION_COVERAGE_LEDGER.md).
+- **Conformance testing** — Captured behavior fixtures cover 37 compatibility tools. The remaining tool, `fetch_topic`, has shared schema and description coverage plus topic-bearing router tests. Rust-native tools have separate checks.
 - **E2E test scripts** with detailed logging across all transports (stdio, HTTP, CLI)
 - **Stress tests** — Concurrent operations, pool exhaustion recovery, cache coherency under load
 - **Property tests** — Fuzzing for edge cases in parsing, validation, serialization
-- **Every test must pass** — Zero known failures, zero flaky tests, zero ignored tests
+- **Every required test must pass** — Resolve failures and flakes. Run long stress campaigns and external-fixture cases marked `#[ignore]` explicitly when qualifying those paths. Report skipped and unexecuted tests separately.
 
 ---
 
 ## What's NOT Part of This Vision
 
-- Web UI (deferred — focus is terminal-native TUI)
-- WASM/JS frankentui mode (mentioned but deprioritized vs core TUI quality)
+- Live browser mirroring of the terminal console remains [deferred](docs/SPEC-browser-parity-contract-deferred.md). The original prototype is parked in `experimental/mcp-agent-mail-wasm`. The separate `crates/mcp-agent-mail-dashboard-wasm` supports browser replay. Both are excluded from the main Cargo workspace. The server provides the `/mail` HTML inspection and overseer UI.
 - Multi-machine federation (single-machine, multi-agent coordination only)
 - Backwards compatibility shims (no users yet, do it right with zero tech debt)
 
@@ -201,7 +195,7 @@ VS16 (U+FE0F) variation selectors must be stripped before width calculation in `
 
 1. **Reliable `am` startup** — Keep interactive launch, live attach, explicit setup, and headless operation reliable across supported platforms.
 2. **Fix ANSI garbling** — Zero garbled output anywhere in the TUI. Ever.
-3. **Search-as-you-type** — The most-requested missing feature. Must work like frankentui showcase search.
+3. **Search-as-you-type** — Keep filtering and previews responsive while mail arrives.
 4. **Visual polish to showcase quality** — Theme system, semantic colors, focus states, rounded borders, mouse support.
 5. **All 16 screens fully implemented** — No placeholder stubs. Every screen uses real widgets with real data.
 6. **Robot mode CLI** — Agent-optimized `am robot` subcommands with JSON/TOON/Markdown output.

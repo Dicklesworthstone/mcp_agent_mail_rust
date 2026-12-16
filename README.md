@@ -303,7 +303,7 @@ curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_r
 
 **Prerequisites:** the installer verifies the release with `minisign` and refuses to install without it, and minimal Linux images also lack `xz`. macOS: `brew install minisign`. Debian 12+ and Ubuntu 24.04+: `apt install minisign xz-utils`. Ubuntu 22.04 and Debian 10 have no `minisign` package: use the static binary from the [minisign releases](https://github.com/jedisct1/minisign/releases).
 
-Downloads the right binary for your platform, installs to `~/.local/bin`, optionally updates your `PATH`, and auto-configures detected Codex CLI configs for HTTP MCP URL mode. Downloaded release archives are verified **before extraction by default**. The requested version is normalized to the release tag `vX.Y.Z` (or `vX.Y.Z-prerelease`), and the trust model depends on the release generation:
+The installer downloads both binaries for your platform, installs them in `~/.local/bin`, optionally updates your `PATH`, and runs setup for detected, supported MCP clients. If you add a client later, run `am setup run`. Downloaded release archives are verified **before extraction by default**. The requested version is normalized to the release tag `vX.Y.Z` (or `vX.Y.Z-prerelease`). The trust model depends on the release generation.
 
 - **Releases v0.3.31 and later** (the current model): releases are built and published by the maintainer's own release infrastructure rather than GitHub Actions, and every release ships a `SHA256SUMS` manifest plus a detached **minisign** signature (`SHA256SUMS.minisig`) made with the maintainer-held release key (id `1BBD79B28BF718D0`; the public key is pinned inside the installer). The installer verifies the signature over the exact manifest bytes with `minisign`, then verifies the archive's SHA-256 against the authenticated manifest. A missing `minisign` executable, manifest, signature, or checksum entry aborts the install; `cosign` is not required or consulted for these releases. This replaced the earlier keyless GitHub-Actions Sigstore requirement, which had become unsatisfiable once releases stopped being built by Actions — the trust anchor is now a key the maintainer controls (the same model as the maintainer's other released tools), and verification remains fail-closed. `am self-update` applies the same model with a built-in minisign verifier (the release public key is embedded in the binary; no `minisign` executable is needed) and refuses unsigned or tampered manifests. See [SECURITY.md](SECURITY.md#release-trust-model).
 - **Releases before v0.3.31** (legacy): the installer requires a SHA-256 witness plus a non-empty modern Sigstore bundle that `cosign` validates against the literal workflow identity `https://github.com/Dicklesworthstone/mcp_agent_mail_rust/.github/workflows/dist.yml@refs/tags/<requested-tag>` and OIDC issuer `https://token.actions.githubusercontent.com`, so a valid archive and bundle from any other tag are rejected. A stable `cosign` **v3.1.3 or newer in the v3 line** must be on `PATH`; older versions are rejected because of [GHSA-fx35-mq7g-6g98](https://github.com/sigstore/cosign/security/advisories/GHSA-fx35-mq7g-6g98), and v4 is not accepted until its verifier contract is reviewed. Verification forces the modern bundle parser and ignores caller-supplied `SIGSTORE_ROOT_FILE`, `SIGSTORE_REKOR_PUBLIC_KEY`, and `SIGSTORE_CT_LOG_PUBLIC_KEY_FILE` overrides.
@@ -772,10 +772,10 @@ configured endpoint, it defaults to an attach/takeover/quit prompt
 (`AM_ATTACH_MODE=ask`). Enter chooses a read-only view of the service's
 `/mail/ws-state` snapshot; that attachment does not stop or restart the service,
 acquire a mutation lock, or run service-control commands. Set
-`AM_ATTACH_MODE=attach` to select it without prompting. Choose takeover, pass
-`--takeover`, or set `AM_ATTACH_MODE=takeover` for an explicit local replacement
-through the supervised service-control path; a managed service is restored when
-the local session ends. If this decision runs without interactive stdin, the
+`AM_ATTACH_MODE=attach` to select it without prompting. Choosing takeover,
+running `am serve-http --takeover`, or setting `AM_ATTACH_MODE=takeover` can
+stop the existing server. A managed service is restored when the local
+session ends. If this decision runs without interactive stdin, the
 default is read-only attachment.
 
 ### Dual-Mode Interface
@@ -800,15 +800,18 @@ Running CLI-only commands via the MCP binary produces a deterministic denial on 
 
 | Surface | Subcommands / form | What it is for |
 |---------|--------------------|----------------|
-| Runtime | `serve-http`, `serve-stdio`, `service install|status|logs|restart`, `check-inbox`, `inbox-events` | Start the server, run stdio MCP, manage a background service, poll inbox state, or resume a durable inbox monitor |
-| Quality gates | `ci`, `verify`, `lint`, `typecheck`, `bench` | Run the native quality pipeline, build-slot-protected verification lanes, and CLI/perf baselines |
-| E2E and determinism | `e2e list|run|show`, `golden capture|verify|list`, `flake-triage scan|reproduce|detect` | Test transports and workflows, guard CLI output contracts, and triage flaky failures |
-| Share and deploy | `share export|update|preview|verify|decrypt|wizard|static-export`, `share deploy validate|tooling|verify|verify-live` | Build portable mailbox bundles, preview them, and validate live static deployments |
-| Archive and recovery | `archive save|list|restore`, `doctor ...` (28 verbs: `check`, `health`, `triage`, `locks`, `drain`, `fix`, `undo`, `repair`, `reconstruct`, ...; see Family Detail) | Snapshot mailbox state, scan/archive hygiene, normalize safe archive debt, or repair/rebuild SQLite from the Git archive |
-| Coordination data | `agents ...`, `mail ...`, `contacts ...`, `macros ...`, `file_reservations ...`, `acks ...`, `list-acks` | Operate directly on the same concepts the MCP tools expose |
+| Runtime | `serve-http`, `serve-stdio`, `service install`, `service uninstall`, `service status`, `service logs`, `service restart`, `check-inbox`, `inbox-events` | Start the server, manage a background service, poll inbox state or resume a durable inbox monitor |
+| Agent workflows | `agent start`, `robot ...`, `robot-docs guide`, `capabilities` | Inspect identity, suggested actions, workflow recipes and machine-readable capabilities |
+| Robot shortcuts | `status`, `health`, `inbox`, `thread`, `reservations`, `tui-dump` | Read the corresponding robot views directly |
+| Quality gates | `check`, `ci`, `verify`, `lint`, `typecheck`, `bench`, `release health` | Run checks, use a build slot for verification, measure performance or inspect release evidence |
+| E2E and determinism | `e2e ...`, `golden ...`, `flake-triage ...` | Test transports and workflows, guard CLI output contracts, and triage flaky failures |
+| Share and deploy | `share ...`, `share deploy ...` | Build portable mailbox bundles, preview them, and validate live static deployments |
+| Archive and recovery | `archive ...`, `doctor ...` (28 verbs: `check`, `health`, `triage`, `locks`, `drain`, `fix`, `undo`, `repair`, `reconstruct`, ...) | Snapshot mailbox state, inspect archive hygiene or rebuild SQLite from the Git archive |
+| Coordination data | `agents ...`, `mail ...`, `mark-all-read`, `contacts ...`, `macros ...`, `file_reservations ...`, `acks ...`, `list-acks` | Manage identities and contacts, exchange mail, track acknowledgements and manage reservations |
 | Project and product routing | `projects ...`, `products ...`, `list-projects`, `beads ...` | Manage project identity, cross-project product groupings, and task-tracker views |
-| Platform and setup | `setup run|status`, `config set-port|show-port`, `amctl env`, `tooling ...`, `docs insert-blurbs` | Bootstrap connectors, inspect runtime config, introspect tool schemas/metrics/locks, and stamp docs |
-| Migration and lifecycle | `legacy detect|import|status`, `upgrade`, `migrate`, `self-update`, `am-run`, `guard ...` | Migrate Python installs, perform DB-format upgrades, run slot-aware build commands, and manage guard hooks |
+| Platform and setup | `setup run`, `setup status`, `config set-port`, `config show-port`, `config atc`, `flags ...`, `amctl env`, `tooling ...`, `docs insert-blurbs` | Configure MCP clients, inspect settings and tool metadata, and insert documentation |
+| Air Traffic Control | `atc ...` | Explain recorded decisions, simulate a policy or reprocess feature data |
+| Migration and lifecycle | `legacy ...`, `upgrade`, `migrate`, `self-update`, `am-run`, `guard ...` | Migrate Python installs, perform DB-format upgrades, run slot-aware build commands, and manage guard hooks |
 | Break-glass admin | `clear-and-reset-everything` | Fully reset local state after optional archival. A running server holding the mailbox is stopped for the wipe: a systemd user service or LaunchAgent through its manager (and started again afterwards), any other Agent Mail process with SIGTERM, then SIGKILL after a grace period. Use sparingly. |
 
 ### Managed service credentials
@@ -857,6 +860,10 @@ token-file credential as the server.
 
 ### Family Detail
 
+Use `am <family> --help` to check the commands in your installed build.
+The table lists public names in this checkout. The `verify` row lists
+values for its required `<LANE>` argument.
+
 | Family | Current subcommands / modes |
 |--------|------------------------------|
 | `share` | `export`, `update`, `preview`, `verify`, `decrypt`, `wizard`, `static-export`, `deploy validate`, `deploy tooling`, `deploy verify`, `deploy verify-live` |
@@ -865,21 +872,38 @@ token-file credential as the server.
 | `file_reservations` | `list`, `active`, `soon`, `reserve`, `renew`, `release`, `conflicts` |
 | `acks` | `pending`, `remind`, `overdue` |
 | `projects` | `mark-identity`, `discovery-init`, `adopt` |
-| `mail` | `status`, `send`, `reply`, `inbox`, `read`, `ack`, `search`, `summarize-thread`, `replay-queued`, `discard-queued` |
+| `mail` | `status`, `count`, `send`, `reply`, `inbox`, `read`, `ack`, `search`, `summarize-thread`, `replay-queued`, `discard-queued` |
 | `products` | `ensure`, `link`, `status`, `search`, `inbox`, `summarize-thread` |
 | `doctor` (28 verbs) | `check`, `health`, `triage`, `locks`, `drain`, `fix`, `undo`, `ls`, `explain`, `fixers`, `capabilities`, `robot-docs`, `artifacts`, `reclaim`, `selftest`, `mcp-selftest`, `write-selftest`, `support-bundle`, `repair`, `reconstruct`, `backups`, `restore`, `archive-scan`, `archive-verify`, `archive-normalize`, `fix-orphan-refs`, `pack-archive`, `vacuum` |
-| `agents` | `register`, `create`, `list`, `show`, `detect`, `reap`, `resolve-pane` |
+| `agent` | `start` |
+| `agents` | `register`, `create`, `rotate-token`, `revoke-token`, `list`, `show`, `detect`, `reap`, `set-reaper-exempt`, `resolve-pane` |
 | `tooling` | `directory`, `schemas`, `metrics`, `metrics-core`, `diagnostics`, `locks`, `decommission-fts` |
 | `macros` | `start-session`, `prepare-thread`, `file-reservation-cycle`, `contact-handshake` |
 | `contacts` | `request`, `respond`, `list`, `policy` |
 | `beads` | `ready`, `list`, `show`, `status` |
 | `setup` | `run`, `status` |
+| `config` | `set-port`, `show-port`, `atc` |
+| `flags` | `list`, `explain`, `on`, `off`, `status` |
+| `atc` | `explain`, `simulate`, `reprocess-features` |
+| `amctl` | `env` |
+| `docs` | `insert-blurbs` |
+| `e2e` | `list`, `run`, `show` |
 | `golden` | `capture`, `verify`, `list` |
 | `flake-triage` | `scan`, `reproduce`, `detect` |
 | `robot` | `status`, `inbox`, `timeline`, `overview`, `thread`, `search`, `message`, `navigate`, `reservations`, `metrics`, `health`, `analytics`, `agents`, `contacts`, `projects`, `attachments`, `atc`, `handoff`, `tui-dump` |
+| `robot-docs` | `guide` |
+| `release` | `health` |
 | `verify` | `cargo-fmt`, `cargo-check`, `cargo-clippy`, `cargo-test`, `e2e-list`, `e2e-stdio`, `bench-quick`, `reliability-coverage` |
 | `legacy` | `detect`, `import`, `status` |
 | `service` | `install`, `uninstall`, `status`, `logs`, `restart` |
+
+`am reservations` and `am robot reservations` are read-only views. Use
+`am file_reservations reserve`, `renew` or `release` to change a lease.
+`am am-run` uses a build slot when `WORKTREES_ENABLED=true`. Pass
+`--block-on-conflicts` to stop on contention. `am verify` enables slots
+and blocks on conflicts by default. For explicit control of the slot
+lifetime, use the MCP tools
+`acquire_build_slot`, `renew_build_slot` and `release_build_slot`.
 
 ### Durable Inbox Event Cursors
 
@@ -1133,7 +1157,7 @@ Archive Browser note: use `Enter` to expand/preview, `Tab` to switch tree vs pre
 
 If an interactive `am` attaches to an already running service, this terminal is
 read-only and detaches with `Ctrl-C`; the service keeps serving MCP/API traffic.
-Use an explicit `--takeover` only when replacement is intended.
+Use `am serve-http --takeover` only when replacement is intended.
 
 ---
 
@@ -1152,17 +1176,17 @@ Non-interactive, agent-first CLI surface for TUI-equivalent situational awarenes
 | `am robot thread <id>` | Full thread rendering | `--limit`, `--since`, `--format`, `--server` |
 | `am robot search <query>` | Full-text search with facets/relevance | `--kind`, `--importance`, `--since`, `--limit`, `--cursor`, `--format` |
 | `am robot message <id>` | Single-message deep view | `--format`, `--project`, `--server` |
-| `am robot navigate <resource://...>` | Resolve resources into robot-formatted output | `--format`, `--project`, `--agent` |
-| `am robot reservations` | Reservation view with conflict/expiry awareness; JSON entries carry absolute `granted_ts`/`expires_ts` (RFC 3339 UTC) and integer `remaining_seconds`/`granted_age_seconds` next to the humanized `remaining` | `--all`, `--conflicts`, `--expiring`, `--agent` |
+| `am robot navigate <resource://...>` | Resolve resources into robot-formatted output | `--format`, `--project`, `--agent`, `--server` (reservation resources only) |
+| `am robot reservations` | Check conflicts and expiry. JSON entries include absolute `granted_ts`/`expires_ts` (RFC 3339 UTC) and integer `remaining_seconds`/`granted_age_seconds` next to the humanized `remaining` | `--all`, `--conflicts`, `--expiring`, `--agent`, `--server` |
 | `am robot metrics` | Tool call rates, failures, latency percentiles (server-wide) | `--format` |
 | `am robot health` | Runtime/system diagnostics (server-wide) | `--format`, `--include-host` |
 | `am robot analytics` | Anomaly and remediation summary | `--format`, `--project`, `--agent` |
-| `am robot agents` | Agent roster and activity overview | `--active`, `--sort` |
+| `am robot agents` | Agent roster, activity and optional health grades | `--active`, `--sort`, `--health` (optional agent name), `--threshold` (grade or worse) |
 | `am robot contacts` | Contact graph (incoming cross-project requests included) and policy surface | `--format`, `--project`, `--agent` (links on either side) |
 | `am robot projects` | Per-project aggregate stats (every project) | `--format` |
 | `am robot attachments` | Attachment inventory | `--format`, `--project` |
 | `am robot atc` | Live ATC snapshot with local DB fallback when the server is unavailable | `--since`, `--stratum`, `--summary-only`, `--limit` |
-| `am robot handoff` | Read-only stale bead ownership and handoff dashboard | `--stale-minutes`, `--active-minutes`, `--fresh-comment-minutes`, `--include-fresh`, `--dry-run` |
+| `am robot handoff` | Read-only stale bead ownership and handoff dashboard | `--stale-minutes`, `--active-minutes`, `--fresh-comment-minutes`, `--include-fresh`, `--limit`, `--max-seconds`, `--dry-run` |
 | `am robot tui-dump` | TUI freeze escape hatch (alias of `am tui-dump`): the situational snapshot the TUI renders, fetched live or from local SQLite | `--format` |
 
 ### Output Formats
@@ -1197,7 +1221,12 @@ process-local, so separate CLI invocations each read the database.
 
 `am robot atc` reads the live ATC snapshot over `/mail/ws-state` when the local server is running and falls back to a local SQLite rollup/liveness view when that snapshot is unavailable. Use `--since` to trim recent decisions/executions, `--stratum` to focus open-stratum counts, and `--summary-only` for the compact health view.
 
-`am robot handoff` correlates in-progress beads with Agent Mail activity, active file reservations, thread mail, and recent comments. It is always read-only: reopen/takeover rows contain proposed `br update ... --status open --json` commands, but agents must inspect reservations, peer dirty work, and the related thread before running them.
+`am robot handoff` correlates in-progress beads with Agent Mail activity,
+active file reservations, thread mail and recent comments. Use `--limit` to
+cap returned records and `--max-seconds` to bound classification time
+(default 20 seconds). If `summary.truncated_by_budget` is true, the dashboard
+is partial. Handoff is always read-only. Inspect reservations, peer changes
+and the related thread before running any proposed `br update` command.
 
 ### Agent Workflow Recipes
 
@@ -1565,13 +1594,18 @@ for the shipped replay boundary and the still-deferred live parity contract.
 
 ### Routes
 
-| Route | What You See |
+Use GET unless the route specifies another method. The web UI sends JSON for
+all four POST actions.
+
+| Route | Page or action |
 |-------|-------------|
-| `/mail/` and `/mail/unified-inbox` | Unified inbox across all projects with importance filtering and related-project context |
+| `/mail`, `/mail/` and `/mail/unified-inbox` | Unified inbox across all projects with importance filtering and related-project context |
 | `/mail/projects` | Project inventory page for browsing into one mailbox at a time |
 | `/mail/{project}` | Project overview with the six most recently active conversations, search, agent roster, and quick links |
 | `/mail/{project}/threads` | All project conversations, with subjects, canonical IDs, message counts, timestamps, and older/newer navigation |
 | `/mail/{project}/inbox/{agent}` | Reverse-chronological inbox for one agent with pagination and mark-read actions |
+| `POST /mail/{project}/inbox/{agent}/mark-read` | Mark up to 500 selected messages as read for this agent using the `message_ids` array |
+| `POST /mail/{project}/inbox/{agent}/mark-all-read` | Mark all messages in this agent's inbox as read |
 | `/mail/{project}/message/{id}` | Full message detail with metadata, recipients, thread preview, and attachments |
 | `/mail/{project}/thread/{thread_id}` | Full thread rendering with chronological conversation context |
 | `/mail/{project}/thread?thread_id=...` | Query-form conversation link, including dot-only identifiers that browsers normalize in URL paths |
@@ -1579,9 +1613,20 @@ for the shipped replay boundary and the still-deferred live parity contract.
 | `/mail/{project}/file_reservations` | Active and historical file reservations |
 | `/mail/{project}/attachments` | Messages with attachments and provenance |
 | `/mail/{project}/overseer/compose` | Human compose form for pushing high-priority instructions to agents |
+| `POST /mail/{project}/overseer/send` | Send the high-priority message to the selected recipients |
 | `/mail/api/unified-inbox` | JSON feed backing the unified inbox |
 | `/mail/api/projects/{project}/agents` | JSON roster for one project |
-| `/mail/archive/*` | Archive browser and time-travel routes |
+| `POST /mail/api/projects/{project_id}/siblings/{other_id}` | Set `action` to `confirm`, `dismiss` or `reset` for a suggested link between two numeric project IDs |
+| `/mail/api/locks` | JSON inventory of archive lock files |
+| `/mail/ws-state` | Read-only JSON snapshot of server state via HTTP polling. WebSocket upgrades return 501. |
+| `/mail/static/tailwind-3.4.17.min.js` | Embedded Tailwind script used by the web UI. Also accepts HEAD. |
+| `/mail/archive/guide` and `/mail/archive/activity` | Archive overview and recent Git commits |
+| `/mail/archive/commit/{sha}` | Details of a single commit |
+| `/mail/archive/timeline?project=...` and `/mail/archive/network?project=...` | Project history and agent communication graph |
+| `/mail/archive/browser?project=...&path=...` | Browse a directory in a project's archive |
+| `/mail/archive/browser/{project}/file?path=...` | File contents as a JSON string |
+| `/mail/archive/time-travel` | Choose a project, agent and time to inspect a historical inbox |
+| `/mail/archive/time-travel/snapshot` | JSON inbox snapshot for the `project`, `agent` and `timestamp` query parameters |
 
 Auth: HTTP authentication is off when neither `HTTP_BEARER_TOKEN` (including a
 credential loaded through `HTTP_BEARER_TOKEN_FILE`) nor JWT auth
@@ -1799,31 +1844,25 @@ verifier backends can be added without touching registration call sites.
 
 ## Architecture
 
-Cargo workspace with strict dependency layering:
+The server and CLI share the mailbox database, search service and Git archive.
+These are the main runtime paths.
 
 ```text
-MCP Client / Operator / Browser
-   │           │           │
-   ├─ stdio ───┤           │
-   ├─ HTTP  ───┼───────────┤
-   ▼           ▼           ▼
-             mcp-agent-mail-server
-                     │
-        ┌────────────┼────────────┬─────────────┐
-        ▼            ▼            ▼             ▼
-   47 MCP Tools  25 Resources   TUI         Web UI
-        │            │            │             │
-        └────────────┴──────┬─────┴─────────────┘
-                            ▼
-                    mcp-agent-mail-tools
-                            │
-                 ┌──────────┼──────────┬──────────────┐
-                 ▼          ▼          ▼              ▼
-          mcp-agent-mail-db storage  search-core   share/export
-           (SQLite index)  (Git)     (query path)  (bundles/static)
-                 │
-           mcp-agent-mail-core
-      (config, models, errors, metrics)
+MCP clients (stdio/HTTP), browser (HTTP), operator (TUI)
+└── mcp-agent-mail-server
+    ├── 47 MCP tools ──► mcp-agent-mail-tools ──► db, storage, guard
+    ├── 25 resources
+    ├── TUI and web UI search ──► db::search_service
+    └── Archive browser ──► storage
+
+am (mcp-agent-mail-cli)
+├── mail search, robot search ──► db::search_service
+└── share ──► mcp-agent-mail-share (bundles and static exports)
+
+Shared crates
+├── mcp-agent-mail-db       SQLite index, search_service, search_v3
+├── mcp-agent-mail-storage  Git archive
+└── mcp-agent-mail-core     Config, models, errors, metrics
 ```
 
 ### Workspace Structure
@@ -1835,7 +1874,7 @@ mcp_agent_mail_rust/
 │   ├── mcp-agent-mail-core/                # Zero-dep: config, models, errors, metrics
 │   ├── mcp-agent-mail-db/                  # SQLite schema, queries, pool, cache, Search V3 integration
 │   ├── mcp-agent-mail-storage/             # Git archive, commit coalescer, notification signals
-│   ├── mcp-agent-mail-search-core/         # Pluggable search traits
+│   ├── mcp-agent-mail-search-core/         # Standalone search traits, outside the runtime query path
 │   ├── mcp-agent-mail-guard/               # Pre-commit guard, reservation enforcement
 │   ├── mcp-agent-mail-share/               # Snapshot, scrub, bundle, crypto, export
 │   ├── mcp-agent-mail-tools/               # 47 MCP tool implementations (9 clusters)
@@ -2020,7 +2059,10 @@ That consistency comes from a shared DB + archive + metrics pipeline. The TUI, w
 
 ## Search Architecture
 
-Search V3 is not an afterthought bolted onto mailbox rows. It is a dedicated query path with shared planning and diagnostics:
+The `mcp-agent-mail-db` crate owns Search V3. Its
+[`search_service::execute_search`](crates/mcp-agent-mail-db/src/search_service.rs)
+function chooses the query plan. The `search_v3` module provides the
+`TantivyBridge` for lexical retrieval.
 
 - Queries are normalized, classified, and routed through a unified search service.
 - Lexical mode provides the baseline contract and diagnostics surface; semantic and hybrid modes extend that contract in a `hybrid`-feature build with `AM_SEARCH_SEMANTIC_ENABLED=true`. Otherwise a semantic, hybrid, or auto request runs lexical.
@@ -2028,8 +2070,6 @@ Search V3 is not an afterthought bolted onto mailbox rows. It is a dedicated que
 - The same search path serves MCP tools, `am mail search`, `am robot search`, TUI search, and web UI search routes.
 - Empty or non-searchable queries route through a deterministic SQL plan before Search V3 candidate retrieval. Legacy SQLite FTS artifacts still exist for migration hygiene and cleanup, but the current search architecture is Search V3 plus that deterministic SQL plan, not a hidden FTS fallback.
 - In shadow mode (`AM_SEARCH_ENGINE=shadow`), the SQL keyword scan for messages considers the first five distinct positive terms and accepts up to five distinct exclusions. For example, `deployment NOT checklist` finds messages containing “deployment” and excludes any with “checklist” in the subject or body. Exceeding the exclusion limit returns an error.
-
-The dedicated `mcp-agent-mail-search-core` crate exists specifically so search planning and backends can evolve without entangling the rest of the mailbox stack.
 
 ---
 
@@ -2280,6 +2320,7 @@ Over time, mailbox state can drift: stale locks from crashed processes, unrespon
 am doctor check
 am doctor check --verbose
 am doctor check --json          # Machine-readable output
+am doctor triage --quick --json # Local metadata and recovery controls only
 
 # Audit/archive hygiene without mutating the mailbox archive
 am doctor archive-scan
@@ -2290,7 +2331,7 @@ am doctor archive-normalize --yes
 # Repair (creates backup first, prompts before data changes)
 am doctor repair --dry-run      # Preview what would change
 am doctor repair                # Apply safe fixes, prompt for data fixes
-am doctor repair --yes          # Auto-confirm everything (CI/automation)
+am doctor repair --yes          # Skip prompts, keep orphan recipients by default
 
 # Archive-first recovery
 am doctor reconstruct           # Rebuild SQLite from the Git archive (+ salvage what it can)
@@ -2308,6 +2349,14 @@ am doctor support-bundle --stdout-log /tmp/am.stdout --stderr-log /tmp/am.stderr
 am doctor backups               # List available backups
 am doctor restore /path/to/backup.sqlite3
 ```
+
+Quick triage lists its checks and omissions in `live_health.coverage`. It
+skips daemon discovery, opening SQLite and walking the archive. Even a clean
+result leaves integrity unverified. Use `am doctor check` for full diagnostics.
+
+`am doctor repair` operates on the whole mailbox and takes no positional
+arguments. Use `am doctor check <PROJECT>` to add a project lookup and
+registered agent count to the read-only mailbox diagnostics.
 
 `am doctor reconstruct --dry-run` builds a candidate in temporary scratch space
 using the same archive and salvage merge as reconstruction. It checks full
@@ -2359,7 +2408,7 @@ What `check` inspects:
 | TUI shows **garbled / stale cells** (render corruption that clears on resize) | A guaranteed full redraw is bounded by wall clock: `AM_TUI_FULL_REDRAW_MAX_SECS` (default `30`s). Lower it (e.g. `2`) to repair desync faster at the cost of resending the whole screen that often, or set `<= 0` to disable the bound. Ensure you are on the latest build — confirm with `am --version` and reinstall via `./install-local.sh` if stale, since render fixes ship in the binary, not the running session. |
 | TUI becomes **mostly blank after running for a while** | Upgrade to `v0.3.21` or later and confirm with `am --version`. Older builds could mistake a healthy 100 ms frame for a missed 16.6 ms budget and then replace most content with an `EssentialOnly` frame. Current builds keep the console at full visual fidelity under load; `am e2e run --project . tui_full_traversal` verifies this against an emulated terminal screen. |
 | `Resource is temporarily busy` | The message includes the activity-lock owner PID, age, mode, subject, and executable when metadata is available. Run the read-only `am doctor locks --json`; do not remove lock files. Stale advisory metadata is reaped only after an exclusive-lock probe proves no kernel holder and records PID/executable liveness evidence. `am clear-and-reset-everything` and `am archive restore` do not stop here: they stop the running server themselves and start its service again afterwards. |
-| Interactive `am` while a service is running | It attaches a read-only TUI snapshot and leaves the service running. Restart coordination uses a single mailbox mutex with bounded jittered backoff, so concurrent starts wait for a live peer instead of restart-fighting. Use `--takeover` only for an intentional replacement. |
+| Interactive `am` while a service is running | It attaches a read-only TUI snapshot and leaves the service running. Restart coordination uses a single mailbox mutex with bounded jittered backoff, so concurrent starts wait for a live peer. Use `am serve-http --takeover` only for an intentional replacement. |
 | `CURSOR_EXPIRED` from `am inbox-events` | The saved delivery cursor fell below retained history. Start from `--position-now` for a new tail position, or choose a recovery policy using `oldest_available_cursor`; do not substitute a message ID. |
 | Empty inbox | Verify recipient names match exactly and messages were sent to that agent |
 | Search returns nothing | Try simpler terms and fewer filters; inspect diagnostics in `search_messages` explain output |
