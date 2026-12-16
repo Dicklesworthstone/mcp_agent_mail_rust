@@ -65,7 +65,8 @@ fn unified_diff(expected: &str, actual: &str) -> String {
 fn run_help(args: &[&str]) -> String {
     let out = Command::new(am_bin())
         .args(args)
-        // Help output should not depend on TTY; keep wrapping stable.
+        // Fixtures capture plain text even when the runner forces ANSI colors.
+        .env("NO_COLOR", "1")
         .env("COLUMNS", "120")
         .output()
         .expect("failed to spawn am");
