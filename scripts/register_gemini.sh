@@ -13,6 +13,9 @@ AGENT_NAME="${AGENT_NAME:-}"
 
 echo "Registering Gemini agent in ${PROJECT}..."
 
+# A first registration can create the mailbox. Restrict new files and
+# directories without relaxing the caller's owner permissions.
+umask go-rwx
 am setup run --agent gemini --project-dir "$PROJECT" --yes
 
 register_args=(
