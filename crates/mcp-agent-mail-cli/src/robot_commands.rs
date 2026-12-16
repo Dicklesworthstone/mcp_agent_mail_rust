@@ -17451,6 +17451,21 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                 )
             };
 
+            // A stopped daemon (or one predating repair inventories) cannot
+            // report earlier retirements. Check the configured archive even
+            // when SQLite and the active queue look healthy.
+            let repair_warning =
+                mcp_agent_mail_storage::commit_repair_inventory(&config.storage_root)
+                    .warning_detail();
+            if let Some(detail) = &repair_warning {
+                probes.push(HealthProbe {
+                    name: "commit_repair".into(),
+                    status: "degraded".into(),
+                    latency_ms: 0.0,
+                    detail: detail.clone(),
+                });
+            }
+
             // 2. Circuit breaker status
             let circuit_source = if server_circuits.is_some() {
                 "live server"
@@ -17745,6 +17760,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                 "unhealthy"
             } else if db_file_sanity_degraded
                 || archive_db_parity_degraded
+                || repair_warning.is_some()
                 || search_index_degraded
                 || !integrity_ok
                 || !circuits_ok
@@ -17962,6 +17978,9 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                     "Archive parity could not be fully proven from the current mailbox state",
                     None,
                 );
+            }
+            if let Some(detail) = repair_warning {
+                env = env.with_alert("warn", detail, None);
             }
             if search_index_unhealthy {
                 env = env.with_alert(

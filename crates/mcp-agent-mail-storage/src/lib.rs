@@ -8975,6 +8975,107 @@ fn coalescer_defer_requests(rq: &RepoQueue, deferred_requests: Vec<CoalescerComm
 
 const COMMIT_REPAIR_DIR: &str = "agent-mail-commit-repair";
 
+/// A bounded observation of the archive's private repair directory. These
+/// files can outlive both the process and a successful manual reconciliation.
+/// Their presence alone says nothing about the current contents of Git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CommitRepairInventory {
+    /// Regular files with final record names. A lower bound if incomplete.
+    pub record_files: u64,
+    pub complete: bool,
+}
+
+impl CommitRepairInventory {
+    #[must_use]
+    pub fn warning_detail(self) -> Option<String> {
+        if self.complete && self.record_files == 0 {
+            return None;
+        }
+        let count = if self.complete {
+            self.record_files.to_string()
+        } else {
+            format!("at least {} (inventory incomplete)", self.record_files)
+        };
+        Some(format!(
+            "Retained Git commit repair files: {count}. From the affected archive, use \
+             git rev-parse --git-path agent-mail-commit-repair and compare the listed \
+             artifacts with Git and the database."
+        ))
+    }
+}
+
+const REPAIR_INVENTORY_LIMIT: usize = 64;
+
+/// Sample names only. Never initialize a repository, read private record
+/// contents, follow a repair symlink, or wait on the commit worker's locks.
+#[must_use]
+pub fn commit_repair_inventory(root: &Path) -> CommitRepairInventory {
+    use cap_fs_ext::DirExt as _;
+    use cap_std::fs::Dir;
+
+    let mut sample = CommitRepairInventory {
+        record_files: 0,
+        complete: false,
+    };
+    let open = || -> std::io::Result<Dir> {
+        let archive = Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
+        let kind = archive.symlink_metadata(".git")?.file_type();
+        let git = if kind.is_file() {
+            // Linked archives use a regular gitfile. Resolve it as the
+            // publisher does, without searching an enclosing repository.
+            let repo = Repository::open(root).map_err(std::io::Error::other)?;
+            Dir::open_ambient_dir(repo.path(), cap_std::ambient_authority())?
+        } else if kind.is_dir() {
+            archive.open_dir_nofollow(".git")?
+        } else {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        };
+        git.open_dir_nofollow(COMMIT_REPAIR_DIR)
+    };
+    let directory = match open() {
+        Ok(directory) => directory,
+        Err(error) => {
+            sample.complete = error.kind() == std::io::ErrorKind::NotFound;
+            return sample;
+        }
+    };
+    let Ok(entries) = directory.entries() else {
+        return sample;
+    };
+    sample.complete = true;
+    for (index, entry) in entries.enumerate() {
+        if index >= REPAIR_INVENTORY_LIMIT {
+            sample.complete = false;
+            break;
+        }
+        let Ok(entry) = entry else {
+            sample.complete = false;
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            sample.complete = false;
+            continue;
+        };
+        let staged = name
+            .strip_prefix('.')
+            .and_then(|n| n.strip_suffix(".pending"));
+        let id = staged
+            .unwrap_or(name)
+            .strip_suffix(".json")
+            .unwrap_or_default();
+        if id.len() != 64
+            || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            || !entry.file_type().is_ok_and(|kind| kind.is_file())
+        {
+            sample.complete = false;
+        } else if staged.is_none() {
+            sample.record_files += 1;
+        }
+    }
+    sample
+}
+
 /// Publish repair evidence under the actual Git directory, outside the working
 /// tree. Paths are data for reconciliation; this writer never follows them.
 fn record_coalescer_repair(repo_root: &Path, request: &CoalescerCommitFields) -> Result<()> {
@@ -40893,13 +40994,17 @@ mod tests {
     fn coalescer_repair_publication_verifies_existing_record() {
         let tmp = TempDir::new().unwrap();
         let repo = Repository::init(tmp.path()).unwrap();
+        let directory = repo.path().join(COMMIT_REPAIR_DIR);
+        let empty = commit_repair_inventory(tmp.path());
+        assert_eq!(empty.record_files, 0);
+        assert!(empty.complete && empty.warning_detail().is_none());
+        assert!(!directory.exists());
         let original = coalescer_group_test_request("private".into(), vec!["a.md".into()]);
         let mut first = original.after_failure(CoalescerFailureScope::Request);
         first.retry.failures = COALESCER_REQUEST_FAILURE_LIMIT;
         let mut second = original.after_failure(CoalescerFailureScope::Request);
         second.retry.failures = COALESCER_REQUEST_FAILURE_LIMIT;
         record_coalescer_repair(tmp.path(), &first).unwrap();
-        let directory = repo.path().join(COMMIT_REPAIR_DIR);
         let entry = fs::read_dir(&directory)
             .unwrap()
             .next()
@@ -40912,10 +41017,65 @@ mod tests {
         assert_eq!(fs::read(&entry).unwrap(), original_bytes);
         record_coalescer_repair(tmp.path(), &second).unwrap();
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        let records = commit_repair_inventory(tmp.path());
+        assert!(records.complete);
+        assert_eq!(records.record_files, 2);
+        assert!(records.warning_detail().is_some());
         fs::write(&entry, b"conflicting repair evidence").unwrap();
         assert!(record_coalescer_repair(tmp.path(), &first).is_err());
         assert_eq!(fs::read(&entry).unwrap(), b"conflicting repair evidence");
         assert!(!tmp.path().join(COMMIT_REPAIR_DIR).exists());
+    }
+
+    #[test]
+    fn coalescer_repair_inventory_bounds_work_and_excludes_staging() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let directory = repo.path().join(COMMIT_REPAIR_DIR);
+        fs::create_dir(&directory).unwrap();
+        fs::write(
+            directory.join(format!(".{:064x}.json.pending", 1)),
+            b"partial",
+        )
+        .unwrap();
+        let staging = commit_repair_inventory(tmp.path());
+        assert_eq!(staging.record_files, 0);
+        assert!(staging.complete);
+        for id in 0..REPAIR_INVENTORY_LIMIT {
+            fs::write(directory.join(format!("{id:064x}.json")), b"private").unwrap();
+        }
+        let limited = commit_repair_inventory(tmp.path());
+        assert!(!limited.complete);
+        assert!((63..=64).contains(&limited.record_files));
+        assert!(limited.warning_detail().unwrap().contains("incomplete"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn coalescer_repair_inventory_rejects_redirected_directories_and_entries() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let name = format!("{:064x}.json", 1);
+        fs::write(outside.join(&name), b"private").unwrap();
+        for (index, target) in [".git", ".git/agent-mail-commit-repair"].iter().enumerate() {
+            let root = tmp.path().join(index.to_string());
+            fs::create_dir(&root).unwrap();
+            if index == 1 {
+                fs::create_dir(root.join(".git")).unwrap();
+            }
+            symlink(&outside, root.join(target)).unwrap();
+            let observed = commit_repair_inventory(&root);
+            assert!(!observed.complete && observed.record_files == 0);
+        }
+        let repository = tmp.path().join("archive");
+        let directory = repository.join(".git").join(COMMIT_REPAIR_DIR);
+        fs::create_dir_all(&directory).unwrap();
+        symlink(outside.join(&name), directory.join(name)).unwrap();
+        let observed = commit_repair_inventory(&repository);
+        assert!(!observed.complete && observed.record_files == 0);
     }
 
     #[test]

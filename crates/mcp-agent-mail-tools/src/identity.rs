@@ -2355,6 +2355,10 @@ pub struct CommitCoalescerHealthResponse {
     /// The journal persists across restarts and can include older requests.
     #[serde(default)]
     pub retired_requests_total: u64,
+    /// Retained repair filenames for this archive, including earlier runs.
+    /// Older servers may omit this observation. Never add it to retirements.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repair_inventory: Option<mcp_agent_mail_storage::CommitRepairInventory>,
     pub sync_fallbacks_total: u64,
     /// Process-lifetime queue latency summary.
     pub latency_p50_ms: u64,
@@ -2736,11 +2740,14 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         config.health_commit_coalescer_p99_degraded_ms,
     );
     let recent_coalescer_latency = &metrics.storage.commit_queue_latency_recent_us;
-    let coalescer_retirement_level = if metrics.storage.commit_retired_requests_total > 0 {
-        mcp_agent_mail_core::HealthLevel::Yellow
-    } else {
-        mcp_agent_mail_core::HealthLevel::Green
-    };
+    let repair_inventory = mcp_agent_mail_storage::commit_repair_inventory(&config.storage_root);
+    let repair_warning = repair_inventory.warning_detail();
+    let coalescer_retirement_level =
+        if metrics.storage.commit_retired_requests_total > 0 || repair_warning.is_some() {
+            mcp_agent_mail_core::HealthLevel::Yellow
+        } else {
+            mcp_agent_mail_core::HealthLevel::Green
+        };
     // Match the resource census and core health classifier's wall clock. The
     // monotonic message-timestamp allocator intentionally clamps clock skew.
     let now_us = u64::try_from(mcp_agent_mail_db::now_micros_raw()).unwrap_or(0);
@@ -2919,15 +2926,15 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
         HealthLevelContributor {
             name: "coalescer_retirements".to_string(),
             level: coalescer_retirement_level.to_string(),
-            detail: if metrics.storage.commit_retired_requests_total == 0 {
-                "no commit requests parked in this process".to_string()
-            } else {
-                format!(
-                    "{} commit requests parked in this process without a confirmed Git commit. \
-                     From the affected archive, use git rev-parse --git-path agent-mail-commit-repair \
-                     to locate repair records and reconcile the listed artifacts with the database.",
-                    metrics.storage.commit_retired_requests_total
-                )
+            detail: match (metrics.storage.commit_retired_requests_total, repair_warning) {
+                (0, None) => "no commit requests parked in this process or repair files found".into(),
+                (0, Some(warning)) => warning,
+                (count, warning) => format!(
+                    "{count} commit requests parked in this process without a confirmed Git commit. {}",
+                    warning.as_deref().unwrap_or(
+                        "Use git rev-parse --git-path agent-mail-commit-repair in the affected archive to locate repair records."
+                    )
+                ),
             },
         },
         HealthLevelContributor {
@@ -3053,6 +3060,7 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
                     drained_total: metrics.storage.commit_drained_total,
                     errors_total: metrics.storage.commit_errors_total,
                     retired_requests_total: metrics.storage.commit_retired_requests_total,
+                    repair_inventory: Some(repair_inventory),
                     sync_fallbacks_total: metrics.storage.commit_sync_fallbacks_total,
                     latency_p50_ms: us_to_ms_ceil(metrics.storage.commit_queue_latency_us.p50),
                     latency_p95_ms: us_to_ms_ceil(metrics.storage.commit_queue_latency_us.p95),
@@ -8605,6 +8613,26 @@ body
                     healthy["queues"]["commit_coalescer"]["retired_requests_total"],
                     0
                 );
+                let inventory = &healthy["queues"]["commit_coalescer"]["repair_inventory"];
+                assert_eq!(inventory["record_files"], 0);
+                assert_eq!(inventory["complete"], true);
+                let journal = storage_root.join(".git/agent-mail-commit-repair");
+                assert!(!journal.exists());
+                std::fs::create_dir_all(&journal).unwrap();
+                let file = format!("{:064x}.json", 42);
+                std::fs::write(journal.join(&file), b"private repair details").unwrap();
+                let previous = health_check(&ctx).unwrap();
+                assert!(!previous.contains("private repair details") && !previous.contains(&file));
+                let previous: serde_json::Value = serde_json::from_str(&previous).unwrap();
+                let queue = &previous["queues"]["commit_coalescer"];
+                assert_eq!(queue["repair_inventory"]["record_files"], 1);
+                assert_eq!(queue["retired_requests_total"], 0);
+                assert_eq!(queue["drained_total"], 0);
+                assert_eq!(queue["pending_requests"], 0);
+                assert_eq!(queue["warning"], true);
+                assert_ne!(previous["health_level"], "green");
+                assert!(!mcp_agent_mail_storage::durability_degraded());
+                assert_not_started();
                 metrics.storage.commit_retired_requests_total.add(2);
                 let retired: serde_json::Value =
                     serde_json::from_str(&health_check(&ctx).unwrap()).unwrap();
