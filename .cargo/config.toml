@@ -4,8 +4,8 @@
 # ──────────────────────────────────────────────────────────────────────────────
 # WASM Target Configuration (wasm32-unknown-unknown)
 # ──────────────────────────────────────────────────────────────────────────────
-# Build WASM artifacts with: cargo build --target wasm32-unknown-unknown -p mcp-agent-mail-wasm
-# Or use wasm-pack: wasm-pack build crates/mcp-agent-mail-wasm --target web
+# The parked prototype is excluded from the workspace. Use cargo wasm or
+# wasm-pack build experimental/mcp-agent-mail-wasm --target web.
 
 [target.wasm32-unknown-unknown]
 # Use wasm-bindgen for JavaScript interop
@@ -63,9 +63,9 @@ rustflags = [
 
 [alias]
 # Build WASM crate
-wasm = "build --target wasm32-unknown-unknown -p mcp-agent-mail-wasm"
+wasm = "build --target wasm32-unknown-unknown --manifest-path experimental/mcp-agent-mail-wasm/Cargo.toml"
 # Build WASM with release optimizations
-wasm-release = "build --target wasm32-unknown-unknown -p mcp-agent-mail-wasm --release"
+wasm-release = "build --target wasm32-unknown-unknown --manifest-path experimental/mcp-agent-mail-wasm/Cargo.toml --release"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Registry configuration

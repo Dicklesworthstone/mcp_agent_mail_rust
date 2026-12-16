@@ -9,6 +9,9 @@ authors = ["Jeff Emanuel"]
 publish = false
 description = "Parked experimental WASM frontend for MCP Agent Mail"
 
+# Keep standalone builds independent of the parent workspace and lockfile.
+[workspace]
+
 [lib]
 # cdylib for WASM, rlib for native tests
 crate-type = ["cdylib", "rlib"]

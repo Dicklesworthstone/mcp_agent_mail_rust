@@ -86,16 +86,6 @@ jobs:
       - name: Check Cargo dependency paths and runtimes across all workspaces
         run: python3 -B -m unittest scripts.tests.test_check_coordinated_release_risk.CargoGraphTests
 
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-
       # Beads discovery and fixture queries execute br; cloning its source does
       # not provide that dependency. Pin the release bytes before executing it.
       - name: Install pinned external Beads CLI
@@ -227,16 +217,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -284,16 +264,6 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
-
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -457,16 +427,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -507,16 +467,6 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
-
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -668,16 +618,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -761,16 +701,6 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
-
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -972,16 +902,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -1051,16 +971,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
@@ -1104,16 +1014,6 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
-
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -1208,16 +1108,6 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
-
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -1333,16 +1223,6 @@ jobs:
     needs: test
     steps:
       - uses: actions/checkout@v4
-
-      - name: Clone sibling dependencies
-        shell: bash
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for cargo metadata/fmt/clippy on the
-          # full workspace (cargo build -p X can skip it, but workspace-wide
-          # commands cannot).
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

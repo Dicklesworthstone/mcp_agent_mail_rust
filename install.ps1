@@ -411,7 +411,7 @@ function Verify-ChecksumFile {
 function Get-MinisignPath {
     $minisignCommand = Get-Command minisign -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -eq $minisignCommand) {
-        throw "minisign is required to verify release authenticity but was not found. Install it (winget install jedisct1.minisign, scoop install minisign, or https://jedisct1.github.io/minisign/), or use -NoVerify only for a trusted local artifact."
+        throw "minisign is required to verify release authenticity but was not found. Install it (winget install jedisct1.minisign, scoop install minisign, or https://github.com/jedisct1/minisign/releases), or use -NoVerify only for a trusted local artifact."
     }
     return $minisignCommand.Source
 }
@@ -1866,6 +1866,7 @@ if ($Portable) {
     return
 }
 Write-Host "Quick start:"
+Write-Host "  am setup run"
 Write-Host "  am"
 Write-Host "  am serve-http"
 Write-Host "  mcp-agent-mail"

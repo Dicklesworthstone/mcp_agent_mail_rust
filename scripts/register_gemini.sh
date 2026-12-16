@@ -6,7 +6,7 @@ if [[ ! -d "$PROJECT_INPUT" ]]; then
   echo "Project directory does not exist: ${PROJECT_INPUT}" >&2
   exit 2
 fi
-PROJECT="$(cd "$PROJECT_INPUT" && pwd -P)"
+PROJECT="$(CDPATH= cd -- "$PROJECT_INPUT" && pwd -P)"
 AGENT_MODEL="${AGENT_MODEL:-gemini-2.5-pro}"
 AGENT_TASK="${AGENT_TASK:-Software Engineering Agent}"
 AGENT_NAME="${AGENT_NAME:-}"
@@ -32,8 +32,8 @@ am "${register_args[@]}"
 
 if [[ -n "$AGENT_NAME" ]]; then
   echo "Registration complete. Agent: ${AGENT_NAME}"
-  echo "To introduce yourself, use: am mail send --project '$PROJECT' --from '$AGENT_NAME' --to <recipient> --subject 'Hello' --body '...'"
 else
   echo "Registration complete. Use the generated agent name printed above when sending mail."
-  echo "To introduce yourself, use: am mail send --project '$PROJECT' --from <generated-agent-name> --to <recipient> --subject 'Hello' --body '...'"
 fi
+printf "Example (replace the recipient)\n  am mail send --project %q --from %q --to RECIPIENT --subject Hello --body '...'\n" \
+  "$PROJECT" "${AGENT_NAME:-GENERATED_NAME}"

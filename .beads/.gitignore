@@ -1,7 +1,13 @@
 # Database
 *.db
 *.db-shm
-*.db-wal
+*.db-journal
+*.db-wal*
+*.vacuum-wal-cert*
+*.fsqlite-migration-state
+.br-wal-index-*/
+.br_recovery/
+.br_history/
 
 # Lock files
 *.lock

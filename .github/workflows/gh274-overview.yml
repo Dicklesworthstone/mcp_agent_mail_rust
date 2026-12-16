@@ -15,11 +15,6 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Clone workspace sibling dependencies
-        run: |
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-          git clone --depth 1 https://github.com/Dicklesworthstone/beads_rust ../beads_rust
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Live collector correctness and work bounds

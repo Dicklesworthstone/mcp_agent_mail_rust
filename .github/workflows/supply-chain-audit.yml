@@ -23,17 +23,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Clone sibling dependencies
-        run: |
-          # 2026-08-22 registry universe: only frankensearch (path dep) and
-          # beads_rust (path patch) are sibling checkouts; everything else
-          # resolves from crates.io.
-          git clone --depth 1 https://github.com/Dicklesworthstone/frankensearch ../frankensearch
-          # frankensearch's tools/optimize_params workspace member depends on
-          # ../../../fast_cmaes — required for workspace-wide cargo metadata.
-          git clone --depth 1 https://github.com/Dicklesworthstone/fast_cmaes ../fast_cmaes
-          git clone --depth 1 https://github.com/Dicklesworthstone/beads_rust ../beads_rust
-
       - uses: dtolnay/rust-toolchain@nightly
 
       - uses: Swatinem/rust-cache@v2
