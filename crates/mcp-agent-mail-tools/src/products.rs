@@ -220,7 +220,7 @@ fn parse_product_search_limit(limit: Option<i32>) -> usize {
 fn invalid_product_search_cursor() -> McpError {
     legacy_tool_error(
         "INVALID_ARGUMENT",
-        "invalid product search cursor. Use next_cursor from the same product, query, filters, and read route, or start again without cursor.",
+        "invalid product search cursor. Use next_cursor from the same product, linked projects, query, filters, and read route, or start again without cursor.",
         true,
         serde_json::json!({"field": "cursor"}),
     )
@@ -699,8 +699,8 @@ pub async fn search_messages_product(
     let product_projects = db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::list_product_projects(ctx.cx(), &pool, product_id).await,
     )?;
-    // The planner applies a project filter instead of the product join, so a
-    // project outside the product would leak its messages into the results.
+    // Reject an unrelated project explicitly. The planner also enforces
+    // membership at execution time, including for inline project hints.
     if let Some(project) = &scoped_project
         && !product_projects
             .iter()
@@ -743,6 +743,7 @@ pub async fn search_messages_product(
         MessageSearchCursorScope::product_live(
             &product.product_uid,
             project_slug,
+            &product_projects,
             pool.source_sqlite_path(),
             pool.storage_root(),
             &search_query,
@@ -751,6 +752,7 @@ pub async fn search_messages_product(
         MessageSearchCursorScope::product_snapshot(
             &product.product_uid,
             project_slug,
+            &product_projects,
             pool.source_sqlite_path(),
             pool.storage_root(),
             &search_query,
@@ -1311,7 +1313,7 @@ mod tests {
                     assert_eq!(ids, [3, 2, 1]);
                     assert!(last["next_cursor"].is_null());
 
-                    let mut scoped = arguments;
+                    let mut scoped = arguments.clone();
                     scoped["project"] = "cursor-alpha".into();
                     scoped["limit"] = 1.into();
                     let first = call_product_search_tool(&ctx, scoped.clone())
@@ -1325,6 +1327,25 @@ mod tests {
                         .await.expect("same resolved project through its path alias");
                     assert_eq!(next["result"][0]["id"], 5);
                     assert_eq!(next["result"][1]["id"], 3);
+
+                    // Message 100 would be missed entirely by continuing from
+                    // message 7 after linking the previously foreign project.
+                    let conn = pool.acquire(ctx.cx()).await.into_result().expect("link connection");
+                    conn.execute_raw(
+                        "INSERT INTO product_project_links (product_id,project_id,created_at)
+                         VALUES (1,3,1);",
+                    ).expect("expand membership");
+                    drop(conn);
+                    let mut stale = arguments.clone();
+                    stale["cursor"] = cursor.into();
+                    let error = call_product_search_tool(&ctx, stale)
+                        .await.expect_err("new membership requires a fresh search");
+                    assert_eq!(error["error"]["type"], "INVALID_ARGUMENT");
+                    assert_eq!(error["error"]["data"]["field"], "cursor");
+                    let restarted = call_product_search_tool(&ctx, arguments)
+                        .await.expect("restart without cursor");
+                    assert_eq!(restarted["result"][0]["id"], 100);
+                    assert_eq!(restarted["result"][1]["id"], 8);
                 });
             },
         );

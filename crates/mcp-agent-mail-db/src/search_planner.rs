@@ -538,6 +538,7 @@ impl MessageSearchCursorScope {
     pub fn product_live(
         product_uid: &str,
         project_slug: Option<&str>,
+        linked_projects: &[crate::ProjectRow],
         database_path: &Path,
         storage_root: &Path,
         query: &SearchQuery,
@@ -546,6 +547,7 @@ impl MessageSearchCursorScope {
             Self::PRODUCT_LIVE,
             product_uid,
             project_slug,
+            linked_projects,
             database_path,
             storage_root,
             query,
@@ -556,6 +558,7 @@ impl MessageSearchCursorScope {
     pub fn product_snapshot(
         product_uid: &str,
         project_slug: Option<&str>,
+        linked_projects: &[crate::ProjectRow],
         database_path: &Path,
         storage_root: &Path,
         query: &SearchQuery,
@@ -564,6 +567,7 @@ impl MessageSearchCursorScope {
             Self::PRODUCT_SNAPSHOT,
             product_uid,
             project_slug,
+            linked_projects,
             database_path,
             storage_root,
             query,
@@ -574,6 +578,7 @@ impl MessageSearchCursorScope {
         route: &'static str,
         product_uid: &str,
         project_slug: Option<&str>,
+        linked_projects: &[crate::ProjectRow],
         database_path: &Path,
         storage_root: &Path,
         query: &SearchQuery,
@@ -585,11 +590,19 @@ impl MessageSearchCursorScope {
             query,
             None,
         );
-        // Reconstructed snapshots can reassign numeric entity IDs. Bind the
-        // resolved identities too, while allowing caller name/path aliases.
+        // A newly linked project's matches can sort before the saved position.
+        // The link query has no ordering guarantee, and reconstruction can
+        // assign the same numeric ID to a different project.
+        let mut members: Vec<_> = linked_projects
+            .iter()
+            .map(|project| (project.id, project.slug.as_str()))
+            .collect();
+        members.sort_unstable();
+        members.dedup();
         let identities = serde_json::json!({
             "product_uid": product_uid,
             "project_slug": project_slug,
+            "members": members,
         });
         let mut hash = Sha256::new();
         hash.update(scope.tag.as_bytes());
@@ -641,9 +654,18 @@ impl MessageSearchCursorScope {
         }
     }
 
+    // Detect accidental edits to a valid score or ID as well as scope changes.
+    // This checksum is not an authorization check.
+    fn position_tag(&self, position: &str) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.tag.as_bytes());
+        hash.update(position.as_bytes());
+        hex::encode(hash.finalize())
+    }
+
     #[must_use]
     pub fn bind(&self, position: &str) -> String {
-        format!("{}:{}:{position}", self.route, self.tag)
+        format!("{}:{}:{position}", self.route, self.position_tag(position))
     }
 
     #[must_use]
@@ -666,7 +688,7 @@ impl MessageSearchCursorScope {
     #[must_use]
     pub fn position<'a>(&self, token: &'a str) -> Option<&'a str> {
         let (route, tag, position) = Self::parts(token)?;
-        (route == self.route && tag == self.tag).then_some(position)
+        (route == self.route && tag == self.position_tag(position)).then_some(position)
     }
 
     fn parts(token: &str) -> Option<(&str, &str, &str)> {
@@ -1922,6 +1944,20 @@ mod tests {
         let token = scope.bind(&position);
         assert!(MessageSearchCursorScope::accepts_syntax(&token));
         assert_eq!(scope.position(&token), Some(position.as_str()));
+        for changed in [
+            SearchCursor {
+                score: -2.5,
+                id: 43,
+            },
+            SearchCursor {
+                score: -2.0,
+                id: 42,
+            },
+        ] {
+            let edited = token.replace(&position, &changed.encode());
+            assert!(MessageSearchCursorScope::accepts_syntax(&edited));
+            assert!(scope.position(&edited).is_none());
+        }
         assert!(scope.position(&position).is_none());
         assert!(
             MessageSearchCursorScope::live(8, db, &query, None)
@@ -2145,9 +2181,15 @@ mod tests {
         let archive = Path::new("archive");
         let mut query = SearchQuery::product_messages("needle", 7);
         query.project_id = Some(11);
+        let members = [crate::ProjectRow {
+            id: Some(11),
+            slug: "alpha".into(),
+            ..Default::default()
+        }];
         let scope = MessageSearchCursorScope::product_live(
             "product-uid",
             Some("alpha"),
+            &members,
             db,
             archive,
             &query,
@@ -2162,6 +2204,7 @@ mod tests {
             MessageSearchCursorScope::product_live(
                 "different-product",
                 Some("alpha"),
+                &members,
                 db,
                 archive,
                 &query,
@@ -2169,6 +2212,7 @@ mod tests {
             MessageSearchCursorScope::product_live(
                 "product-uid",
                 Some("beta"),
+                &members,
                 db,
                 archive,
                 &query,
@@ -2176,6 +2220,7 @@ mod tests {
             MessageSearchCursorScope::product_live(
                 "product-uid",
                 Some("alpha"),
+                &members,
                 Path::new("other.sqlite3"),
                 archive,
                 &query,
@@ -2183,6 +2228,7 @@ mod tests {
             MessageSearchCursorScope::product_live(
                 "product-uid",
                 Some("alpha"),
+                &members,
                 db,
                 Path::new("other-archive"),
                 &query,
@@ -2190,6 +2236,7 @@ mod tests {
             MessageSearchCursorScope::product_snapshot(
                 "product-uid",
                 Some("alpha"),
+                &members,
                 db,
                 archive,
                 &query,
@@ -2210,6 +2257,7 @@ mod tests {
         let snapshot = MessageSearchCursorScope::product_snapshot(
             "product-uid",
             Some("alpha"),
+            &members,
             db,
             archive,
             &query,
@@ -2233,6 +2281,7 @@ mod tests {
             MessageSearchCursorScope::product_live(
                 "product-uid",
                 Some("alpha"),
+                &members,
                 db,
                 archive,
                 &query,
@@ -2240,6 +2289,36 @@ mod tests {
             .position(&token),
             Some(position.as_str())
         );
+    }
+
+    #[test]
+    fn product_page_cursor_binds_membership_independently_of_link_order() {
+        let query = SearchQuery::product_messages("needle", 7);
+        let scope = |members: &[crate::ProjectRow]| {
+            MessageSearchCursorScope::product_snapshot(
+                "product-uid",
+                None,
+                members,
+                Path::new("storage.sqlite3"),
+                Path::new("archive"),
+                &query,
+            )
+        };
+        let project = |id, slug: &str| crate::ProjectRow {
+            id: Some(id),
+            slug: slug.to_owned(),
+            ..Default::default()
+        };
+        let mut members = [project(11, "alpha"), project(12, "beta")];
+        let position = SearchCursor { score: 1.5, id: 42 }.encode();
+        let token = scope(&members).bind(&position);
+        members.reverse();
+        assert_eq!(scope(&members).position(&token), Some(position.as_str()));
+        assert!(scope(&members[..1]).position(&token).is_none());
+        members[0] = project(12, "gamma");
+        assert!(scope(&members).position(&token).is_none());
+        members[0] = project(13, "beta");
+        assert!(scope(&members).position(&token).is_none());
     }
 
     // ── DocKind ────────────────────────────────────────────────────
