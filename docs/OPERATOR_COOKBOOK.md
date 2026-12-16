@@ -472,11 +472,17 @@ carries a cursor and partial-page diagnostics. `am robot search` marks the live
 route with `served_by: "server"`. If it switches to a private snapshot, start
 from page one. The corpus can change between reads on either route.
 
-Current builds bind new cursors to the project, mailbox path, and read route.
+Pass the entire cursor back unchanged. Current builds check the saved position,
+mailbox, project, query, filters, ranking and read route. Product searches also
+check which projects are linked. If a project joins between pages, one of its
+messages could sort before the saved position. Restart without `cursor` to
+include those results. You can change the page size.
+
 MCP reports `INVALID_ARGUMENT` with `data.field` set to `cursor` for malformed
-or foreign cursors. Start a new search after upgrading if you have a cursor
-from an older build. Robot can still continue a search against an older live
-server with the cursor that server returned.
+or mismatched cursors. For `am robot search`, omit `--cursor` to restart.
+After an upgrade, discard old cursors. If the running server lacks scoped
+pagination, robot search starts on a private snapshot and refuses to resume
+an old live cursor.
 
 In v0.3.41, robot search rejects malformed cursors before opening a mailbox.
 MCP can treat malformed cursors as absent and can accept a cursor from a

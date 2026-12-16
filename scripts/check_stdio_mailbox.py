@@ -135,7 +135,7 @@ def stdio_exchange(command, project, env, report):
 
 
 @contextmanager
-def http_exchange(command, project, env, report):
+def http_exchange(command, project, env, report, *, client_env=None):
     """Use the private server's console to request its ordinary graceful shutdown."""
     import fcntl
     import struct
@@ -145,6 +145,9 @@ def http_exchange(command, project, env, report):
         listener.bind(("127.0.0.1", 0))
         port = listener.getsockname()[1]
     token = secrets.token_hex(32)
+    if client_env is not None:
+        client_env.update(HTTP_HOST="127.0.0.1", HTTP_PORT=str(port), HTTP_PATH="/mcp/",
+                          AGENT_MAIL_TOKEN=token)
     child_env = dict(env, HTTP_BEARER_TOKEN=token, HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED="false",
                      TUI_ENABLED="true", TERM="xterm-256color", LANG="C.UTF-8")
     # A controlling terminal lets the real TUI flush the workers on 'q'.
@@ -254,9 +257,12 @@ def uses_http(command):
 
 
 @contextmanager
-def session(command, project, env, report):
-    transport = http_exchange if uses_http(command) else stdio_exchange
-    with transport(command, project, env, report) as exchange:
+def session(command, project, env, report, *, client_env=None):
+    if uses_http(command):
+        transport = http_exchange(command, project, env, report, client_env=client_env)
+    else:
+        transport = stdio_exchange(command, project, env, report)
+    with transport as exchange:
         sequence = 0
 
         def request(method, **params):
@@ -746,6 +752,176 @@ def checked_message_id(value):
     return value
 
 
+def check_search_pages(command, project, env, report):
+    """Compare pages to synthetic deliveries, never to another search result."""
+    env = dict(env, WORKTREES_ENABLED="1", MESSAGING_SESSION_IDENTITY="0",
+               AM_SEARCH_ENGINE="lexical", AM_SEARCH_ENGINE_FOR_SEARCH_MESSAGES="lexical")
+    projects = [project, project.parent / "beta", project.parent / "outside"]
+    for directory in projects[1:]:
+        directory.mkdir()
+    product = dict(product_key="Compass")
+    query = dict(query="Purpleberry", ranking="recency")
+    local = dict(project_key=str(project), **query)
+    linked = dict(**product, **query)
+
+    def record(route, args, expected, result, rejected, *, cli=False):
+        pages = report.setdefault("search_pages", [])
+        cursor = args.get("cursor")
+        generation = len(report.get("exits", [])) + 1
+        if route == "ms2":
+            generation = 1 + sum(row["route"] == "ms2" for row in pages)
+        row = dict(request=len(pages) + 1, route=route, generation=generation,
+                   client="robot" if cli else "mcp",
+                   cursor_sha256=hashlib.sha256(cursor.encode()).hexdigest() if cursor else None,
+                   expected=expected, reason="INVALID_ARGUMENT" if rejected else "page")
+        pages.append(row)
+        if rejected:
+            require(expected is None, f"{route} rejected a valid request")
+            return None
+        hits = result["results" if cli else "result"]
+        row["ids"] = [checked_message_id(hit["id"]) for hit in hits]
+        if expected is None:
+            # Preserve every false success in the control, including silent
+            # exhaustion. Never pass its cursor on to another request.
+            report.setdefault("accepted_invalid_cursors", []).append(row["request"])
+            return None
+        require(row["ids"] == expected, f"{route} returned the wrong ordered page")
+        require("BlueHill" not in json.dumps(hits), "BCC name exposed in search results")
+        token = result.get("next_cursor")
+        if token is not None:
+            require(isinstance(token, str) and token.startswith(route + ":") and token != cursor,
+                    f"{route} returned a repeated or foreign cursor")
+        return token
+
+    def page(request, args, expected, **overrides):
+        args = dict(args, **overrides)
+        is_product = "product_key" in args
+        tool = "search_messages_product" if is_product else "search_messages"
+        reply = request("tools/call", name=tool, arguments=args)
+        result = json.loads(reply["content"][0]["text"])
+        rejected = reply.get("isError", False)
+        if rejected:
+            error = result["error"]
+            require(error["type"] == "INVALID_ARGUMENT" and error["data"]["field"] == "cursor"
+                    and "result" not in result, f"{tool} returned the wrong error")
+        if expected == []:
+            require(result["diagnostics"]["budget_exhausted"] is True,
+                    "bounded empty page did not explain unfinished work")
+        return record("pl2" if is_product else "ml2", args, expected,
+                      None if rejected else result, rejected)
+
+    def robot(cli_env, route, expected, cursor=None, text="Purpleberry"):
+        continuation = () if cursor is None else (f"--cursor={cursor}",)
+        proc = subprocess.run(
+            (command[0], "robot", "search", text, "--project", str(project),
+             "--json", "--limit", "1" if cursor is None else "10", *continuation),
+            cwd=project, env=cli_env, capture_output=True, timeout=30, check=False,
+        )
+        result = None
+        if proc.returncode:
+            require(proc.returncode == 1 and b"invalid search cursor" in proc.stderr
+                    and not proc.stdout, "unexpected CLI search failure")
+        else:
+            result = json.loads(proc.stdout)
+            require((result.get("served_by") == "server") == (route == "ml2"),
+                    "robot search used the wrong source")
+        return record(route, dict(cursor=cursor), expected, result, bool(proc.returncode), cli=True)
+
+    def register(request, call, directory):
+        key = str(directory)
+        result = call("ensure_project", human_key=key)
+        catalog = read_catalog(request)
+        for name in ("GreenLake", "RedStone", "BlueHill"):
+            call_suppressed(call, catalog, "register_agent", project_key=key,
+                            name=name, program="codex-cli", model="test")
+        return result["id"]
+
+    live_client = dict(env) if uses_http(command) and Path(command[0]).name == "am" else None
+    with session(command, project, env, report, client_env=live_client) as (request, call):
+        project_ids = [register(request, call, p) for p in projects]
+        require(len(set(project_ids)) == 3, "project identities overlapped")
+        call("ensure_product", **product)
+        for directory in projects[:2]:
+            call("products_link", project_key=str(directory), **product)
+        ids = []
+        for index in (0, 1, 0, 0, 1, 2):
+            sent = call("send_message", project_key=str(projects[index]), sender_name="GreenLake",
+                        to=["RedStone"], bcc=["BlueHill"] if index == 0 else [],
+                        subject=query["query"], body_md="Synthetic history")
+            ids.append(checked_message_id(sent["deliveries"][0]["payload"]["id"]))
+        require(len(set(ids)) == 6, "duplicate delivery IDs")
+        alpha = [ids[0], ids[2], ids[3]]
+        first = page(request, local, alpha[-1:], limit=1)
+        cross = page(request, linked, [ids[4], ids[3]], limit=2)
+        require(first and cross, "missing first-page continuation")
+        if live_client is not None:
+            live = robot(live_client, "ml2", alpha[:1])
+            require(live, "missing live robot cursor")
+
+    with session(command, project, env, report, client_env=live_client) as (request, call):
+        if live_client is not None:
+            require(robot(live_client, "ml2", alpha[1:], live) is None, "live robot traversal failed")
+        require(page(request, local, [alpha[1], alpha[0]], limit=10, cursor=first) is None,
+                "project traversal did not end")
+        require(page(request, linked, ids[2::-1], limit=10, cursor=cross) is None,
+                "product traversal did not end")
+        for change in (dict(query="Apricot"), dict(project_key=str(projects[1])),
+                       dict(ranking="relevance"), dict(recipient_kind="bcc")):
+            page(request, local, None, cursor=first, **change)
+        for token in ("invalid", cross, first.split(":", 2)[2]):
+            page(request, local, None, cursor=token)
+        page(request, linked, None, cursor=first)
+        call("products_link", project_key=str(projects[2]), **product)
+        page(request, linked, None, cursor=cross)
+        require(page(request, linked, ids[::-1], limit=10) is None,
+                "fresh search did not cover the expanded product")
+        page(request, local, None, cursor=first.rsplit(":i", 1)[0] + ":i99999")
+
+    if Path(command[0]).name == "am":
+        # A bound, non-listening port keeps the CLI on a private snapshot.
+        # Each invocation acquires a new copy of the same source.
+        with socket.socket() as listener:
+            listener.bind(("127.0.0.1", 0))
+            cli_env = dict(env, HTTP_HOST="127.0.0.1", HTTP_PORT=str(listener.getsockname()[1]))
+
+            snapshot = robot(cli_env, "ms2", alpha[:1])
+            require(snapshot and robot(cli_env, "ms2", alpha[1:], snapshot) is None,
+                    "snapshot traversal failed")
+            robot(cli_env, "ms2", None, snapshot, "Apricot")
+            robot(cli_env, "ms2", None, first)
+            robot(cli_env, "ms2", None, snapshot.rsplit(":i", 1)[0] + ":i99999")
+
+    # Same project, numeric identity and query in a different mailbox. Only
+    # this offline synthetic fixture needs tied timestamps and a sparse BCC.
+    root = project.parent / "independent"
+    root.mkdir()
+    database = root / "storage.sqlite3"
+    other = dict(env, STORAGE_ROOT=str(root), DATABASE_URL="sqlite:///" + str(database))
+    with session(command, project, other, report) as (request, call):
+        require(register(request, call, project) == project_ids[0], "project IDs differ")
+    with closing(sqlite3.connect(database.as_uri() + "?mode=rw", uri=True)) as db, db:
+        agents = dict(db.execute("SELECT name,id FROM agents WHERE project_id=?", (project_ids[0],)))
+        for mid in range(101, 167):
+            db.execute("INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) "
+                       "VALUES(?,?,?,'Purpleberry','Synthetic history',1700000000000000)",
+                       (mid, project_ids[0], agents["GreenLake"]))
+            db.execute("INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(?,?,'to')",
+                       (mid, agents["RedStone"]))
+        db.execute("INSERT INTO message_recipients(message_id,agent_id,kind) VALUES(166,?,'bcc')",
+                   (agents["BlueHill"],))
+    with session(command, project, other, report) as (request, _):
+        page(request, local, None, cursor=first)
+        tied = page(request, local, [101], limit=1)
+        require(tied and page(request, local, list(range(102, 167)), limit=100, cursor=tied) is None,
+                "tied search traversal failed")
+        sparse = dict(local, recipient_kind="bcc", limit=1)
+        partial = page(request, sparse, [])
+        require(partial and page(request, sparse, [166], cursor=partial) is None,
+                "empty partial page lost the final BCC")
+    accepted = report.get("accepted_invalid_cursors", [])
+    require(not accepted, f"invalid cursors accepted on requests {accepted}")
+
+
 def check_ids(report, layer, observed, expected):
     """Retain exact differences on failures. A duplicate is an extra ID."""
     from collections import Counter
@@ -1002,7 +1178,7 @@ def check_refusal(command, project, env, root, report):
 
 def exercise(command, case, report, full=False):
     neutral = case in REFUSALS or case in ("cold", "empty", "diagnostic", "diagnostic-damaged",
-                                          "identity", "archive", "cli-private")
+                                          "identity", "archive", "cli-private", "search")
     parent = ordinary_parent() if full or neutral else None
     home = Path(tempfile.mkdtemp(prefix="am-session-", dir=parent)).resolve()
     report["fixture"] = home.name
@@ -1036,6 +1212,9 @@ def exercise(command, case, report, full=False):
             return
         if case == "archive":
             check_archive(command, project, env, home, root, report)
+            return
+        if case == "search":
+            check_search_pages(command, project, env, report)
             return
         if case in ("diagnostic", "diagnostic-damaged"):
             if case == "diagnostic-damaged":
@@ -1217,10 +1396,11 @@ def main(argv):
     full = argv[:1] == ["--full"]
     startup = argv[:1] == ["--startup"]
     identity = argv[:1] == ["--identity"]
-    if full or startup or identity:
+    search = argv[:1] == ["--search"]
+    if full or startup or identity or search:
         argv = argv[1:]
     if not argv:
-        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup|--identity] /path/to/mcp-agent-mail [serve] | /path/to/am {serve-stdio,serve-http}")
+        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup|--identity|--search] /path/to/mcp-agent-mail [serve] | /path/to/am {serve-stdio,serve-http}")
     command = select_command(argv)
     executable = Path(command[0])
     before = executable.stat()
@@ -1238,8 +1418,10 @@ def main(argv):
         cases = ["identity", "archive"]
         if executable.name == "am":
             cases.append("cli-private")
+    if search:
+        cases = ["search"]
     if full:
-        cases.append("ordinary")
+        cases.extend(["ordinary", "search"])
     if startup or full:
         cases.extend(["cold", "empty", *REFUSALS])
         if executable.name == "am":

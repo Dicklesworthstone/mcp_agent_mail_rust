@@ -473,12 +473,17 @@ search_messages_product(
 }
 ```
 
-For both tools, treat `next_cursor` as opaque and pass it back with the same
-query, filters, ranking, and project or product. Continuations also bind the
-mailbox source and read route: a live result cannot continue against an archive
-snapshot, or vice versa. Recreating a private snapshot preserves its original
-mailbox identity; its temporary filename is not a cursor identity.
-If reconstruction reassigns entity IDs, start a new search without a cursor.
+For both tools, pass the entire opaque `next_cursor` back with the same
+query, filters, ranking, and project or product. The cursor checksum covers
+the saved position, mailbox source and read route. A live result cannot
+continue against an archive snapshot, or vice versa. Recreating a private
+snapshot preserves the source identity across temporary filenames.
+
+Product cursors also bind the set of linked project IDs and slugs. Adding
+or removing a link, reassigning a project ID, or changing a linked slug
+requires a fresh search without `cursor`. Returning the same links in a
+different order preserves the continuation. New messages may arrive between
+pages. Each search still checks current project membership.
 
 Page size and presentation controls may change between pages. Equivalent
 normalized filters, such as reordered importance values or timestamps with
