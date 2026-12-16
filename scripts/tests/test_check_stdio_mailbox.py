@@ -15,7 +15,7 @@ from scripts.check_stdio_mailbox import (
     CONTACT, LEASE, call_suppressed, check_ids, check_inbox, check_initial_state, check_tooling,
     contains_credential, empty_recovery_state, inspect_store, inventory, read_catalog,
     record_startup, rpc_result, select_command, stdio_exchange, supports_suppression, unread_projection_matches,
-    verify_omission, verify_sql_state,
+    uses_http, verify_omission, verify_sql_state,
 )
 
 
@@ -242,11 +242,18 @@ sys.exit(int(sys.argv[1]))
         self.assertEqual(report["console_signals"], [["permission denied", "corrupt_no_lock"]])
         self.assertNotIn(sentinel, json.dumps(report))
 
+    def test_transport_names_match_both_binary_entrypoints(self):
+        for cli in (["am", "serve-http"], ["mcp-agent-mail", "serve"]):
+            self.assertTrue(uses_http(cli))
+        for cli in (["am", "serve-stdio"], ["mcp-agent-mail"]):
+            self.assertFalse(uses_http(cli))
+
     def test_rejects_executable_outside_trusted_search_path_and_extra_flags(self):
         other = self.home / "am"
         other.symlink_to("/bin/true")
         for command in ([str(other), "serve-stdio"], [str(other), "serve-stdio", "--help"],
-                        ["am", "serve-stdio"]):
+                        [str(other), "serve-http"], [str(other), "serve-http", "--no-auth"],
+                        ["am", "serve-stdio"], ["am", "serve-http"]):
             with self.subTest(command=command), self.assertRaises(SystemExit):
                 select_command(command)
 

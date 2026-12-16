@@ -249,9 +249,13 @@ def rpc_result(response, sequence, operation, report):
     raise AssertionError(f"{operation} failed")
 
 
+def uses_http(command):
+    return command[1:] in (["serve"], ["serve-http"])
+
+
 @contextmanager
 def session(command, project, env, report):
-    transport = http_exchange if command[1:] in (["serve"], ["serve-http"]) else stdio_exchange
+    transport = http_exchange if uses_http(command) else stdio_exchange
     with transport(command, project, env, report) as exchange:
         sequence = 0
 
@@ -1189,12 +1193,14 @@ def select_command(argv):
     requested = Path(argv[0])
     if requested.name == "am" and argv[1:] == ["serve-stdio"]:
         name, args = "am", ["serve-stdio"]
+    elif requested.name == "am" and argv[1:] == ["serve-http"] and os.name == "posix":
+        name, args = "am", ["serve-http"]
     elif requested.name == "mcp-agent-mail" and not argv[1:]:
         name, args = "mcp-agent-mail", []
     elif requested.name == "mcp-agent-mail" and argv[1:] == ["serve"] and os.name == "posix":
         name, args = "mcp-agent-mail", ["serve"]
     else:
-        raise SystemExit("expected mcp-agent-mail, mcp-agent-mail serve (POSIX) or am serve-stdio")
+        raise SystemExit("expected mcp-agent-mail, am serve-stdio, or on POSIX, mcp-agent-mail serve or am serve-http")
     target = Path(__file__).resolve().parents[1] / "target"
     candidates = [target / profile / name for profile in ("debug", "release")]
     installed = shutil.which(name)
@@ -1214,7 +1220,7 @@ def main(argv):
     if full or startup or identity:
         argv = argv[1:]
     if not argv:
-        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup|--identity] /path/to/mcp-agent-mail [serve] | /path/to/am serve-stdio")
+        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup|--identity] /path/to/mcp-agent-mail [serve] | /path/to/am {serve-stdio,serve-http}")
     command = select_command(argv)
     executable = Path(command[0])
     before = executable.stat()
@@ -1240,7 +1246,7 @@ def main(argv):
             cases.extend(["diagnostic", "diagnostic-damaged"])
     for case in cases:
         report = dict(case=case, binary_sha256=digest, full=full,
-                      transport="http" if command[1:] == ["serve"] else "stdio")
+                      transport="http" if uses_http(command) else "stdio")
         started = time.monotonic()
         try:
             require(os.path.samestat(before, executable.stat()), "executable replaced before probe")
