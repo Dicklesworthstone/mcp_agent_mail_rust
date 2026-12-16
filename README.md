@@ -1855,7 +1855,7 @@ MCP clients (stdio/HTTP), browser (HTTP), operator (TUI)
     ├── TUI and web UI search ──► db::search_service
     └── Archive browser ──► storage
 
-am (mcp-agent-mail-cli)
+mcp-agent-mail-cli (am binary)
 ├── mail search, robot search ──► db::search_service
 └── share ──► mcp-agent-mail-share (bundles and static exports)
 
