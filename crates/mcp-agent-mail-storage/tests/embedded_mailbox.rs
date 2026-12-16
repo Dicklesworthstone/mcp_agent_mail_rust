@@ -4,17 +4,18 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, Instant};
 
 use asupersync::{Cx, Outcome};
 use mcp_agent_mail_core::Config;
-use mcp_agent_mail_db::idempotency::IdempotentOutcome;
+use mcp_agent_mail_db::idempotency::{IdempotentOutcome, idempotency_retention_secs};
 use mcp_agent_mail_db::queries::{self, AgentCredentialProof, MessageSenderProof};
 use mcp_agent_mail_db::{DbError, DbPool, DbPoolConfig, create_pool};
 use mcp_agent_mail_storage::mailbox::{
-    ArchivePublication, Mailbox, MailboxError, MailboxRecoveryCursor, Recipient, RecipientKind,
-    ReservationRequest, SendRequest,
+    ArchivePublication, Mailbox, MailboxClock, MailboxError, MailboxRecoveryCursor, Recipient,
+    RecipientKind, ReservationRequest, SendRequest,
 };
 use serde_json::{Value, json};
 
@@ -23,6 +24,17 @@ const THREAD: &str = "embedded-consumer";
 const FIXTURE_DIR: &str = "AM_EMBEDDED_MAILBOX_FIXTURE_DIR";
 const FIXTURE_PHASE: &str = "AM_EMBEDDED_MAILBOX_FIXTURE_PHASE";
 const BAD_CONTROL: &str = "failing control: hidden delivery must not be visible";
+const WRONG_OWNER: &str = "failing control: unexpected active lease owner";
+const START: i64 = 1_700_000_000_123_456;
+const GRANT: i64 = START + 4;
+const EXPIRY: i64 = GRANT + 1_000_000;
+const CLOCK_PHASES: [&str; 5] = [
+    "clock-write",
+    "clock-restart",
+    "clock-salvage",
+    "clock-archive",
+    "clock-retention",
+];
 
 fn success<T, E: Debug>(outcome: Outcome<T, E>) -> T {
     outcome.into_result().expect("embedded consumer operation")
@@ -135,6 +147,38 @@ fn consumer_boundary_survives_process_restart_and_rejects_bad_control() {
     println!(
         "EMBEDDED_MAILBOX_RESULT {{\"passed_phases\":2,\"rejected_controls\":1,\"process_restarts\":1}}"
     );
+    run_clock_schedule(&dir.path().join("host-clock"));
+}
+
+fn run_clock_schedule(root: &Path) {
+    std::fs::create_dir_all(root.join("project")).unwrap();
+    for phase in CLOCK_PHASES {
+        let output = run_child(root, phase);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success(),
+            "{phase} consumer failed:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let marker = format!("EMBEDDED_CLOCK_PHASE {phase} ");
+        assert_eq!(stdout.matches(&marker).count(), 1, "{stdout}");
+        assert!(stdout.contains("test result: ok. 1 passed; 0 failed; 0 ignored;"));
+        print!("{stdout}");
+        if phase == "clock-restart" {
+            let control = run_child(root, "clock-wrong-owner");
+            assert!(!control.status.success(), "wrong lease owner was accepted");
+            assert!(
+                String::from_utf8_lossy(&control.stderr).contains(WRONG_OWNER),
+                "wrong-owner control failed unexpectedly: {}",
+                String::from_utf8_lossy(&control.stderr)
+            );
+        }
+    }
+    println!(
+        "EMBEDDED_MAILBOX_CLOCK_RESULT {{\"passed_phases\":{},\"processes\":{},\"rejected_controls\":1}}",
+        CLOCK_PHASES.len(),
+        CLOCK_PHASES.len() + 1
+    );
 }
 
 #[test]
@@ -143,11 +187,21 @@ fn consumer_process_fixture() {
     let root = std::env::var_os(FIXTURE_DIR).expect("parent supplies disposable root");
     let phase = std::env::var(FIXTURE_PHASE).expect("parent supplies fixture phase");
     let root = Path::new(&root);
-    let config = Config {
+    let mut config = Config {
         database_url: format!("sqlite:///{}", root.join("mailbox.db").display()),
         storage_root: root.join("storage"),
         ..Config::default()
     };
+    let time = Arc::new(AtomicI64::new(match phase.as_str() {
+        "clock-write" => START,
+        "clock-restart" => EXPIRY,
+        _ => EXPIRY + 1,
+    }));
+    let host_time = Arc::clone(&time);
+    let clock = MailboxClock::new(move || Some(host_time.load(Ordering::Acquire)));
+    if matches!(phase.as_str(), "clock-salvage" | "clock-archive") {
+        recover_clock_store(root, &mut config, &clock, &phase);
+    }
     std::fs::create_dir_all(&config.storage_root).expect("injected archive root");
     let pool = create_pool(&DbPoolConfig {
         database_url: config.database_url.clone(),
@@ -163,10 +217,426 @@ fn consumer_process_fixture() {
     let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
         .build()
         .expect("consumer-owned runtime");
-    if phase.starts_with("receipt-") {
+    if phase.starts_with("clock-") {
+        let pool = pool.with_mailbox_clock(clock);
+        runtime.block_on(clock_phase(&cx, &config, &pool, root, &phase, &time));
+    } else if phase.starts_with("receipt-") {
         runtime.block_on(receipt_recovery_phase(&cx, &config, &pool, root, &phase));
     } else {
         runtime.block_on(consumer_phase(&cx, &config, &pool, root, &phase));
+    }
+}
+
+fn recover_clock_store(root: &Path, config: &mut Config, clock: &MailboxClock, phase: &str) {
+    use mcp_agent_mail_db::reconstruct::{
+        reconstruct_from_archive, reconstruct_from_archive_with_private_salvage_and_clock,
+    };
+
+    // Each recovery forks from the same committed tree. Its subsequent sends
+    // cannot seed another recovery or alter the original retry schedule.
+    let checkout = root.join(phase);
+    git2::Repository::clone(config.storage_root.to_str().unwrap(), &checkout).unwrap();
+    let db = root.join(format!("{phase}.db"));
+    let salvage = phase == "clock-salvage";
+    let stats = if salvage {
+        reconstruct_from_archive_with_private_salvage_and_clock(
+            &db,
+            &checkout,
+            &root.join("mailbox.db"),
+            clock,
+        )
+    } else {
+        reconstruct_from_archive(&db, &checkout)
+    }
+    .expect("reconstruct isolated clock branch");
+    assert_eq!(stats.recovery_state_from_salvage, salvage);
+    assert_eq!(stats.messages, 2);
+    config.database_url = format!("sqlite:///{}", db.display());
+    config.storage_root = checkout;
+}
+
+struct ClockRun<'a> {
+    config: &'a Config,
+    pool: &'a DbPool,
+    root: &'a Path,
+    time: &'a AtomicI64,
+    project_id: i64,
+    slug: String,
+    sender: Mailbox<'a>,
+    recipient: Mailbox<'a>,
+    sender_id: i64,
+    recipient_id: i64,
+}
+
+async fn clock_actors<'a>(
+    cx: &Cx,
+    config: &'a Config,
+    pool: &'a DbPool,
+    root: &'a Path,
+    phase: &str,
+    time: &'a AtomicI64,
+) -> ClockRun<'a> {
+    let human_key = root.join("project").to_string_lossy().into_owned();
+    let project = success(queries::ensure_project(cx, pool, &human_key).await);
+    let project_id = project.id.unwrap();
+    if phase == "clock-write" {
+        actor(cx, pool, project_id, "BlueLake", "original").await;
+        actor(cx, pool, project_id, "RedFox", "recipient").await;
+    }
+    let blue = success(queries::get_agent(cx, pool, project_id, "BlueLake").await);
+    let red = success(queries::get_agent(cx, pool, project_id, "RedFox").await);
+    let authority = |name, inception_ts, token| {
+        if matches!(phase, "clock-salvage" | "clock-archive") {
+            // The fixture host owns both registrations. Git has no credentials.
+            MessageSenderProof::Session {
+                project_id,
+                agent_name: name,
+                inception_ts,
+            }
+        } else {
+            proof(project_id, name, token)
+        }
+    };
+    let sender_id = blue.id.unwrap();
+    let recipient_id = red.id.unwrap();
+    let token = if phase == "clock-write" {
+        "original"
+    } else {
+        "rotated"
+    };
+    let sender = authority("BlueLake", blue.inception_ts, token);
+    let recipient = authority("RedFox", red.inception_ts, "recipient");
+    ClockRun {
+        config,
+        pool,
+        root,
+        time,
+        project_id,
+        slug: project.slug,
+        sender_id,
+        recipient_id,
+        sender: success(Mailbox::open(cx, config, pool, project_id, sender_id, sender).await),
+        recipient: success(
+            Mailbox::open(cx, config, pool, project_id, recipient_id, recipient).await,
+        ),
+    }
+}
+
+async fn clock_phase(
+    cx: &Cx,
+    config: &Config,
+    pool: &DbPool,
+    root: &Path,
+    phase: &str,
+    time: &AtomicI64,
+) {
+    let run = clock_actors(cx, config, pool, root, phase, time).await;
+    let recipient_id = run.recipient_id;
+    let to = [Recipient {
+        agent_id: recipient_id,
+        kind: RecipientKind::To,
+    }];
+    let request = SendRequest {
+        subject: "Clock",
+        body_md: "Observe the lease boundary.",
+        recipients: &to,
+        thread_id: Some(THREAD),
+        topic: None,
+        importance: "normal",
+        ack_required: true,
+        idempotency_key: Some("clock-message"),
+    };
+    let ids = root.join("clock-ids.json");
+    let (message, reply, lease) = if phase == "clock-write" {
+        let initial = run.write(cx, &request).await;
+        std::fs::write(ids, serde_json::to_vec(&initial).unwrap()).unwrap();
+        initial
+    } else {
+        serde_json::from_slice(&std::fs::read(ids).unwrap()).unwrap()
+    };
+    run.check_history(cx, message, reply).await;
+    match phase {
+        "clock-write" | "clock-wrong-owner" => run.check_owner(cx, run.sender_id).await,
+        "clock-restart" | "clock-salvage" => {
+            run.replay(cx, &request, (message, reply, lease), phase)
+                .await;
+            run.check_history(cx, message, reply).await;
+            run.check_owner(cx, recipient_id).await;
+            if phase == "clock-salvage" {
+                run.check_retention(cx, &request, message).await;
+            }
+        }
+        "clock-archive" => {
+            run.check_owner(cx, recipient_id).await;
+            run.fresh_send(cx, &request, message).await;
+        }
+        _ => {
+            assert_eq!(phase, "clock-retention", "unknown clock phase");
+            run.check_owner(cx, recipient_id).await;
+            run.check_retention(cx, &request, message).await;
+        }
+    }
+    assert_eq!(
+        mcp_agent_mail_storage::flush_async_commits_with_timeout(Duration::from_secs(30)),
+        mcp_agent_mail_storage::AsyncCommitFlushStatus::Drained
+    );
+    let repo = git2::Repository::open(&config.storage_root).unwrap();
+    let head = repo.head().unwrap().peel_to_commit().unwrap().id();
+    println!(
+        "EMBEDDED_CLOCK_PHASE {phase} now={} message={message} reply={reply} lease={lease} git={:.12}",
+        time.load(Ordering::Acquire),
+        head.to_string()
+    );
+}
+
+fn clock_lease() -> ReservationRequest<'static> {
+    ReservationRequest {
+        paths: &["src/clock.rs"],
+        ttl_seconds: 1,
+        exclusive: true,
+        reason: "clock",
+        idempotency_key: Some("clock-lease"),
+    }
+}
+
+impl ClockRun<'_> {
+    async fn write(&self, cx: &Cx, request: &SendRequest<'_>) -> (i64, i64, i64) {
+        success(
+            self.pool
+                .message_id_allocator()
+                .archive_seed(cx, self.pool.storage_root())
+                .await,
+        );
+        let projects = self.config.storage_root.join("projects");
+        std::fs::create_dir_all(&projects).unwrap();
+        let blocked = projects.join(&self.slug);
+        std::fs::write(&blocked, b"defer archive publication").unwrap();
+        let send = success(self.sender.send(cx, request).await);
+        assert!(matches!(send.archive, ArchivePublication::Deferred { .. }));
+        assert!(matches!(send.value, IdempotentOutcome::Fresh(_)));
+        let message = receipt(&send.value).id.unwrap();
+        assert_eq!(receipt(&send.value).created_ts, START);
+        std::fs::rename(blocked, self.root.join("clock-obstruction")).unwrap();
+        let retry = success(self.sender.send(cx, request).await);
+        assert!(retry.value.is_replayed());
+        assert_eq!(receipt(&retry.value).id, Some(message));
+        assert_eq!(retry.archive, ArchivePublication::Published);
+
+        self.time.store(START + 1, Ordering::Release);
+        assert_eq!(
+            success(self.recipient.mark_read(cx, message).await),
+            START + 1
+        );
+        self.time.store(START + 2, Ordering::Release);
+        self.check_ack(cx, message, false).await;
+        self.time.store(START + 3, Ordering::Release);
+        let reply = self.check_reply(cx, message, false).await;
+        self.time.store(GRANT, Ordering::Release);
+        let grant = success(self.sender.reserve(cx, &clock_lease()).await);
+        assert!(matches!(grant.value, IdempotentOutcome::Fresh(_)));
+        assert_eq!(grant.archive, ArchivePublication::Published);
+        let lease = &receipt(&grant.value)[0];
+        assert_eq!((lease.created_ts, lease.expires_ts), (GRANT, EXPIRY));
+        self.time.store(EXPIRY - 1, Ordering::Release);
+        assert!(matches!(
+            self.recipient.reserve(cx, &clock_lease()).await,
+            Outcome::Err(MailboxError::Database(DbError::ResourceBusy(_)))
+        ));
+        success(
+            queries::update_agent_registration_token(cx, self.pool, self.sender_id, "rotated")
+                .await,
+        );
+        assert!(matches!(
+            self.sender.send(cx, request).await,
+            Outcome::Err(MailboxError::Database(DbError::InvalidArgument {
+                field: "agent_credential_mismatch",
+                ..
+            }))
+        ));
+        assert!(matches!(
+            self.sender.reserve(cx, &clock_lease()).await,
+            Outcome::Err(MailboxError::Database(DbError::InvalidArgument {
+                field: "agent_credential_mismatch",
+                ..
+            }))
+        ));
+        println!(
+            "send=Fresh/Deferred retry=Replayed/Published read={} ack={} grant={GRANT} expiry={EXPIRY} before=busy rotated=refused",
+            START + 1,
+            START + 2
+        );
+        (message, reply, lease.id.unwrap())
+    }
+
+    async fn check_ack(&self, cx: &Cx, message: i64, replay: bool) {
+        let ack = success(
+            self.recipient
+                .acknowledge(cx, message, Some("clock-ack"))
+                .await,
+        );
+        assert_eq!(ack.is_replayed(), replay);
+        assert_eq!(*receipt(&ack), (START + 1, START + 2));
+    }
+
+    async fn check_reply(&self, cx: &Cx, message: i64, replay: bool) -> i64 {
+        let to = [Recipient {
+            agent_id: self.sender_id,
+            kind: RecipientKind::To,
+        }];
+        let request = SendRequest {
+            subject: "Ready",
+            body_md: "The consumer is ready.",
+            recipients: &to,
+            thread_id: None,
+            topic: None,
+            importance: "normal",
+            ack_required: false,
+            idempotency_key: Some("clock-reply"),
+        };
+        let reply = success(self.recipient.reply(cx, message, &request).await);
+        assert_eq!(reply.value.is_replayed(), replay);
+        assert_eq!(reply.archive, ArchivePublication::Published);
+        receipt(&reply.value).id.unwrap()
+    }
+
+    async fn check_history(&self, cx: &Cx, message: i64, reply: i64) {
+        let inbox = success(self.recipient.inbox(cx, None, 10, true).await);
+        assert_eq!(inbox.len(), 1);
+        let first = &inbox[0];
+        assert_eq!(
+            (first.message.id, first.message.created_ts),
+            (Some(message), START)
+        );
+        assert_eq!(
+            (first.read_ts, first.ack_ts),
+            (Some(START + 1), Some(START + 2))
+        );
+        // This identity was rotated during setup. Read the reply through the
+        // recipient's own thread and validate all committed Git copies.
+        let history = success(self.recipient.thread(cx, THREAD, 10).await);
+        assert_eq!(history.len(), 2);
+        let response = history.iter().find(|row| row.id == reply).unwrap();
+        assert_eq!(response.created_ts, START + 3);
+        assert_eq!(response.sender_id, self.recipient_id);
+        let row = success(queries::get_message(cx, self.pool, reply).await);
+        assert_reply_archive(self.config, &self.slug, &row, message);
+    }
+
+    async fn check_owner(&self, cx: &Cx, expected: i64) {
+        let active =
+            success(queries::get_active_reservations(cx, self.pool, self.project_id).await);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].path_pattern, "src/clock.rs");
+        assert_eq!(active[0].agent_id, expected, "{WRONG_OWNER}");
+        let deadline = if expected == self.sender_id {
+            EXPIRY
+        } else {
+            EXPIRY + 86_400_000_000
+        };
+        assert_eq!(active[0].expires_ts, deadline);
+        println!(
+            "owner={expected} lease={} deadline={deadline}",
+            active[0].id.unwrap()
+        );
+    }
+
+    async fn replay(
+        &self,
+        cx: &Cx,
+        request: &SendRequest<'_>,
+        (message, reply, lease): (i64, i64, i64),
+        phase: &str,
+    ) {
+        let send = success(self.sender.send(cx, request).await);
+        assert!(send.value.is_replayed());
+        assert_eq!(receipt(&send.value).id, Some(message));
+        assert_eq!(send.archive, ArchivePublication::Published);
+        let changed = SendRequest {
+            subject: "Another payload",
+            ..*request
+        };
+        let conflict = success(self.sender.send(cx, &changed).await);
+        assert!(conflict.value.is_conflict());
+        assert_eq!(conflict.archive, ArchivePublication::NotRequired);
+        assert_eq!(
+            success(self.recipient.mark_read(cx, message).await),
+            START + 1
+        );
+        self.check_ack(cx, message, true).await;
+        assert_eq!(self.check_reply(cx, message, true).await, reply);
+        if phase == "clock-restart" {
+            assert_eq!(self.time.load(Ordering::Acquire), EXPIRY);
+            self.check_expired(cx, lease).await;
+            assert!(
+                success(queries::get_active_reservations(cx, self.pool, self.project_id).await)
+                    .is_empty()
+            );
+            let next = ReservationRequest {
+                ttl_seconds: 86_400,
+                ..clock_lease()
+            };
+            let acquired = success(self.recipient.reserve(cx, &next).await);
+            assert!(matches!(acquired.value, IdempotentOutcome::Fresh(_)));
+            assert_eq!(acquired.archive, ArchivePublication::Published);
+            let new = &receipt(&acquired.value)[0];
+            assert_ne!(new.id, Some(lease));
+            assert_eq!(new.created_ts, EXPIRY);
+            self.time.store(EXPIRY + 1, Ordering::Release);
+        }
+        self.check_expired(cx, lease).await;
+        println!(
+            "send=Replayed/Published changed=Conflict/NotRequired ack=Replayed reply=Replayed/Published"
+        );
+    }
+
+    async fn check_expired(&self, cx: &Cx, lease: i64) {
+        let historical = success(self.sender.reserve(cx, &clock_lease()).await);
+        assert!(historical.value.is_replayed());
+        assert_eq!(historical.archive, ArchivePublication::NotRequired);
+        let row = &receipt(&historical.value)[0];
+        assert_eq!(row.id, Some(lease));
+        assert_eq!(row.agent_id, self.sender_id);
+        assert_eq!((row.created_ts, row.expires_ts), (GRANT, EXPIRY));
+        println!(
+            "now={} lease={lease} receipt=Replayed/NotRequired",
+            self.time.load(Ordering::Acquire)
+        );
+    }
+
+    async fn check_retention(&self, cx: &Cx, request: &SendRequest<'_>, message: i64) {
+        let deadline = START + idempotency_retention_secs() * 1_000_000;
+        assert!(
+            deadline > EXPIRY + 1,
+            "fixture needs retention longer than the lease"
+        );
+        self.time.store(deadline, Ordering::Release);
+        let last = success(self.sender.send(cx, request).await);
+        assert!(last.value.is_replayed());
+        assert_eq!(last.archive, ArchivePublication::Published);
+        assert_eq!(receipt(&last.value).id, Some(message));
+        assert_eq!(
+            success(self.recipient.inbox(cx, None, 10, true).await).len(),
+            1
+        );
+        println!("retention_end={deadline} receipt=Replayed/Published");
+        self.time.store(deadline + 1, Ordering::Release);
+        self.fresh_send(cx, request, message).await;
+    }
+
+    async fn fresh_send(&self, cx: &Cx, request: &SendRequest<'_>, message: i64) {
+        let fresh = success(self.sender.send(cx, request).await);
+        assert!(matches!(fresh.value, IdempotentOutcome::Fresh(_)));
+        assert_eq!(fresh.archive, ArchivePublication::Published);
+        let next = receipt(&fresh.value).id.unwrap();
+        assert_ne!(next, message);
+        assert_eq!(
+            success(self.recipient.inbox(cx, None, 10, true).await).len(),
+            2
+        );
+        println!(
+            "now={} message={next} receipt=Fresh/Published",
+            self.time.load(Ordering::Acquire)
+        );
     }
 }
 
@@ -850,9 +1320,8 @@ async fn receipt_recovery_phase(cx: &Cx, config: &Config, pool: &DbPool, root: &
         );
         let inbox = success(recipient.inbox(cx, None, 10, true).await);
         assert_eq!(inbox.len(), 1);
-        let (Some(read_ts), Some(ack_ts)) = (inbox[0].read_ts, inbox[0].ack_ts) else {
-            panic!("the failed publisher must leave the committed ACK intact");
-        };
+        let read_ts = inbox[0].read_ts.expect("the committed read must survive");
+        let ack_ts = inbox[0].ack_ts.expect("the committed ACK must survive");
         assert!(read_ts > 0 && ack_ts > 0);
         assert_eq!(pending_receipt_count(cx, pool).await, 1);
         assert_eq!(

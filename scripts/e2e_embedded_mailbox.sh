@@ -5,7 +5,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
-cd "${REPO_ROOT}"
+cd "${REPO_ROOT}" || exit 1
 
 MAILBOX_TEST='embedded_mailbox::consumer_boundary_survives_process_restart_and_rejects_bad_control'
 MAILBOX_FIXTURE='crates/mcp-agent-mail-storage/tests/embedded_mailbox.rs'
@@ -66,6 +66,16 @@ if ! grep -Fq 'EMBEDDED_MAILBOX_RESULT {"passed_phases":2,"rejected_controls":1,
 fi
 if ! grep -Fq 'EMBEDDED_MAILBOX_RECOVERY_RESULT {"passed_phases":3,"process_restarts":2,"ack_retries":0}' "${MAILBOX_LOG}"; then
     printf 'embedded_mailbox missing_verified_recovery_results\n' >&2
+    exit 1
+fi
+for phase in clock-write clock-restart clock-salvage clock-archive clock-retention; do
+    if [[ "$(grep -Fc "EMBEDDED_CLOCK_PHASE ${phase} " "${MAILBOX_LOG}")" != 1 ]]; then
+        printf 'embedded_mailbox missing_or_repeated_phase=%s\n' "${phase}" >&2
+        exit 1
+    fi
+done
+if ! grep -Fq 'EMBEDDED_MAILBOX_CLOCK_RESULT {"passed_phases":5,"processes":6,"rejected_controls":1}' "${MAILBOX_LOG}"; then
+    printf 'embedded_mailbox missing_verified_clock_results\n' >&2
     exit 1
 fi
 MAILBOX_OUTCOME='passed'

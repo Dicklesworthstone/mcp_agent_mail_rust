@@ -1142,17 +1142,22 @@ mod tests {
                 .into_result()
                 .unwrap();
             let owner = clock_actor(&cx, &config, &pool, project.id.unwrap(), "BlueLake").await;
-            let peer = clock_actor(&cx, &other_config, &other_pool, other.id.unwrap(), "RedFox").await;
+            let peer =
+                clock_actor(&cx, &other_config, &other_pool, other.id.unwrap(), "RedFox").await;
             let request = short_lease();
             let first = owner.reserve(&cx, &request).await.into_result().unwrap();
             assert_eq!(first.archive, ArchivePublication::Published);
             let expired = peer.reserve(&cx, &request).await.into_result().unwrap();
             assert_eq!(expired.value.result().unwrap()[0].created_ts, START);
             assert_eq!(expired.archive, ArchivePublication::NotRequired);
-            assert!(peer.release(&cx, None, None).await.into_result().unwrap().value.is_empty());
+            let released = peer.release(&cx, None, None).await.into_result().unwrap();
+            assert!(released.value.is_empty());
 
             time.store(START + 50, Ordering::Release);
-            let renew = ReservationRequest { idempotency_key: Some("renew"), ..request };
+            let renew = ReservationRequest {
+                idempotency_key: Some("renew"),
+                ..request
+            };
             let next = owner.reserve(&cx, &renew).await.into_result().unwrap();
             assert_eq!(next.archive, ArchivePublication::Published);
             let renewed = &next.value.result().unwrap()[0];

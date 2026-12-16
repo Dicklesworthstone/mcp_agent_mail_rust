@@ -32077,14 +32077,15 @@ mod tests {
 
                     // A credential issued after revocation/rotation still works;
                     // the guard must not disable the transition itself.
-                    update_agent_registration_token(&cx, &pool, agent_id, "fresh-token")
+                    let fresh_token = format!("fresh-{action}-{agent_id}");
+                    update_agent_registration_token(&cx, &pool, agent_id, &fresh_token)
                         .await
                         .into_result()
                         .unwrap();
                     let fresh = AgentCredentialProof {
                         project_id,
                         agent_name: name,
-                        registration_token: "fresh-token",
+                        registration_token: &fresh_token,
                     };
                     let accepted = match action {
                         "retire" => {

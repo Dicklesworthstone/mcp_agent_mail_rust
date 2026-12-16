@@ -119,7 +119,9 @@ created at `t` is inactive at `t + 1_000_000`. Reacquiring an active lease
 keeps the original creation time and the later of the current expiry and
 the new deadline. Publication rechecks the current owner, release and
 expiry after acquiring its locks. A retained key replays the historical
-receipt even if another actor now owns the path.
+receipt even if another actor now owns the path. On a clock-bound handle,
+`release` skips expired grants, including grants that expire while waiting
+for the write transaction.
 
 Retry retention is separate from the lease TTL. The default is 86,400 seconds
 (`AM_IDEMPOTENCY_RETENTION_SECS`). A key remains eligible **through** its
@@ -156,8 +158,8 @@ This facade does not register agents, broadcast, resolve cross-project names,
 or process attachments. Ordinary sends with a thread label do not establish
 reply lineage. Their numeric thread labels must already be explicitly stored
 and visible to the caller. Inbox and thread limits are at most
-1000. A reservation result can contain fewer grants than requested when other
-holders conflict; inspect the returned rows before treating paths as acquired.
+1000. A conflicting exclusive lease returns `DbError::ResourceBusy`. Check
+both the returned grants and their publication status before starting work.
 
 ## Interpret both result layers
 
@@ -247,8 +249,17 @@ Three additional processes exercise an ACK that commits before its archive
 publication fails, repair after restart without another ACK, and reconstruction
 from a fresh Git checkout after a second restart. They verify outbox retirement,
 preserved timestamps, cancellation, and absence of duplicate delivery.
-The script requires both the successful parent test summary and its verified
-process-results marker. It prints the source revision, Cargo target selection,
+The host-clock schedule starts at `1700000000123456` Unix microseconds and
+uses a one-second lease. It requires a longer retry retention window. Five
+child processes cover initial delivery, restart at the lease deadline,
+readable-source salvage, Git-only reconstruction and the original key's
+retention deadline. The two reconstructions use separate fresh Git checkouts.
+The fixture expects a fresh send with the same key after Git-only recovery
+and one microsecond past retention. A sixth child supplies the wrong owner
+to the same lease checker and must fail with that specific diagnostic.
+
+The script requires the successful parent test summary, all three result
+markers and exactly one record for each clock phase. It prints the source revision, Cargo target selection,
 compiler host, default feature selection, fixture/lockfile SHA-256, output log
 path, and actual exit status. A zero-test match or failed build is not a passing
 result.
