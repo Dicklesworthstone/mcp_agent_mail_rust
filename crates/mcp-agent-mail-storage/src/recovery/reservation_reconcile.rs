@@ -363,7 +363,7 @@ fn select_ids(
                 selected.after.into(),
                 selected.ceiling.unwrap_or(0).into(),
                 i64::from(unexpired_only).into(),
-                mcp_agent_mail_db::now_micros().into(),
+                pool.mailbox_now_micros().map_err(source_error)?.into(),
                 limit.into(),
             ],
         )?;

@@ -10706,9 +10706,8 @@ async fn create_message_with_recipients_authorized_impl(
         out
     };
     let recipients = deduped_recipients.as_slice();
-    let now = now_micros();
-    let idempotency_expires_ts =
-        now.saturating_add(idempotency_retention_secs().saturating_mul(1_000_000));
+    let request_time = pool.mailbox_clock().is_none().then(now_micros);
+    let retention_secs = idempotency_retention_secs();
     let id_allocator = pool.message_id_allocator();
     let (row, conn) = {
         // mcp_agent_mail#176 / br-sa58k: the canonical message id is elected
@@ -10798,10 +10797,11 @@ async fn create_message_with_recipients_authorized_impl(
                     project_mailbox,
                     contacts,
                     sender_proof,
-                    now,
+                    pool,
+                    request_time,
                     archive_seed,
                     idempotency,
-                    idempotency_expires_ts,
+                    retention_secs,
                 )
                 .await;
                 match outcome {
@@ -11054,8 +11054,9 @@ async fn ensure_local_message_contacts_in_tx(
     project_id: i64,
     sender_id: i64,
     recipients: &[(i64, &str)],
+    host_time: Option<i64>,
 ) -> Outcome<(), DbError> {
-    let admitted_at = now_micros();
+    let admitted_at = host_time.unwrap_or_else(now_micros);
     let mut needs_approval = Vec::new();
     for chunk in recipients.chunks(MAX_IN_CLAUSE_ITEMS) {
         let sql = format!(
@@ -11487,10 +11488,11 @@ async fn create_message_with_recipients_tx(
     project_mailbox: Option<&str>,
     contacts: Option<MessageContactScope>,
     sender_proof: Option<MessageAdmissionProof<'_>>,
-    now: i64,
+    pool: &DbPool,
+    request_time: Option<i64>,
     archive_seed: Option<i64>,
     idempotency: Option<IdempotencyClaim<'_>>,
-    idempotency_expires_ts: i64,
+    retention_secs: i64,
 ) -> Outcome<Option<IdempotentOutcome<MessageRow>>, DbError> {
     try_in_tx!(cx, tracked, begin_message_tx(cx, tracked).await);
 
@@ -11508,6 +11510,8 @@ async fn create_message_with_recipients_tx(
         };
         try_in_tx!(cx, tracked, admitted);
     }
+
+    let now = try_in_tx!(cx, tracked, mailbox_time(pool, request_time));
 
     // Idempotency check (br-idempotency-keys-mutating-tools-h0x9k): if this call
     // carries a client key, resolve it BEFORE writing anything. A matching
@@ -11598,7 +11602,12 @@ async fn create_message_with_recipients_tx(
                 cx,
                 tracked,
                 ensure_local_message_contacts_in_tx(
-                    cx, tracked, project_id, sender_id, recipients,
+                    cx,
+                    tracked,
+                    project_id,
+                    sender_id,
+                    recipients,
+                    pool.mailbox_clock().map(|_| now),
                 )
                 .await
             );
@@ -11890,7 +11899,7 @@ async fn create_message_with_recipients_tx(
                 claim,
                 &result_json,
                 now,
-                idempotency_expires_ts
+                try_in_tx!(cx, tracked, mailbox_expiry(pool, now, retention_secs))
             )
             .await
         );
@@ -11996,7 +12005,7 @@ pub async fn lookup_idempotency_result_with_sender_proof<T: DeserializeOwned>(
                             Value::BigInt(claim.project_id),
                             Value::Text(claim.tool.to_string()),
                             Value::Text(claim.key.to_string()),
-                            Value::BigInt(now_micros()),
+                            Value::BigInt(try_in_tx!(cx, &tracked, mailbox_time(pool, None))),
                         ],
                     )
                     .await
@@ -12030,6 +12039,28 @@ pub async fn lookup_idempotency_result_with_sender_proof<T: DeserializeOwned>(
         result
     })
     .await
+}
+
+// Service requests may retain their original request timestamp. A host clock
+// must be sampled after writer admission on *every* retry, before key pruning.
+fn mailbox_time(pool: &DbPool, request_time: Option<i64>) -> Outcome<i64, DbError> {
+    if let Some(now) = request_time {
+        return Outcome::Ok(now);
+    }
+    match pool.mailbox_now_micros() {
+        Ok(now) => Outcome::Ok(now),
+        Err(error) => Outcome::Err(error),
+    }
+}
+
+fn mailbox_expiry(pool: &DbPool, now: i64, seconds: i64) -> Outcome<i64, DbError> {
+    let expires = now.saturating_add(seconds.saturating_mul(1_000_000));
+    if pool.mailbox_clock().is_some()
+        && let Err(error) = crate::timestamps::MailboxClock::validate(expires)
+    {
+        return Outcome::Err(error);
+    }
+    Outcome::Ok(expires)
 }
 
 /// Resolve an idempotency claim against `idempotency_keys` inside an already-open
@@ -15986,7 +16017,7 @@ async fn mark_message_read_impl(
     actor_proof: Option<MessageSenderProof<'_>>,
     request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<i64, DbError> {
-    let now = now_micros();
+    let request_time = pool.mailbox_clock().is_none().then(now_micros);
 
     run_with_mvcc_retry(cx, "mark_message_read", || async {
     if let Some(reason) = receipt_request_cancellation(cx, request_live) {
@@ -16038,6 +16069,7 @@ async fn mark_message_read_impl(
             }
         }
 
+        let now = try_in_tx!(cx, &tracked, mailbox_time(pool, request_time));
         // Idempotent: set read_ts if NULL. Acknowledgements are intentionally
         // separate state; callers must use acknowledge_message to set ack_ts.
         let sql = "UPDATE message_recipients \
@@ -17462,9 +17494,8 @@ async fn acknowledge_message_impl(
     actor_proof: Option<MessageSenderProof<'_>>,
     request_live: &(dyn Fn() -> bool + Sync),
 ) -> Outcome<IdempotentOutcome<(i64, i64)>, DbError> {
-    let now = now_micros();
-    let idempotency_expires_ts =
-        now.saturating_add(idempotency_retention_secs().saturating_mul(1_000_000));
+    let request_time = pool.mailbox_clock().is_none().then(now_micros);
+    let retention_secs = idempotency_retention_secs();
 
     run_with_mvcc_retry(cx, "acknowledge_message", || async {
     if let Some(reason) = receipt_request_cancellation(cx, request_live) {
@@ -17516,6 +17547,7 @@ async fn acknowledge_message_impl(
             }
         }
 
+        let now = try_in_tx!(cx, &tracked, mailbox_time(pool, request_time));
         // Idempotency key check (br-idempotency-keys-mutating-tools-h0x9k): a
         // matching prior key replays the stored (read_ts, ack_ts) without
         // re-touching the row; a differing payload aborts as a typed conflict.
@@ -17746,7 +17778,7 @@ async fn acknowledge_message_impl(
                     claim,
                     &result_json,
                     now,
-                    idempotency_expires_ts
+                    try_in_tx!(cx, &tracked, mailbox_expiry(pool, now, retention_secs))
                 )
                 .await
             );
@@ -18554,7 +18586,7 @@ pub async fn get_reservation_conflict_snapshot(
         // One fresh committed snapshot covers identity, candidates and ledger
         // without acquiring the writer lock or publishing/checkpointing WAL.
         try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
-        let captured_ts = now_micros();
+        let captured_ts = try_in_tx!(cx, &tracked, mailbox_time(pool, None));
 
         let project_rows = try_in_tx!(
             cx,
@@ -18960,7 +18992,7 @@ async fn create_file_reservations_impl(
     actor_proof: Option<MessageSenderProof<'_>>,
 ) -> Outcome<IdempotentOutcome<Vec<FileReservationRow>>, DbError> {
     let agent_id = actor.holder_id();
-    let lease_extension = ttl_seconds.saturating_mul(1_000_000);
+    let retention_secs = idempotency_retention_secs();
 
     run_with_mvcc_retry(cx, "create_file_reservations", || async {
         let conn = match acquire_conn(cx, pool).await {
@@ -18981,10 +19013,7 @@ async fn create_file_reservations_impl(
         // it to request start would let an older queued release consume it.
         // Retries also receive a fresh TTL and idempotency retention window.
         // Renewing an existing lease below preserves its original created_ts.
-        let now = now_micros();
-        let expires = now.saturating_add(lease_extension);
-        let idempotency_expires_ts =
-            now.saturating_add(idempotency_retention_secs().saturating_mul(1_000_000));
+        let now = try_in_tx!(cx, &tracked, mailbox_time(pool, None));
 
         if let Some(proof) = actor_proof {
             try_in_tx!(
@@ -19040,6 +19069,7 @@ async fn create_file_reservations_impl(
             ensure_agents_active_in_tx(cx, &tracked, &[agent_id], Some(project_id)).await
         );
 
+        let expires = try_in_tx!(cx, &tracked, mailbox_expiry(pool, now, ttl_seconds));
         let exclusive_filter = if exclusive {
             ""
         } else {
@@ -19128,7 +19158,7 @@ async fn create_file_reservations_impl(
                     // Re-reserving asks for the lease to run at least `ttl`
                     // from now: keep a later expiry, never stack the TTL on
                     // what is left (repeat calls would extend without bound).
-                    let next_expires = row.expires_ts.max(now.saturating_add(lease_extension));
+                    let next_expires = row.expires_ts.max(expires);
                     // Re-acquisition applies the new request's intent as well
                     // as its TTL. In particular, shared -> exclusive must not
                     // report a successful acquisition that still lets peers
@@ -19273,7 +19303,7 @@ async fn create_file_reservations_impl(
                     claim,
                     &result_json,
                     now,
-                    idempotency_expires_ts
+                    try_in_tx!(cx, &tracked, mailbox_expiry(pool, now, retention_secs))
                 )
                 .await
             );
@@ -19331,7 +19361,7 @@ async fn get_active_reservations_once(
     project_id: i64,
     agent_id: Option<i64>,
 ) -> Outcome<Vec<FileReservationRow>, DbError> {
-    let now = now_micros();
+    let request_time = pool.mailbox_clock().is_none().then(now_micros);
     let candidate_predicate = active_reservation_candidate_predicate_for("fr");
 
     let conn = match acquire_conn(cx, pool).await {
@@ -19345,6 +19375,7 @@ async fn get_active_reservations_once(
 
     // Observe candidates and the release ledger in one fresh committed snapshot.
     try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
+    let now = try_in_tx!(cx, &tracked, mailbox_time(pool, request_time));
 
     // GH#180: fetch candidate active rows with the cheap `released_ts` predicate
     // (no release-ledger join, no `NOT IN` subquery), then subtract the release
@@ -19552,7 +19583,7 @@ async fn list_released_unexpired_reservations_once(
     pool: &DbPool,
     project_id: i64,
 ) -> Outcome<Vec<FileReservationRow>, DbError> {
-    let now = now_micros();
+    let request_time = pool.mailbox_clock().is_none().then(now_micros);
 
     let conn = match acquire_conn(cx, pool).await {
         Outcome::Ok(c) => c,
@@ -19565,6 +19596,7 @@ async fn list_released_unexpired_reservations_once(
 
     // Observe candidates and the release ledger in one fresh committed snapshot.
     try_in_tx!(cx, &tracked, begin_fresh_snapshot_tx(cx, &tracked).await);
+    let now = try_in_tx!(cx, &tracked, mailbox_time(pool, request_time));
 
     let candidate_sql = "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, \
                 fr.\"exclusive\", fr.reason, fr.created_ts, fr.expires_ts, \
@@ -20047,6 +20079,11 @@ fn release_reservations_with_replay_cutoffs_and_actor<'a>(
             );
             let mut filter_params: Vec<Value> =
                 vec![Value::BigInt(project_id), Value::BigInt(agent_id)];
+            if actor_proof.is_some() && pool.mailbox_clock().is_some() {
+                let now = try_in_tx!(cx, &tracked_conn, mailbox_time(pool, None));
+                filter_sql.push_str(" AND expires_ts > ?");
+                filter_params.push(Value::BigInt(now));
+            }
             if let Some(cutoff) = created_at_or_before {
                 filter_sql.push_str(" AND created_ts <= ?");
                 filter_params.push(Value::BigInt(cutoff));
@@ -20289,7 +20326,10 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
             }
         }
 
-        let mut release_marker = now_micros();
+        let mut release_marker = try_in_tx!(cx, &tracked, mailbox_time(pool, None));
+        // A host lease may have expired between selection and writer admission.
+        // Explicit expiry cleanup and service releases keep their own policies.
+        let require_unexpired = actor.is_some() && pool.mailbox_clock().is_some();
         let mut released = Vec::with_capacity(ids.len());
         // Every check in one attempt shares the same transaction snapshot.
         // Repeated paths for one holder need not rescan that holder's mail.
@@ -20303,6 +20343,9 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
             "SELECT 1 FROM file_reservations \
              WHERE id = ? AND ({ACTIVE_RESERVATION_PREDICATE})"
         );
+        if require_unexpired {
+            check_sql.push_str(" AND expires_ts > ?");
+        }
         match expiry_constraint {
             ReleaseReservationExpiryConstraint::Any => {}
             ReleaseReservationExpiryConstraint::OnOrBefore(_) => {
@@ -20339,6 +20382,9 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
 
             // Step 1: Check eligibility.
             let mut check_params: Vec<Value> = vec![Value::BigInt(*id)];
+            if require_unexpired {
+                check_params.push(Value::BigInt(released_ts));
+            }
             match expiry_constraint {
                 ReleaseReservationExpiryConstraint::Any => {}
                 ReleaseReservationExpiryConstraint::OnOrBefore(expiry_cutoff)
@@ -20428,7 +20474,11 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
                 map_sql_outcome(traw_execute(cx, &tracked, insert_sql, &insert_params).await)
             );
 
-            release_marker = release_marker.saturating_add(1);
+            // A deterministic host may hold time still for the entire batch.
+            // The ledger identifies releases by reservation ID.
+            if pool.mailbox_clock().is_none() {
+                release_marker = release_marker.saturating_add(1);
+            }
             released.push(ReleasedReservationMarker {
                 id: *id,
                 released_ts,
@@ -20803,8 +20853,6 @@ pub async fn renew_reservations(
 ) -> Outcome<Vec<FileReservationRow>, DbError> {
     let actor = actor.into();
     let agent_id = actor.holder_id();
-    let extend = extend_seconds.saturating_mul(1_000_000);
-
     // Retry the whole read-modify-write with an attempt-local connection.
     run_with_mvcc_retry(cx, "renew_reservations", || async {
     let conn = match acquire_conn(cx, pool).await {
@@ -20821,7 +20869,7 @@ pub async fn renew_reservations(
     // while another holder acquired the path. Each retry gets a fresh cutoff
     // only after admission, just like create_file_reservations.
         try_in_tx!(cx, &tracked, begin_immediate_tx(cx, &tracked).await);
-        let now = now_micros();
+        let now = try_in_tx!(cx, &tracked, mailbox_time(pool, None));
 
         try_in_tx!(
             cx,
@@ -20916,7 +20964,7 @@ pub async fn renew_reservations(
             let old_expires = row.expires_ts;
             let old_revision = row.revision;
             let base = old_expires.max(now);
-            row.expires_ts = base.saturating_add(extend);
+            row.expires_ts = try_in_tx!(cx, &tracked, mailbox_expiry(pool, base, extend_seconds));
             if row.expires_ts == old_expires {
                 continue;
             }
@@ -21106,7 +21154,10 @@ pub async fn file_reservation_snapshot(
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         };
-        match file_reservation_snapshot_from_conn(&**conn, project, active_only, now_micros()) {
+        let snapshot = pool.mailbox_now_micros().and_then(|now| {
+            file_reservation_snapshot_from_conn(&**conn, project, active_only, now)
+        });
+        match snapshot {
             Ok(snapshot) => Outcome::Ok(snapshot),
             Err(error) => Outcome::Err(error),
         }
@@ -21131,8 +21182,10 @@ pub async fn file_reservation_paged_snapshot(
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         };
-        match file_reservation_paged_snapshot_from_conn(&**conn, project, active_only, now_micros())
-        {
+        let snapshot = pool.mailbox_now_micros().and_then(|now| {
+            file_reservation_paged_snapshot_from_conn(&**conn, project, active_only, now)
+        });
+        match snapshot {
             Ok(snapshot) => Outcome::Ok(snapshot),
             Err(error) => Outcome::Err(error),
         }
@@ -21514,7 +21567,7 @@ async fn list_file_reservations_once(
         "fr.id"
     };
     let (mut sql, mut params) = if active_only {
-        let now = now_micros();
+        let now = try_in_tx!(cx, &tracked, mailbox_time(pool, None));
         // GH#180: unpaginated callers fetch candidate rows via the cheap
         // `released_ts`-only predicate (no release-ledger anti-join) and the
         // ledger is subtracted in Rust below — identical results, no O(N·M)
@@ -23252,7 +23305,10 @@ pub async fn release_expired_reservations(
     pool: &DbPool,
     project_id: i64,
 ) -> Outcome<Vec<i64>, DbError> {
-    let now = now_micros();
+    let now = match pool.mailbox_now_micros() {
+        Ok(now) => now,
+        Err(error) => return Outcome::Err(error),
+    };
     let ids = {
         let conn = match acquire_conn(cx, pool).await {
             Outcome::Ok(c) => c,

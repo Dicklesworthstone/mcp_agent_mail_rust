@@ -2505,6 +2505,30 @@ pub fn reconstruct_from_archive_with_private_salvage(
     storage_root: &Path,
     private_salvage_db_path: &Path,
 ) -> DbResult<ReconstructStats> {
+    reconstruct_private(db_path, storage_root, private_salvage_db_path, None)
+}
+
+/// Recover a private embedded database using its host timeline for retry
+/// retention. Keep the source offline and pass the clock used by its writers.
+///
+/// # Errors
+/// Refuses unavailable time or the same unsafe sources and inconsistent
+/// evidence as [`reconstruct_from_archive_with_private_salvage`].
+pub fn reconstruct_from_archive_with_private_salvage_and_clock(
+    db_path: &Path,
+    storage_root: &Path,
+    private_salvage_db_path: &Path,
+    clock: &crate::timestamps::MailboxClock,
+) -> DbResult<ReconstructStats> {
+    reconstruct_private(db_path, storage_root, private_salvage_db_path, Some(clock))
+}
+
+fn reconstruct_private(
+    db_path: &Path,
+    storage_root: &Path,
+    private_salvage_db_path: &Path,
+    clock: Option<&crate::timestamps::MailboxClock>,
+) -> DbResult<ReconstructStats> {
     let metadata = std::fs::symlink_metadata(private_salvage_db_path).map_err(|error| {
         DbError::Sqlite(format!(
             "reconstruct private salvage: cannot inspect source {}: {error}",
@@ -2528,7 +2552,7 @@ pub fn reconstruct_from_archive_with_private_salvage(
             )));
         }
     }
-    reconstruct_from_archive_with_salvage(db_path, storage_root, Some(private_salvage_db_path))
+    reconstruct_with_clock(db_path, storage_root, Some(private_salvage_db_path), clock)
 }
 
 /// Reconstruct from the Git archive while salvaging the live primary without
@@ -2604,10 +2628,20 @@ pub fn reconstruct_from_archive_with_live_salvage(
 /// Private implementation shared by the explicit public source-kind entry
 /// points and the module's focused salvage tests. Production callers must use
 /// one of the named live/private APIs above.
+#[cfg(test)]
 fn reconstruct_from_archive_with_salvage(
     db_path: &Path,
     storage_root: &Path,
     salvage_db_path: Option<&Path>,
+) -> DbResult<ReconstructStats> {
+    reconstruct_with_clock(db_path, storage_root, salvage_db_path, None)
+}
+
+fn reconstruct_with_clock(
+    db_path: &Path,
+    storage_root: &Path,
+    salvage_db_path: Option<&Path>,
+    clock: Option<&crate::timestamps::MailboxClock>,
 ) -> DbResult<ReconstructStats> {
     // Salvage is mandatory when the source is a *healthy* readable SQLite
     // file: missing/symlink/lock failures still refuse so we cannot silently
@@ -2652,6 +2686,7 @@ fn reconstruct_from_archive_with_salvage(
             salvage_db_path,
             &reservation_provenance,
             &mut stats,
+            clock,
         ) {
             Ok(conn) => {
                 // The merge is committed. A finalization failure must never be
@@ -5449,6 +5484,7 @@ fn merge_salvaged_database(
     salvage_db_path: &Path,
     reservation_provenance: &ReservationReplayProvenance,
     stats: &mut ReconstructStats,
+    clock: Option<&crate::timestamps::MailboxClock>,
 ) -> DbResult<DbConn> {
     // An admitted readable source may carry committed retry protection that
     // the archive cannot reconstruct. Inspect it before any merge error can
@@ -5462,7 +5498,11 @@ fn merge_salvaged_database(
         .map_err(|error| {
             crate::reconstruct_idempotency::protect_error(DbError::Sqlite(error.to_string()))
         })?;
-    let send_recovery = crate::reconstruct_idempotency::inspect_source(&salvage_conn)?;
+    let cutoff = match clock {
+        Some(clock) => clock.now_micros()?,
+        None => crate::now_micros(),
+    };
+    let send_recovery = crate::reconstruct_idempotency::inspect_source_at(&salvage_conn, cutoff)?;
     let pending_recovery = crate::recovery_state::inspect_pending_state_source(&salvage_conn)?;
     pending_recovery.protect_merge(send_recovery.protect_merge(merge_salvaged_database_inner(
         target_db_path,

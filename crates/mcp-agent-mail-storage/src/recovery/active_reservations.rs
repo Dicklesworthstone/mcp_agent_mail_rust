@@ -364,7 +364,8 @@ fn read_source_with_recent(
         detail,
         transient: true,
     })?;
-    let result = read_source_connection_with_recent(&conn, id, admit_recent);
+    let result =
+        read_source_connection_with_recent(&conn, id, admit_recent, || pool.mailbox_now_micros());
     if result.as_ref().is_err_and(|error| error.transient) {
         // Retrying the same failed pager in the worker's single idle slot can
         // wedge otherwise valid grants indefinitely. Successful reads that
@@ -376,13 +377,14 @@ fn read_source_with_recent(
 
 #[cfg(test)]
 fn read_source_connection(conn: &DbConn, id: i64) -> Result<Option<Source>, RepairFailure> {
-    read_source_connection_with_recent(conn, id, false)
+    read_source_connection_with_recent(conn, id, false, || Ok(mcp_agent_mail_db::now_micros()))
 }
 
 fn read_source_connection_with_recent(
     conn: &DbConn,
     id: i64,
     admit_recent: bool,
+    sample: impl FnOnce() -> mcp_agent_mail_db::DbResult<i64>,
 ) -> Result<Option<Source>, RepairFailure> {
     // One SQL snapshot supplies the holder, generation and both release stores.
     // The size predicate bounds materialized strings, not the SQL engine's work.
@@ -417,7 +419,7 @@ fn read_source_connection_with_recent(
     }
     let created = integer("created_ts")?;
     let expires = integer("expires_ts")?;
-    let now = mcp_agent_mail_db::now_micros();
+    let now = sample().map_err(source_error)?;
     if expires <= now || (!admit_recent && created > now.saturating_sub(GRANT_GRACE_US)) {
         return Ok(None);
     }
@@ -584,6 +586,7 @@ fn repair_one(
             conn.as_ref().expect("retained source connection"),
             original.id,
             original.embedded_grant,
+            || pool.mailbox_now_micros(),
         )
         .map_err(|error| {
             source_transient |= error.transient;
@@ -703,6 +706,7 @@ fn repair_one(
             conn.as_ref().expect("retained source connection"),
             original.id,
             original.embedded_grant,
+            || pool.mailbox_now_micros(),
         )
         .map_err(|error| {
             source_transient |= error.transient;
@@ -904,7 +908,7 @@ fn select_ids(
                 .map_err(source_error)?,
         )
     };
-    let now = mcp_agent_mail_db::now_micros();
+    let now = pool.mailbox_now_micros().map_err(source_error)?;
     let rows = conn.query_sync(
         "SELECT id, CASE WHEN expires_ts > ?3 AND created_ts <= ?4 \
          AND (released_ts IS NULL OR released_ts <= 0) \

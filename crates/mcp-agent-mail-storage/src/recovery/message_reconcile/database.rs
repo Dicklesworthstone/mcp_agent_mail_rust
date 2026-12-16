@@ -1456,7 +1456,8 @@ fn reconcile_message_batch_inner(
         config,
         cursor,
         stop,
-        mcp_agent_mail_db::now_micros(),
+        pool.mailbox_now_micros()
+            .map_err(|error| error.to_string())?,
     )
 }
 

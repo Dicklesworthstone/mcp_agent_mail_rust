@@ -3268,6 +3268,7 @@ pub fn sample_registered_pool_stats() {
 /// - per-connection PRAGMAs + schema init (idempotent)
 #[derive(Clone)]
 pub struct DbPool {
+    mailbox_clock: Option<crate::timestamps::MailboxClock>,
     pool: Arc<Pool<DbConn>>,
     /// Process-unique generation shared by every wrapper of `pool`.
     ///
@@ -3731,6 +3732,30 @@ impl WalResetGate {
 }
 
 impl DbPool {
+    /// Bind this pool handle and its future clones to an embedded host's
+    /// timeline. Existing handles and the service pool cache are unaffected.
+    #[must_use]
+    pub fn with_mailbox_clock(mut self, clock: crate::timestamps::MailboxClock) -> Self {
+        self.mailbox_clock = Some(clock);
+        self
+    }
+
+    #[must_use]
+    pub(crate) const fn mailbox_clock(&self) -> Option<&crate::timestamps::MailboxClock> {
+        self.mailbox_clock.as_ref()
+    }
+
+    /// Current mailbox wall time for lease decisions and reconciliation.
+    ///
+    /// # Errors
+    /// Fails closed if the configured host clock cannot provide a valid sample.
+    pub fn mailbox_now_micros(&self) -> DbResult<i64> {
+        match self.mailbox_clock() {
+            Some(clock) => clock.now_micros(),
+            None => Ok(crate::now_micros()),
+        }
+    }
+
     fn live_maintenance_connection(
         &self,
         context: &'static str,
@@ -3820,6 +3845,7 @@ impl DbPool {
             message_id_state,
             search_identity_path: None,
             proactive_backup: Arc::new(Mutex::new(None)),
+            mailbox_clock: None,
         })
     }
 
@@ -3883,6 +3909,7 @@ impl DbPool {
             message_id_state,
             search_identity_path: None,
             proactive_backup: Arc::new(Mutex::new(None)),
+            mailbox_clock: None,
         })
     }
 

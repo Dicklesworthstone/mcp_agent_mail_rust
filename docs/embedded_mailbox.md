@@ -77,6 +77,59 @@ a different request returns `IdempotentOutcome::Conflict`; it does not send a
 second message. Fingerprints use stable project and agent identities so ordinary
 database ID remapping does not change request identity.
 
+## Supply the host clock
+
+Bind a clock to a dedicated pool before opening the actors. This example
+uses an atomic timestamp so a simulation can advance time without sleeping.
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use mcp_agent_mail_db::DbPool;
+use mcp_agent_mail_storage::mailbox::MailboxClock;
+
+fn simulation_pool(pool: DbPool, time: Arc<AtomicI64>) -> (DbPool, MailboxClock) {
+    let clock = MailboxClock::new(move || Some(time.load(Ordering::Acquire)));
+    (pool.with_mailbox_clock(clock.clone()), clock)
+}
+```
+
+Pass the returned pool to `Mailbox::open`. Clones share the clock. Separate
+stores can advance independently. Use one timeline for the entire database,
+including all writers and maintenance, since a keyed transaction prunes
+expired claims across the store. Never mix a simulated timeline and a service
+writer on one database. Unconfigured pools retain the service clock.
+
+The callback returns positive UTC Unix microseconds as `i64`, or `None` when
+time is unavailable. It runs inside transactions and archive locks, so it
+must be fast, nonblocking and free of mailbox calls. Equal samples are valid.
+A regression below the largest observed sample, unavailable time or a date
+outside the archive range (through year 9999) fails the operation with
+`mailbox_clock`. An invalid sample after commit can defer publication.
+The high-water mark belongs to the clock instance. The host must durably
+advance its timeline and restore it before reopening, returning `None` if it
+cannot establish continuity. The library cannot detect a host resetting
+time across processes. Runtime deadlines, cancellation, Git commit times
+and retry backoff continue to use their normal clocks.
+
+Each admitted write attempt samples time again. Messages, first read and
+ACK receipts, leases, releases and retry records store integer microseconds.
+Archive timestamps use UTC with microsecond precision. A one-second lease
+created at `t` is inactive at `t + 1_000_000`. Reacquiring an active lease
+keeps the original creation time and the later of the current expiry and
+the new deadline. Publication rechecks the current owner, release and
+expiry after acquiring its locks. A retained key replays the historical
+receipt even if another actor now owns the path.
+
+Retry retention is separate from the lease TTL. The default is 86,400 seconds
+(`AM_IDEMPOTENCY_RETENTION_SECS`). A key remains eligible **through** its
+stored `expires_ts`, and becomes fresh one microsecond later. Replaying or
+reopening never resets that deadline. For offline readable-source recovery,
+pass the same clock to
+`mcp_agent_mail_db::reconstruct::reconstruct_from_archive_with_private_salvage_and_clock`.
+It applies the host cutoff at the source snapshot and preserves original
+deadlines. Archive-only recovery has no retry claims.
+
 ## Operations and scope
 
 | Method | Behavior |

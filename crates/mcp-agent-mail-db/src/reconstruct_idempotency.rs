@@ -108,8 +108,7 @@ fn migration_applied(source: &impl SyncQuery, id: &str) -> DbResult<bool> {
 /// Establish retry authority before *any* merge work can fall back to an
 /// archive-only candidate. The source has already passed integrity admission;
 /// losing a table or failing this probe is not evidence of a legacy database.
-pub fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
-    let cutoff = crate::timestamps::now_micros();
+pub fn inspect_source_at(source: &impl SyncQuery, cutoff: i64) -> DbResult<SendClaimRecovery> {
     let mut recovery = SendClaimRecovery {
         has_live_claims: false,
         cutoff,
@@ -1359,6 +1358,10 @@ pub fn salvage_send_claims(
 mod tests {
     use super::*;
     use crate::CanonicalDbConn;
+
+    fn inspect_source(source: &impl SyncQuery) -> DbResult<SendClaimRecovery> {
+        inspect_source_at(source, crate::timestamps::now_micros())
+    }
 
     fn mailbox(offset: i64, has_topic: bool) -> (CanonicalDbConn, MessageRow) {
         let conn = CanonicalDbConn::open_memory().unwrap();

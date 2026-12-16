@@ -19,6 +19,8 @@
 //! committed DB receipt even if archive publication is deferred. Hosts must
 //! inspect that status, retain idempotency keys for retries, and drive bounded
 //! [`Mailbox::repair`] passes during normal operation and after restart.
+//! For deterministic lease and retry time, bind a [`MailboxClock`] to the
+//! injected pool with [`DbPool::with_mailbox_clock`] before opening handles.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -31,6 +33,7 @@ use mcp_agent_mail_db::queries::{self, InboxRow, MessageSenderProof, ThreadMessa
 use mcp_agent_mail_db::recovery_state::{
     PendingStateCursor, PendingStateReport, try_reconcile_pending_state_for_pool,
 };
+pub use mcp_agent_mail_db::timestamps::MailboxClock;
 use mcp_agent_mail_db::{AgentRow, DbError, DbPool, FileReservationRow, MessageRow, ProjectRow};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -243,6 +246,11 @@ impl<'a> Mailbox<'a> {
     // it before taking the outer writer lease; keep no connection across a
     // later query, including when the caller injects a one-connection pool.
     async fn prepare(&self, cx: &Cx) -> Outcome<(), MailboxError> {
+        if cx.checkpoint().is_err() {
+            return Outcome::Cancelled(cx.cancel_reason().unwrap_or_else(|| {
+                asupersync::CancelReason::user("embedded mailbox request cancelled")
+            }));
+        }
         let conn = mailbox_try!(
             self.pool
                 .acquire(cx)
@@ -1019,6 +1027,233 @@ fn profile(agent: &AgentRow, deregistered_at: Option<i64>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicI64;
+
+    const START: i64 = 1_700_000_000_123_456;
+
+    fn clock_at(time: &Arc<AtomicI64>) -> MailboxClock {
+        let time = Arc::clone(time);
+        MailboxClock::new(move || match time.load(Ordering::Acquire) {
+            -1 => None,
+            now => Some(now),
+        })
+    }
+
+    #[test]
+    fn mailbox_clock_rejects_bad_samples_without_poisoning_other_handles() {
+        let time = Arc::new(AtomicI64::new(START));
+        let first = clock_at(&time);
+        let other = MailboxClock::new(|| Some(START - 100));
+        assert_eq!(first.clone().now_micros().unwrap(), START);
+        for invalid in [-1, 0, -2, i64::MAX, START - 1] {
+            time.store(invalid, Ordering::Release);
+            assert!(first.now_micros().is_err());
+            assert_eq!(other.now_micros().unwrap(), START - 100);
+        }
+        time.store(START, Ordering::Release);
+        assert_eq!(first.now_micros().unwrap(), START);
+    }
+
+    async fn clock_actor<'a>(
+        cx: &Cx,
+        config: &'a Config,
+        pool: &'a DbPool,
+        project_id: i64,
+        name: &'static str,
+    ) -> Mailbox<'a> {
+        let actor = queries::register_agent(
+            cx,
+            pool,
+            project_id,
+            name,
+            "clock-test",
+            "test",
+            None,
+            None,
+            None,
+        )
+        .await
+        .into_result()
+        .unwrap();
+        let proof = MessageSenderProof::Session {
+            project_id,
+            agent_name: name,
+            inception_ts: actor.inception_ts,
+        };
+        Mailbox::open(cx, config, pool, project_id, actor.id.unwrap(), proof)
+            .await
+            .into_result()
+            .unwrap()
+    }
+
+    fn clock_store(clock: MailboxClock) -> (tempfile::TempDir, Config, DbPool) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config {
+            storage_root: dir.path().join("archive"),
+            database_url: format!("sqlite:///{}", dir.path().join("clock.db").display()),
+            ..Config::default()
+        };
+        std::fs::create_dir(&config.storage_root).unwrap();
+        let pool = mcp_agent_mail_db::create_pool(&mcp_agent_mail_db::DbPoolConfig {
+            database_url: config.database_url.clone(),
+            storage_root: Some(config.storage_root.clone()),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            run_migrations: true,
+            ..mcp_agent_mail_db::DbPoolConfig::default()
+        })
+        .unwrap()
+        .with_mailbox_clock(clock);
+        (dir, config, pool)
+    }
+
+    fn short_lease() -> ReservationRequest<'static> {
+        ReservationRequest {
+            paths: &["src/lib.rs"],
+            ttl_seconds: 1,
+            exclusive: true,
+            reason: "clock boundary",
+            idempotency_key: Some("first"),
+        }
+    }
+
+    #[test]
+    fn mailbox_clock_rechecks_publication_and_isolates_two_stores() {
+        let cx = Cx::for_testing();
+        let time = Arc::new(AtomicI64::new(START));
+        let (_first, config, pool) = clock_store(clock_at(&time));
+        let admitted = AtomicBool::new(false);
+        let (_second, other_config, other_pool) = clock_store(MailboxClock::new(move || {
+            Some(if admitted.swap(true, Ordering::AcqRel) {
+                START + 1_000_000
+            } else {
+                START
+            })
+        }));
+        fastmcp_core::block_on(async {
+            let project = queries::ensure_project(&cx, &pool, "/first-store")
+                .await
+                .into_result()
+                .unwrap();
+            let other = queries::ensure_project(&cx, &other_pool, "/second-store")
+                .await
+                .into_result()
+                .unwrap();
+            let owner = clock_actor(&cx, &config, &pool, project.id.unwrap(), "BlueLake").await;
+            let peer = clock_actor(&cx, &other_config, &other_pool, other.id.unwrap(), "RedFox").await;
+            let request = short_lease();
+            let first = owner.reserve(&cx, &request).await.into_result().unwrap();
+            assert_eq!(first.archive, ArchivePublication::Published);
+            let expired = peer.reserve(&cx, &request).await.into_result().unwrap();
+            assert_eq!(expired.value.result().unwrap()[0].created_ts, START);
+            assert_eq!(expired.archive, ArchivePublication::NotRequired);
+            assert!(peer.release(&cx, None, None).await.into_result().unwrap().value.is_empty());
+
+            time.store(START + 50, Ordering::Release);
+            let renew = ReservationRequest { idempotency_key: Some("renew"), ..request };
+            let next = owner.reserve(&cx, &renew).await.into_result().unwrap();
+            assert_eq!(next.archive, ArchivePublication::Published);
+            let renewed = &next.value.result().unwrap()[0];
+            assert_eq!(renewed.id, first.value.result().unwrap()[0].id);
+            assert_eq!(renewed.created_ts, START);
+            assert_eq!(renewed.expires_ts, START + 1_000_050);
+        });
+    }
+
+    #[test]
+    fn mailbox_clock_controls_lease_admission_publication_and_historical_replay() {
+        let time = Arc::new(AtomicI64::new(START));
+        let (_root, config, pool) = clock_store(clock_at(&time));
+        let cx = Cx::for_testing();
+        fastmcp_core::block_on(async {
+            let project = queries::ensure_project(&cx, &pool, "/embedded-clock")
+                .await
+                .into_result()
+                .unwrap();
+            let id = project.id.unwrap();
+            let owner = clock_actor(&cx, &config, &pool, id, "BlueLake").await;
+            let peer = clock_actor(&cx, &config, &pool, id, "RedFox").await;
+            let request = short_lease();
+            for ttl_seconds in [0, -1, 86_401, i64::MAX] {
+                let invalid = ReservationRequest {
+                    ttl_seconds,
+                    ..request
+                };
+                assert!(matches!(
+                    owner.reserve(&cx, &invalid).await,
+                    Outcome::Err(MailboxError::InvalidInput { .. })
+                ));
+            }
+            let cancelled = Cx::for_testing();
+            cancelled.set_cancel_requested(true);
+            assert!(matches!(
+                owner.reserve(&cancelled, &request).await,
+                Outcome::Cancelled(_)
+            ));
+            let first = owner.reserve(&cx, &request).await.into_result().unwrap();
+            assert_eq!(first.archive, ArchivePublication::Published);
+            let IdempotentOutcome::Fresh(first) = first.value else {
+                panic!("invalid or cancelled request consumed the key");
+            };
+            let end = START + 1_000_000;
+            assert_eq!(first[0].created_ts, START);
+            assert_eq!(first[0].expires_ts, end);
+            let competing = ReservationRequest {
+                ttl_seconds: 86_400,
+                idempotency_key: None,
+                ..request
+            };
+            for instant in [-1, START - 1] {
+                time.store(instant, Ordering::Release);
+                assert!(matches!(
+                    owner.release(&cx, None, None).await,
+                    Outcome::Err(MailboxError::Database(DbError::InvalidArgument {
+                        field: "mailbox_clock",
+                        ..
+                    }))
+                ));
+            }
+            time.store(end - 1, Ordering::Release);
+            assert!(matches!(
+                peer.reserve(&cx, &competing).await,
+                Outcome::Err(MailboxError::Database(DbError::ResourceBusy(_)))
+            ));
+            for instant in [end, end + 1] {
+                time.store(instant, Ordering::Release);
+                let replay = owner.reserve(&cx, &request).await.into_result().unwrap();
+                assert_eq!(replay.archive, ArchivePublication::NotRequired);
+                assert!(replay.value.is_replayed());
+                let historical = &replay.value.result().unwrap()[0];
+                assert_eq!(historical.id, first[0].id);
+                assert_eq!(historical.expires_ts, end);
+                if instant == end {
+                    let next = peer.reserve(&cx, &competing).await.into_result().unwrap();
+                    assert_eq!(next.archive, ArchivePublication::Published);
+                    let lease = &next.value.result().unwrap()[0];
+                    assert_ne!(lease.id, first[0].id);
+                    assert_eq!(lease.expires_ts, end + 86_400_000_000);
+                }
+            }
+            let active = queries::get_active_reservations(&cx, &pool, id)
+                .await
+                .into_result()
+                .unwrap();
+            assert_eq!(active.len(), 1);
+            assert_eq!(active[0].agent_id, peer.agent_id);
+            let released = peer.release(&cx, None, None).await.into_result().unwrap();
+            assert_eq!(released.value[0].released_ts, Some(end + 1));
+            time.store(253_402_300_799_999_999, Ordering::Release);
+            assert!(matches!(
+                peer.reserve(&cx, &competing).await,
+                Outcome::Err(MailboxError::Database(DbError::InvalidArgument {
+                    field: "mailbox_clock",
+                    ..
+                }))
+            ));
+        });
+    }
 
     #[test]
     fn conflicting_project_metadata_is_preserved() {
