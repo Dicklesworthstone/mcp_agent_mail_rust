@@ -1132,7 +1132,10 @@ mod tests {
                 START
             })
         }));
-        fastmcp_core::block_on(async {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
             let project = queries::ensure_project(&cx, &pool, "/first-store")
                 .await
                 .into_result()
@@ -1172,7 +1175,10 @@ mod tests {
         let time = Arc::new(AtomicI64::new(START));
         let (_root, config, pool) = clock_store(clock_at(&time));
         let cx = Cx::for_testing();
-        fastmcp_core::block_on(async {
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
             let project = queries::ensure_project(&cx, &pool, "/embedded-clock")
                 .await
                 .into_result()
