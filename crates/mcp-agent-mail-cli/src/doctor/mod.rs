@@ -2409,6 +2409,8 @@ fn short_run_suffix(fm_id: &str) -> String {
     (0..3).map(|i| format!("{:02x}", digest[i])).collect()
 }
 
+const SELFTEST_RUN_ID: &str = "selftest__inline";
+
 /// Exit 0 on pass, 1 on fail. For operators after install/upgrade.
 pub fn handle_selftest(format: Option<CliOutputFormat>) -> CliResult<()> {
     use std::fs;
@@ -2423,7 +2425,7 @@ pub fn handle_selftest(format: Option<CliOutputFormat>) -> CliResult<()> {
         }
     };
 
-    let run_id = "selftest__inline";
+    let run_id = SELFTEST_RUN_ID;
     let run_dir = match runs::scaffold_run_dir(td.path(), run_id) {
         Ok(d) => d,
         Err(e) => {
@@ -2548,16 +2550,11 @@ pub fn handle_selftest(format: Option<CliOutputFormat>) -> CliResult<()> {
         "seq_dir_count": seq_dirs.len(),
     }));
 
-    // Step 6: Run undo. Verify byte-identical recovery.
-    // Round-6: selftest exercises a temp-dir round trip, so it
-    // grants the temp dir explicit scope rather than relying on
-    // default_write_scopes() (which doesn't cover /tmp paths).
-    let undo_summary =
-        undo::run_undo_with_scopes(td.path(), run_id, false, false, &[td.path().to_path_buf()]);
+    // Step 6: Seal the run, verify it at replay time and check byte-identical recovery.
+    let undo_summary = undo::run_selftest_undo(&td);
     let ok6 = undo_summary
         .as_ref()
-        .map(|s| s.failures.is_empty())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.manifest_status == "verified" && s.failures.is_empty())
         && fs::read_to_string(&target_a).ok().as_deref() == Some("alpha original\n")
         && fs::read_to_string(&target_b).ok().as_deref() == Some("beta original\n")
         && !quarantine.exists();
@@ -2565,11 +2562,12 @@ pub fn handle_selftest(format: Option<CliOutputFormat>) -> CliResult<()> {
     checks.push(serde_json::json!({
         "name": "undo_round_trip_byte_identical",
         "ok": ok6,
+        "manifest_status": undo_summary.as_ref().ok().map(|s| &s.manifest_status),
         "actions_replayed": undo_summary.as_ref().map(|s| s.actions_replayed).unwrap_or(0),
         "failures": undo_summary
             .as_ref()
             .map(|s| s.failures.clone())
-            .unwrap_or_default(),
+            .unwrap_or_else(|error| vec![error.to_string()]),
     }));
 
     let duration_ms = started_at.elapsed().as_millis() as u64;

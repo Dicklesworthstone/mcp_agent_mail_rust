@@ -1,25 +1,40 @@
-//! Integration test for `am doctor selftest` (pass-6 verb).
-//!
-//! Invokes `handle_selftest` directly (no subprocess) to verify the
-//! 6 chokepoint checks all pass on this machine. Acts as a CI smoke
-//! test for the chokepoint primitives that pass-1..6 hardened.
-//!
-//! If any check fails, this test fails — meaning a regression in
-//! mutate/undo/runs would prevent a green CI build.
+//! Verify the installed command's mutation, sealing and undo round trip.
 
 #![forbid(unsafe_code)]
 
-use mcp_agent_mail_cli::doctor::handle_selftest;
+use std::process::Command;
 
 #[test]
 fn doctor_selftest_passes_all_chokepoint_checks() {
-    // We capture stdout to verify the JSON envelope shape.
-    // Since handle_selftest writes to stdout via println!, we run it
-    // and rely on the function's exit-code semantics: returns Ok(()) iff
-    // all 6 checks pass.
-    let result = handle_selftest(None);
-    assert!(
-        result.is_ok(),
-        "doctor selftest reported failing checks; chokepoint regression?"
-    );
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path();
+    let key = root.join("operator.key");
+    let ledger = root.join("operator.ledger");
+    let output = Command::new(env!("CARGO_BIN_EXE_am"))
+        .args(["doctor", "selftest", "--format", "json"])
+        .current_dir(root)
+        .env("AM_INTERFACE_MODE", "cli")
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root)
+        .env("STORAGE_ROOT", root)
+        .env("DATABASE_URL", format!("sqlite:///{}/db", root.display()))
+        .env("AM_DOCTOR_UNDO_KEY_FILE", &key)
+        .env("AM_DOCTOR_UNDO_LEDGER_FILE", &ledger)
+        .output()
+        .expect("invoke doctor selftest");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(!stderr.contains("replaying unverified"), "{stderr}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["ok"], true, "{report}");
+    let checks = report["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 6);
+    assert!(checks.iter().all(|check| check["ok"] == true), "{report}");
+    let undo = checks
+        .iter()
+        .find(|check| check["name"] == "undo_round_trip_byte_identical")
+        .unwrap();
+    assert_eq!(undo["manifest_status"], "verified");
+    assert_eq!(undo["actions_replayed"], 4);
+    assert!(!key.exists() && !ledger.exists());
 }

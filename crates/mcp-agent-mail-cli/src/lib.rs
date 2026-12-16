@@ -2631,8 +2631,8 @@ pub enum DoctorCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Repair the entire mailbox database.
     Repair {
-        project: Option<String>,
         #[arg(long)]
         dry_run: bool,
         /// Skip confirmation prompts (also accepted as --force).
@@ -5589,6 +5589,9 @@ fn attach_mode_preference() -> &'static str {
     }
 }
 
+const TUI_TAKEOVER_HINT: &str =
+    "`am serve-http --takeover` runs the full TUI and can stop the running server.";
+
 /// Check the live endpoint before a local TUI launch and decide how to
 /// coexist with it.
 ///
@@ -5633,7 +5636,7 @@ fn live_service_tui_decision(
             config.http_host, config.http_port
         );
         eprintln!(
-            "[info] For the full interactive TUI: rerun with --takeover (the managed service is restored when you exit), or set AM_ATTACH_MODE=takeover."
+            "[info] {TUI_TAKEOVER_HINT} Setting AM_ATTACH_MODE=takeover also opts into takeover."
         );
     }
     decision
@@ -5687,10 +5690,7 @@ fn render_read_only_tui_attachment_frame<W: std::io::Write>(
         output,
         "{owner_label} owns {host}:{port}; this view cannot control its TUI."
     )?;
-    writeln!(
-        output,
-        "Ctrl-C detaches. For the full interactive TUI: am --takeover"
-    )?;
+    writeln!(output, "Ctrl-C detaches.\n{TUI_TAKEOVER_HINT}")?;
     if let Some(kind) = owner {
         writeln!(
             output,
@@ -7655,6 +7655,28 @@ fn restart_lock_path(storage_root: &Path) -> PathBuf {
     storage_root.join(".am-restart.lock")
 }
 
+/// Never leave a new restart mutex behind when the mailbox cannot be opened.
+/// With an existing mutex, coordinate first so a managed duplicate can wait
+/// while the owner is booting. The winner still runs the full preflight.
+fn preflight_new_restart_lock(config: &Config) -> CliResult<()> {
+    let root = &config.storage_root;
+    let lock = restart_lock_path(root);
+    if lock.symlink_metadata().is_ok() {
+        return validate_real_file_target_path(&lock, "restart lock");
+    }
+
+    // A custom STORAGE_ROOT may itself be the new database's parent. Preserve
+    // that bootstrap without creating a separately configured database parent.
+    if sqlite_file_path_from_database_url(&config.database_url)
+        .is_some_and(|path| path.parent() == Some(root.as_path()))
+        && !root.try_exists()?
+    {
+        ensure_real_directory_tree(root, "storage directory")?;
+    }
+    mcp_agent_mail_server::startup_checks::preflight_mailbox_recovery(config)
+        .map_err(|failure| CliError::Other(failure.to_string()))
+}
+
 /// Decorrelate restart-mutex contenders. The PID-derived jitter prevents
 /// concurrently spawned agents from retrying in lock-step; the cap keeps a
 /// newly released lock responsive.
@@ -7688,9 +7710,6 @@ fn coordinate_server_restart(
     use std::time::Instant;
 
     let path = restart_lock_path(&config.storage_root);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -7909,7 +7928,8 @@ mod restart_coordination_tests {
             );
             assert!(visible.contains("READ-ONLY ATTACHMENT"));
             assert!(visible.contains("owns 127.0.0.1:8765"));
-            assert!(visible.contains("am --takeover"));
+            assert!(visible.contains("am serve-http --takeover"));
+            assert!(visible.contains("can stop the running server"));
             assert!(visible.contains("Ctrl-C detaches"));
             if let Some(kind) = owner {
                 assert!(visible.contains(managed_service_display_name(kind)));
@@ -7922,6 +7942,19 @@ mod restart_coordination_tests {
                 matches!(owner, Some(ManagedServiceKind::Systemd))
             );
         }
+    }
+
+    #[test]
+    fn read_only_attachment_takeover_command_parses() {
+        let command = TUI_TAKEOVER_HINT
+            .split('`')
+            .nth(1)
+            .expect("quoted takeover command");
+        let cli = Cli::try_parse_from(command.split_whitespace()).expect("parse takeover hint");
+        assert!(matches!(
+            cli.command,
+            Some(Commands::ServeHttp { takeover: true, .. })
+        ));
     }
 
     #[test]
@@ -7941,6 +7974,53 @@ mod restart_coordination_tests {
             !snapshot_read,
             "a failed clear must prevent the snapshot read"
         );
+    }
+
+    #[test]
+    fn restart_preflight_rejects_missing_database_parent_without_writing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config_with_unused_port(dir.path());
+        let database = dir.path().join("missing/mail.sqlite3");
+        config.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database);
+        let error = preflight_new_restart_lock(&config).unwrap_err();
+        assert!(error.to_string().contains("does not exist"), "{error}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn restart_preflight_bootstraps_only_the_configured_storage_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("new");
+        let mut config = test_config_with_unused_port(&root);
+        let database = root.join("storage.sqlite3");
+        config.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database);
+        preflight_new_restart_lock(&config).unwrap();
+        assert!(root.is_dir());
+        assert!(!database.exists());
+        let (decision, held) = coordinate_server_restart(&config, false, Duration::ZERO);
+        assert_eq!(decision, RestartDecision::Proceed);
+        assert!(held.is_some());
+        preflight_new_restart_lock(&config).expect("defer to existing mutex");
+        assert!(!database.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restart_preflight_preserves_locked_database_and_rejects_redirected_mutex() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = test_config_with_unused_port(dir.path());
+        let database = dir.path().join("storage.sqlite3");
+        config.database_url = mcp_agent_mail_core::disk::sqlite_url_from_path(&database);
+        let db = std::fs::File::create_new(&database).unwrap();
+        fs2::FileExt::lock_exclusive(&db).unwrap();
+        let error = preflight_new_restart_lock(&config).unwrap_err();
+        assert!(error.to_string().contains("exclusively locked"), "{error}");
+        let lock = restart_lock_path(dir.path());
+        assert!(!lock.exists());
+        std::os::unix::fs::symlink(&database, &lock).unwrap();
+        let error = preflight_new_restart_lock(&config).unwrap_err();
+        assert!(error.to_string().contains("symlink"), "{error}");
+        assert_eq!(std::fs::read_link(lock).unwrap(), database);
     }
 
     #[test]
@@ -8136,6 +8216,8 @@ fn handle_serve_http(
         LiveServiceTuiDecision::Takeover => true,
         LiveServiceTuiDecision::Proceed => takeover,
     };
+
+    preflight_new_restart_lock(&config)?;
 
     // ts2 (br-bvq1x.4.5): serialize concurrent (re)starts for this storage root
     // so racing `am serve-http` invocations don't kill each other's freshly-bound
@@ -9097,7 +9179,6 @@ fn run_startup_doctor_repair(
         database_url,
         storage_root,
         backup_dir,
-        None,
         false,
         true,
         DoctorRepairOptions::default(),
@@ -11237,7 +11318,6 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
             json,
         } => handle_doctor_check(project, verbose, format, json),
         DoctorCommand::Repair {
-            project,
             dry_run,
             yes,
             backup_dir,
@@ -11245,7 +11325,6 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
             allow_live_owner,
             take_ownership,
         } => handle_doctor_repair(
-            project,
             dry_run,
             yes,
             backup_dir,
@@ -40895,7 +40974,6 @@ fn handle_doctor_fix(dry_run: bool, yes: bool, json: bool) -> CliResult<()> {
                             database_url,
                             storage_root,
                             &backup_dir,
-                            None,
                             false,
                             true,
                             DoctorRepairOptions::default(),
@@ -65877,7 +65955,6 @@ http_headers = { Authorization = "Bearer secret" }
             Commands::Doctor {
                 action:
                     DoctorCommand::Repair {
-                        project,
                         dry_run,
                         yes,
                         backup_dir,
@@ -65886,7 +65963,6 @@ http_headers = { Authorization = "Bearer secret" }
                         take_ownership,
                     },
             } => {
-                assert!(project.is_none());
                 assert!(!dry_run);
                 assert!(!yes);
                 assert!(backup_dir.is_none());
@@ -65913,7 +65989,6 @@ http_headers = { Authorization = "Bearer secret" }
             "am",
             "doctor",
             "repair",
-            "proj",
             "--dry-run",
             "-y",
             "--backup-dir",
@@ -65927,7 +66002,6 @@ http_headers = { Authorization = "Bearer secret" }
             Commands::Doctor {
                 action:
                     DoctorCommand::Repair {
-                        project,
                         dry_run,
                         yes,
                         backup_dir,
@@ -65936,7 +66010,6 @@ http_headers = { Authorization = "Bearer secret" }
                         take_ownership,
                     },
             } => {
-                assert_eq!(project.as_deref(), Some("proj"));
                 assert!(dry_run);
                 assert!(yes);
                 assert_eq!(backup_dir.unwrap(), PathBuf::from("/tmp/bak"));
@@ -65945,6 +66018,26 @@ http_headers = { Authorization = "Bearer secret" }
                 assert!(take_ownership);
             }
             _ => panic!("expected Doctor Repair"),
+        }
+    }
+
+    #[test]
+    fn doctor_repair_rejects_unimplemented_project_scope() {
+        // An empty selector from a shell variable must never widen a repair to all projects.
+        for project in ["demo-project", "", " \t"] {
+            for args in [
+                ["am", "doctor", "repair", project, "--dry-run"],
+                ["am", "doctor", "repair", project, "--yes"],
+                ["am", "doctor", "repair", "--yes", project],
+            ] {
+                let err = Cli::try_parse_from(args).expect_err("reject project before dispatch");
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{args:?}"
+                );
+                assert_eq!(err.exit_code(), 2, "{args:?}");
+            }
         }
     }
 
@@ -72508,7 +72601,7 @@ startup_timeout_sec = 42
                             .join("doctor/forensics/startup-fk-doctor-repair")
                             .display()
                     );
-                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
                 },
                 |_| panic!("FK-only startup repair should not reconstruct"),
             )
@@ -72593,7 +72686,7 @@ startup_timeout_sec = 42
         seed_startup_self_heal_fk_orphan(&db_path);
 
         set_repair_maintenance_fault(Some("reindex"));
-        let result = handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true);
+        let result = handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true);
         set_repair_maintenance_fault(None);
 
         // (a) Non-silent: a maintenance failure must surface as a non-zero
@@ -72625,7 +72718,7 @@ startup_timeout_sec = 42
 
         // (c) Resumable: re-running repair without the injected fault
         // completes the maintenance phase cleanly.
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
             .expect("fault-free re-run should complete the maintenance phase (resumable)");
 
         // A pre-repair backup was captured as the revert point.
@@ -75285,35 +75378,6 @@ startup_timeout_sec = 42
     }
 
     #[test]
-    fn doctor_repair_rejects_unimplemented_project_scope() {
-        let tmp = tempfile::tempdir().unwrap();
-        let __storage_root_str = tmp.path().display().to_string();
-        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-            &[("STORAGE_ROOT", &__storage_root_str)],
-            || {
-                let db_path = tmp.path().join("repair_scope.sqlite3");
-                let db_url = format!("sqlite:///{}", db_path.display());
-                handle_migrate_with_database_url(&db_url).expect("migrate");
-
-                let result = handle_doctor_repair_with(
-                    &db_url,
-                    tmp.path(),
-                    &tmp.path().join("backups"),
-                    Some("demo-project".to_string()),
-                    true,
-                    false,
-                );
-                assert!(result.is_err());
-                let err = result.expect_err("project-scoped repair should fail fast");
-                assert!(
-                    err.to_string()
-                        .contains("scoped doctor repair is not implemented")
-                );
-            },
-        );
-    }
-
-    #[test]
     fn doctor_repair_handles_empty_valid_sqlite_without_self_lock_contention() {
         let _guard = stdio_capture_lock()
             .lock()
@@ -75333,17 +75397,7 @@ startup_timeout_sec = 42
                 ("DATABASE_URL", db_url.as_str()),
                 ("STORAGE_ROOT", storage_root_text.as_str()),
             ],
-            || {
-                handle_doctor_repair(
-                    None,
-                    false,
-                    true,
-                    Some(backup_dir.clone()),
-                    false,
-                    true,
-                    false,
-                )
-            },
+            || handle_doctor_repair(false, true, Some(backup_dir.clone()), false, true, false),
         );
         assert!(
             result.is_ok(),
@@ -75389,8 +75443,7 @@ startup_timeout_sec = 42
         let storage_root = tmp.path().join("storage");
         let backup_dir = tmp.path().join("backups");
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
 
         assert!(
@@ -75454,8 +75507,7 @@ startup_timeout_sec = 42
             .then(|| std::fs::read(&wal_path).expect("read wal"));
 
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
         assert!(result.is_ok(), "dry-run repair should succeed: {output}");
         assert!(
@@ -75498,8 +75550,7 @@ startup_timeout_sec = 42
             .expect("cleanup scoped-label fixture sidecars");
 
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
 
         assert!(
@@ -75540,8 +75591,7 @@ startup_timeout_sec = 42
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
 
         assert!(
@@ -75589,8 +75639,7 @@ startup_timeout_sec = 42
         std::fs::write(&db_path, bytes).expect("write malformed-page fixture");
 
         let capture = ftui_runtime::StdioCapture::install().expect("capture stdio");
-        let result =
-            handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, true, true);
+        let result = handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, true, true);
         let output = capture.drain_to_string();
 
         assert!(
@@ -75676,7 +75725,7 @@ startup_timeout_sec = 42
                 ("DATABASE_URL", env_db_url.as_str()),
                 ("STORAGE_ROOT", env_storage_root_text.as_str()),
             ],
-            || handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, None, false, true),
+            || handle_doctor_repair_with(&db_url, &storage_root, &backup_dir, false, true),
         );
         let output = capture.drain_to_string();
         assert!(
@@ -78354,39 +78403,39 @@ startup_timeout_sec = 42
 
     #[test]
     fn e2e_release_scorecard_cli_rejects_green_process_without_receipt() {
+        use sha2::Digest as _;
+
         // A real shell child succeeds. Only the release-evidence gate may
         // reject it. The fixture is a CLI contract test, not mailbox evidence.
         let root = tempfile::TempDir::new().unwrap().keep();
         let project = root.join("mail");
-        let sibling = root.join("frankensearch-rel-0332");
-        for dir in [&project, &sibling] {
-            std::fs::create_dir_all(dir).unwrap();
-            std::fs::write(dir.join("Cargo.lock"), "fixture lock\n").unwrap();
-            std::fs::write(dir.join("Cargo.toml"), "fixture manifest\n").unwrap();
-            std::fs::write(dir.join("rust-toolchain.toml"), "fixture toolchain\n").unwrap();
-            for args in [
-                vec!["init", "--initial-branch=main"],
-                vec!["add", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml"],
-                vec![
-                    "-c",
-                    "user.name=Fixture",
-                    "-c",
-                    "user.email=fixture@example.invalid",
-                    "commit",
-                    "-m",
-                    "Fixture source identity",
-                ],
-            ] {
-                let output = mcp_agent_mail_core::git_cmd::GitCmd::new(dir)
-                    .args(args)
-                    .run()
-                    .unwrap();
-                assert!(
-                    output.status.success(),
-                    "{}",
-                    String::from_utf8_lossy(&output.stderr)
-                );
-            }
+        let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        std::fs::create_dir_all(&project).unwrap();
+        for file in ["Cargo.lock", "Cargo.toml", "rust-toolchain.toml"] {
+            std::fs::copy(workspace.join(file), project.join(file)).unwrap();
+        }
+        for args in [
+            vec!["init", "--initial-branch=main"],
+            vec!["add", "Cargo.lock", "Cargo.toml", "rust-toolchain.toml"],
+            vec![
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit",
+                "-m",
+                "Fixture source identity",
+            ],
+        ] {
+            let output = mcp_agent_mail_core::git_cmd::GitCmd::new(&project)
+                .args(args)
+                .run()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
         let suites = project.join("tests/e2e");
         std::fs::create_dir_all(&suites).unwrap();
@@ -78424,6 +78473,14 @@ startup_timeout_sec = 42
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(run.join("release_scorecard.json")).unwrap())
                 .unwrap();
+        let source = &value["evidence"]["source_inputs"];
+        let rev = source["frankensearch_revision"].as_str().unwrap();
+        let lock = std::fs::read_to_string(project.join("Cargo.lock")).unwrap();
+        assert!(lock.contains(&format!("?rev={rev}#{rev}")));
+        assert_eq!(
+            source["Cargo.lock"],
+            hex::encode(sha2::Sha256::digest(lock.as_bytes()))
+        );
         assert_eq!(value["run"]["suites_passed"], 1);
         assert_eq!(value["run"]["suites_failed"], 0);
         assert_eq!(value["release_ready"], false);
@@ -79129,6 +79186,13 @@ startup_timeout_sec = 42
     #[test]
     fn help_doctor_repair_lists_flags() {
         let h = help_text_for(&["am", "doctor", "repair", "--help"]);
+        assert!(h.contains("Repair the entire mailbox database"), "{h}");
+        assert!(!h.contains("PROJECT"), "{h}");
+        assert!(
+            h.lines()
+                .any(|line| line == "Usage: am doctor repair [OPTIONS]"),
+            "{h}"
+        );
         for flag in ["--dry-run", "--yes", "--backup-dir"] {
             assert!(
                 h.contains(flag),
@@ -92078,7 +92142,7 @@ startup_timeout_sec = 42
                 // Run doctor repair (not dry_run)
                 let _capture = ftui_runtime::StdioCapture::install().unwrap();
                 let result =
-                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true);
+                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true);
                 assert!(result.is_ok(), "repair failed: {result:?}");
 
                 // Verify .bak sibling exists
@@ -92152,7 +92216,7 @@ startup_timeout_sec = 42
                 drop(conn);
 
                 let _capture = ftui_runtime::StdioCapture::install().unwrap();
-                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
                     .expect("repair");
 
                 // Verify the .bak is a valid DB that passes quick_check
@@ -92203,7 +92267,7 @@ startup_timeout_sec = 42
 
                 let capture = ftui_runtime::StdioCapture::install().unwrap();
                 let result =
-                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true);
+                    handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true);
                 let output = capture.drain_to_string();
 
                 // Repair should still complete (non-fatal .bak failure)
@@ -92282,7 +92346,7 @@ startup_timeout_sec = 42
                 drop(conn);
 
                 let _capture = ftui_runtime::StdioCapture::install().unwrap();
-                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
                     .expect("repair");
 
                 let timestamped_backup =
@@ -92373,7 +92437,7 @@ startup_timeout_sec = 42
         std::fs::write(&shm_path, b"stale-shm").expect("write stale shm");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
             .expect("repair should clean header-only WAL before orphan cleanup");
         let output = capture.drain_to_string();
 
@@ -92448,7 +92512,7 @@ startup_timeout_sec = 42
                 std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("corrupt primary db");
 
                 let capture = ftui_runtime::StdioCapture::install().unwrap();
-                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
+                handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true)
                     .expect("repair should recover from sibling backup");
                 let output = capture.drain_to_string();
 
@@ -92483,7 +92547,7 @@ startup_timeout_sec = 42
         std::fs::write(&db_path, b"NOT A SQLITE DATABASE").expect("write corrupt db");
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        let result = handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true);
+        let result = handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true);
         let output = capture.drain_to_string();
         let err = result.expect_err("repair should fail closed when no archive or backup exists");
         let err_text = err.to_string();
@@ -92556,8 +92620,7 @@ startup_timeout_sec = 42
         drop(conn);
 
         let _capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
-            .expect("repair");
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true).expect("repair");
 
         let verify =
             mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).expect("reopen db");
@@ -92752,7 +92815,7 @@ startup_timeout_sec = 42
         drop(conn);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, true, true)
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, true, true)
             .expect("dry-run repair");
         let output = capture.drain_to_string();
 
@@ -92833,8 +92896,7 @@ startup_timeout_sec = 42
         drop(conn);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
-            .expect("repair");
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true).expect("repair");
         let output = capture.drain_to_string();
 
         let verify =
@@ -92911,7 +92973,6 @@ startup_timeout_sec = 42
             &db_url,
             dir.path(),
             &backup_dir,
-            None,
             false,
             true,
             DoctorRepairOptions {
@@ -92980,8 +93041,7 @@ startup_timeout_sec = 42
         drop(conn);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
-        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, None, false, true)
-            .expect("repair");
+        handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, false, true).expect("repair");
         let output = capture.drain_to_string();
 
         let verify =
@@ -98963,7 +99023,6 @@ fn capture_doctor_forensic_bundle(
 }
 
 fn handle_doctor_repair(
-    project: Option<String>,
     dry_run: bool,
     yes: bool,
     backup_dir: Option<PathBuf>,
@@ -98991,7 +99050,6 @@ fn handle_doctor_repair(
         database_url,
         &config.storage_root,
         &bak_dir,
-        project,
         dry_run,
         yes,
         DoctorRepairOptions {
@@ -99017,7 +99075,6 @@ fn handle_doctor_repair_with(
     database_url: &str,
     storage_root: &Path,
     backup_dir: &Path,
-    project: Option<String>,
     dry_run: bool,
     yes: bool,
 ) -> CliResult<()> {
@@ -99025,7 +99082,6 @@ fn handle_doctor_repair_with(
         database_url,
         storage_root,
         backup_dir,
-        project,
         dry_run,
         yes,
         DoctorRepairOptions::default(),
@@ -99176,7 +99232,6 @@ fn handle_doctor_repair_with_options(
     database_url: &str,
     storage_root: &Path,
     backup_dir: &Path,
-    project: Option<String>,
     dry_run: bool,
     yes: bool,
     options: DoctorRepairOptions,
@@ -99185,15 +99240,6 @@ fn handle_doctor_repair_with_options(
         acquire_doctor_mailbox_activity_lock_for_storage_root(storage_root, dry_run)?;
     let _mailbox_sqlite_lock =
         acquire_doctor_mailbox_activity_lock_for_database_url(database_url, dry_run)?;
-    if let Some(project) = project
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        return Err(CliError::InvalidArgument(format!(
-            "scoped doctor repair is not implemented; rerun without a project selector (received {project:?})"
-        )));
-    }
 
     let repair_cfg = mcp_agent_mail_db::DbPoolConfig {
         database_url: database_url.to_string(),
@@ -99775,10 +99821,6 @@ fn handle_doctor_repair_with_options(
                 return Err(CliError::ExitCode(1));
             }
         }
-    }
-
-    if let Some(ref slug) = project {
-        ftui_runtime::ftui_println!("  Scoped to project: {slug}");
     }
 
     // #122: a completed (non-dry-run) repair is the operator's

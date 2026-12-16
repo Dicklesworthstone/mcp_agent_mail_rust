@@ -2270,9 +2270,22 @@ impl ReleaseRunEvidence {
             .ok_or_else(|| std::io::Error::other("invalid release run directory"))?
             .to_string();
         let mut source_inputs = BTreeMap::new();
-        for file in ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml"] {
-            source_inputs.insert(file.to_string(), sha256_file(&project.join(file))?);
+        let manifest = fs::read_to_string(project.join("Cargo.toml"))?;
+        let lock = fs::read_to_string(project.join("Cargo.lock"))?;
+        for (file, contents) in [("Cargo.toml", &manifest), ("Cargo.lock", &lock)] {
+            source_inputs.insert(
+                file.to_string(),
+                hex::encode(Sha256::digest(contents.as_bytes())),
+            );
         }
+        source_inputs.insert(
+            "rust-toolchain.toml".to_string(),
+            sha256_file(&project.join("rust-toolchain.toml"))?,
+        );
+        source_inputs.insert(
+            "frankensearch_revision".to_string(),
+            locked_frankensearch_revision(&manifest, &lock)?,
+        );
         let mut required_incident_cases = BTreeMap::new();
         if suites.iter().any(|suite| suite == INCIDENT_CORPUS_SUITE) {
             let manifest_path = project.join("tests/fixtures/corruption_corpus/manifest.json");
@@ -2343,23 +2356,6 @@ impl ReleaseRunEvidence {
             "overlay_sha256".to_string(),
             hex::encode(Sha256::digest(&output.stdout)),
         );
-        let sibling = project.join("../frankensearch-rel-0332");
-        let output = mcp_agent_mail_core::git_cmd::GitCmd::new(&sibling)
-            .args(["rev-parse", "HEAD"])
-            .run()?;
-        if !output.status.success() {
-            return Err(std::io::Error::other(
-                "cannot identify gated frankensearch revision",
-            ));
-        }
-        source_inputs.insert(
-            "frankensearch_revision".to_string(),
-            String::from_utf8_lossy(&output.stdout).trim().to_string(),
-        );
-        source_inputs.insert(
-            "frankensearch_lock_sha256".to_string(),
-            sha256_file(&sibling.join("Cargo.lock"))?,
-        );
         Ok(Self {
             run_id,
             directory,
@@ -2378,6 +2374,54 @@ impl ReleaseRunEvidence {
             .collect(),
         })
     }
+}
+
+/// Check the exact bytes hashed into the scorecard. Cargo resolves this family
+/// from the workspace lockfile, independently of any neighboring checkout.
+fn locked_frankensearch_revision(manifest: &str, lock: &str) -> std::io::Result<String> {
+    use std::io::Error;
+    use toml_edit::{DocumentMut, Item};
+
+    let manifest = manifest.parse::<DocumentMut>().map_err(Error::other)?;
+    let dep = manifest
+        .get("workspace")
+        .and_then(|item| item.get("dependencies"))
+        .and_then(|item| item.get("frankensearch"))
+        .ok_or_else(|| Error::other("missing workspace frankensearch dependency"))?;
+    let git = dep
+        .get("git")
+        .and_then(Item::as_str)
+        .filter(|url| !url.is_empty())
+        .ok_or_else(|| Error::other("missing frankensearch git URL"))?;
+    let rev = dep
+        .get("rev")
+        .and_then(Item::as_str)
+        .filter(|rev| rev.len() == 40 && rev.bytes().all(|b| b.is_ascii_hexdigit()))
+        .ok_or_else(|| Error::other("expected a full frankensearch revision"))?;
+    let source = format!("git+{git}?rev={rev}#{rev}");
+    let lock = lock.parse::<DocumentMut>().map_err(Error::other)?;
+    let packages = lock
+        .get("package")
+        .and_then(Item::as_array_of_tables)
+        .ok_or_else(|| Error::other("Cargo.lock lacks a package list"))?;
+    let mut found = false;
+    for package in packages {
+        let Some(name) = package.get("name").and_then(Item::as_str) else {
+            return Err(Error::other("unnamed package in Cargo.lock"));
+        };
+        if name == "frankensearch" || name.starts_with("frankensearch-") {
+            if package.get("source").and_then(Item::as_str) != Some(source.as_str()) {
+                return Err(Error::other(format!(
+                    "Cargo.lock source for {name} differs from the workspace frankensearch pin"
+                )));
+            }
+            found |= name == "frankensearch";
+        }
+    }
+    if !found {
+        return Err(Error::other("Cargo.lock lacks frankensearch"));
+    }
+    Ok(rev.to_owned())
 }
 
 fn sha256_file(path: &Path) -> std::io::Result<String> {
@@ -4178,6 +4222,29 @@ exit 1
     }
 
     // ── release scorecard (br-bvq1x.14.13) ───────────────────────────────
+
+    #[test]
+    fn release_scorecard_rejects_missing_or_divergent_search_sources() {
+        let rev = "a".repeat(40);
+        let git = "https://example.invalid/search";
+        let manifest =
+            format!("[workspace.dependencies]\nfrankensearch = {{ git = '{git}', rev = '{rev}' }}");
+        let lock =
+            format!("[[package]]\nname = 'frankensearch'\nsource = 'git+{git}?rev={rev}#{rev}'\n");
+        assert_eq!(
+            locked_frankensearch_revision(&manifest, &lock).unwrap(),
+            rev
+        );
+        let child = lock.replace("'frankensearch'", "'frankensearch-core'");
+        let divergent = child.replace(&format!("#{rev}"), &format!("#{}", "b".repeat(40)));
+        for invalid in [
+            child,
+            lock.replace(git, "https://example.invalid/other"),
+            format!("{lock}{divergent}"),
+        ] {
+            assert!(locked_frankensearch_revision(&manifest, &invalid).is_err());
+        }
+    }
 
     fn scorecard_suite_result(name: &str, passed: bool) -> SuiteResult {
         SuiteResult {

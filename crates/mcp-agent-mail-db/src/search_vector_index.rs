@@ -1,7 +1,7 @@
 //! Vector index for semantic search.
 //!
 //! This module provides a vector index implementation with:
-//! - In-memory and mmap-backed storage options
+//! - In-memory storage
 //! - Exact cosine similarity search
 //! - Metadata filtering during retrieval
 //! - Deterministic top-k with stable tie-breaking
@@ -284,13 +284,12 @@ impl IndexEntry {
 
 /// Configuration for the vector index.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct VectorIndexConfig {
     /// Expected embedding dimension
     pub dimension: usize,
     /// Maximum number of vectors to store (0 = unlimited)
     pub max_vectors: usize,
-    /// Whether to use memory-mapped storage (not yet implemented)
-    pub use_mmap: bool,
 }
 
 impl Default for VectorIndexConfig {
@@ -298,7 +297,6 @@ impl Default for VectorIndexConfig {
         Self {
             dimension: 384, // MiniLM default
             max_vectors: 0, // Unlimited
-            use_mmap: false,
         }
     }
 }
@@ -1339,7 +1337,12 @@ mod tests {
         let config = VectorIndexConfig::default();
         assert_eq!(config.dimension, 384);
         assert_eq!(config.max_vectors, 0);
-        assert!(!config.use_mmap);
+    }
+
+    #[test]
+    fn config_rejects_unsupported_storage_modes() {
+        let json = r#"{"dimension":384,"max_vectors":0,"use_mmap":true}"#;
+        assert!(serde_json::from_str::<VectorIndexConfig>(json).is_err());
     }
 
     #[test]
@@ -1347,13 +1350,11 @@ mod tests {
         let config = VectorIndexConfig {
             dimension: 768,
             max_vectors: 50_000,
-            use_mmap: true,
         };
         let json = serde_json::to_string(&config).unwrap();
         let restored: VectorIndexConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.dimension, 768);
         assert_eq!(restored.max_vectors, 50_000);
-        assert!(restored.use_mmap);
     }
 
     // ── VectorIndex extended ──
@@ -1370,7 +1371,6 @@ mod tests {
         let index = VectorIndex::new(VectorIndexConfig {
             dimension: 128,
             max_vectors: 1000,
-            use_mmap: false,
         });
         assert_eq!(index.config().dimension, 128);
         assert_eq!(index.config().max_vectors, 1000);
@@ -1381,7 +1381,6 @@ mod tests {
         let mut index = VectorIndex::new(VectorIndexConfig {
             dimension: 3,
             max_vectors: 2,
-            use_mmap: false,
         });
 
         index
@@ -1403,7 +1402,6 @@ mod tests {
         let mut index = VectorIndex::new(VectorIndexConfig {
             dimension: 3,
             max_vectors: 1,
-            use_mmap: false,
         });
 
         index

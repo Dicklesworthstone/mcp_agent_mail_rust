@@ -1,8 +1,6 @@
-Usage: am doctor repair [OPTIONS] [PROJECT]
+Repair the entire mailbox database
 
-Arguments:
-  [PROJECT]
-
+Usage: am doctor repair [OPTIONS]
 
 Options:
       --dry-run

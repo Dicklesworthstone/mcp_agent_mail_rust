@@ -773,6 +773,28 @@ pub fn run_undo_with_scopes(
     strict: bool,
     write_scopes: &[PathBuf],
 ) -> std::io::Result<UndoSummary> {
+    run_undo_inner(target, run_id, dry_run, strict, write_scopes, None)
+}
+
+/// Exercise the real manifest and replay paths without adding a synthetic run
+/// to the operator's ledger or creating a key in their configuration directory.
+pub(super) fn run_selftest_undo(scratch: &tempfile::TempDir) -> std::io::Result<UndoSummary> {
+    let root = scratch.path();
+    let run_id = super::SELFTEST_RUN_ID;
+    let run_dir = doctor_root(root).join("runs").join(run_id);
+    let key = super::manifest::load_or_create_undo_key_at(&root.join("selftest.key"))?;
+    super::manifest::seal_run_manifest_with_key(&run_dir, run_id, &key)?;
+    run_undo_inner(root, run_id, false, true, &[root.to_path_buf()], Some(&key))
+}
+
+fn run_undo_inner(
+    target: &Path,
+    run_id: &str,
+    dry_run: bool,
+    strict: bool,
+    write_scopes: &[PathBuf],
+    selftest_key: Option<&[u8]>,
+) -> std::io::Result<UndoSummary> {
     if !is_safe_run_id(run_id) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -836,7 +858,18 @@ pub fn run_undo_with_scopes(
     // machine): warn and proceed so undo of in-flight/legacy runs is not
     // broken.
     {
-        let verdict = super::manifest::resolve_manifest_verdict_default(&run_dir, run_id);
+        let verdict = if let Some(key) = selftest_key {
+            let verdict = super::manifest::verify_run_manifest(&run_dir, run_id, Some(key));
+            if !matches!(verdict, super::manifest::ManifestVerdict::Verified) {
+                return Err(std::io::Error::other(format!(
+                    "selftest manifest verification failed: {}",
+                    verdict.status_label()
+                )));
+            }
+            verdict
+        } else {
+            super::manifest::resolve_manifest_verdict_default(&run_dir, run_id)
+        };
         let allow_unverified = super::manifest::allow_unverified_from_env();
         match &verdict {
             super::manifest::ManifestVerdict::Verified => {}
