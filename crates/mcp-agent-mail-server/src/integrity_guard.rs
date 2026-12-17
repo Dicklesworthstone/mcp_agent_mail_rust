@@ -1461,6 +1461,43 @@ fn maintenance_task_due(interval_secs: u64, last: Option<Instant>, now: Instant)
     })
 }
 
+fn run_atc_age_maintenance(pool: &DbPool) {
+    let started = Instant::now();
+    let metrics = mcp_agent_mail_core::global_metrics();
+    let result =
+        mcp_agent_mail_db::atc_queries::sweep_experience_age(pool, mcp_agent_mail_db::now_micros());
+    let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    metrics.db.maintenance_duration_us.record(elapsed);
+    match result {
+        Ok(report) => {
+            metrics
+                .atc
+                .record_sweep("retention_age", elapsed, report.expired);
+            if report.held > 0 {
+                tracing::warn!(
+                    held = report.held,
+                    "ATC age sweep retained rows without a verifiable summary"
+                );
+            }
+            if report != Default::default() {
+                tracing::info!(
+                    expired = report.expired,
+                    summarized = report.summarized,
+                    compacted = report.compacted,
+                    stale_open = report.stale_open,
+                    more = report.more,
+                    "ATC age sweep committed"
+                );
+            }
+        }
+        Err(_) => {
+            metrics.db.maintenance_failures_total.inc();
+            metrics.atc.record_sweep("retention_age_failed", elapsed, 0);
+            tracing::warn!("ATC age sweep failed; retrying on the next maintenance interval");
+        }
+    }
+}
+
 /// Run one maintenance op, timing it and recording per-op metrics.
 ///
 /// Success bumps the op's run counter, records the duration in the shared
@@ -1570,18 +1607,15 @@ fn run_db_maintenance_cycle(
         *last_vacuum = Some(now);
     }
 
-    // br-bvq1x.11.6: enforce the hard ATC experience-ledger row ceiling so the
-    // raw `atc_experiences` table cannot grow unbounded (the ts2 killer: 859K
-    // rows / 3.36 GB corrupted SQLite). Reuses the shared maintenance duration /
-    // failure metrics; evictions are logged at info so operators see the bound
-    // working. Open rows and rollups are preserved by the eviction itself.
-    if config.atc_experience_max_rows > 0
-        && maintenance_task_due(
-            config.atc_retention_sweep_interval_secs,
-            *last_atc_retention,
-            now,
-        )
-    {
+    // Age applies even below the cap or with the count limit disabled.
+    // Separate transactions ensure a failed age pass cannot disable the
+    // emergency ceiling (or vice versa).
+    if maintenance_task_due(
+        config.atc_retention_sweep_interval_secs,
+        *last_atc_retention,
+        now,
+    ) {
+        run_atc_age_maintenance(pool);
         let started = Instant::now();
         match mcp_agent_mail_db::atc_queries::enforce_experience_row_ceiling(
             pool,
@@ -1595,7 +1629,7 @@ fn run_db_maintenance_cycle(
                         evicted,
                         max_rows = config.atc_experience_max_rows,
                         elapsed_us,
-                        "atc experience-ceiling sweep evicted oldest terminal rows"
+                        "ATC experience ceiling evicted rows"
                     );
                 }
             }

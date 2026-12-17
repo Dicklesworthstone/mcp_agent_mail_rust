@@ -1199,7 +1199,7 @@ in the README ("Air Traffic Control (ATC) configuration").
 | `AM_ATC_LEDGER_CAPACITY` | integer ≥ 10 | `1000` | Evidence ledger ring-buffer size |
 | `AM_ATC_SUSPICION_K` | float > 0 | `3` | Rhythm-liveness suspicion factor |
 | `AM_ATC_EXPERIENCE_MAX_ROWS` | integer (`0` = off) | `50000` | Ceiling on raw experience rows |
-| `AM_ATC_RETENTION_SWEEP_INTERVAL_SECS` | integer (`0` = off) | `900` | Ceiling-enforcement sweep cadence |
+| `AM_ATC_RETENTION_SWEEP_INTERVAL_SECS` | integer (`0` = off) | `900` | Seconds between ATC age and row-ceiling sweeps. The append-time ceiling is independent. |
 | `AM_ATC_POPULATION_RECENCY_SECS` | integer ≥ 0 | `604800` | Hydration recency window (7 days) |
 | `AM_ATC_POPULATION_LIMIT` | `1..=65536` | `4096` | Max agents per population sync |
 | `AM_ATC_POLICY_BUNDLE_PATH` | path | unset | Policy bundle JSON overriding the baseline |

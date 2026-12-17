@@ -49,7 +49,7 @@ am flags off TUI_EFFECTS
 | `ATC_POPULATION_LIMIT` | `AM_ATC_POPULATION_LIMIT` | `4096` | stable | no | Max agents per population sync (clamped `1..=65536`) |
 | `ATC_POPULATION_RECENCY_SECS` | `AM_ATC_POPULATION_RECENCY_SECS` | `604800` | stable | no | Hydrate only agents active within this window (7 days) |
 | `ATC_PROBE_INTERVAL_SECS` | `AM_ATC_PROBE_INTERVAL_SECS` | `120` | stable | no | Operator tick / liveness-probe cadence in seconds (floor 5) |
-| `ATC_RETENTION_SWEEP_INTERVAL_SECS` | `AM_ATC_RETENTION_SWEEP_INTERVAL_SECS` | `900` | stable | no | Cadence of the experience-ceiling sweep (`0` disables) |
+| `ATC_RETENTION_SWEEP_INTERVAL_SECS` | `AM_ATC_RETENTION_SWEEP_INTERVAL_SECS` | `900` | stable | no | Seconds between experience age and row-ceiling sweeps (`0` disables periodic sweeps only) |
 | `ATC_SAFE_MODE_RECOVERY_COUNT` | `AM_ATC_SAFE_MODE_RECOVERY_COUNT` | `20` | experimental | no | Correct predictions needed to leave safe mode (floor 1) |
 | `ATC_SUMMARY_INTERVAL_SECS` | `AM_ATC_SUMMARY_INTERVAL_SECS` | `300` | stable | no | Seconds between ATC summary log lines (floor 10) |
 | `ATC_SUSPICION_K` | `AM_ATC_SUSPICION_K` | `3` | experimental | no | Rhythm-liveness suspicion factor in standard deviations (finite, `> 0`) |

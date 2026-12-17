@@ -631,7 +631,7 @@ pub const FLAG_REGISTRY: &[FlagDefinition] = &[
         env_var: "AM_ATC_RETENTION_SWEEP_INTERVAL_SECS",
         kind: FlagKind::Integer,
         default_value: "900",
-        doc: "Cadence, in seconds, of the background sweep that enforces ATC_EXPERIENCE_MAX_ROWS. 0 disables the sweep (the ceiling is then never enforced).",
+        doc: "Seconds between ATC experience age and row-ceiling sweeps. 0 disables periodic sweeps. The append-time ceiling remains independent.",
         stability: FlagStability::Stable,
         subsystem: "atc",
         affected_subsystems: &["atc", "db"],

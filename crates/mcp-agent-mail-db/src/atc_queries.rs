@@ -10,8 +10,8 @@ use std::time::Instant;
 use asupersync::{Cx, Outcome};
 use mcp_agent_mail_core::atc_labeling::attribution_window;
 use mcp_agent_mail_core::atc_retention::{
-    LearningArtifactKind, OPEN_EXPERIENCE_STALE_AFTER_DAYS,
-    OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS, RESOLVED_EXPERIENCE_FULL_FIDELITY_DAYS, retention_rule,
+    LearningArtifactKind, OPEN_EXPERIENCE_STALE_AFTER_DAYS, OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS,
+    RESOLVED_EXPERIENCE_FULL_FIDELITY_DAYS, retention_rule,
 };
 use mcp_agent_mail_core::experience::{EffectKind, ExperienceOutcome, ExperienceRow};
 use sqlmodel_core::{Row, Value};
@@ -1324,11 +1324,14 @@ fn fold_compacted_experiences(
     if verify_publication {
         let sql = build_existing_rollups_query(touched.len());
         let keys = touched.keys().cloned().map(Value::Text).collect::<Vec<_>>();
-        let rows = conn.rollup_query_sync(&sql, &keys).map_err(DbError::Sqlite)?;
+        let rows = conn
+            .rollup_query_sync(&sql, &keys)
+            .map_err(DbError::Sqlite)?;
         let stored = decode_existing_rollups(&rows);
-        if updated_compacted.iter().any(|(key, expected)| {
-            stored.get(key).is_none_or(|row| row.compacted != *expected)
-        }) {
+        if updated_compacted
+            .iter()
+            .any(|(key, expected)| stored.get(key).is_none_or(|row| row.compacted != *expected))
+        {
             return Err(DbError::Internal("ATC rollup publication mismatch".into()));
         }
     }
@@ -1459,17 +1462,26 @@ fn warm_outcome(row: &Row) -> Result<Option<String>, ()> {
         raw.subsystem.as_str(),
         "liveness" | "conflict" | "load_routing" | "synthesis" | "calibration"
     ) || parse_effect_kind(&raw.effect_kind).is_none()
-        || raw.resolved_ts_micros.is_none_or(|ts| ts < raw.created_ts_micros)
+        || raw
+            .resolved_ts_micros
+            .is_none_or(|ts| ts < raw.created_ts_micros)
     {
         return Err(());
     }
     if raw.state != "resolved" {
-        return matches!(row.get(4), Some(Value::Null)).then_some(None).ok_or(());
+        return matches!(row.get(4), Some(Value::Null))
+            .then_some(None)
+            .ok_or(());
     }
     let mut outcome: ExperienceOutcome =
         serde_json::from_str(raw.outcome_json.as_deref().ok_or(())?).map_err(|_| ())?;
     outcome.evidence = None;
-    outcome.label = if outcome.correct { "correct" } else { "incorrect" }.into();
+    outcome.label = if outcome.correct {
+        "correct"
+    } else {
+        "incorrect"
+    }
+    .into();
     serde_json::to_string(&outcome).map(Some).map_err(|_| ())
 }
 
@@ -1489,7 +1501,9 @@ fn process_age_batch(
             doomed.push(row);
             continue;
         }
-        if row_i64_idx(&row, 7) == 0 && outcome == decode_experience_aggregate_row(&row).outcome_json {
+        if row_i64_idx(&row, 7) == 0
+            && outcome == decode_experience_aggregate_row(&row).outcome_json
+        {
             continue;
         }
         // Preserve correlation IDs, posterior and policy metadata used for
@@ -1499,7 +1513,10 @@ fn process_age_batch(
             "UPDATE atc_experiences SET context_json = NULL, features_json = NULL,
                 feature_ext_json = NULL, evidence_summary = '', non_execution_json = NULL,
                 outcome_json = ? WHERE experience_id = ?",
-            &[outcome.map_or(Value::Null, Value::Text), Value::BigInt(row_i64_idx(&row, 0))],
+            &[
+                outcome.map_or(Value::Null, Value::Text),
+                Value::BigInt(row_i64_idx(&row, 0)),
+            ],
             "ATC warm summary",
         )?;
     }
@@ -1514,7 +1531,9 @@ fn process_age_batch(
             )?;
         }
         if report.compacted != doomed.len() as u64 {
-            return Err(DbError::Internal("ATC age compaction count mismatch".into()));
+            return Err(DbError::Internal(
+                "ATC age compaction count mismatch".into(),
+            ));
         }
         refresh_visible_rollups_after_compaction(conn, &touched)?;
     }
@@ -1539,12 +1558,16 @@ fn sweep_age_transaction(
         return Err(DbError::Internal("ATC retention clock regressed".into()));
     }
     let since = |days: u16| now.saturating_sub(i64::from(days) * MICROS_PER_DAY);
-    let batch = Value::BigInt(saturating_u64_to_i64(AGE_BATCH as u64));
+    let batch = saturating_u64_to_i64(AGE_BATCH as u64);
     let mut report = ExperienceAgeSweep {
         expired: execute(
             conn,
             EXPIRE_OPEN_SQL,
-            &[Value::BigInt(now), Value::BigInt(since(OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS)), batch.clone()],
+            &[
+                Value::BigInt(now),
+                Value::BigInt(since(OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS)),
+                Value::BigInt(batch),
+            ],
             "ATC open expiry",
         )?,
         ..ExperienceAgeSweep::default()
@@ -1555,7 +1578,9 @@ fn sweep_age_transaction(
         &[Value::BigInt(since(OPEN_EXPERIENCE_STALE_AFTER_DAYS))],
         "ATC stale open count",
     )?;
-    report.stale_open = stale.first().and_then(|row| opt_i64(row, 0))
+    report.stale_open = stale
+        .first()
+        .and_then(|row| opt_i64(row, 0))
         .and_then(|n| u64::try_from(n).ok())
         .ok_or_else(|| DbError::Internal("missing ATC stale count".into()))?;
     // Freeze the upper bound until this pass ends. A restart resumes after
@@ -1573,17 +1598,24 @@ fn sweep_age_transaction(
             Value::BigInt(cutoff),
             Value::BigInt(resume.map_or(i64::MIN, |r| row_i64_idx(r, 2))),
             Value::BigInt(resume.map_or(i64::MIN, |r| row_i64_idx(r, 3))),
-            Value::BigInt(saturating_u64_to_i64(AGE_BATCH as u64 + 1)),
+            Value::BigInt(batch + 1),
         ],
         "ATC age batch",
     )?;
     report.more = rows.len() > AGE_BATCH;
     rows.truncate(AGE_BATCH);
-    let (cursor_ts, cursor_id) = rows.last().filter(|_| report.more).map_or(
-        (i64::MIN, i64::MIN),
-        |row| (row_i64_idx(row, 6), row_i64_idx(row, 0)),
-    );
-    process_age_batch(conn, rows, now.saturating_sub(minimum_retention_drop_age_micros()?), &mut report)?;
+    let (cursor_ts, cursor_id) = rows
+        .last()
+        .filter(|_| report.more)
+        .map_or((i64::MIN, i64::MIN), |row| {
+            (row_i64_idx(row, 6), row_i64_idx(row, 0))
+        });
+    process_age_batch(
+        conn,
+        rows,
+        now.saturating_sub(minimum_retention_drop_age_micros()?),
+        &mut report,
+    )?;
     execute(
         conn,
         "INSERT INTO atc_retention_progress VALUES(1, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -1622,7 +1654,9 @@ pub fn sweep_experience_age(pool: &DbPool, now: i64) -> Result<ExperienceAgeSwee
     });
     crate::queries::close_canonical_db_conn(conn, "ATC age maintenance connection");
     if let Ok(report) = &result {
-        mcp_agent_mail_core::global_metrics().atc.record_retention_deleted(report.compacted);
+        mcp_agent_mail_core::global_metrics()
+            .atc
+            .record_retention_deleted(report.compacted);
     }
     result
 }

@@ -734,8 +734,8 @@ pub struct Config {
     /// that wedged startup; ts2: 859K rows / 3.36 GB corrupted `SQLite`). `0`
     /// disables the ceiling.
     pub atc_experience_max_rows: i64,
-    /// Cadence (seconds) for the background ATC experience-ceiling sweep. `0`
-    /// disables the periodic sweep (the ceiling is then never enforced).
+    /// Seconds between background ATC age and row-ceiling sweeps. Zero
+    /// disables periodic sweeps. The append-time row ceiling is independent.
     pub atc_retention_sweep_interval_secs: u64,
 
     // Write-behind queue (WBQ) tuning
