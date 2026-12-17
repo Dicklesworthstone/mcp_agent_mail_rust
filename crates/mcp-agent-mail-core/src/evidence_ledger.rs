@@ -243,9 +243,10 @@ fn open_ledger_append_file(path: &Path) -> io::Result<std::fs::File> {
 
 static GLOBAL_LEDGER: OnceLock<EvidenceLedger> = OnceLock::new();
 
-/// File destinations that archive publishers must exclude. The global writer
-/// can retain an earlier absolute path after a configuration or cwd change.
-/// Inspecting it must never initialize the writer or create a file.
+/// File destinations that archive publishers must exclude.
+///
+/// The global writer can retain an earlier absolute path after a configuration
+/// or working directory change. Inspecting it never creates a writer or file.
 pub fn ledger_output_paths() -> impl Iterator<Item = PathBuf> {
     configured_path()
         .into_iter()
