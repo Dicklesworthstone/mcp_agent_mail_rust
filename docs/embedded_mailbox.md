@@ -14,6 +14,45 @@ the host has already authenticated; its identity fields are not credentials an
 untrusted caller can assert. Operations recheck live authority, so an open handle
 does not bypass token rotation, retirement, or deregistration.
 
+## Use the same runtime in an external Cargo workspace
+
+Cargo reads `[patch.crates-io]` from the consumer's workspace root. Adding
+`mcp-agent-mail-storage` as a path dependency alone can select a second
+Asupersync 0.5.0 from the registry. Its `Cx` has a different Rust type from
+the one in the pinned Git revision. The same resolution can replace the
+patched SQLite engine and SQLModel connection pool with registry packages.
+
+From the Agent Mail checkout, run the following command with Python 3.11+
+and the pinned Rust toolchain. It prints the directory containing independent
+Cargo projects, lockfiles, dependency trees and a JSON report.
+
+```bash
+python3 scripts/check_embedded_consumer.py
+```
+
+1. Choose `storage-default` or `storage-portable` for a host that only embeds
+   the mailbox. The `server-*` examples depend on the server. The `union-*`
+   examples import both libraries. The combined example enables default
+   and portable features together.
+2. Use the example's `[dependencies]` entries and merge **all five**
+   `[patch.crates-io]` entries into the host workspace root. Keep any
+   additional direct mail dependencies on the same checkout. Take the
+   manifest and lockfile from the same revision.
+3. For a new host, start with the example's lockfile. For an existing host,
+   preserve its lockfile, reconcile conflicting pins and review the resolved
+   changes. Check `cargo tree --locked -e normal,build -i asupersync` from
+   the host. The host, storage and database must resolve the same Git
+   package. Keep the three SQLModel patches together and check the
+   `fsqlite-core` revision against the example before shipping.
+
+The checker seeds each fresh lock from Agent Mail's `Cargo.lock`, then
+resolves it from the host directory for all six release targets. Use
+`--offline` with a populated cache, `--shallow` for Cargo's shallow Git cache,
+and repeat `--target TRIPLE` to select a subset of the targets.
+The `unpatched` directory is a negative control.
+It must expose two distinct runtime sources. A passing report covers Cargo
+resolution only. Compile and exercise the host separately.
+
 ## Send with an injected store
 
 This function uses the public API and returns both the committed receipt and
