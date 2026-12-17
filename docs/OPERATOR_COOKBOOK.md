@@ -1325,6 +1325,38 @@ run. Retry keys are checked in SQLite and its backup only. Keep the private
 fixture directories local. They contain synthetic message bodies and
 identity state. This experiment makes no diagnosis of a live mailbox.
 
+### Join client and reader evidence from a private E2E run
+
+Use this offline check for a synthetic run with a backup taken before the
+first consuming read. Keep the entire E2E directory private. Only the
+checker's JSON output is intended for sharing.
+
+```bash
+python3 -B -m scripts.check_recovery_history --join "$private_bundle" \
+    --sha256 "$bundle_sha256" --intent-sha256 "$client_pin"
+```
+
+Before dispatch, call `write_intent` in `scripts/check_recovery_history.py`
+with the run's `RunReport.evidence`, suite, timestamp, incident fixture
+fingerprint, candidate hash, ordered cases, reader plan and backup prefix
+length. Keep the returned SHA-256 outside the bundle. Register the fixture
+fingerprint with `add_fixture_id` or `E2E_FIXTURE_IDS`. Keep case labels on
+the client and resolve parents through the actual delivery responses.
+
+Write the independent captures to `history-observations.json` before the
+E2E writer finalizes `bundle.json`. The version 1 example in
+`scripts/tests/test_check_recovery_history.py` uses four deliveries, a
+three-message SQLite backup, a Git commit and four ordered reader visits.
+Every visit records its identity, time interval and whether it consumes
+state. Include explicit negative results for hidden cases. A missing case
+cannot prove invisibility. Git has no retry-key evidence.
+
+The command takes the final manifest digest from the producer receipt.
+Exit 0 means the joined fields match, 1 identifies a mismatch by layer,
+field and ordinal, and 2 means the evidence is insufficient. The synthetic
+fixture tests the join. A production claim also requires independent
+evidence for each real interface and the executed candidate.
+
 ## 14. Plan archive pack maintenance [read-only]
 
 **Goal:** Measure mailbox archive bloat without changing the Git archive.

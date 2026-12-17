@@ -1,7 +1,8 @@
 """Compare private synthetic mail with its independent recovery sources (br-kp1in.138).
 
 Run from the repository root with python3 -B -m scripts.check_recovery_history.
-Only the executable is supplied. The harness creates its own empty mailbox.
+With --am the harness creates its own empty mailbox. With --join it checks
+private, already captured E2E witnesses without opening a live mailbox.
 """
 
 import argparse
@@ -20,6 +21,7 @@ import re
 import shutil
 import socket
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
@@ -559,11 +561,281 @@ def exercise(command, home, port, report):
     check(report, "moving", latest, latest, "indeterminate", stable=race["stable"])
 
 
+# A client case is local to the recorder. It is never a message subject, a
+# retry key, or a server parameter. Resolve parent cases through actual replies.
+DELIVERY = ("project", "thread", "sender", "recipient", "role", "attachment_sha256")
+LEASE_STATE = ("lease_id", "holder", "lease_path", "lease_generation", "released")
+STORE = DELIVERY + LEASE_STATE + ("read", "ack")
+RECOVERABLE = {
+    "delivery": DELIVERY,
+    "reader": DELIVERY + ("read", "ack", "read_after", "ack_after"),
+    "db": STORE + ("retry_key",),
+    "git": STORE,
+    "backup": STORE + ("retry_key",),
+}
+
+
+def write_intent(directory, run, suite, timestamp, fixture_fingerprint_sha256,
+                 candidate_sha256, cases, readers, backup_cutoff):
+    """Call before dispatch. Retain the returned pin outside the producer directory."""
+    intent = dict(schema_version=1, run=run, suite=suite, timestamp=timestamp,
+                  fixture_fingerprint_sha256=fixture_fingerprint_sha256,
+                  candidate_sha256=candidate_sha256, cases=cases, readers=readers,
+                  backup_cutoff=backup_cutoff, recorded_ns=time.time_ns())
+    raw = json.dumps(intent, sort_keys=True, allow_nan=False).encode()
+    fd = os.open(directory / "history-intent.json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return hashlib.sha256(raw).hexdigest()
+
+
+def pinned_json(path, sha256, size=None):
+    # Only fixed filenames under the supplied root. Never follow a manifest's
+    # arbitrary paths, including symlinks and FIFOs, or hash then reopen.
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+        require(stat.S_ISREG(os.fstat(stream.fileno()).st_mode), "file")
+        limit = 16 * 1024 * 1024
+        raw = stream.read(limit + 1)
+    require(len(raw) <= limit and (size is None or len(raw) == size), "size")
+    require(hmac.compare_digest(hashlib.sha256(raw).hexdigest(), sha256), "digest")
+    return json.loads(raw, object_pairs_hook=unique_object)
+
+
+def sha(value):
+    return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value) is not None
+
+
+def oid(value):
+    return isinstance(value, str) and re.fullmatch("(?:[0-9a-f]{40}|[0-9a-f]{64})", value) is not None
+
+
+def names(record, *keys):
+    return all(isinstance(record[k], str) and record[k] for k in keys)
+
+
+def join_inputs(directory, bundle_hash, intent_hash):
+    bundle = pinned_json(directory / "bundle.json", bundle_hash)
+    schema = bundle["schema"]
+    require(type(schema["major"]) is type(schema["minor"]) is int and
+            schema == dict(name="mcp-agent-mail-artifacts", major=1, minor=0), "schema")
+    counts = bundle["counts"]
+    require(all(type(counts[k]) is int for k in ("total", "pass", "fail", "skip")) and counts["total"] > 0 and
+            counts == {"total": counts["total"], "pass": counts["total"], "fail": 0, "skip": 0},
+            "incomplete suite")
+
+    def read(name):
+        entry, = (item for item in bundle["files"] if item["path"] == name)
+        require(type(entry["bytes"]) is int and entry["bytes"] > 0, "size")
+        if name == "history-intent.json":
+            require(hmac.compare_digest(entry["sha256"], intent_hash), "intent")
+        return pinned_json(directory / name, entry["sha256"], entry["bytes"])
+
+    intent = read("history-intent.json")
+    observed = read("history-observations.json")
+    for name in ("summary", "fixtures"):
+        path = name + ".json"
+        require(bundle["artifacts"][name] == dict(path=path, schema=name + ".v1"), "artifact")
+        artifact = read(path)
+        require(type(artifact["schema_version"]) is int and artifact["schema_version"] == 1 and
+                all(artifact[k] == bundle[k] for k in ("suite", "timestamp")), "mixed bundle")
+        if name == "summary":
+            require(all(type(artifact[k]) is int and artifact[k] == counts[k] for k in counts) and
+                    all(artifact[k] == bundle[k] for k in ("started_at", "ended_at")), "summary")
+        else:
+            require(artifact["fixture_ids"] == [intent["fixture_fingerprint_sha256"]], "fixture")
+    run = intent["run"]  # RunReport.evidence (ReleaseRunEvidence)
+    revision = run["source_inputs"]["revision"]
+    require(type(intent["schema_version"]) is type(observed["schema_version"]) is int and
+            intent["schema_version"] == observed["schema_version"] == 1 and
+            names(intent, "suite", "timestamp") and intent["suite"] == bundle["suite"] and
+            isinstance(run["required_suites"], list) and intent["suite"] in run["required_suites"] and
+            intent["timestamp"] == bundle["timestamp"] and names(run, "run_id", "target", "directory") and
+            isinstance(run["features"], list) and isinstance(run["required_incident_cases"], dict) and
+            oid(revision) and revision == bundle["git"]["commit"] and
+            sha(run["source_inputs"]["overlay_sha256"]) and sha(run["runner_executable_sha256"]) and
+            sha(intent["fixture_fingerprint_sha256"]) and sha(intent["candidate_sha256"]), "identity")
+    return intent, observed
+
+
+def client_cases(cases, readers):
+    expected = {}
+    for case in cases:
+        key = case["case"]
+        require(names(case, "case", "project", "thread", "sender", "recipient", "holder", "lease_path")
+                and key not in expected and (case["parent"] is None or case["parent"] in expected),
+                "client case")
+        require(case["role"] in ("to", "cc", "bcc") and type(case["released"]) is bool and
+                (case["attachment_sha256"] is None or sha(case["attachment_sha256"])) and
+                (case["retry_key"] is None or names(case, "retry_key")), "fields")
+        checked_message_id(case["lease_id"])
+        checked_message_id(case["lease_generation"])
+        expected[key] = dict(case, read=False, ack=False)
+    seen = set()
+    for plan in readers:
+        require(names(plan, "interface", "agent", "project") and isinstance(plan["hidden"], list)
+                and isinstance(plan["effects"], dict), "reader")
+        hidden = set(plan["hidden"])
+        visible = expected.keys() - hidden
+        require(hidden <= expected.keys() and plan["effects"].keys() <= visible and
+                all(effect in ("read", "ack") for effect in plan["effects"].values()), "effects")
+        seen.update(visible)
+    require(seen == expected.keys(), "no authorized reader")
+    return expected
+
+
+def join_history(directory, bundle_hash, intent_hash):
+    """Join client-authorized rows, in dispatch and then observation order."""
+    start = time.monotonic()
+    report = {"schema_version": 1, "verdict": "indeterminate", "layer": "bundle",
+              "field": "identity", "totals": {"pass": 0, "fail": 0, "unrun": 0},
+              "git_unknown": ["retry_key"], "readers": []}
+    totals = report["totals"]
+    try:
+        intent, observed = join_inputs(directory, bundle_hash, intent_hash)
+        report.update(bundle_sha256=bundle_hash, revision=intent["run"]["source_inputs"]["revision"])
+        report.update(layer="client", field="cases")
+        cases = intent["cases"]
+        readers = intent["readers"]
+        cutoff = intent["backup_cutoff"]
+        require(isinstance(cases, list) and cases and isinstance(readers, list) and readers
+                and type(cutoff) is int and 0 < cutoff <= len(cases), "empty history")
+        totals["unrun"] = len(cases) * (3 + len(readers)) + cutoff
+        expected = client_cases(cases, readers)
+        report.update(layer="sources", field="pins")
+        pins = observed["pins"]
+        generation = pins["db_generation"]
+        require(isinstance(generation, str) and generation and oid(pins["git_oid"]) and
+                sha(pins["db_sha256"]) and sha(pins["backup_sha256"]), "source pins")
+        ids, delivered = {}, set()
+        recorded = intent["recorded_ns"]
+        require(type(recorded) is int and recorded > 0, "clock")
+
+        def check(layer, witness, wanted, *, after=None, reader=None):
+            report.update(layer=layer, field="complete")
+            require(witness["complete"] is True, "incomplete witness")
+            report["field"] = "identity"
+            require(witness["intent_sha256"] == intent_hash and
+                    witness["candidate_sha256"] == intent["candidate_sha256"] and
+                    witness["run_id"] == intent["run"]["run_id"], "mixed run")
+            report["field"] = "db_generation"
+            require(witness["db_generation"] == generation, "stale generation")
+            report["field"] = "cutoff"
+            require(type(witness["cutoff"]) is int and witness["cutoff"] == len(wanted), "cutoff")
+            if layer in ("db", "git", "backup"):
+                pin = {"git": "git_oid", "db": "db_sha256", "backup": "backup_sha256"}[layer]
+                report["field"] = pin
+                require(witness[pin] == pins[pin], "unbound source")
+            if layer in ("delivery", "reader"):
+                report["field"] = "timing"
+                begin, end = witness["start_ns"], witness["end_ns"]
+                require(type(begin) is type(end) is int and after <= begin <= end, "stale read")
+            if reader is not None:
+                report["field"] = "reader"
+                require(all(witness[k] == reader[k] for k in ("interface", "agent", "project")) and
+                        type(witness["consumes"]) is bool and witness["consumes"] == bool(reader["effects"]),
+                        "reader")
+                report["readers"].append(dict(elapsed_ns=end - begin, consumes=witness["consumes"]))
+            report["field"] = "cases"
+            rows = witness["rows"]
+            indexed = {row["case"]: row for row in rows}
+            require(wanted.keys() <= indexed.keys(), "missing case")
+            if len(rows) != len(wanted):
+                return False
+            for ordinal, (key, case) in enumerate(wanted.items(), 1):
+                report["case_number"] = ordinal
+                row = indexed[key]
+                fields = RECOVERABLE[layer]
+                if layer == "delivery":
+                    report["field"] = "message_id"
+                    mid = checked_message_id(row["message_id"])
+                    if mid in delivered:
+                        return False
+                    delivered.add(mid)
+                    ids[key] = mid
+                if reader is not None:
+                    visible = key not in reader["hidden"]
+                    report["field"] = "visible"
+                    if row["visible"] is not visible:
+                        return False
+                    if not visible:
+                        if set(row) != {"case", "visible"}:
+                            return False
+                        totals["pass"] += 1
+                        totals["unrun"] -= 1
+                        continue
+                    effect = reader["effects"].get(key)
+                    case["read_after"] = case["read"] or effect in ("read", "ack")
+                    case["ack_after"] = case["ack"] or effect == "ack"
+                target = dict(case, message_id=ids[key], parent_id=ids.get(case["parent"]))
+                for name in ("message_id", "parent_id", *fields):
+                    report["field"] = name
+                    if type(row[name]) is not type(target[name]) or row[name] != target[name]:
+                        return False
+                allowed = {"case", "message_id", "parent_id", *fields}
+                if reader is not None:
+                    allowed.add("visible")
+                if row.keys() - allowed:
+                    report["field"] = "retry_key" if "retry_key" in row and layer == "git" else "extra_fields"
+                    return False
+                if reader is not None:
+                    case.update(read=case["read_after"], ack=case["ack_after"])
+                totals["pass"] += 1
+                totals["unrun"] -= 1
+            report.pop("case_number", None)
+            return True
+
+        # The backup barrier precedes consuming readers. Freeze its prefix,
+        # including receipt state, even when the live image advances later.
+        backup = deepcopy(dict(list(expected.items())[:cutoff]))
+        report.update(layer="delivery", field="coverage")
+        matched = check("delivery", observed["delivery"], expected, after=recorded)
+        if matched:
+            finished = observed["delivery"]["end_ns"]
+            report.update(layer="reader", field="coverage")
+            require(isinstance(observed["readers"], list) and
+                    len(readers) == len(observed["readers"]), "unavailable reader")
+            for index, (plan, witness) in enumerate(zip(readers, observed["readers"], strict=True), 1):
+                report["reader_number"] = index
+                if not check("reader", witness, expected, after=finished, reader=plan):
+                    matched = False
+                    break
+                finished = witness["end_ns"]
+            if matched:
+                report.pop("reader_number", None)
+        for layer in ("db", "git", "backup"):
+            if matched:
+                report.update(layer=layer, field="coverage")
+                matched = check(layer, observed[layer], backup if layer == "backup" else expected)
+        if matched:
+            require(totals["unrun"] == 0, "incomplete")
+            report.update(verdict="match", layer=None, field=None)
+        else:
+            totals["fail"] += 1
+            totals["unrun"] -= 1
+            report["verdict"] = "mismatch"
+    except (AssertionError, KeyError, IndexError, OSError, TypeError, ValueError, RecursionError):
+        # Diagnostic strings may contain raw payloads, agent names or filenames.
+        pass
+    report["elapsed_ms"] = round((time.monotonic() - start) * 1000)
+    return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--am", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--am", type=Path)
+    mode.add_argument("--join", type=Path, help="directory containing a pinned native E2E bundle")
+    parser.add_argument("--intent-sha256", help="client pin retained before dispatch")
     parser.add_argument("--sha256", required=True)
     args = parser.parse_args()
+    if args.join is not None:
+        if not sha(args.intent_sha256) or not sha(args.sha256):
+            parser.error("supply --intent-sha256 and --sha256 for --join")
+        report = join_history(args.join, args.sha256, args.intent_sha256)
+        print(json.dumps(report, sort_keys=True))
+        return {"match": 0, "mismatch": 1, "indeterminate": 2}[report["verdict"]]
     command = select_command([str(args.am), "serve-stdio"])
     if not re.fullmatch("[0-9a-f]{64}", args.sha256) or not hmac.compare_digest(digest(args.am), args.sha256):
         parser.error("binary digest mismatch")
