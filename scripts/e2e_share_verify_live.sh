@@ -141,11 +141,37 @@ missing = [k for k in required_top if k not in report]
 if missing:
     raise SystemExit(f"missing top-level keys: {missing}")
 
+checks = []
 for stage in ("local", "remote", "security"):
     if stage not in report["stages"]:
         raise SystemExit(f"missing stage: {stage}")
-    if "ran" not in report["stages"][stage] or "checks" not in report["stages"][stage]:
+    result = report["stages"][stage]
+    if not isinstance(result.get("ran"), bool) or not isinstance(result.get("checks"), list):
         raise SystemExit(f"invalid stage schema: {stage}")
+    if not result["ran"] and result["checks"]:
+        raise SystemExit(f"unrun stage contains checks: {stage}")
+    checks.extend(result["checks"])
+
+if not checks or len({c["id"] for c in checks}) != len(checks):
+    raise SystemExit("empty or duplicate check IDs")
+for check in checks:
+    if not isinstance(check["passed"], bool) or check["severity"] not in ("error", "warning", "info", "skipped"):
+        raise SystemExit(f"invalid result for {check['id']}")
+
+# An informational miss counts toward total but does not fail deployment.
+expected = {
+    "total": len(checks),
+    "passed": sum(c["passed"] for c in checks),
+    "failed": sum(not c["passed"] and c["severity"] == "error" for c in checks),
+    "warnings": sum(not c["passed"] and c["severity"] == "warning" for c in checks),
+    "skipped": sum(c["severity"] == "skipped" for c in checks),
+}
+for field, count in expected.items():
+    if report["summary"].get(field) != count:
+        raise SystemExit(f"summary {field} disagrees with checks, expected {count}")
+verdict = "fail" if expected["failed"] else "warn" if expected["warnings"] else "pass"
+if report["verdict"] != verdict:
+    raise SystemExit(f"verdict disagrees with checks, expected {verdict}")
 
 report_path.write_text(json.dumps(report, indent=2, sort_keys=True), encoding="utf-8")
 
@@ -502,6 +528,8 @@ start_fixture_server case_00_loopback_denied static full 127.0.0.1
 run_verify_live_case case_00_loopback_denied 1 "$fixture_url" "$BUNDLE_BASE" --retries 0
 assert_report_condition case_00_loopback_denied "root and manifest rejected by address policy" \
     "r['verdict']=='fail' and r['stages']['remote']['ran'] and [c['id'] for c in r['stages']['remote']['checks'] if not c['passed'] and c['severity']=='error' and 'probing private/internal address 127.0.0.1 is not allowed' in c['message']] == ['remote.root', 'remote.manifest']"
+assert_report_condition case_00_loopback_denied "database refusal is informational, only two fatal errors" \
+    "r['summary']['failed']==2 and any(c['id']=='remote.database' and not c['passed'] and c['severity']=='info' for c in r['stages']['remote']['checks'])"
 stop_fixture_server no_connections
 
 e2e_case_banner "case_09_fail_fast_local: local error short-circuits remote stage"
