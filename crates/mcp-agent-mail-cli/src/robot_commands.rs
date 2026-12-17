@@ -6594,9 +6594,15 @@ fn try_build_inbox_via_server(
         // Retired agents retain direct-mail history. The ordinary directory
         // lists available recipients, so explicitly include historical
         // identities in both witnesses after negotiating this capability.
+        // Only the requested agent's identity is needed (GH #434): `agent=`
+        // narrows the roster to that name, so a project with thousands of
+        // identities cannot push either witness past the snapshot limit.
+        // A server that predates the filter ignores it and returns the whole
+        // roster, which the resolver below accepts unchanged.
         let project_uri = format!(
-            "{}&include_retired=true",
-            crate::message_read::project_resource_uri(selection)?
+            "{}&include_retired=true&agent={}",
+            crate::message_read::project_resource_uri(selection)?,
+            crate::reservation_read::encode_resource_component(request.agent_name.trim()),
         );
         let (project, descriptor) =
             crate::message_read::read_project_descriptor(&session, &project_uri, selection).await?;
@@ -21645,7 +21651,7 @@ mod tests {
         assert_eq!(
             calls[1]["params"]["uri"],
             format!(
-                "{}&include_retired=true",
+                "{}&include_retired=true&agent=bluelake",
                 crate::message_read::project_resource_uri(&selection).unwrap()
             )
         );
@@ -21712,7 +21718,7 @@ mod tests {
         assert!(calls.iter().all(|call| call["method"] == "resources/read"));
         assert_eq!(
             calls[1]["params"]["uri"],
-            "resource://project/demo?format=json&include_retired=true"
+            "resource://project/demo?format=json&include_retired=true&agent=bluelake"
         );
         assert_eq!(calls[1]["params"]["uri"], calls[3]["params"]["uri"]);
         assert!(

@@ -3139,6 +3139,23 @@ async fn project_details_impl(
             "identity_only cannot be combined with timeline or include_retired",
         ));
     }
+    // `agent=<name>` narrows the roster to identities with that name (ASCII
+    // case-insensitive, as agent names resolve everywhere else). A reader
+    // that needs one identity then pays for one row rather than the whole
+    // directory, which on a long-lived project exceeds the 4 MiB resource
+    // snapshot limit (GH #434). The response keeps the ordinary shape.
+    let agent_filter = match query.get("agent").map(|name| name.trim()) {
+        None => None,
+        Some("") => {
+            return Err(McpError::invalid_params("agent must name an agent"));
+        }
+        Some(_) if identity_only || timeline_since.is_some() => {
+            return Err(McpError::invalid_params(
+                "agent cannot be combined with identity_only or timeline",
+            ));
+        }
+        Some(name) => Some(name.to_string()),
+    };
     let ancestor_paths = match query.get("resolve").map(String::as_str) {
         None | Some("exact") => None,
         Some("ancestors") => Some(resource_project_ancestor_paths(&slug)?),
@@ -3212,6 +3229,11 @@ async fn project_details_impl(
         agents: agents
             .into_iter()
             .filter(|agent| include_retired || agent.retired_at.is_none())
+            .filter(|agent| {
+                agent_filter
+                    .as_deref()
+                    .is_none_or(|name| agent.name.eq_ignore_ascii_case(name))
+            })
             .map(|a| ProjectAgentEntry {
                 id: a.id.unwrap_or(0),
                 name: a.name,
@@ -10431,6 +10453,86 @@ mod resource_shape_tests {
                         !error.to_string().contains("Project not found"),
                         "{query}: options must fail before mailbox resolution"
                     );
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn project_roster_agent_filter_returns_only_the_named_identity_gh434() {
+        with_serialized_resources(|| {
+            run_async(|cx| async move {
+                let pool = seed_pool();
+                let project = ensure_project(&cx, &pool, "/agent-filtered-roster").await;
+                let project_id = project.id.unwrap();
+                let wanted = register_agent(&cx, &pool, project_id, "BlueLake").await;
+                register_agent(&cx, &pool, project_id, "RedPeak").await;
+                let retired = register_agent(&cx, &pool, project_id, "GreenCastle").await;
+                match queries::set_agent_retired_at(
+                    &cx,
+                    &pool,
+                    retired.id.unwrap(),
+                    Some(mcp_agent_mail_db::now_micros()),
+                )
+                .await
+                {
+                    Outcome::Ok(_) => {}
+                    other => panic!("retirement fixture failed: {other:?}"),
+                }
+                let ctx = McpContext::new(cx.clone(), 1);
+                let read = |query: &str| project_details(&ctx, format!("{}?{query}", project.slug));
+                let names = |text: String| -> Vec<String> {
+                    parse_json(&text)["agents"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|row| row["name"].as_str().unwrap().to_string())
+                        .collect()
+                };
+
+                // Case-insensitive, and the row is the full ordinary entry.
+                let text = read("format=json&agent=bluelake").await.unwrap();
+                let value = parse_json(&text);
+                assert_eq!(value["id"], project_id);
+                assert_eq!(value["slug"], project.slug.as_str());
+                let rows = value["agents"].as_array().unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0]["name"], "BlueLake");
+                assert_eq!(rows[0]["id"], wanted.id.unwrap());
+                assert_eq!(rows[0]["project_id"], project_id);
+                assert!(rows[0].get("registration_token").is_none());
+
+                // Retired identities still need the explicit opt-in.
+                assert_eq!(
+                    names(read("format=json&agent=GreenCastle").await.unwrap()),
+                    Vec::<String>::new()
+                );
+                assert_eq!(
+                    names(
+                        read("format=json&include_retired=true&agent=%20greencastle%20")
+                            .await
+                            .unwrap()
+                    ),
+                    ["GreenCastle"]
+                );
+                // An unknown name is an empty roster, not the full one.
+                assert_eq!(
+                    names(read("format=json&agent=NoSuchAgent").await.unwrap()),
+                    Vec::<String>::new()
+                );
+                // Without the filter the whole active roster is returned.
+                let mut all = names(read("format=json").await.unwrap());
+                all.sort();
+                assert_eq!(all, ["BlueLake", "RedPeak"]);
+
+                for query in [
+                    "format=json&agent=",
+                    "format=json&agent=%20",
+                    "agent=BlueLake&identity_only=true",
+                    "agent=BlueLake&timeline=true&since_ts=0",
+                ] {
+                    let error = read(query).await.expect_err(query);
+                    assert_eq!(error.code, McpErrorCode::InvalidParams, "{query}: {error}");
                 }
             });
         });
