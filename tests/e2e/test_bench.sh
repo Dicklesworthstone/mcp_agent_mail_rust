@@ -72,6 +72,17 @@ run_bench_case() {
     fi
     echo "${rc}" >"${case_dir}/exit_code.txt"
     e2e_mark_case_end "${case_id}"
+    # Keep diagnostic accounting beside the unmodified CLI report. The
+    # illustrative five-second deadline is independent of baseline eligibility.
+    python3 -I -B - "${SCRIPT_DIR}/lib" "${case_dir}" <<'PY' || e2e_log "No intent diagnostics for $case_id"
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+from release_smoke import write_benchmark_accounting
+
+write_benchmark_accounting(Path(sys.argv[2]))
+PY
     return "${rc}"
 }
 

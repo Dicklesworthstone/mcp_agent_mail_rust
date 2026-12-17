@@ -304,6 +304,10 @@ class ContentionWorkloadTests(unittest.TestCase):
             calls = []
 
             def run_arm(name, binary, out, *, archive_contention=False):
+                plan = plan_from_file(out)
+                self.assertEqual(plan['arms'], ['control', 'candidate'])
+                self.assertEqual(plan['repetitions'], 1)
+                self.assertFalse(plan['independent'])
                 calls.append((name, archive_contention))
                 return {'arm': name, 'phases': {},
                         'verdict': candidate_verdict if name == 'candidate' else control_verdict}
@@ -317,6 +321,164 @@ class ContentionWorkloadTests(unittest.TestCase):
             self.assertEqual(calls, [('control', True), ('candidate', True)])
             self.assertEqual(receipt['arm_order'], ['control', 'candidate'])
             self.assertEqual(receipt['candidate_verdict'], candidate_verdict)
+            self.assertTrue(receipt['paired'])
+            self.assertEqual(receipt['trial_plan'], plan_from_file(root))
+            self.assertTrue(all(a['zero_failure_upper_95'] is None for a in receipt['arms']))
+
+
+def plan_from_file(root):
+    with next(root.glob('trial_plan_*.json')).open() as stream:
+        return json.load(stream)
+
+
+class IntentAccountingTests(unittest.TestCase):
+    def test_cutoff_conserves_offers_and_does_not_look_ahead(self):
+        header = dict(offered=9, attempts=10, cutoff_ns=100, deadline_ns=10)
+        rows = [
+            [1, 'slow', 'send', 'queued', 1, None, None],
+            [2, 'slow', 'send', 'queued', 2, 110, 'succeeded'],
+            [3, 'fast', 'read', 'rpc', 30, 33, 'abandoned'],
+            [3, 'fast', 'read', 'rpc', 35, 40, 'succeeded'],
+            [4, 'fast', 'read', 'rpc', 40, 51, 'succeeded'],
+            [5, 'slow', 'send', 'rpc', 72, 76, 'cancelled'],
+            [6, 'fast', 'send', 'admission', 80, 81, 'rejected'],
+            [7, 'slow', 'read', 'rpc', 86, 88, 'failed'],
+            [8, 'slow', 'send', 'rpc', 90, 100, 'ambiguous'],
+            [9, 'slow', 'read', 'rpc', 95, 101, 'failed'],
+        ]
+        result = smoke.intent_accounting(header, rows)
+        self.assertEqual(result['counts'], dict(succeeded=2, rejected=1, failed=1,
+                                                cancelled=1, outstanding=4))
+        self.assertEqual(sum(result['counts'].values()), 9)
+        self.assertEqual((result['attempts'], result['retries']), (10, 1))
+        self.assertEqual(result['attempt_losses'], dict(abandoned=1, ambiguous=1))
+        self.assertEqual((result['on_time'], result['possible'], result['overdue']), (1, 2, 2))
+        self.assertEqual(result['interval'], [1 / 9, 3 / 9])
+        self.assertEqual(result['unfinished'][0],
+                         dict(project='slow', operation='send', stage='queued', count=2,
+                              overdue=2, oldest_age_ns=99, oldest_intent=1))
+        self.assertEqual(len(result['unfinished']), 3)
+        self.assertIsNone(result['zero_failure_upper_95'])
+
+    def test_missing_and_zero_denominators_withhold_estimates(self):
+        self.assertIsNone(smoke.intent_accounting({}, [])['interval'])
+        empty = smoke.intent_accounting(
+            dict(offered=0, attempts=0, cutoff_ns=1, deadline_ns=1), [])
+        self.assertIsNone(empty['interval'])
+        self.assertEqual(sum(empty['counts'].values()), 0)
+        legacy = Path(tempfile.mkdtemp(prefix='am-completed-')) / 'swarm_calls.jsonl'
+        legacy.write_text('["send_message", 0.0, 0.1, "ok", ""]\n')
+        self.assertIsNone(smoke.read_intent_trace(legacy)['interval'])
+
+    def test_refuses_missing_last_attempt_and_invalid_retry_history(self):
+        first = [1, 'p', 'send', 'rpc', 2, 4, 'retry']
+        last = [1, 'p', 'send', 'rpc', 5, 8, 'succeeded']
+        header = dict(offered=1, attempts=2, cutoff_ns=10, deadline_ns=5)
+        # Deadline is based on the original offer, even after retry.
+        self.assertEqual(smoke.intent_accounting(header, [first, last])['interval'], [0, 0])
+        for rows in ([first], [last, last], [first, [1, 'q', *last[2:]]],
+                     [first, [*last[:4], 3, 8, 'succeeded']],
+                     [first, [*last[:4], 9, 8, 'succeeded']],
+                     [first, [*last[:4], 11, None, None]],
+                     [first, [*last[:4], 8, 9, 'unknown']]):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                smoke.intent_accounting(header, rows)
+
+    def test_trace_replay_while_client_is_outstanding(self):
+        root = Path(tempfile.mkdtemp(prefix='am-intents-'))
+        arm = smoke.Arm('candidate', Path(sys.executable), root)
+        ledger = smoke.IntentLedger(10, 5)
+        for outcome, payload in [('conn_error', None), ('timeout', None),
+                                 ('tool_error', {'code': -32000, 'message': 'Server overloaded'}),
+                                 ('tool_error', {'code': -32000, 'message': 'other'}),
+                                 ('ok', {'subject': 'never-in-trace'}),
+                                 ('ok', {'deliveries': [{'payload': {'id': 7}}]})]:
+            ticket = ledger.offer('proj1', 'send_message')
+            ledger.finish(ticket, time.monotonic_ns(), outcome, payload)
+        ledger.offer('proj2', 'fetch_inbox')
+        ledger.stop()
+        result = ledger.report(arm, 'swarm')
+        trace = root / 'out' / result['trace']
+        self.assertNotIn('never-in-trace', trace.read_text())
+        replay = smoke.read_intent_trace(trace)
+        self.assertEqual(replay['counts'], dict(succeeded=1, failed=1, rejected=1,
+                                                cancelled=0, outstanding=4))
+        self.assertEqual(replay['interval'], [1 / 7, 5 / 7])
+        self.assertEqual(replay['unfinished'], result['unfinished'])
+        self.assertEqual({g['stage'] for g in replay['unfinished']},
+                         {'client_rpc', 'dispatch_timeout', 'connection_lost', 'unverified_receipt'})
+        damaged = root / 'partial.jsonl'
+        damaged.write_text(''.join(trace.read_text().splitlines(keepends=True)[:-1]))
+        with self.assertRaises(ValueError):
+            smoke.read_intent_trace(damaged)
+        # Diagnostics cannot overwrite earlier evidence or grant a verdict.
+        self.assertIsNone(ledger.report(arm, 'swarm')['interval'])
+
+    def test_join_after_cutoff_cannot_hide_waiting_client(self):
+        root = Path(tempfile.mkdtemp(prefix='am-inflight-'))
+        arm = smoke.Arm('candidate', Path(sys.executable), root)
+        ledger = smoke.IntentLedger(10, 5)
+        offered = threading.Event()
+        resume = threading.Event()
+
+        def slow():
+            ticket = ledger.offer('slow', 'send')
+            offered.set()
+            resume.wait(timeout=10)
+            ledger.finish(ticket, time.monotonic_ns(), 'ok')
+
+        worker = threading.Thread(target=slow)
+        worker.start()
+        try:
+            self.assertTrue(offered.wait(timeout=5))
+            ticket = ledger.offer('fast', 'send')
+            ledger.finish(ticket, time.monotonic_ns(), 'ok')
+            ledger.stop()
+        finally:
+            resume.set()
+            worker.join(timeout=5)
+        self.assertFalse(worker.is_alive())
+        self.assertIsNone(ledger.offer('after-stop', 'send'))
+        result = ledger.report(arm, 'swarm')
+        self.assertEqual(result['offers_after_cutoff'], 1)
+        self.assertEqual(result['counts']['succeeded'], 1)
+        self.assertEqual(result['unfinished'][0]['project'], 'slow')
+        self.assertEqual(result['interval'], [0.5, 1.0])
+
+    def test_zero_failure_uncertainty_requires_complete_independent_blocks(self):
+        trials = [('host', f'restart-{i}', False) for i in range(300)]
+        upper = smoke.zero_failure_upper_95(300, trials, independent=True)
+        self.assertAlmostEqual(upper, 1 - 0.05 ** (1 / 300), places=15)
+        self.assertAlmostEqual(upper, 0.00994, places=5)
+        self.assertIsNone(smoke.zero_failure_upper_95(300, trials, independent=False))
+        for batch in (trials[:-1], trials + trials[:1], [trials[0]] * 300,
+                      trials[:-1] + [('host', 'last', True)],
+                      trials[:-1] + [('host', 'last', None)]):
+            self.assertIsNone(smoke.zero_failure_upper_95(300, batch, independent=True))
+        self.assertIsNone(smoke.zero_failure_upper_95(0, [], independent=True))
+
+    def test_bench_import_uses_all_measurements_and_leaves_gate_alone(self):
+        timing = dict(measurement_runs=3, samples_seconds=[5, 5.1], measurement_failures=1,
+                      warmup_runs=1, warmup_failures=1)
+        report = dict(summary={'p95_ms': 5100}, regression_count=1, runs=3,
+                      timings={'help': timing})
+        before = json.dumps(report)
+        parsed = smoke.benchmark_accounting(report, 5)['measurements']['help']
+        self.assertEqual(parsed['interval'], [1 / 3, 1 / 3])
+        self.assertEqual(parsed['failed'], 1)
+        self.assertEqual(json.dumps(report), before)
+        case = Path(tempfile.mkdtemp(prefix='am-bench-evidence-'))
+        source = case / 'stdout.json'
+        source.write_text(before)
+        smoke.write_benchmark_accounting(case)
+        self.assertEqual(source.read_text(), before)
+        with (case / 'intent_accounting.json').open() as stream:
+            self.assertEqual(json.load(stream)['measurements']['help'], parsed)
+        for invalid in (None, 0, False, 2, 4):
+            timing['measurement_runs'] = invalid
+            result = smoke.benchmark_accounting(report, 5)['measurements']['help']
+            self.assertIsNone(result['interval'])
+        self.assertEqual(smoke.benchmark_accounting({'summary': {}}, 5)['measurements'], {})
 
 
 class ArchiveParityTests(unittest.TestCase):
