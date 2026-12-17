@@ -583,13 +583,23 @@ async fn read_reservations_session(
     agent: Option<&str>,
 ) -> CliResult<ServerReservationRead> {
     // Unscoped reads need the project's identity and the snapshot's holders.
-    // Agent selection also needs registered identities with no current lease.
+    // Agent selection also needs the selected agent's registered identity
+    // when it holds no current lease. Only that name is asked for (GH #423):
+    // `agent=` narrows the roster to it, so a project with thousands of
+    // identities cannot push the witness past the snapshot limit. A server
+    // that predates the filter ignores it and returns the whole roster,
+    // which is checked as before.
     let identity_uri;
-    let project_uri = if agent.is_none() {
-        identity_uri = format!("{project_uri}&identity_only=true");
-        &identity_uri
-    } else {
-        project_uri
+    let project_uri = match agent.map(str::trim) {
+        None => {
+            identity_uri = format!("{project_uri}&identity_only=true");
+            &identity_uri
+        }
+        Some(name) if !name.is_empty() => {
+            identity_uri = format!("{project_uri}&agent={}", encode_resource_component(name));
+            &identity_uri
+        }
+        Some(_) => project_uri,
     };
     let (project, before) = read_project_descriptor(session, project_uri, selection).await?;
     let agent_roster = reservation_directory(&before, project.id, agent.is_none())?;
@@ -2631,7 +2641,7 @@ pub(crate) mod tests {
         assert!(scoped.unwrap_err().to_string().contains("projection"));
         assert_eq!(
             requests[0]["params"]["uri"],
-            "resource://project/test-project?format=json"
+            "resource://project/test-project?format=json&agent=BlueLake"
         );
         identity["agents"] = serde_json::json!([]);
         assert!(reservation_directory(&identity, 7, true).is_err());
@@ -2672,6 +2682,56 @@ pub(crate) mod tests {
         assert_eq!(
             requests[2]["params"]["uri"],
             "resource://file_reservations/test-project?snapshot=true&active_only=true&format=json"
+        );
+    }
+
+    #[test]
+    fn agent_scoped_reservation_reads_ask_only_for_that_agents_identity_gh423() {
+        // A server that honours `agent=` returns only the selected name's
+        // roster rows; the snapshot's holders still come from the snapshot.
+        let (_, snapshot) = reservation_read_fixture();
+        let mut scoped = project();
+        scoped["agents"] = serde_json::json!([
+            {"id":13,"project_id":7,"name":"IdleAgent"},
+        ]);
+        let (result, requests) = with_test_server(
+            |_| {
+                vec![
+                    TestReply::Resource(scoped.clone()),
+                    TestReply::Resource(snapshot),
+                    TestReply::Resource(scoped),
+                ]
+            },
+            |config| read_server(config, "test-project", true, Some(" IdleAgent ")),
+        );
+        let read = result.unwrap();
+        assert_eq!(read.agent_names, vec!["BlueLake", "IdleAgent"]);
+        assert_eq!(read.reservations.len(), 1);
+        assert_eq!(requests.len(), 3);
+        for witness in [&requests[0], &requests[2]] {
+            assert_eq!(
+                witness["params"]["uri"],
+                "resource://project/test-project?format=json&agent=IdleAgent"
+            );
+        }
+
+        // A name that needs escaping stays one query value.
+        let (_, requests) = with_test_server(
+            |_| vec![TestReply::Resource(project())],
+            |config| read_server(config, "test-project", true, Some("Blue&Lake")),
+        );
+        assert_eq!(
+            requests[0]["params"]["uri"],
+            format!(
+                "resource://project/test-project?format=json&agent={}",
+                encode_resource_component("Blue&Lake")
+            )
+        );
+        assert!(
+            !requests[0]["params"]["uri"]
+                .as_str()
+                .unwrap()
+                .contains("Blue&Lake")
         );
     }
 
