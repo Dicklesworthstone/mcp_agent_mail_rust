@@ -1427,21 +1427,34 @@ const AGE_PROGRESS_SQL: &str = "CREATE TABLE IF NOT EXISTS atc_retention_progres
     expired_total INTEGER NOT NULL, summarized_total INTEGER NOT NULL,
     compacted_total INTEGER NOT NULL, held_in_pass INTEGER NOT NULL
 )";
+// Hot-path observations stay in Executed until feedback arrives. Like
+// resolve_atc_observed_outcome, promote and terminalize atomically. Planned
+// and dispatched rows lack proof of execution and remain visible as debt.
 const EXPIRE_OPEN_SQL: &str = "UPDATE atc_experiences
     SET state = 'expired', resolved_ts = ?
     WHERE experience_id IN (
         SELECT experience_id FROM atc_experiences
-        WHERE state = 'open' AND resolved_ts IS NULL AND created_ts <= ?
+        WHERE state IN ('open', 'executed') AND resolved_ts IS NULL
+          AND created_ts > 0 AND created_ts <= ?
         ORDER BY created_ts, experience_id LIMIT ?
     )";
 const AGE_CANDIDATES_SQL: &str = "SELECT experience_id, subsystem, effect_kind, state,
     outcome_json, created_ts, resolved_ts,
-    (context_json IS NOT NULL OR features_json IS NOT NULL OR feature_ext_json IS NOT NULL
-     OR evidence_summary <> '' OR non_execution_json IS NOT NULL) AS has_detail
-    FROM atc_experiences
-    WHERE state IN ('resolved', 'censored', 'expired') AND resolved_ts <= ?
-      AND (resolved_ts, experience_id) > (?, ?)
-    ORDER BY resolved_ts, experience_id LIMIT ?";
+    (context_json IS NOT warm_context OR features_json IS NOT NULL OR feature_ext_json IS NOT NULL
+     OR evidence_summary <> '' OR non_execution_json IS NOT NULL) AS has_detail, warm_context
+    FROM (
+        SELECT *, CASE WHEN decision_class = 'message_sent' AND json_valid(context_json)
+            THEN CASE WHEN json_type(context_json, '$.message_id') = 'integer'
+                THEN json_object('message_id', json_extract(context_json, '$.message_id'))
+            END END AS warm_context
+        FROM atc_experiences
+        WHERE experience_id IN (
+            SELECT experience_id FROM atc_experiences
+            WHERE state IN ('resolved', 'censored', 'expired') AND resolved_ts <= ?
+              AND (resolved_ts, experience_id) > (?, ?)
+            ORDER BY resolved_ts, experience_id LIMIT ?
+        )
+    ) ORDER BY resolved_ts, experience_id";
 
 /// Counts from a single committed age pass, never raw evidence or identities.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1477,10 +1490,14 @@ fn warm_outcome(row: &Row) -> Result<Option<String>, ()> {
     let mut outcome: ExperienceOutcome =
         serde_json::from_str(raw.outcome_json.as_deref().ok_or(())?).map_err(|_| ())?;
     outcome.evidence = None;
-    outcome.label = if outcome.correct {
-        "correct"
-    } else {
-        "incorrect"
+    // Message feedback looks up the numeric ID in warm_context and upgrades
+    // read/overdue to acknowledged. Keep only the vocabulary it recognizes.
+    outcome.label = match outcome.label.to_ascii_lowercase().as_str() {
+        "read" => "read",
+        "ack_overdue" => "ack_overdue",
+        "acknowledged" => "acknowledged",
+        _ if outcome.correct => "correct",
+        _ => "incorrect",
     }
     .into();
     serde_json::to_string(&outcome).map(Some).map_err(|_| ())
@@ -1511,10 +1528,11 @@ fn process_age_batch(
         // replay. Remove free-form evidence and per-decision feature detail.
         let changed = crate::queries::canonical_execute_atc(
             conn,
-            "UPDATE atc_experiences SET context_json = NULL, features_json = NULL,
+            "UPDATE atc_experiences SET context_json = ?, features_json = NULL,
                 feature_ext_json = NULL, evidence_summary = '', non_execution_json = NULL,
                 outcome_json = ? WHERE experience_id = ?",
             &[
+                row.get(8).cloned().unwrap_or(Value::Null),
                 outcome.map_or(Value::Null, Value::Text),
                 Value::BigInt(row_i64_idx(&row, 0)),
             ],
@@ -1579,7 +1597,8 @@ fn sweep_age_transaction(
     };
     let stale = query(
         conn,
-        "SELECT COUNT(*) FROM atc_experiences WHERE state = 'open' AND created_ts <= ?",
+        "SELECT COUNT(*) FROM atc_experiences
+         WHERE state IN ('open', 'executed', 'planned', 'dispatched') AND created_ts <= ?",
         &[Value::BigInt(since(OPEN_EXPERIENCE_STALE_AFTER_DAYS))],
         "ATC stale open count",
     )?;
@@ -2502,6 +2521,45 @@ mod tests {
         assert_eq!(rollups[0].correct_count, 6);
         assert_eq!(rollups[0].expired_count, 2);
         crate::queries::close_canonical_db_conn(conn, "age cutoffs");
+    }
+
+    #[test]
+    fn age_sweep_keeps_message_lookup_and_late_ack_upgrade() {
+        let pool = test_pool();
+        seed_age_row(&pool, 1, "resolved", AGE_NOW - 30 * MICROS_PER_DAY);
+        let conn = crate::queries::open_canonical_atc_conn(&pool, "age feedback").unwrap();
+        conn.execute_raw(
+            r#"UPDATE atc_experiences SET decision_class='message_sent',
+               context_json='{"message_id":42,"thread_id":"private","sender":"BlueLake"}',
+               outcome_json=json_set(outcome_json, '$.label', 'read', '$.evidence', 'private')"#,
+        )
+        .unwrap();
+        crate::queries::close_canonical_db_conn(conn, "age feedback");
+        assert_eq!(sweep_experience_age(&pool, AGE_NOW).unwrap().summarized, 1);
+        assert_eq!(sweep_experience_age(&pool, AGE_NOW).unwrap().summarized, 0);
+        let runtime = RuntimeBuilder::current_thread().build().unwrap();
+        let cx = Cx::for_testing();
+        let stored = runtime
+            .block_on(crate::queries::fetch_message_sent_atc_experience(&cx, &pool, 42))
+            .into_result()
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.context, Some(serde_json::json!({"message_id": 42})));
+        let mut outcome = stored.outcome.unwrap();
+        assert_eq!(outcome.label, "read");
+        assert!(outcome.evidence.is_none());
+        outcome.label = "acknowledged".into();
+        outcome.observed_ts_micros = AGE_NOW;
+        let update = runtime
+            .block_on(crate::queries::resolve_atc_message_outcome(
+                &cx,
+                &pool,
+                stored.experience_id,
+                &outcome,
+            ))
+            .into_result()
+            .unwrap();
+        assert_eq!(update, crate::queries::AtcMessageOutcomeUpdate::AcknowledgedAfterRead);
     }
 
     #[test]
