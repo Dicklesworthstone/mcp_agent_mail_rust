@@ -11255,11 +11255,90 @@ where
     note_archive_commit_for_index_sync(repo.path());
     Ok(())
 }
+
+/// Ignore rules alone do not protect tracked files or explicit blob writes.
+/// Resolve the ledger destinations once per publication, without creating them.
+struct ArchiveTelemetry<'a> {
+    root: &'a Path,
+    config: &'a Config,
+    ledgers: Vec<PathBuf>,
+}
+
+impl<'a> ArchiveTelemetry<'a> {
+    fn new(root: &'a Path, config: &'a Config) -> Result<Self> {
+        let mut ledgers = Vec::new();
+        for path in mcp_agent_mail_core::evidence_ledger::ledger_output_paths() {
+            let absolute = std::path::absolute(path)?;
+            // A non-writable external ledger must not stall mail publication.
+            let resolved = canonicalize_with_existing_prefix(&absolute).unwrap_or(absolute);
+            if let Ok(relative) = resolved.strip_prefix(canonicalize_path_cached(root)?) {
+                ledgers.push(relative.to_owned());
+            }
+        }
+        Ok(Self {
+            root,
+            config,
+            ledgers,
+        })
+    }
+
+    fn excludes(&self, path: &Path) -> bool {
+        let Some(name) = path.file_name() else {
+            return false;
+        };
+        if self.ledgers.iter().any(|ledger| {
+            ledger.parent() == path.parent()
+                && ledger.file_name().is_some_and(|base| {
+                    name.as_encoded_bytes()
+                        .strip_prefix(base.as_encoded_bytes())
+                        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(b"."))
+                })
+        }) {
+            return true;
+        }
+        // Resolve the mailbox only on a candidate basename. Ordinary message
+        // commits must not pay for database discovery. Keep a same-named
+        // attachment elsewhere in the archive eligible for publication.
+        let Some(suffix) = name
+            .as_encoded_bytes()
+            .strip_prefix(mcp_agent_mail_db::pool::ATC_SIDECAR_FILE_NAME.as_bytes())
+        else {
+            return false;
+        };
+        if !matches!(suffix.first(), None | Some(b'-' | b'.')) {
+            return false;
+        }
+        if path.parent() == Some(Path::new("")) {
+            return true;
+        }
+        let Ok(mailbox) =
+            mcp_agent_mail_db::pool::resolve_mailbox_sqlite_path(&self.config.database_url)
+        else {
+            return true;
+        };
+        let full = self.root.join(path);
+        [
+            mailbox.absolute_alias_path.as_path(),
+            Path::new(&mailbox.canonical_path),
+        ]
+        .iter()
+        .any(|primary| primary.parent() == full.parent())
+    }
+}
+
 /// Reject sources whose content read can block indefinitely (FIFO/device) or
 /// cannot be represented in Git (socket). Missing children below a replacement
 /// file or symlink are deletions; never follow that ancestor outside the archive.
-fn archive_commit_source_metadata(workdir: &Path, path: &Path) -> Result<Option<fs::Metadata>> {
-    let metadata = coalescer_full_tree_metadata(workdir, path)?;
+fn archive_commit_source_metadata(
+    telemetry: &ArchiveTelemetry<'_>,
+    path: &Path,
+) -> Result<Option<fs::Metadata>> {
+    if telemetry.excludes(path) {
+        return Err(StorageError::InvalidPath(
+            "private telemetry cannot enter the archive".into(),
+        ));
+    }
+    let metadata = coalescer_full_tree_metadata(telemetry.root, path)?;
     if metadata.as_ref().is_some_and(|metadata| {
         !metadata.is_file() && !metadata.is_dir() && !metadata.file_type().is_symlink()
     }) {
@@ -11291,10 +11370,11 @@ fn commit_paths_lockfree(
     heal_unloadable_head(repo)?;
 
     // Create blob objects for each file (head-independent; safe pre-lock).
+    let telemetry = ArchiveTelemetry::new(workdir, config)?;
     let mut updates: Vec<(String, Option<git2::Oid>)> = Vec::new();
     for path in rel_paths {
         let path = validate_repo_relative_path("lockfree commit path", path)?;
-        let Some(metadata) = archive_commit_source_metadata(workdir, Path::new(path))? else {
+        let Some(metadata) = archive_commit_source_metadata(&telemetry, Path::new(path))? else {
             updates.push((path.to_string(), None));
             continue;
         };
@@ -12207,6 +12287,9 @@ const ARCHIVE_GITIGNORE_HEADER: &str = "# Agent Mail runtime artifacts";
 /// it: thread ids and project slugs never start with a dot.
 const ARCHIVE_GITIGNORE_ENTRIES: &[&str] = &[
     ".mailbox.activity.lock",
+    "/atc.sqlite3",
+    "/atc.sqlite3-*",
+    "/atc.sqlite3.*",
     "diagnostics/",
     "search_index/",
     // Reconciliation records and their writer locks live beside the archive
@@ -19571,6 +19654,7 @@ fn commit_paths(
 
     // Build against the locked HEAD in a private index. The shared index may
     // contain the only surviving reply metadata for a different message.
+    let telemetry = ArchiveTelemetry::new(workdir, config)?;
     commit_tree_advancing_head(repo, &sig, message, |repo| {
         let private_repo = Repository::open(repo.path())?;
         let mut index = git2::Index::new_ext(repo.object_format())?;
@@ -19582,7 +19666,7 @@ fn commit_paths(
             // git2 expects forward-slash paths on all platforms
             let p = Path::new(path);
             let was_tracked = index.get_path(p, 0).is_some();
-            if archive_commit_source_metadata(workdir, p)?.is_none() {
+            if archive_commit_source_metadata(&telemetry, p)?.is_none() {
                 if let Err(error) = index.remove_path(p)
                     && error.code() != git2::ErrorCode::NotFound
                 {
@@ -19625,7 +19709,8 @@ fn commit_paths(
 fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
     let _mutation = ArchiveMutationGuard::begin_at(repo.path());
     // Ensure this is a non-bare repo with a workdir.
-    let _workdir = repo.workdir().ok_or(StorageError::NotInitialized)?;
+    let telemetry =
+        ArchiveTelemetry::new(repo.workdir().ok_or(StorageError::NotInitialized)?, config)?;
 
     let sig = Signature::now(&config.git_author_name, &config.git_author_email)?;
 
@@ -19642,7 +19727,7 @@ fn commit_all(repo: &Repository, config: &Config, message: &str) -> Result<()> {
         // the dedicated publisher handles new state and excludes runtime locks
         // and interrupted temporary files even under coalescer overload.
         let mut include_path = |path: &Path, _matched: &[u8]| {
-            i32::from(path.starts_with(mcp_agent_mail_db::recovery_state::DIRECTORY))
+            i32::from(coalescer_full_tree_excluded(path, &telemetry))
         };
         index.add_all(
             ["*"].iter(),
@@ -19727,8 +19812,9 @@ fn coalescer_full_tree_path_name(path: &Path) -> Option<String> {
         .then_some(name)
 }
 
-fn coalescer_full_tree_excluded(path: &Path) -> bool {
-    path.starts_with(mcp_agent_mail_db::recovery_state::DIRECTORY)
+fn coalescer_full_tree_excluded(path: &Path, telemetry: &ArchiveTelemetry<'_>) -> bool {
+    telemetry.excludes(path)
+        || path.starts_with(mcp_agent_mail_db::recovery_state::DIRECTORY)
         || path.components().any(|component| {
             matches!(component, Component::Normal(name)
                 if name.to_str().is_some_and(|name| name.eq_ignore_ascii_case(".git")))
@@ -19802,6 +19888,7 @@ fn commit_all_isolating(
         failures: 0,
         complete: true,
     };
+    let telemetry = ArchiveTelemetry::new(workdir, config)?;
     commit_tree_advancing_head(repo, &sig, message, |repo| {
         let private_repo = Repository::open(repo.path())?;
         let mut index = git2::Index::new_ext(repo.object_format())?;
@@ -19821,7 +19908,7 @@ fn commit_all_isolating(
                 continue;
             };
             let path = Path::new(name);
-            if coalescer_full_tree_excluded(path) {
+            if coalescer_full_tree_excluded(path, &telemetry) {
                 continue;
             }
             if coalescer_full_tree_path_name(path).is_none() {
@@ -19890,7 +19977,7 @@ fn commit_all_isolating(
             let path = full
                 .strip_prefix(workdir)
                 .map_err(|_| StorageError::InvalidPath("full-tree scan escaped workdir".into()))?;
-            if coalescer_full_tree_excluded(path) || full.starts_with(repo.path()) {
+            if coalescer_full_tree_excluded(path, &telemetry) || full.starts_with(repo.path()) {
                 continue;
             }
             let Some(name) = coalescer_full_tree_path_name(path) else {
@@ -25294,6 +25381,85 @@ mod tests {
         assert_eq!(committed, ["id-2.json"]);
         drop(staged);
         assert!(staged_temp_files(&reservation_dir).is_empty());
+    }
+
+    #[test]
+    fn archive_telemetry_stays_out_of_git_objects() {
+        if !isolated_coalescer_regression("tests::archive_telemetry_stays_out_of_git_objects") {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path();
+        let repo = Repository::init(root).unwrap();
+        repo.set_head("refs/heads/main").unwrap();
+        let mut config = test_config(root);
+        config.database_url =
+            mcp_agent_mail_core::disk::sqlite_url_from_path(&root.join("data/mail.sqlite3"));
+        let ledger = root.join("logs/decisions.jsonl");
+        let private = [
+            "atc.sqlite3",
+            "atc.sqlite3-wal",
+            "atc.sqlite3-shm",
+            "atc.sqlite3-journal",
+            "data/atc.sqlite3",
+            "data/atc.sqlite3-wal",
+            "logs/decisions.jsonl",
+            "logs/decisions.jsonl.1",
+        ];
+        let ordinary = [
+            "projects/example/attachments/atc.sqlite3",
+            "projects/example/decisions.jsonl",
+            "logs/decisions.jsonl2",
+        ];
+        for path in private.iter().chain(&ordinary) {
+            let full = root.join(path);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(full, path.as_bytes()).unwrap();
+        }
+        // No .gitignore yet. Neither explicit publisher honors ignore rules,
+        // and even an unreachable blob would persist the raw file.
+        config::with_process_env_overrides_for_test(
+            &[(
+                mcp_agent_mail_core::EVIDENCE_LEDGER_PATH_ENV,
+                ledger.to_str().unwrap(),
+            )],
+            || {
+                let outcome = commit_all_isolating(&repo, &config, "snapshot").unwrap();
+                assert!(outcome.committed && outcome.complete && outcome.failures == 0);
+                let tree = repo.head().unwrap().peel_to_tree().unwrap();
+                for path in ordinary {
+                    assert!(tree.get_path(Path::new(path)).is_ok(), "{path}");
+                }
+                for path in private {
+                    assert!(tree.get_path(Path::new(path)).is_err(), "{path}");
+                    for publish in [commit_paths, commit_paths_lockfree] {
+                        assert!(
+                            matches!(
+                                publish(&repo, &config, "explicit", &[path]),
+                                Err(StorageError::InvalidPath(_))
+                            ),
+                            "{path}"
+                        );
+                    }
+                    let id = git2::Oid::hash_object_ext(
+                        git2::ObjectType::Blob,
+                        path.as_bytes(),
+                        repo.object_format(),
+                    )
+                    .unwrap();
+                    assert!(!repo.odb().unwrap().exists(id), "{path}");
+                    assert_eq!(fs::read(root.join(path)).unwrap(), path.as_bytes());
+                }
+            },
+        );
+        assert!(ensure_archive_gitignore(root).unwrap());
+        for path in &private[..4] {
+            assert!(
+                repo.status_should_ignore(Path::new(path)).unwrap(),
+                "{path}"
+            );
+        }
+        assert!(!repo.status_should_ignore(Path::new(ordinary[0])).unwrap());
     }
 
     #[test]

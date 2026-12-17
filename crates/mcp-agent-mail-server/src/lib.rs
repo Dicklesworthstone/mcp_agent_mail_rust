@@ -8865,8 +8865,6 @@ fn resolve_reservation_experience(
         regret: Some(0.0),
         evidence: Some(serde_json::json!({
             "resolution_signal": "reservation_event_log",
-            "agent": experience.subject,
-            "project_key": project,
             "event_kind": label,
         })),
     })
@@ -8889,8 +8887,6 @@ fn atc_resolution_outcome_from_activity(
         regret: Some(0.0),
         evidence: Some(serde_json::json!({
             "resolution_signal": "agent_activity",
-            "agent": experience.subject,
-            "project_key": experience.project_key,
             "activity_ts_micros": agent_active_since,
             "latency_micros": agent_active_since - resolution_anchor_micros,
         })),
@@ -28261,7 +28257,8 @@ first body
                         .expect("independently reopen durable outcomes");
                     verify
                         .query_sync(
-                            "SELECT effect_id, state, outcome_json FROM atc_experiences ORDER BY effect_id",
+                            "SELECT effect_id, state, outcome_json, project_key, subject
+                             FROM atc_experiences ORDER BY effect_id",
                             &[],
                         )
                         .expect("read durable outcomes")
@@ -28272,6 +28269,8 @@ first body
                                 (
                                     row.get_named::<String>("state").unwrap(),
                                     row.get_named::<Option<String>>("outcome_json").unwrap(),
+                                    row.get_named::<Option<String>>("project_key").unwrap(),
+                                    row.get_named::<String>("subject").unwrap(),
                                 ),
                             )
                         })
@@ -28280,7 +28279,7 @@ first body
                 sweep_open_experiences_for_resolution(&pool, created + 400, 600_000_000);
                 let stored = stored_outcomes();
                 assert_eq!(stored.len(), 11);
-                for (id, (state, outcome)) in &stored {
+                for (id, (state, outcome, _, _)) in &stored {
                     if matches!(*id, 3 | 4) {
                         assert_eq!(state, "resolved", "positive control {id}");
                         let outcome: serde_json::Value =
@@ -28309,13 +28308,22 @@ first body
                     let outcome: serde_json::Value =
                         serde_json::from_str(stored[&id].1.as_deref().unwrap()).unwrap();
                     assert_eq!(outcome["observed_ts_micros"], original_activity);
+                    // Verify the original scope on disk. Do not duplicate it
+                    // in the outcome, which may travel with exported metrics.
+                    let (project, agent) = if id == 1 {
+                        ("/tmp/activity-a", "BlueLake")
+                    } else {
+                        ("ACTIVITY-A", "BLUELAKE")
+                    };
+                    assert_eq!(stored[&id].2.as_deref(), Some(project));
+                    assert_eq!(stored[&id].3, agent);
                     assert_eq!(
-                        outcome["evidence"]["project_key"],
-                        if id == 1 {
-                            "/tmp/activity-a"
-                        } else {
-                            "ACTIVITY-A"
-                        }
+                        outcome["evidence"],
+                        serde_json::json!({
+                            "resolution_signal": "agent_activity",
+                            "activity_ts_micros": original_activity,
+                            "latency_micros": 300,
+                        })
                     );
                 }
                 for id in 5..=11 {

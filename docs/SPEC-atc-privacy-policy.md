@@ -81,9 +81,11 @@ capped, revealing operational tempo but not schedules.
    Do not archive individual entries to Git. The configured JSONL writer
    currently appends without automatic age rotation.
 
-6. **Raw experience rows are never archived to Git.** The denylist in
-   `atc_retention.rs` enforces this for OpenExperienceRows,
-   ResolvedExperienceRows, and ExperienceRollups.
+6. **Raw experience rows must stay out of Git.** The archive publisher
+   excludes the root and configured ATC sidecar families, the configured
+   evidence ledger and its dot-suffixed rotations. This applies to explicit
+   writes and full-tree snapshots. It leaves prior commits intact. Keep
+   exports, renamed ledgers and private backups outside the Git worktree.
 
 7. **Transparency cards are batched into summaries.** Individual cards
    are not archived; only periodic audit summaries reach Git.
@@ -113,7 +115,9 @@ work should add content validation:
 ## Privacy Strengths (Existing)
 
 1. FeatureVector is pure quantized numerics — no content leakage possible
-2. Git archive denylist prevents raw ATC data from reaching auditable history
+2. Archive checks precede blob writes for the sidecar and configured ledger.
 3. Agent names are structurally pseudonymous (adjective+noun)
 4. Hybrid search evidence uses query class and numeric budgets without the query text or thread ID.
 5. Build-slot observations store conflict counts without copying conflict objects.
+6. Activity and reservation outcomes keep the matching scope on the original
+   experience. Their evidence holds only event labels and timing metrics.

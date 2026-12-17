@@ -104,7 +104,7 @@ fn parse_configured_path(raw: Option<&str>) -> Option<PathBuf> {
 }
 
 fn configured_path() -> Option<PathBuf> {
-    parse_configured_path(std::env::var(EVIDENCE_LEDGER_PATH_ENV).ok().as_deref())
+    parse_configured_path(crate::config::process_env_value(EVIDENCE_LEDGER_PATH_ENV).as_deref())
 }
 
 fn with_write_lock<F, T>(f: F) -> T
@@ -242,6 +242,15 @@ fn open_ledger_append_file(path: &Path) -> io::Result<std::fs::File> {
 // ---------------------------------------------------------------------------
 
 static GLOBAL_LEDGER: OnceLock<EvidenceLedger> = OnceLock::new();
+
+/// File destinations that archive publishers must exclude. The global writer
+/// can retain an earlier absolute path after a configuration or cwd change.
+/// Inspecting it must never initialize the writer or create a file.
+pub fn ledger_output_paths() -> impl Iterator<Item = PathBuf> {
+    configured_path()
+        .into_iter()
+        .chain(GLOBAL_LEDGER.get().and_then(|ledger| ledger.path.clone()))
+}
 
 /// Get the global evidence ledger singleton.
 ///
