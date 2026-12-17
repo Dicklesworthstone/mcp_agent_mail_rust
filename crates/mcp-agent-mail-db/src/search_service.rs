@@ -5228,7 +5228,13 @@ fn orchestrate_hybrid_results(
         duplicates_removed = prepared.counts.duplicates_removed,
         "hybrid candidate orchestration completed"
     );
-    emit_hybrid_budget_evidence(query, derivation, &prepared.counts, governor);
+    let entry = hybrid_budget_evidence(requested_limit, derivation, &prepared.counts, governor);
+    if append_evidence_entry_if_configured(&entry).is_err() {
+        tracing::debug!(
+            target: "search.metrics",
+            "failed to append hybrid budget evidence entry"
+        );
+    }
 
     merged
 }
@@ -5432,12 +5438,14 @@ const fn mode_label(mode: CandidateMode) -> &'static str {
     }
 }
 
-fn emit_hybrid_budget_evidence(
-    query: &SearchQuery,
+// The evidence writer only needs derived metrics. Keep the query, thread
+// identifier and result documents outside this boundary.
+fn hybrid_budget_evidence(
+    requested_limit: usize,
     derivation: &CandidateBudgetDerivation,
     counts: &CandidateStageCounts,
     governor: HybridBudgetGovernorState,
-) {
+) -> EvidenceLedgerEntry {
     let confidence = decision_confidence(&derivation.decision);
     let action_label = match derivation.decision.chosen_action {
         crate::search_candidates::CandidateBudgetAction::LexicalDominant => "lexical_dominant",
@@ -5447,10 +5455,9 @@ fn emit_hybrid_budget_evidence(
     };
     let mode = derivation.decision.mode;
     let decision_id = format!(
-        "search.hybrid_budget:{}:{}:{}",
+        "search.hybrid_budget:{}:{}:{requested_limit}",
         crate::timestamps::now_micros(),
-        mode_label(mode),
-        query.effective_limit()
+        mode_label(mode)
     );
     let mut entry = EvidenceLedgerEntry::new(
         decision_id,
@@ -5458,10 +5465,9 @@ fn emit_hybrid_budget_evidence(
         action_label,
         confidence,
         serde_json::json!({
-            "query_text": query.text,
             "query_class": derivation.decision.query_class,
             "mode": mode_label(mode),
-            "requested_limit": query.effective_limit(),
+            "requested_limit": requested_limit,
             "budget": derivation.budget,
             "posterior": derivation.decision.posterior,
             "action_losses": derivation.decision.action_losses,
@@ -5475,15 +5481,7 @@ fn emit_hybrid_budget_evidence(
     );
     entry.expected_loss = Some(derivation.decision.chosen_expected_loss);
     entry.expected = Some("budgeted hybrid retrieval with deterministic fusion input".to_string());
-    entry.trace_id.clone_from(&query.thread_id);
-
-    if let Err(error) = append_evidence_entry_if_configured(&entry) {
-        tracing::debug!(
-            target: "search.metrics",
-            error = %error,
-            "failed to append hybrid budget evidence entry"
-        );
-    }
+    entry
 }
 
 fn record_legacy_error_metrics(metric_key: &str, latency_us: u64, track_telemetry: bool) {
@@ -10835,6 +10833,43 @@ mod tests {
             tier: HybridBudgetGovernorTier::Unlimited,
             rerank_enabled: true,
         }
+    }
+
+    #[test]
+    fn hybrid_budget_evidence_persists_counts_without_query_or_thread() {
+        let query = SearchQuery {
+            thread_id: Some("private-thread-id".into()),
+            limit: Some(7),
+            ..SearchQuery::messages("RE: private proposal /home/example/draft.txt", 1)
+        };
+        let derivation = CandidateBudget::derive_with_decision(
+            query.effective_limit(),
+            CandidateMode::Hybrid,
+            QueryClass::classify(&query.text),
+            CandidateBudgetConfig::default(),
+        );
+        let counts = CandidateStageCounts {
+            lexical_considered: 11,
+            ..CandidateStageCounts::default()
+        };
+        let entry = hybrid_budget_evidence(
+            query.effective_limit(),
+            &derivation,
+            &counts,
+            passthrough_governor(),
+        );
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().canonicalize().unwrap().join("ledger.jsonl");
+        mcp_agent_mail_core::append_evidence_entry_to_path(&path, &entry).unwrap();
+        let line = std::fs::read_to_string(path).unwrap();
+        for forbidden in ["private proposal", "/home/example", "private-thread-id", "query_text"] {
+            assert!(!line.contains(forbidden));
+        }
+        let saved: EvidenceLedgerEntry = serde_json::from_str(&line).unwrap();
+        assert!(saved.trace_id.is_none());
+        assert_eq!(saved.evidence["requested_limit"], 7);
+        assert_eq!(saved.evidence["counts"]["lexical_considered"], 11);
+        assert_eq!(saved.evidence["mode"], "hybrid");
     }
 
     #[test]

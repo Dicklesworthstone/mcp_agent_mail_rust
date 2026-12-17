@@ -378,10 +378,9 @@ impl ReadCache {
                         }
                     });
                     if expired {
-                        let slug_owned = slug.to_owned();
                         mcp_agent_mail_core::evidence_ledger().record(
                             "cache.eviction",
-                            serde_json::json!({ "key": slug_owned, "reason": "ttl_expired", "category": "project" }),
+                            serde_json::json!({ "reason": "ttl_expired", "category": "project" }),
                             "evict",
                             Some("hit_rate >= 0.85".into()),
                             0.9,
@@ -407,10 +406,9 @@ impl ReadCache {
             return None;
         };
         if expired {
-            let slug_owned = slug.to_owned();
             mcp_agent_mail_core::evidence_ledger().record(
                 "cache.eviction",
-                serde_json::json!({ "key": slug_owned, "reason": "ttl_expired", "category": "project" }),
+                serde_json::json!({ "reason": "ttl_expired", "category": "project" }),
                 "evict",
                 Some("hit_rate >= 0.85".into()),
                 0.9,

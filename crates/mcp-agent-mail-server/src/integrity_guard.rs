@@ -1479,7 +1479,7 @@ fn run_atc_age_maintenance(pool: &DbPool) {
                     "ATC age sweep retained rows without a verifiable summary"
                 );
             }
-            if report != Default::default() {
+            if report != mcp_agent_mail_db::atc_queries::ExperienceAgeSweep::default() {
                 tracing::info!(
                     expired = report.expired,
                     summarized = report.summarized,
@@ -5487,6 +5487,73 @@ mod tests {
         pool.vacuum().expect("explicit fixture compaction");
         assert_eq!(free_pages(), 0);
         assert!(std::fs::metadata(&path).unwrap().len() < bytes_before.len() as u64);
+    }
+
+    #[test]
+    fn age_sweep_uses_sidecar_and_cadence_even_without_row_ceiling() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("mailbox.sqlite3");
+        let pool = DbPool::new(&DbPoolConfig {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&path),
+            storage_root: Some(directory.path().join("archive")),
+            min_connections: 0,
+            warmup_connections: 0,
+            run_migrations: false,
+            ..DbPoolConfig::default()
+        })
+        .unwrap();
+        let sidecar = pool.atc_sqlite_path().unwrap();
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(sidecar.as_str()).unwrap();
+        asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap()
+            .block_on(
+                mcp_agent_mail_db::schema::migrate_atc_runtime_canonical_followup(
+                    &asupersync::Cx::for_testing(),
+                    &conn,
+                ),
+            )
+            .into_result()
+            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO atc_experiences
+             (experience_id,decision_id,effect_id,trace_id,claim_id,evidence_id,
+              state,subsystem,effect_kind,created_ts)
+             VALUES(1,1,1,'t','c','e','open','liveness','probe',1)",
+        )
+        .unwrap();
+        let state = || {
+            conn.query_sync("SELECT state FROM atc_experiences", &[])
+                .unwrap()[0]
+                .get_as::<String>(0)
+                .unwrap()
+        };
+        let mut config = Config {
+            db_maintenance_enabled: true,
+            db_checkpoint_interval_secs: 0,
+            db_analyze_interval_secs: 0,
+            db_vacuum_interval_secs: 0,
+            db_journal_size_limit_bytes: 0,
+            doctor_retention_enabled: false,
+            atc_experience_max_rows: 0,
+            atc_retention_sweep_interval_secs: 0,
+            ..Config::default()
+        };
+        let now = Instant::now();
+        let tick = |config: &Config, last: &mut Option<Instant>| {
+            run_db_maintenance_cycle(
+                &pool, config, &path, now, &mut None, &mut None, &mut None, last, &mut None,
+            );
+        };
+        let mut last = None;
+        tick(&config, &mut last);
+        assert_eq!(last, None);
+        assert_eq!(state(), "open");
+        config.atc_retention_sweep_interval_secs = 60;
+        tick(&config, &mut last);
+        assert_eq!(last, Some(now));
+        assert_eq!(state(), "expired");
+        assert!(!path.exists(), "ATC maintenance opened the primary mailbox");
     }
 
     #[test]
