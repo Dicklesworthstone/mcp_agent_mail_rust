@@ -325,8 +325,60 @@ The HTTP probe module must:
 
 ### E2E Tests
 
-1. `am share deploy verify-live` with a real local HTTP server.
-2. JSON output parseable and matches schema.
-3. Exit code correctness for pass/warn/fail scenarios.
-4. `--strict` flag promotes warnings to exit 1.
-5. `--fail-fast` stops after first error.
+Run `am e2e run --project . share_verify_live`. The adapter resolves the
+binary before it isolates the network. It exports a new synthetic mailbox,
+validates the bundle and generates the deployment wrapper. The wrapper and
+the direct commands use the same executable.
+
+Two controls require zero accepted connections to a listening server on
+`127.0.0.1`. The packaged CLI must reject both root and manifest probes.
+A local manifest failure with `--fail-fast` must leave the remote stage
+unrun. The test-only address override in the Rust unit tests stays disabled
+in the packaged CLI.
+
+The ten deployment cases run inside a disposable Linux network namespace
+with only `lo` and the IPv4 addresses `127.0.0.1/8` and `192.0.2.1/32`.
+The fixture serves the synthetic export on the second address, which is
+reserved for documentation. There is no external interface or destination
+override. The cases check actual GETs, successful security and content
+checks, missing headers under both strictness settings, a missing manifest,
+changed content, a slow response, a redirect loop, a refused connection
+and both wrapper exit paths. A missing namespace leaves these cases
+unrun and fails the suite.
+
+For release verification with an existing package, run the same adapter
+directly. Use the absolute path to the extracted `am` and the SHA-256 of
+that executable from the verified build. The adapter creates the namespace
+with `unshare` and `ip` where unprivileged user namespaces are available.
+
+```bash
+AM_VERIFY_LIVE_BIN="$package_dir/am" AM_VERIFY_LIVE_SHA256="$am_sha256" \
+  E2E_SEED=139 bash tests/e2e/test_share_verify_live.sh
+```
+
+On a Linux runner that restricts user namespaces, an administrator can
+provision just the network, then drop privileges before launching the
+adapter. Run from the checkout as the normal build user. Use a fresh
+private directory for each run.
+
+```bash
+work=$(mktemp -d)
+mkdir "$work/home" "$work/tmp"
+sudo -n /usr/bin/unshare --net -- /bin/sh -ec '
+  /usr/sbin/ip link set lo up
+  /usr/sbin/ip address add 192.0.2.1/32 dev lo
+  uid=$1 gid=$2
+  shift 2
+  exec /usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups \
+    --no-new-privs /usr/bin/env -i "$@"
+' verify-live "$(id -u)" "$(id -g)" PATH=/usr/bin:/bin:/usr/sbin \
+  HOME="$work/home" TMPDIR="$work/tmp" AM_E2E_ARTIFACT_DIR="$work/evidence" \
+  E2E_SEED=139 AM_VERIFY_LIVE_BIN="$package_dir/am" \
+  AM_VERIFY_LIVE_SHA256="$am_sha256" bash tests/e2e/test_share_verify_live.sh
+```
+
+`verify_live_matrix.json` records the executable and manifest digests,
+case verdicts, exit codes, elapsed times and separate pass, fail and unrun
+counts. Inspect the per-case reports, check traces and listener logs for
+the details. Require a successful adapter exit, all 12 cases passing and
+no unrun cases. The example uses HTTP and makes no TLS claim.

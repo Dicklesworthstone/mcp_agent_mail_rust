@@ -409,6 +409,7 @@ fn probe_single_get(
     config: &ProbeConfig,
     capture_body: bool,
 ) -> Result<RawResponse, ProbeError> {
+    let started = Instant::now();
     let addr = format!("{}:{}", parsed.host, parsed.port);
     let request = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: */*\r\nConnection: close\r\n\r\n",
@@ -441,40 +442,44 @@ fn probe_single_get(
         });
     }
 
-    let stream = TcpStream::connect_timeout(&resolved, config.timeout)
+    // Charge resolution, connection and the entire response to this attempt.
+    // A socket timeout alone restarts on every successful partial read.
+    let remaining = || {
+        config
+            .timeout
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| request_timeout(config.timeout))
+    };
+    let mut stream = TcpStream::connect_timeout(&resolved, remaining()?)
         .map_err(|e| categorize_connect_error(e, config.timeout))?;
 
-    let _ = stream.set_read_timeout(Some(config.timeout));
-    let _ = stream.set_write_timeout(Some(config.timeout));
+    if matches!(parsed.scheme, Scheme::Https) {
+        return Err(ProbeError::TlsError {
+            detail: "HTTPS probing is not enabled in this build".to_string(),
+        });
+    }
 
+    let socket_error = |err| categorize_socket_error(err, config.timeout);
+    stream
+        .set_write_timeout(Some(remaining()?))
+        .map_err(socket_error)?;
+    stream.write_all(request.as_bytes()).map_err(socket_error)?;
+    stream.flush().map_err(socket_error)?;
     let mut response_buf = Vec::new();
-    (|| -> Result<RawResponse, ProbeError> {
-        if matches!(parsed.scheme, Scheme::Https) {
-            return Err(ProbeError::TlsError {
-                detail: "HTTPS probing is not enabled in this build".to_string(),
-            });
+    let mut chunk = [0_u8; 8192];
+    loop {
+        stream
+            .set_read_timeout(Some(remaining()?))
+            .map_err(socket_error)?;
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => response_buf.extend_from_slice(&chunk[..n]),
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(socket_error(err)),
         }
-
-        let mut stream = stream;
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|e| ProbeError::IoError {
-                detail: e.to_string(),
-            })?;
-        stream.flush().map_err(|e| ProbeError::IoError {
-            detail: e.to_string(),
-        })?;
-
-        stream
-            .read_to_end(&mut response_buf)
-            .map_err(|e| ProbeError::IoError {
-                detail: e.to_string(),
-            })?;
-
-        let _ = stream.shutdown(std::net::Shutdown::Both);
-
-        parse_http_response(&response_buf, capture_body)
-    })()
+    }
+    parse_http_response(&response_buf, capture_body)
 }
 
 /// Parse a raw HTTP response.
@@ -713,12 +718,26 @@ const fn is_retryable(err: &ProbeError) -> bool {
     )
 }
 
+fn request_timeout(timeout: Duration) -> ProbeError {
+    ProbeError::Timeout {
+        timeout_ms: u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+    }
+}
+
+fn categorize_socket_error(err: io::Error, timeout: Duration) -> ProbeError {
+    // Blocking sockets can report an expired SO_RCVTIMEO/SO_SNDTIMEO
+    // as WouldBlock on Unix and TimedOut on Windows.
+    match err.kind() {
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => request_timeout(timeout),
+        _ => ProbeError::IoError {
+            detail: err.to_string(),
+        },
+    }
+}
+
 fn categorize_connect_error(err: io::Error, timeout: Duration) -> ProbeError {
     match err.kind() {
-        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => ProbeError::Timeout {
-            #[allow(clippy::cast_possible_truncation)]
-            timeout_ms: timeout.as_millis() as u64,
-        },
+        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => request_timeout(timeout),
         io::ErrorKind::ConnectionRefused => ProbeError::ConnectionError {
             detail: "connection refused".to_string(),
         },
@@ -1441,6 +1460,41 @@ mod tests {
             ProbeError::Timeout { timeout_ms } => assert_eq!(timeout_ms, 5000),
             other => panic!("expected Timeout, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn socket_timeout_preserves_the_request_budget_and_other_io_errors() {
+        let timeout = Duration::from_millis(150);
+        for kind in [io::ErrorKind::WouldBlock, io::ErrorKind::TimedOut] {
+            let error = categorize_socket_error(kind.into(), timeout);
+            assert!(matches!(error, ProbeError::Timeout { timeout_ms: 150 }));
+            assert!(is_retryable(&error));
+        }
+        assert!(matches!(
+            categorize_socket_error(io::ErrorKind::BrokenPipe.into(), timeout),
+            ProbeError::IoError { .. }
+        ));
+    }
+
+    #[test]
+    fn probe_get_silent_listener_times_out_after_sending_request() {
+        // The kernel completes the TCP handshake and queues the request.
+        // Accept only after the probe returns, so no server sleep races it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/silent", listener.local_addr().unwrap());
+        let config = ProbeConfig {
+            timeout: Duration::from_millis(150),
+            retries: 0,
+            ..ProbeConfig::default()
+        };
+        let err = with_internal_probe_targets_allowed(|| probe_get(&url, &config)).unwrap_err();
+        assert!(matches!(err, ProbeError::Timeout { timeout_ms: 150 }));
+        assert_eq!(err.to_string(), "request timed out after 150ms");
+        listener.set_nonblocking(true).unwrap();
+        let (mut conn, _) = listener.accept().expect("completed handshake");
+        let mut request = [0_u8; 22];
+        conn.read_exact(&mut request).expect("queued request");
+        assert_eq!(&request, b"GET /silent HTTP/1.1\r\n");
     }
 
     #[test]

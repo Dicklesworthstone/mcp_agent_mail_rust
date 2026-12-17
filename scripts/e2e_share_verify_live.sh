@@ -7,6 +7,7 @@
 #   AM_E2E_FORCE_LEGACY=1 ./scripts/e2e_test.sh share_verify_live
 #
 # Coverage:
+# - Packaged loopback refusal (no connection); isolated TEST-NET-1 deployment
 # - Success path with local+remote+security checks
 # - Warning path (header misconfiguration) with strict/non-strict exit semantics
 # - Failure matrix: partial deploy, timeout, redirect loop, connection refused
@@ -14,6 +15,7 @@
 # - Compatibility wrapper behavior (validate_deploy.sh -> native verify-live)
 
 set -euo pipefail
+umask 077
 
 : "${AM_E2E_KEEP_TMP:=1}"
 
@@ -22,42 +24,86 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./e2e_lib.sh
 source "${SCRIPT_DIR}/e2e_lib.sh"
 
-e2e_init_artifacts
-e2e_banner "Share Deploy Verify-Live E2E Matrix"
-e2e_save_artifact "env_dump.txt" "$(e2e_dump_env 2>&1)"
-
 for cmd in python3 git; do
     if ! command -v "${cmd}" >/dev/null 2>&1; then
-        e2e_log "${cmd} not found; skipping suite"
-        e2e_skip "${cmd} required"
-        e2e_summary
-        exit 0
+        echo "share_verify_live requires ${cmd}" >&2
+        exit 1
     fi
 done
 
-AM_BIN="$(e2e_ensure_binary "am" | tail -n 1)"
-e2e_log "am binary: ${AM_BIN}"
-
-if ! "${AM_BIN}" share deploy verify-live --help >/dev/null 2>&1; then
-    e2e_log "verify-live subcommand unavailable in ${AM_BIN} (stale binary or build blockers)"
-    e2e_skip "am share deploy verify-live unavailable"
-    e2e_summary
-    exit 0
+# Resolve the CLI before isolating the network. Both the generated wrapper
+# and the direct invocations must exercise exactly the same executable.
+AM_BIN="${AM_VERIFY_LIVE_BIN:-}"
+if [[ -z "$AM_BIN" && -z "${AM_VERIFY_LIVE_SHA256:-}" ]]; then
+    AM_BIN="$(e2e_ensure_binary am | tail -n 1)"
+elif [[ "$AM_BIN" != /*/am || ! -x "$AM_BIN" || -z "${AM_VERIFY_LIVE_SHA256:-}" ]]; then
+    echo "Set AM_VERIFY_LIVE_BIN to an absolute am path and AM_VERIFY_LIVE_SHA256 to its release digest" >&2
+    exit 1
 fi
+bin_digest() {
+    python3 - "$AM_BIN" <<'PY'
+import hashlib, sys
+with open(sys.argv[1], "rb") as f:
+    h = hashlib.sha256()
+    for block in iter(lambda: f.read(1024 * 1024), b""):
+        h.update(block)
+    print(h.hexdigest())
+PY
+}
+AM_SHA256="$(bin_digest)"
+if [[ "${AM_VERIFY_LIVE_SHA256:-$AM_SHA256}" != "$AM_SHA256" ]]; then
+    echo "verify-live binary SHA-256 differs from the package pin" >&2
+    exit 1
+fi
+
+# The only positive deployment is a synthetic bundle in a disconnected
+# Linux network namespace. Never probe a caller-supplied host. Recheck the
+# topology even when the caller already provisioned the namespace.
+readonly FIXTURE_IP=192.0.2.1
+isolated_network() {
+    python3 - "$FIXTURE_IP" <<'PY'
+import json, socket, subprocess, sys
+if not sys.platform.startswith("linux") or socket.if_nameindex() != [(1, "lo")]:
+    sys.exit(1)
+addresses = json.loads(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "dev", "lo"]))
+if len(addresses) != 1 or "UP" not in addresses[0]["flags"]:
+    sys.exit(1)
+actual = {(a["local"], a["prefixlen"]) for a in addresses[0]["addr_info"]}
+sys.exit(actual != {("127.0.0.1", 8), (sys.argv[1], 32)})
+PY
+}
+network_ready=0
+if command -v ip >/dev/null && isolated_network; then
+    network_ready=1
+elif [[ "${1:-}" != --isolated ]] && command -v ip >/dev/null &&
+     unshare --user --map-root-user --net -- true 2>/dev/null; then
+    export AM_VERIFY_LIVE_BIN="$AM_BIN" AM_VERIFY_LIVE_SHA256="$AM_SHA256" E2E_SEED E2E_TIMESTAMP
+    exec unshare --user --map-root-user --net -- bash -es -- "$FIXTURE_IP" "${BASH_SOURCE[0]}" <<'BASH'
+ip link set lo up
+ip address add "$1/32" dev lo
+exec bash "$2" --isolated
+BASH
+fi
+
+e2e_init_artifacts
+e2e_banner "Share Deploy Verify-Live E2E Matrix"
+e2e_log "am binary: ${AM_BIN} ($AM_SHA256)"
 PATH="$(dirname "${AM_BIN}"):${PATH}"
 export PATH
+unset AM_VERIFY_LIVE_STRICT
 
 WORK="$(e2e_mktemp "e2e_share_verify_live")"
 DB_PATH="${WORK}/storage.sqlite3"
 STORAGE_ROOT="${WORK}/storage_root"
-mkdir -p "${STORAGE_ROOT}"
+mkdir -p "${STORAGE_ROOT}" "${WORK}/home"
 
 e2e_log "Workspace: ${WORK}"
 e2e_log "DB: ${DB_PATH}"
 e2e_log "Storage root: ${STORAGE_ROOT}"
 
 am_env() {
-    DATABASE_URL="sqlite:////${DB_PATH}" \
+    HOME="${WORK}/home" \
+    DATABASE_URL="sqlite:///${DB_PATH}" \
     STORAGE_ROOT="${STORAGE_ROOT}" \
     "$@"
 }
@@ -66,16 +112,6 @@ now_ms() {
     python3 - <<'PY'
 import time
 print(int(time.time() * 1000))
-PY
-}
-
-reserve_port() {
-    python3 - <<'PY'
-import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])
-s.close()
 PY
 }
 
@@ -97,6 +133,8 @@ if not raw:
     raise SystemExit("empty verify-live stdout")
 
 report = json.loads(raw)
+if report.get("schema_version") != "1.0.0":
+    raise SystemExit("unexpected verify-live schema version")
 
 required_top = ["schema_version", "generated_at", "url", "verdict", "stages", "summary", "config"]
 missing = [k for k in required_top if k not in report]
@@ -194,7 +232,7 @@ run_verify_live_case() {
         cmd+=("$@")
     fi
 
-    printf 'DATABASE_URL=%q STORAGE_ROOT=%q ' "sqlite:////${DB_PATH}" "${STORAGE_ROOT}" > "${case_dir}/command.txt"
+    printf 'HOME=%q DATABASE_URL=%q STORAGE_ROOT=%q ' "${WORK}/home" "sqlite:///${DB_PATH}" "${STORAGE_ROOT}" > "${case_dir}/command.txt"
     printf '%q ' "${cmd[@]}" >> "${case_dir}/command.txt"
     echo "" >> "${case_dir}/command.txt"
 
@@ -251,7 +289,7 @@ run_shell_case() {
     local started_ms ended_ms elapsed_ms rc
     started_ms="$(now_ms)"
     set +e
-    "$@" > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
+    am_env "$@" > "${case_dir}/stdout.txt" 2> "${case_dir}/stderr.txt"
     rc=$?
     set -e
     ended_ms="$(now_ms)"
@@ -270,17 +308,21 @@ cat > "${FIXTURE_SERVER}" <<'PY'
 #!/usr/bin/env python3
 import argparse
 import functools
+import pathlib
 import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
 
-class FixtureHandler(SimpleHTTPRequestHandler):
-    mode = "static"
-    header_profile = "none"
-    delay_ms = 0
+class FixtureServer(ThreadingHTTPServer):
+    def get_request(self):
+        request = super().get_request()
+        print("accepted", flush=True)
+        return request
 
+
+class FixtureHandler(SimpleHTTPRequestHandler):
     def end_headers(self):
-        profile = self.header_profile.lower()
+        profile = self.server.args.header_profile
         if profile == "full":
             self.send_header("Cross-Origin-Opener-Policy", "same-origin")
             self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
@@ -288,25 +330,25 @@ class FixtureHandler(SimpleHTTPRequestHandler):
             self.send_header("Strict-Transport-Security", "max-age=31536000")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
-        elif profile == "coop_only":
-            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         super().end_headers()
 
     def do_GET(self):
-        if self.mode == "redirect_loop":
+        print("GET", self.path, flush=True)
+        args = self.server.args
+        if args.mode == "redirect_loop":
             self.send_response(302)
             self.send_header("Location", "/loop")
             self.end_headers()
             return
 
-        if self.mode == "timeout" and self.delay_ms > 0:
-            time.sleep(self.delay_ms / 1000.0)
+        if args.mode == "timeout":
+            time.sleep(0.9)
 
-        if self.mode == "partial_manifest" and self.path.startswith("/manifest.json"):
+        if args.mode == "partial_manifest" and self.path == "/manifest.json":
             self.send_error(404, "manifest intentionally missing")
             return
 
-        if self.mode == "content_mismatch" and self.path in ("/", "/index.html"):
+        if args.mode == "content_mismatch" and self.path in ("/", "/index.html"):
             body = b"<!doctype html><html><body><main>remote-mismatch</main></body></html>"
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -321,80 +363,79 @@ class FixtureHandler(SimpleHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", required=True)
-    parser.add_argument("--port", required=True, type=int)
-    parser.add_argument("--mode", default="static")
-    parser.add_argument("--header-profile", default="none")
-    parser.add_argument("--delay-ms", default=0, type=int)
+    parser.add_argument("--address", required=True)
+    parser.add_argument("--port-file", required=True, type=pathlib.Path)
+    parser.add_argument("--mode", choices=("static", "timeout", "redirect_loop",
+                                           "partial_manifest", "content_mismatch"))
+    parser.add_argument("--header-profile", choices=("none", "full"))
     args = parser.parse_args()
 
     handler = functools.partial(FixtureHandler, directory=args.root)
-    handler.mode = args.mode
-    handler.header_profile = args.header_profile
-    handler.delay_ms = args.delay_ms
-
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
-    server.serve_forever()
+    with FixtureServer((args.address, 0), handler) as server:
+        server.args = args
+        args.port_file.write_text(f"{server.server_port}\n", encoding="ascii")
+        server.serve_forever()
 
 
 if __name__ == "__main__":
     main()
 PY
-chmod +x "${FIXTURE_SERVER}"
 
-_SERVER_PIDS=()
-
-cleanup_fixture_servers() {
-    local pid
-    for pid in "${_SERVER_PIDS[@]}"; do
-        if kill -0 "${pid}" 2>/dev/null; then
-            kill "${pid}" 2>/dev/null || true
-            sleep 0.1
-            kill -9 "${pid}" 2>/dev/null || true
-            wait "${pid}" 2>/dev/null || true
-        fi
-    done
+# Start in the parent shell so an interrupted run still owns the listener.
+fixture_pid=""
+cleanup_fixture() {
+    if [[ -n "$fixture_pid" ]]; then
+        kill "$fixture_pid" 2>/dev/null || true
+        wait "$fixture_pid" 2>/dev/null || true
+        fixture_pid=""
+    fi
 }
-trap cleanup_fixture_servers EXIT
+trap cleanup_fixture EXIT
 
 start_fixture_server() {
-    local case_id="$1"
-    local root_dir="$2"
-    local mode="$3"
-    local header_profile="$4"
-    local delay_ms="${5:-0}"
+    local case_id="$1" mode="$2" header_profile="$3" address="${4:-$FIXTURE_IP}"
     local case_dir="${E2E_ARTIFACT_DIR}/${case_id}"
+    local port_file="${WORK}/${case_id}.port" port
     mkdir -p "${case_dir}"
-
-    local port log_file pid
-    port="$(reserve_port)"
-    log_file="${case_dir}/fixture_server.log"
-
-    python3 "${FIXTURE_SERVER}" \
-        --root "${root_dir}" \
-        --port "${port}" \
-        --mode "${mode}" \
-        --header-profile "${header_profile}" \
-        --delay-ms "${delay_ms}" > "${log_file}" 2>&1 &
-    pid=$!
-    _SERVER_PIDS+=("${pid}")
-
-    if ! e2e_wait_port 127.0.0.1 "${port}" 8; then
-        e2e_fail "${case_id}: fixture server failed to start"
-        e2e_log "${case_id}: fixture log ${log_file}"
-        echo "${pid}|${port}|${log_file}"
-        return 1
+    if [[ "$address" != 127.0.0.1 && ( "$address" != "$FIXTURE_IP" || "$network_ready" != 1 ) ]]; then
+        echo "Refusing non-isolated fixture" >&2
+        exit 1
     fi
-
-    echo "${pid}|${port}|${log_file}"
+    fixture_log="${case_dir}/fixture_server.log"
+    python3 "${FIXTURE_SERVER}" --root "$BUNDLE_BASE" --address "$address" \
+        --port-file "$port_file" --mode "$mode" --header-profile "$header_profile" \
+        > "$fixture_log" 2>&1 &
+    fixture_pid=$!
+    # Do not open a readiness connection. A zero-accept negative control
+    # must distinguish a refused probe from a successful TCP connection.
+    local deadline=$((SECONDS + 8))
+    while (( SECONDS < deadline )) && kill -0 "$fixture_pid" 2>/dev/null; do
+        if [[ -s "$port_file" ]] && read -r port < "$port_file"; then
+            fixture_url="http://${address}:${port}"
+            return
+        fi
+        sleep 0.05
+    done
+    e2e_fail "${case_id}: fixture failed to listen, see $fixture_log"
+    e2e_summary
+    exit 1
 }
 
 stop_fixture_server() {
-    local pid="$1"
-    if kill -0 "${pid}" 2>/dev/null; then
-        kill "${pid}" 2>/dev/null || true
-        sleep 0.1
-        kill -9 "${pid}" 2>/dev/null || true
-        wait "${pid}" 2>/dev/null || true
+    if ! kill -0 "$fixture_pid" 2>/dev/null; then
+        e2e_fail "fixture exited before the end of the case"
+    fi
+    cleanup_fixture
+    if [[ "${1:-}" == no_connections ]]; then
+        if [[ -f "$fixture_log" && ! -s "$fixture_log" ]]; then
+            e2e_pass "listener accepted zero connections"
+        else
+            e2e_fail "unexpected listener activity in $fixture_log"
+        fi
+    elif grep -Fxq 'GET /' "$fixture_log" && grep -Fxq 'GET /manifest.json' "$fixture_log"; then
+        e2e_pass "fixture received root and manifest requests"
+    else
+        e2e_fail "missing fixture requests in $fixture_log"
     fi
 }
 
@@ -419,22 +460,14 @@ else
     exit 1
 fi
 
-DEPLOY_PASS="${WORK}/deploy_pass"
-cp -R "${BUNDLE_BASE}" "${DEPLOY_PASS}"
-
-DEPLOY_PARTIAL="${WORK}/deploy_partial"
-cp -R "${BUNDLE_BASE}" "${DEPLOY_PARTIAL}"
-rm -f "${DEPLOY_PARTIAL}/manifest.json"
-
-DEPLOY_MISMATCH="${WORK}/deploy_mismatch"
-cp -R "${BUNDLE_BASE}" "${DEPLOY_MISMATCH}"
-cat > "${DEPLOY_MISMATCH}/index.html" <<'HTML'
-<!doctype html><html><body><main>remote-mismatch</main></body></html>
-HTML
-
+# Leave the export intact. Only the local fail-fast input lacks a manifest.
 BUNDLE_FAILFAST="${WORK}/bundle_failfast"
-cp -R "${BUNDLE_BASE}" "${BUNDLE_FAILFAST}"
-rm -f "${BUNDLE_FAILFAST}/manifest.json"
+mkdir "$BUNDLE_FAILFAST"
+for entry in "$BUNDLE_BASE"/* "$BUNDLE_BASE"/.nojekyll; do
+    if [[ "${entry##*/}" != manifest.json ]]; then
+        cp -R "$entry" "$BUNDLE_FAILFAST/"
+    fi
+done
 
 # Tooling is generated at the bundle's repository root, including when TMPDIR
 # is nested under the source checkout.
@@ -445,22 +478,53 @@ VALIDATE_SCRIPT="${WORK}/scripts/validate_deploy.sh"
 e2e_assert_file_exists "validate_deploy.sh generated" "${VALIDATE_SCRIPT}"
 
 CASE_IDS=()
+case_failures=0
+finish_case() {
+    if (( ${#CASE_IDS[@]} > 0 )); then
+        local dir="$E2E_ARTIFACT_DIR/${CASE_IDS[-1]}"
+        if (( _E2E_FAIL == case_failures )); then
+            echo pass > "$dir/status.txt"
+        else
+            echo fail > "$dir/status.txt"
+        fi
+    fi
+}
 record_case() {
+    finish_case
+    case_failures=$_E2E_FAIL
     CASE_IDS+=("$1")
 }
 
+# Both controls run even where namespace creation is unavailable.
+e2e_case_banner "case_00_loopback_denied: packaged CLI rejects a listening private target"
+record_case case_00_loopback_denied
+start_fixture_server case_00_loopback_denied static full 127.0.0.1
+run_verify_live_case case_00_loopback_denied 1 "$fixture_url" "$BUNDLE_BASE" --retries 0
+assert_report_condition case_00_loopback_denied "root and manifest rejected by address policy" \
+    "r['verdict']=='fail' and r['stages']['remote']['ran'] and [c['id'] for c in r['stages']['remote']['checks'] if not c['passed'] and c['severity']=='error' and 'probing private/internal address 127.0.0.1 is not allowed' in c['message']] == ['remote.root', 'remote.manifest']"
+stop_fixture_server no_connections
+
+e2e_case_banner "case_09_fail_fast_local: local error short-circuits remote stage"
+record_case case_09_fail_fast_local
+start_fixture_server case_09_fail_fast_local static full 127.0.0.1
+run_verify_live_case case_09_fail_fast_local 1 "$fixture_url" "$BUNDLE_FAILFAST" --fail-fast --retries 0
+assert_report_condition case_09_fail_fast_local "local manifest error stops before remote probes" \
+    "r['verdict']=='fail' and r['stages']['local']['ran'] and not r['stages']['remote']['ran'] and not r['stages']['remote']['checks'] and any(not c['passed'] and c['severity']=='error' and 'manifest' in c['id'] for c in r['stages']['local']['checks'])"
+stop_fixture_server no_connections
+
+run_isolated_cases() {
 # ---------------------------------------------------------------------------
 # Case 1: Happy path (pass)
 # ---------------------------------------------------------------------------
 
 e2e_case_banner "case_01_pass: full checks pass (local + remote + security)"
 record_case "case_01_pass"
-IFS='|' read -r pid port _log < <(start_fixture_server "case_01_pass" "${DEPLOY_PASS}" "static" "full" "0")
-run_verify_live_case "case_01_pass" 0 "http://127.0.0.1:${port}" "${BUNDLE_BASE}" --security --retries 0
+start_fixture_server case_01_pass static full
+run_verify_live_case "case_01_pass" 0 "$fixture_url" "${BUNDLE_BASE}" --security --retries 0
 assert_report_condition "case_01_pass" "case_01_pass verdict=pass" "r['verdict'] == 'pass'"
-assert_report_condition "case_01_pass" "case_01_pass security stage ran" "r['stages']['security']['ran'] is True"
+assert_report_condition "case_01_pass" "case_01_pass security checks passed" "r['stages']['security']['ran'] and len(r['stages']['security']['checks']) >= 6 and all(c['passed'] for c in r['stages']['security']['checks'])"
 assert_report_condition "case_01_pass" "case_01_pass remote.content_match passed" "any((c['id']=='remote.content_match' and c['passed']) for c in r['stages']['remote']['checks'])"
-stop_fixture_server "${pid}"
+stop_fixture_server
 
 # ---------------------------------------------------------------------------
 # Case 2: Missing COOP/COEP headers (warn, non-strict)
@@ -468,12 +532,13 @@ stop_fixture_server "${pid}"
 
 e2e_case_banner "case_02_warn_headers: warning verdict returns exit 0 without --strict"
 record_case "case_02_warn_headers"
-IFS='|' read -r pid port _log < <(start_fixture_server "case_02_warn_headers" "${DEPLOY_PASS}" "static" "none" "0")
-run_verify_live_case "case_02_warn_headers" 0 "http://127.0.0.1:${port}" "${BUNDLE_BASE}" --retries 0
+start_fixture_server case_02_warn_headers static none
+run_verify_live_case "case_02_warn_headers" 0 "$fixture_url" "${BUNDLE_BASE}" --retries 0
 assert_report_condition "case_02_warn_headers" "case_02_warn_headers verdict=warn" "r['verdict'] == 'warn'"
 assert_report_condition "case_02_warn_headers" "case_02_warn_headers has warning failures" "r['summary']['warnings'] >= 2"
 assert_report_condition "case_02_warn_headers" "case_02_warn_headers COOP check failed" "any((c['id']=='remote.coop' and (not c['passed']) and c['severity']=='warning') for c in r['stages']['remote']['checks'])"
 assert_report_condition "case_02_warn_headers" "case_02_warn_headers COEP check failed" "any((c['id']=='remote.coep' and (not c['passed']) and c['severity']=='warning') for c in r['stages']['remote']['checks'])"
+stop_fixture_server
 
 # ---------------------------------------------------------------------------
 # Case 3: Missing COOP/COEP headers (warn + strict => exit 1)
@@ -481,10 +546,11 @@ assert_report_condition "case_02_warn_headers" "case_02_warn_headers COEP check 
 
 e2e_case_banner "case_03_warn_headers_strict: warning verdict exits 1 with --strict"
 record_case "case_03_warn_headers_strict"
-run_verify_live_case "case_03_warn_headers_strict" 1 "http://127.0.0.1:${port}" "${BUNDLE_BASE}" --strict --retries 0
+start_fixture_server case_03_warn_headers_strict static none
+run_verify_live_case "case_03_warn_headers_strict" 1 "$fixture_url" "${BUNDLE_BASE}" --strict --retries 0
 assert_report_condition "case_03_warn_headers_strict" "case_03_warn_headers_strict verdict=warn" "r['verdict'] == 'warn'"
 assert_report_condition "case_03_warn_headers_strict" "case_03_warn_headers_strict config.strict=true" "r['config']['strict'] is True"
-stop_fixture_server "${pid}"
+stop_fixture_server
 
 # ---------------------------------------------------------------------------
 # Case 4: Partial deploy missing manifest (error)
@@ -492,11 +558,11 @@ stop_fixture_server "${pid}"
 
 e2e_case_banner "case_04_partial_missing_manifest: remote error yields exit 1"
 record_case "case_04_partial_missing_manifest"
-IFS='|' read -r pid port _log < <(start_fixture_server "case_04_partial_missing_manifest" "${DEPLOY_PARTIAL}" "partial_manifest" "full" "0")
-run_verify_live_case "case_04_partial_missing_manifest" 1 "http://127.0.0.1:${port}" "${BUNDLE_BASE}" --retries 0
+start_fixture_server case_04_partial_missing_manifest partial_manifest full
+run_verify_live_case "case_04_partial_missing_manifest" 1 "$fixture_url" "${BUNDLE_BASE}" --retries 0
 assert_report_condition "case_04_partial_missing_manifest" "case_04_partial_missing_manifest verdict=fail" "r['verdict'] == 'fail'"
-assert_report_condition "case_04_partial_missing_manifest" "case_04_partial_missing_manifest remote.manifest failed as error" "any((c['id']=='remote.manifest' and (not c['passed']) and c['severity']=='error') for c in r['stages']['remote']['checks'])"
-stop_fixture_server "${pid}"
+assert_report_condition "case_04_partial_missing_manifest" "case_04_partial_missing_manifest remote.manifest failed as error" "any((c['id']=='remote.manifest' and (not c['passed']) and c['severity']=='error' and c.get('http_status')==404) for c in r['stages']['remote']['checks'])"
+stop_fixture_server
 
 # ---------------------------------------------------------------------------
 # Case 5: Content mismatch (warning)
@@ -504,11 +570,11 @@ stop_fixture_server "${pid}"
 
 e2e_case_banner "case_05_content_mismatch: checksum mismatch produces warning"
 record_case "case_05_content_mismatch"
-IFS='|' read -r pid port _log < <(start_fixture_server "case_05_content_mismatch" "${DEPLOY_MISMATCH}" "content_mismatch" "full" "0")
-run_verify_live_case "case_05_content_mismatch" 0 "http://127.0.0.1:${port}" "${BUNDLE_BASE}" --retries 0
+start_fixture_server case_05_content_mismatch content_mismatch full
+run_verify_live_case "case_05_content_mismatch" 0 "$fixture_url" "${BUNDLE_BASE}" --retries 0
 assert_report_condition "case_05_content_mismatch" "case_05_content_mismatch verdict=warn" "r['verdict'] == 'warn'"
 assert_report_condition "case_05_content_mismatch" "case_05_content_mismatch remote.content_match failed warning" "any((c['id']=='remote.content_match' and (not c['passed']) and c['severity']=='warning') for c in r['stages']['remote']['checks'])"
-stop_fixture_server "${pid}"
+stop_fixture_server
 
 # ---------------------------------------------------------------------------
 # Case 6: Timeout failure
@@ -516,11 +582,11 @@ stop_fixture_server "${pid}"
 
 e2e_case_banner "case_06_timeout: low timeout + slow server fails probes"
 record_case "case_06_timeout"
-IFS='|' read -r pid port _log < <(start_fixture_server "case_06_timeout" "${DEPLOY_PASS}" "timeout" "full" "900")
-run_verify_live_case "case_06_timeout" 1 "http://127.0.0.1:${port}" "${BUNDLE_BASE}" --timeout 150 --retries 0 --retry-delay 0
+start_fixture_server case_06_timeout timeout full
+run_verify_live_case "case_06_timeout" 1 "$fixture_url" "${BUNDLE_BASE}" --timeout 150 --retries 0 --retry-delay 0
 assert_report_condition "case_06_timeout" "case_06_timeout verdict=fail" "r['verdict'] == 'fail'"
-assert_report_condition "case_06_timeout" "case_06_timeout remote.root timeout message" "any((c['id']=='remote.root' and (not c['passed']) and ('timed out' in c['message'])) for c in r['stages']['remote']['checks'])"
-stop_fixture_server "${pid}"
+assert_report_condition "case_06_timeout" "case_06_timeout remote.root timeout message" "any(c['id']=='remote.root' and not c['passed'] and c['message']=='request timed out after 150ms' for c in r['stages']['remote']['checks'])"
+stop_fixture_server
 
 # ---------------------------------------------------------------------------
 # Case 7: Redirect loop failure
@@ -528,11 +594,12 @@ stop_fixture_server "${pid}"
 
 e2e_case_banner "case_07_redirect_loop: redirect loop is surfaced as failure"
 record_case "case_07_redirect_loop"
-IFS='|' read -r pid port _log < <(start_fixture_server "case_07_redirect_loop" "${DEPLOY_PASS}" "redirect_loop" "none" "0")
-run_verify_live_case "case_07_redirect_loop" 1 "http://127.0.0.1:${port}" "${BUNDLE_BASE}" --retries 0
+start_fixture_server case_07_redirect_loop redirect_loop none
+run_verify_live_case "case_07_redirect_loop" 1 "$fixture_url" "${BUNDLE_BASE}" --retries 0
 assert_report_condition "case_07_redirect_loop" "case_07_redirect_loop verdict=fail" "r['verdict'] == 'fail'"
 assert_report_condition "case_07_redirect_loop" "case_07_redirect_loop remote.root shows redirect error" "any((c['id']=='remote.root' and (not c['passed']) and ('redirect' in c['message'].lower())) for c in r['stages']['remote']['checks'])"
-stop_fixture_server "${pid}"
+stop_fixture_server
+assert_case_output_contains case_07_redirect_loop "redirect destination was requested" fixture_server.log "GET /loop"
 
 # ---------------------------------------------------------------------------
 # Case 8: Connection refused failure
@@ -540,22 +607,10 @@ stop_fixture_server "${pid}"
 
 e2e_case_banner "case_08_connection_refused: unreachable host fails"
 record_case "case_08_connection_refused"
-UNUSED_PORT="$(reserve_port)"
-run_verify_live_case "case_08_connection_refused" 1 "http://127.0.0.1:${UNUSED_PORT}" "${BUNDLE_BASE}" --timeout 200 --retries 0
+# Reuse the listener just closed in this private namespace.
+run_verify_live_case "case_08_connection_refused" 1 "$fixture_url" "${BUNDLE_BASE}" --timeout 200 --retries 0
 assert_report_condition "case_08_connection_refused" "case_08_connection_refused verdict=fail" "r['verdict'] == 'fail'"
-assert_report_condition "case_08_connection_refused" "case_08_connection_refused remote.root connection error" "any((c['id']=='remote.root' and (not c['passed']) and ('connection' in c['message'].lower())) for c in r['stages']['remote']['checks'])"
-
-# ---------------------------------------------------------------------------
-# Case 9: Fail-fast short-circuit on local errors
-# ---------------------------------------------------------------------------
-
-e2e_case_banner "case_09_fail_fast_local: local error short-circuits remote stage"
-record_case "case_09_fail_fast_local"
-UNUSED_PORT="$(reserve_port)"
-run_verify_live_case "case_09_fail_fast_local" 1 "http://127.0.0.1:${UNUSED_PORT}" "${BUNDLE_FAILFAST}" --fail-fast --retries 0
-assert_report_condition "case_09_fail_fast_local" "case_09_fail_fast_local local stage ran" "r['stages']['local']['ran'] is True"
-assert_report_condition "case_09_fail_fast_local" "case_09_fail_fast_local remote stage skipped" "r['stages']['remote']['ran'] is False"
-assert_report_condition "case_09_fail_fast_local" "case_09_fail_fast_local has local error check" "any(((not c['passed']) and c['severity']=='error') for c in r['stages']['local']['checks'])"
+assert_report_condition "case_08_connection_refused" "remote.root reports TCP refusal" "any(c['id']=='remote.root' and not c['passed'] and 'connection refused' in c['message'].lower() for c in r['stages']['remote']['checks'])"
 
 # ---------------------------------------------------------------------------
 # Case 10: Compatibility wrapper delegates to native verify-live
@@ -563,11 +618,11 @@ assert_report_condition "case_09_fail_fast_local" "case_09_fail_fast_local has l
 
 e2e_case_banner "case_10_wrapper_delegate: validate_deploy.sh delegates to native command"
 record_case "case_10_wrapper_delegate"
-IFS='|' read -r pid port _log < <(start_fixture_server "case_10_wrapper_delegate" "${DEPLOY_PASS}" "static" "full" "0")
-run_shell_case "case_10_wrapper_delegate" 0 bash "${VALIDATE_SCRIPT}" "${BUNDLE_BASE}" "http://127.0.0.1:${port}"
+start_fixture_server case_10_wrapper_delegate static full
+run_shell_case "case_10_wrapper_delegate" 0 bash "${VALIDATE_SCRIPT}" "${BUNDLE_BASE}" "$fixture_url"
 assert_case_output_contains "case_10_wrapper_delegate" "case_10_wrapper_delegate shows delegation line" "stdout.txt" "Delegating to native command:"
 assert_case_output_contains "case_10_wrapper_delegate" "case_10_wrapper_delegate invokes verify-live" "stdout.txt" "verify-live:"
-stop_fixture_server "${pid}"
+stop_fixture_server
 
 # ---------------------------------------------------------------------------
 # Case 11: Compatibility wrapper strict passthrough
@@ -575,29 +630,48 @@ stop_fixture_server "${pid}"
 
 e2e_case_banner "case_11_wrapper_strict: AM_VERIFY_LIVE_STRICT maps to native --strict"
 record_case "case_11_wrapper_strict"
-IFS='|' read -r pid port _log < <(start_fixture_server "case_11_wrapper_strict" "${DEPLOY_PASS}" "static" "none" "0")
-run_shell_case "case_11_wrapper_strict" 1 env AM_VERIFY_LIVE_STRICT=1 bash "${VALIDATE_SCRIPT}" "${BUNDLE_BASE}" "http://127.0.0.1:${port}"
+start_fixture_server case_11_wrapper_strict static none
+run_shell_case "case_11_wrapper_strict" 1 env AM_VERIFY_LIVE_STRICT=1 bash "${VALIDATE_SCRIPT}" "${BUNDLE_BASE}" "$fixture_url"
 assert_case_output_contains "case_11_wrapper_strict" "case_11_wrapper_strict shows delegation line" "stdout.txt" "Delegating to native command:"
 assert_case_output_contains "case_11_wrapper_strict" "case_11_wrapper_strict still runs verify-live" "stdout.txt" "verify-live:"
-stop_fixture_server "${pid}"
+assert_case_output_contains case_11_wrapper_strict "wrapper forwards --strict" stdout.txt "--strict"
+assert_case_output_contains case_11_wrapper_strict "wrapper reports actual COOP warning" stdout.txt "[WARN] remote.coop"
+stop_fixture_server
+}
+
+if (( network_ready )); then
+    run_isolated_cases
+    finish_case
+else
+    finish_case
+    e2e_fail "10 deployment cases unrun. Provide an isolated Linux network as in docs/SPEC-verify-live-contract.md"
+fi
+if [[ "$(bin_digest)" != "$AM_SHA256" ]]; then
+    e2e_fail "am changed during verify-live"
+fi
 
 # ---------------------------------------------------------------------------
 # Matrix summary artifact
 # ---------------------------------------------------------------------------
 
-python3 - "${E2E_ARTIFACT_DIR}" "${CASE_IDS[@]}" > "${E2E_ARTIFACT_DIR}/verify_live_matrix.json" <<'PY'
+python3 - "${E2E_ARTIFACT_DIR}" "$AM_SHA256" "$BUNDLE_BASE" "$E2E_SEED" \
+    "$(git -C "$E2E_PROJECT_ROOT" rev-parse HEAD)" "${CASE_IDS[@]}" > "${E2E_ARTIFACT_DIR}/verify_live_matrix.json" <<'PY'
+import hashlib
 import json
 import pathlib
+import platform
 import sys
 
 root = pathlib.Path(sys.argv[1])
-cases = sys.argv[2:]
+binary_digest, bundle, seed, revision = sys.argv[2:6]
+cases = sys.argv[6:]
 rows = []
 
 for case_id in cases:
     case_dir = root / case_id
     row = {
         "case_id": case_id,
+        "status": (case_dir / "status.txt").read_text().strip(),
         "exit_code": None,
         "expected_exit_code": None,
         "elapsed_ms": None,
@@ -624,7 +698,16 @@ for case_id in cases:
 
     rows.append(row)
 
-print(json.dumps({"suite": "share_verify_live", "cases": rows}, indent=2, sort_keys=True))
+totals = {key: sum(row["status"] == key for row in rows) for key in ("pass", "fail")}
+totals["unrun"] = 12 - len(set(cases))
+print(json.dumps({
+    "suite": "share_verify_live", "cases": rows, "totals": totals,
+    "am_sha256": binary_digest, "harness_revision": revision, "seed": seed,
+    "platform": platform.platform(),
+    "manifest_sha256": hashlib.sha256((pathlib.Path(bundle) / "manifest.json").read_bytes()).hexdigest(),
+}, indent=2, sort_keys=True))
+if len(cases) != len(set(cases)) or len(cases) not in (2, 12):
+    sys.exit("Incomplete or duplicate verify-live cases")
 PY
 
 e2e_summary
