@@ -55,6 +55,36 @@ python3 -B scripts/check_stdio_mailbox.py --identity "$(command -v mcp-agent-mai
 python3 -B scripts/check_stdio_mailbox.py --identity "$(command -v am)" serve-stdio
 ```
 
+### Verify notification privacy and background work
+
+On Linux, run the following against the same trusted CLI build. Each run
+uses private SQLite and Git stores. The HTTP run binds an authenticated
+loopback listener and shuts it down through its own terminal.
+
+```bash
+AM_EXPECT_BINARY_SHA256="$am_sha256" python3 -B scripts/check_stdio_mailbox.py --signals "$(command -v am)" serve-stdio
+AM_EXPECT_BINARY_SHA256="$am_sha256" python3 -B scripts/check_stdio_mailbox.py --signals "$(command -v am)" serve-http
+```
+
+The first five cases check default-off notifications, optional metadata,
+debounce and a change of settings on restart. Only To and CC may appear
+in public receipts and signal files. Previewing an inbox or reading a
+limited page must leave its signal intact. A complete drain clears that
+agent's signal without erasing earlier delivery receipts. The existing
+`--full` transport checks also run the debounce and receipt privacy case.
+
+The worker case enables the ACK scanner, metrics emitter and reservation
+cleanup in private child processes. These workers default to off on both
+transports. The probe checks thread counts, actual overdue grants,
+conflicting leases, persisted send counts and restart behavior. For stdio,
+the escalation case checks quota warnings and uses recorded ACK cutoffs
+to verify two complete scans before release and another after recovery.
+The HTTP console suppresses tracing, so that case checks persisted effects
+only. The final case stages a synthetic pending ACK and omits lease files from a private
+copy. It waits through the 30-second grant grace period for idle repair
+with destructive retention disabled and ATC in shadow mode. Inspect each
+JSON line's `status` and `reason`. Any failed case returns a nonzero exit.
+
 ### Preserve a recoverable mailbox
 
 Use a consistent SQLite snapshot of the database resolved from `DATABASE_URL`

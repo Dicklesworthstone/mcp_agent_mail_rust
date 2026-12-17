@@ -1047,6 +1047,30 @@ fn build_server_with_startup_workers(
         .build()
 }
 
+// Every transport reaches this point only after mailbox migrations. Each
+// optional worker checks its own flag, independently of archive retention.
+fn start_mailbox_workers(config: &mcp_agent_mail_core::Config) {
+    cleanup::start(config);
+    ack_ttl::start(config);
+    tool_metrics::start(config);
+    retention::start(config);
+}
+
+fn request_mailbox_workers_shutdown() {
+    retention::request_shutdown();
+    tool_metrics::request_shutdown();
+    ack_ttl::request_shutdown();
+    cleanup::request_shutdown();
+}
+
+fn shutdown_mailbox_workers() {
+    request_mailbox_workers_shutdown();
+    retention::shutdown();
+    tool_metrics::shutdown();
+    ack_ttl::shutdown();
+    cleanup::shutdown();
+}
+
 fn shutdown_runtime_services(config: &mcp_agent_mail_core::Config) {
     tracing::info!("server transport exited; performing graceful shutdown of background services");
     // Let independent sleepers stop while earlier services drain. Keep every
@@ -1054,11 +1078,11 @@ fn shutdown_runtime_services(config: &mcp_agent_mail_core::Config) {
     integrity_guard::request_shutdown();
     disk_monitor::request_shutdown();
     maintenance::request_shutdown();
-    retention::request_shutdown();
+    request_mailbox_workers_shutdown();
     stop_atc_operator_runtime();
     integrity_guard::shutdown();
     disk_monitor::shutdown();
-    retention::shutdown();
+    shutdown_mailbox_workers();
     maintenance::shutdown();
     shutdown_archive_write_queues();
     // A sync interrupted by exit would leave `.git/index.lock` behind.
@@ -2276,7 +2300,7 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     maintenance::start(config);
     start_archive_write_queues(config);
     retention::anchor_settled_writes();
-    retention::start(config);
+    start_mailbox_workers(config);
 
     // Initialize the Air Traffic Controller engine for proactive agent coordination.
     atc::init_global_atc(config);
@@ -2311,12 +2335,7 @@ pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io
     {
         tracing::info!("stdio loop exited; performing graceful shutdown of background services");
         startup_scope.workers.shutdown();
-        stop_atc_operator_runtime();
-        integrity_guard::shutdown();
-        disk_monitor::shutdown();
-        retention::shutdown();
-        maintenance::shutdown();
-        shutdown_archive_write_queues();
+        shutdown_runtime_services(config);
         Ok(())
     }
 }
@@ -4335,10 +4354,7 @@ fn start_tui_non_db_background_workers(config: &mcp_agent_mail_core::Config) {
 
 fn start_tui_db_background_workers(config: &mcp_agent_mail_core::Config, workers: &StartupWorkers) {
     init_search_bridge(config, workers);
-    cleanup::start(config);
-    ack_ttl::start(config);
-    tool_metrics::start(config);
-    retention::start(config);
+    start_mailbox_workers(config);
     maintenance::start(config);
     if config.integrity_check_on_startup {
         integrity_guard::defer_next_proactive_backup();
@@ -4812,10 +4828,7 @@ fn run_http_supervised(
     atc::init_global_atc(config);
     start_atc_operator_runtime(config);
 
-    cleanup::start(config);
-    ack_ttl::start(config);
-    tool_metrics::start(config);
-    retention::start(config);
+    start_mailbox_workers(config);
     maintenance::start(config);
     integrity_guard::start(config);
     disk_monitor::start(config);
@@ -4831,10 +4844,7 @@ fn run_http_supervised(
     clear_startup_readiness_fast_path();
 
     startup_scope.workers.shutdown();
-    retention::shutdown();
-    tool_metrics::shutdown();
-    ack_ttl::shutdown();
-    cleanup::shutdown();
+    shutdown_mailbox_workers();
     integrity_guard::shutdown();
     disk_monitor::shutdown();
     maintenance::shutdown();
@@ -5016,10 +5026,7 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
         startup_scope.workers.shutdown();
         drop(http_runtime);
 
-        retention::shutdown();
-        tool_metrics::shutdown();
-        ack_ttl::shutdown();
-        cleanup::shutdown();
+        shutdown_mailbox_workers();
         integrity_guard::shutdown();
         disk_monitor::shutdown();
         maintenance::shutdown();
@@ -5053,10 +5060,7 @@ fn run_http_with_tui_prepared(startup: PreparedHttpStartup) -> std::io::Result<(
 
     // Shutdown background workers
     set_tui_state_handle(None);
-    retention::shutdown();
-    tool_metrics::shutdown();
-    ack_ttl::shutdown();
-    cleanup::shutdown();
+    shutdown_mailbox_workers();
     integrity_guard::shutdown();
     disk_monitor::shutdown();
     maintenance::shutdown();
@@ -23576,6 +23580,9 @@ mod tests {
                         "integrity-guard",
                         "disk-monitor",
                         "archive-mainten",
+                        "file-res-cleanu",
+                        "ack-ttl-scan",
+                        "tool-metrics-em",
                         "retention-quota",
                         "active-lease",
                         "degraded-acknow",
@@ -23599,17 +23606,36 @@ mod tests {
         if run_prepared_http_test_in_child(TEST) {
             return;
         }
-        let config = prepared_http_test_config();
+        let mut config = prepared_http_test_config();
+        config.retention_report_enabled = false;
+        config.file_reservations_cleanup_enabled = false;
+        config.ack_ttl_enabled = false;
+        config.tool_metrics_emit_enabled = false;
+        let mut enabled = config.clone();
+        enabled.file_reservations_cleanup_enabled = true;
+        enabled.ack_ttl_enabled = true;
+        enabled.tool_metrics_emit_enabled = true;
         let _cleanup = StopServices(&config);
         integrity_guard::start(&config);
         disk_monitor::start(&config);
         maintenance::start(&config);
-        retention::start(&config);
+        start_mailbox_workers(&config);
         let deadline = Instant::now() + Duration::from_secs(5);
         while live_services().len() != 8 {
             assert!(
                 Instant::now() < deadline,
                 "all eight real service workers must start"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        start_mailbox_workers(&enabled);
+        start_mailbox_workers(&enabled);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while live_services().len() != 11 {
+            assert!(
+                Instant::now() < deadline,
+                "each opt-in worker must start exactly once with retention reports off"
             );
             std::thread::sleep(Duration::from_millis(5));
         }

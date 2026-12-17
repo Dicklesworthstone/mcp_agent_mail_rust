@@ -90,12 +90,17 @@ pub fn start(config: &Config) {
     drop(worker);
 }
 
-/// Signal the worker to stop.
-pub fn shutdown() {
+pub(super) fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::Release);
+}
+
+/// Signal the worker to stop and join any in-flight scan.
+pub fn shutdown() {
     let mut worker = WORKER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A concurrent start clears the flag under this same lock.
+    request_shutdown();
     if let Some(handle) = worker.take() {
         let _ = handle.join();
     }
@@ -305,6 +310,14 @@ fn run_ack_ttl_slice(
     let continuation = page
         .continuation_after(consumed)
         .map_err(|error| error.to_string())?;
+    tracing::debug!(
+        event = "ack_ttl_page",
+        overdue_before_us = page.overdue_before_ts(),
+        scanned,
+        consumed,
+        lap_incomplete = continuation.is_some(),
+        "ACK scan progress"
+    );
     state.finish_page(continuation);
     // These counts describe this slice, not the size of the whole backlog.
     Ok((scanned, consumed))
@@ -1518,10 +1531,16 @@ mod tests {
         config.ack_ttl_seconds = 0;
         config.ack_escalation_enabled = false;
         let mut state = AckScanState::default();
+        // Count only the observation path on this worker thread. Grants
+        // have separate transactional reads, and fixture writes are over.
+        let tracker = std::sync::Arc::new(mcp_agent_mail_db::QueryTracker::new());
+        tracker.enable(None);
+        let _guard = mcp_agent_mail_db::set_active_tracker(tracker.clone());
         assert_eq!(
             run_ack_ttl_slice(&config, &pool, &mut state, || false, || false).unwrap(),
             (MAX_ACK_SCAN_PAGE_SIZE, 1)
         );
+        assert_eq!(tracker.snapshot().total, 1);
         assert!(state.cursor.is_some());
         assert_eq!(state.current.len(), 1);
         let mut processed = 1;
@@ -1533,6 +1552,7 @@ mod tests {
             assert!(consumed > 0);
             processed += consumed;
             slices += 1;
+            assert_eq!(tracker.snapshot().total, slices, "one query per slice");
             assert!(
                 slices <= 4,
                 "continuation must not restart from the first page"

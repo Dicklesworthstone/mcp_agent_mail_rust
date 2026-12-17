@@ -80,6 +80,17 @@ def record_startup(report, sample):
     phases = re.findall(rb'startup_phase_finished phase="([a-z-]{1,40})"', sample)
     report.setdefault("phases", []).append([phase.decode("ascii") for phase in phases])
     report.setdefault("console_signals", []).append(error_signals(sample))
+    if report["case"] == "escalation":
+        report.setdefault("console_events", []).append({
+            event: sample.count(f'event="{event}"'.encode()) for event in (
+                "ack_escalation_deferred", "ack_ttl_scan", "quota_exceeded", "ack_overdue")})
+        report["pages"] = [
+            dict(cutoff_us=int(cutoff), scanned=int(scanned), consumed=int(consumed),
+                 incomplete=incomplete == b"true")
+            for cutoff, scanned, consumed, incomplete in re.findall(
+                rb'event="ack_ttl_page" overdue_before_us=(\d{1,19}) scanned=(\d{1,6}) '
+                rb'consumed=(\d{1,6}) lap_incomplete=(true|false)\b', sample)
+        ]
     if report["case"] in REFUSALS:
         text = sample.lower()
         report["diagnosed"] = any(marker in text for marker in REFUSALS[report["case"]])
@@ -87,6 +98,22 @@ def record_startup(report, sample):
             b"doctor repair --yes", b"kill ", b"stop the process holding",
         ))
         report["reported_corruption"] = b"corrupt_no_lock" in text
+
+
+def record_workers(process, report):
+    if report.get("case") != "workers":
+        return
+    # Only inspect our child. Linux truncates thread names to 15 bytes.
+    counts = dict.fromkeys(("ack-ttl-scan", "tool-metrics-em", "file-res-cleanu",
+                            "active-lease-re", "degraded-acknow", "degraded-releas", "degraded-replay"), 0)
+    for entry in Path(f"/proc/{process.pid}/task").iterdir():
+        try:
+            name = (entry / "comm").read_text().strip()
+        except FileNotFoundError:
+            continue
+        if name in counts:
+            counts[name] += 1
+    report.setdefault("worker_counts", []).append(counts)
 
 
 @contextmanager
@@ -117,6 +144,7 @@ def stdio_exchange(command, project, env, report):
 
     try:
         yield exchange
+        record_workers(process, report)
     finally:
         # A preflight refusal can close the pipe before initialize is flushed.
         # Even when close retries that write, collect the actual exit and
@@ -222,6 +250,7 @@ def http_exchange(command, project, env, report, *, client_env=None):
 
     try:
         yield exchange
+        record_workers(process, report)
     finally:
         try:
             if process.poll() is None:
@@ -1082,6 +1111,348 @@ def check_signal(home, root, slug, message_id, report):
     raise AssertionError("missing delivery notification")
 
 
+PUBLIC_ROLES = {"RedStone": "to", "BlueBear": "cc"}
+BLIND = "PurpleCat"
+SIGNAL_CASES = ("signals-default", "signals-metadata", "signals-minimal", "signals-debounce", "signals-reload",
+                "workers", "escalation", "replay")
+
+
+def signal_path(root, slug, agent):
+    return root / "signals/projects" / slug / "agents" / (agent + ".signal")
+
+
+def check_public_receipt(receipt, root, slug, mid, signaled, acknowledged=()):
+    require(checked_message_id(receipt["message_id"]) == mid and receipt["persisted"] is True,
+            "wrong message receipt")
+    require(BLIND not in json.dumps(receipt), "blind recipient in public delivery receipt")
+    recipients = receipt["recipients"]
+    require(len(recipients) == len(PUBLIC_ROLES) and
+            {row["recipient"]: row["kind"] for row in recipients} == PUBLIC_ROLES, "public roles")
+    for row in recipients:
+        name = row["recipient"]
+        events = row["signal_receipts"]
+        require(row["persisted"] is True and row["signaled"] is (name in signaled)
+                and row["acknowledged"] is (name in acknowledged)
+                and bool(row["acknowledged_at"]) == (name in acknowledged)
+                and len(events) == int(name in signaled), "wrong receipt state")
+        if events:
+            path = signal_path(root, slug, name)
+            require(events[0]["delivery_route"] == "filesystem_signal" and events[0]["observed_at"]
+                    and events[0]["signal_path_digest"] == hashlib.sha256(str(path).encode()).hexdigest(),
+                    "signal receipt belongs to another target")
+
+
+def inspect_signals(home, root, expected, metadata):
+    paths = {signal_path(root, slug, agent) for slug, agent in expected}
+    require(set(home.rglob("*.signal")) == paths, "unexpected or missing recipient signal")
+    for (slug, name), mid in expected.items():
+        path = signal_path(root, slug, name)
+        require(path.is_file() and path.resolve() == path, "signal redirected")
+        value = json.loads(path.read_bytes())
+        require(isinstance(value.pop("timestamp"), str) and checked_message_id(value["message_id"]) == mid,
+                "signal identity")
+        wanted = dict(project=slug, agent=name, message_id=mid)
+        if metadata:
+            wanted["message"] = dict(id=mid, subject="Notice", importance="normal", **{"from": "GreenLake"})
+        require(value == wanted, "signal field disclosure or identity mismatch")
+
+
+def register_signal_projects(request, call, project):
+    catalog = read_catalog(request)
+    quiet = {"return_registration_token": False} if supports_suppression(catalog, "register_agent") else {}
+    other = project.parent / "sibling"
+    other.mkdir()
+    slugs = []
+    for path in (project, other):
+        slug = call("ensure_project", human_key=str(path))["slug"]
+        require(slug not in slugs, "projects collapsed")
+        slugs.append(slug)
+        for name in ("GreenLake", *PUBLIC_ROLES, BLIND):
+            call("register_agent", project_key=slug, program="codex-cli", model="test", name=name, **quiet)
+            call("set_contact_policy", project_key=slug, agent_name=name, policy="open")
+    return slugs
+
+
+def check_notifications(command, project, env, home, root, report):
+    case = report["case"]
+    enabled = case not in ("signals-default", "signals-reload")
+    metadata = case != "signals-minimal"
+    debounce = case == "signals-debounce"
+    if enabled:
+        env.update(NOTIFICATIONS_ENABLED="true", NOTIFICATIONS_SIGNALS_DIR=str(root / "signals"),
+                   NOTIFICATIONS_DEBOUNCE_MS="120000" if debounce else "0")
+    if not metadata:
+        env["NOTIFICATIONS_INCLUDE_METADATA"] = "false"
+    expected = {}
+
+    def receipt(call, slug, mid, signaled, acknowledged=()):
+        value = call("get_message_delivery_receipt", project_key=slug, message_id=mid)
+        check_public_receipt(value, root, slug, mid, signaled, acknowledged)
+        report["receipts"] = report.get("receipts", 0) + 1
+
+    def send(call, slug):
+        result = call("send_message", project_key=slug, sender_name="GreenLake", to=["RedStone"],
+                      cc=["BlueBear"], bcc=[BLIND], subject="Notice", body_md="private body", ack_required=True)
+        delivery, = result["deliveries"]
+        mid = checked_message_id(delivery["payload"]["id"])
+        emitted = set()
+        for name in PUBLIC_ROLES:
+            if enabled and (not debounce or (slug, name) not in expected):
+                expected[slug, name] = mid
+                emitted.add(name)
+        inspect_signals(home, root, expected, metadata)
+        receipt(call, slug, mid, emitted)
+        return mid
+
+    with session(command, project, env, report) as (request, call):
+        first, second = register_signal_projects(request, call, project)
+        original = send(call, first)
+        sibling = send(call, second)
+        require(original != sibling, "aliased deliveries")
+        report["signals_before_restart"] = len(expected)
+
+    public = set(PUBLIC_ROLES) if enabled else set()
+    if case == "signals-reload":
+        enabled = True
+        env.update(NOTIFICATIONS_ENABLED="true", NOTIFICATIONS_SIGNALS_DIR=str(root / "signals"),
+                   NOTIFICATIONS_DEBOUNCE_MS="0")
+    with session(command, project, env, report) as (_, call):
+        inspect_signals(home, root, expected, metadata)
+        newest = send(call, first)
+        target = dict(project_key=first, agent_name="RedStone")
+        for args, ids in ((dict(mark_read=False), [newest, original]), (dict(limit=1), [newest]),
+                          ({}, [newest, original])):
+            inbox = call("fetch_inbox", **target, **args)
+            require([checked_message_id(item["id"]) for item in inbox] == ids, "wrong inbox history")
+            if not args:
+                expected.pop((first, "RedStone"), None)
+            inspect_signals(home, root, expected, metadata)
+        # Reading is distinct from ACK. Clearing a file must not erase the
+        # immutable receipt or debounce another project's same-name agent.
+        receipt(call, first, original, public)
+        result = call("acknowledge_message", message_id=original, **target)
+        require(result["acknowledged"] is True, "missing ACK")
+        receipt(call, first, original, public, {"RedStone"})
+        receipt(call, second, sibling, public)
+        final = send(call, first)
+        for name in (*PUBLIC_ROLES, BLIND):
+            inbox = call("fetch_inbox", project_key=first, agent_name=name)
+            require([item["id"] for item in inbox] == [final, newest, original], "delivery history")
+            expected.pop((first, name), None)
+            inspect_signals(home, root, expected, metadata)
+        report["signals_after_drain"] = len(expected)
+
+
+def check_workers(command, project, env, root, report):
+    """Check real scanner effects and persistence after the child has exited."""
+    require(sys.platform == "linux", "worker proof requires Linux thread observations")
+    env.update(ACK_TTL_ENABLED="true", ACK_TTL_SECONDS="3", ACK_TTL_SCAN_INTERVAL_SECONDS="5",
+               ACK_ESCALATION_ENABLED="true", ACK_ESCALATION_MODE="file_reservation",
+               ACK_ESCALATION_CLAIM_TTL_SECONDS="300", FILE_RESERVATIONS_CLEANUP_ENABLED="true",
+               TOOL_METRICS_EMIT_ENABLED="true", TOOL_METRICS_EMIT_INTERVAL_SECONDS="5",
+               QUOTA_ENABLED="false", MESSAGES_RETENTION_DAYS="0")
+    with session(command, project, env, report) as (request, call):
+        pending, settled = register_signal_projects(request, call, project)
+        outstanding = []
+        for slug in (pending, settled):
+            result = call("send_message", project_key=slug, sender_name="GreenLake", to=["RedStone"],
+                          subject="Notice", body_md="private body", ack_required=True)
+            mid = checked_message_id(result["deliveries"][0]["payload"]["id"])
+            if slug == settled:
+                ack = call("acknowledge_message", project_key=slug, agent_name="RedStone", message_id=mid)
+                require(ack["acknowledged"] is True, "control ACK failed")
+            else:
+                outstanding.append(mid)
+        # Even if both sends missed the initial sweep, allow two full
+        # five-second intervals for cutoff advancement and publication.
+        time.sleep(11)
+
+    def evidence():
+        path = root / "storage.sqlite3"
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+            claims = db.execute("""
+                SELECT f.id, p.slug, a.name, f.path_pattern, f.reason, f.created_ts, f.expires_ts,
+                       f.revision, coalesce(r.released_ts, f.released_ts)
+                FROM file_reservations f JOIN projects p ON f.project_id=p.id
+                JOIN agents a ON a.id=f.agent_id AND a.project_id=p.id
+                LEFT JOIN file_reservation_releases r ON r.reservation_id=f.id
+            """).fetchall()
+            metrics = db.execute("""
+                SELECT max(calls), max(errors) FROM tool_metrics_snapshots WHERE tool_name='send_message'
+            """).fetchone() if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='tool_metrics_snapshots'").fetchone() else (None, None)
+            pending_rows = db.execute("""
+                SELECT m.id, m.created_ts, strftime('%Y/%m', m.created_ts/1000000, 'unixepoch')
+                FROM messages m JOIN message_recipients r ON r.message_id=m.id
+                WHERE m.ack_required=1 AND r.ack_ts IS NULL
+            """).fetchall()
+        report.setdefault("sweeps", []).append(dict(claims=len(claims), sends=metrics[0],
+            errors=metrics[1], outstanding=[row[0] for row in pending_rows]))
+        require([row[0] for row in pending_rows] == outstanding, "unexpected pending ACKs")
+        require(all(count == 1 for count in report["worker_counts"][-1].values()),
+                "missing or duplicate mailbox worker")
+        require(metrics == (2, 0), "missing or incorrect persisted tool counts")
+        require(len(claims) == 1, "missing or duplicate escalation")
+        _, created, month = pending_rows[0]
+        lid, slug, name, pattern, reason, granted, expires, revision, released = claims[0]
+        report["sweeps"][-1]["grant_after_us"] = granted - created
+        require((slug, name, pattern, reason) == (pending, "RedStone", f"agents/RedStone/inbox/{month}/*.md",
+                                                  "ack-overdue"), "escalated wrong identity")
+        require(granted - created >= 3_000_000 and expires - granted == 300_000_000
+                and revision == 1 and released is None, "grant timing or revision")
+        return checked_message_id(lid)
+
+    original = evidence()
+    with session(command, project, env, report) as (_, call):
+        inbox = call("fetch_inbox", project_key=pending, agent_name="RedStone", mark_read=False)
+        require([row["id"] for row in inbox] == outstanding, "pending ACK did not survive restart")
+        time.sleep(7)
+    require(evidence() == original, "restart replaced a covering lease")
+
+
+def check_scan_progress(report, released_us):
+    events, = report["console_events"]
+    require(events["ack_escalation_deferred"] >= 4 and events["quota_exceeded"] >= 2,
+            "missing repeated conflicts or quota warnings")
+    completed, consumed, cutoff = [], 0, None
+    for page in report["pages"]:
+        if cutoff is None:
+            cutoff = page["cutoff_us"]
+            require(not completed or cutoff > completed[-1][0], "scan cutoff did not advance")
+        require(cutoff == page["cutoff_us"] and 0 <= page["consumed"] <= page["scanned"],
+                "invalid scan continuation")
+        consumed += page["consumed"]
+        if not page["incomplete"]:
+            completed.append((cutoff, consumed))
+            consumed, cutoff = 0, None
+    # TTL is one second. Use the frozen cutoff, never a wall-clock estimate
+    # from the test harness, to place observations relative to release.
+    require(sum(ts + 1_000_000 < released_us and rows == 4 for ts, rows in completed) >= 2,
+            "two complete blocked scans required")
+    require(any(ts + 1_000_000 >= released_us and rows == 2 for ts, rows in completed),
+            "no complete recovery scan")
+
+
+def check_escalation(command, project, env, root, report):
+    """Exercise blocked scans, then settle only one project's ACK before release."""
+    env.update(ACK_TTL_ENABLED="true", ACK_TTL_SECONDS="1", ACK_TTL_SCAN_INTERVAL_SECONDS="5",
+               ACK_ESCALATION_ENABLED="true", ACK_ESCALATION_MODE="file_reservation",
+               ACK_ESCALATION_CLAIM_EXCLUSIVE="true", QUOTA_ENABLED="true", QUOTA_INBOX_LIMIT_COUNT="1",
+               RETENTION_REPORT_INTERVAL_SECONDS="5", MESSAGES_RETENTION_DAYS="0",
+               AM_ALLOW_DEBUG_STARTUP_LOGS="1",
+               RUST_LOG="error,mcp_agent_mail_server::ack_ttl=debug,maintenance=warn")
+    path = "agents/RedStone/inbox/**"
+    blockers, messages = {}, {}
+    with session(command, project, env, report) as (request, call):
+        first, second = register_signal_projects(request, call, project)
+        for slug in (first, second):
+            grant = call("file_reservation_paths", project_key=slug, agent_name="GreenLake",
+                         paths=[path], exclusive=True, ttl_seconds=300)
+            require(not grant["conflicts"], "fixture reservation conflict")
+            blockers[slug] = checked_message_id(grant["granted"][0]["id"])
+            messages[slug] = []
+            for _ in range(2):
+                result = call("send_message", project_key=slug, sender_name="GreenLake", to=["RedStone"],
+                              subject="Notice", body_md="private body", ack_required=True)
+                messages[slug].append(checked_message_id(result["deliveries"][0]["payload"]["id"]))
+        time.sleep(15)
+        for mid in messages[second]:
+            ack = call("acknowledge_message", project_key=second, agent_name="RedStone", message_id=mid)
+            require(ack["acknowledged"] is True, "failed to settle blocked recipient")
+        for slug, lid in blockers.items():
+            release = call("release_file_reservations", project_key=slug, agent_name="GreenLake",
+                           file_reservation_ids=[lid])
+            require(release["released"] == 1, "release did not target blocker")
+        time.sleep(7)
+
+    database = root / "storage.sqlite3"
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("""
+            SELECT p.slug, a.name, f.id, f.reason, f.created_ts, coalesce(r.released_ts, f.released_ts)
+            FROM file_reservations f JOIN projects p ON f.project_id=p.id
+            JOIN agents a ON f.agent_id=a.id AND a.project_id=p.id
+            LEFT JOIN file_reservation_releases r ON r.reservation_id=f.id ORDER BY f.id
+        """).fetchall()
+        pending = db.execute("""
+            SELECT message_id FROM message_recipients WHERE ack_ts IS NULL ORDER BY message_id
+        """).fetchall()
+    report.update(grants=len(rows), outstanding=[mid for mid, in pending])
+    require(report["outstanding"] == messages[first], "ACK crossed project boundary")
+    require(len(rows) == 3, "missing, duplicate or stale escalation after release")
+    for row, slug in zip(rows[:2], (first, second), strict=True):
+        require(row[:3] == (slug, "GreenLake", blockers[slug]) and row[5] is not None,
+                "lost or superseded blocking lease")
+    slug, holder, _, reason, created, released = rows[-1]
+    require((slug, holder, reason, released) == (first, "RedStone", "ack-overdue", None)
+            and created >= rows[0][5], "escalation bypassed a lease or revived an ACK")
+    if not uses_http(command):  # The HTTP test's interactive console suppresses tracing.
+        check_scan_progress(report, rows[0][5])
+
+
+def check_replay(command, project, env, root, report):
+    """Seed pending ACK and missing lease evidence on a stopped private copy."""
+    with session(command, project, env, report) as (request, call):
+        first, second = register_signal_projects(request, call, project)
+        messages = []
+        for slug in (first, second):
+            result = call("send_message", project_key=slug, sender_name="GreenLake", to=["RedStone"],
+                          subject="Notice", body_md="private body", ack_required=True)
+            messages.append(checked_message_id(result["deliveries"][0]["payload"]["id"]))
+        grant = call("file_reservation_paths", project_key=first, agent_name="RedStone",
+                     paths=[LEASE], exclusive=True, ttl_seconds=600)
+        lid = checked_message_id(grant["granted"][0]["id"])
+    leases = root / "projects" / first / "file_reservations"
+    original, = leases.glob(f"id-{lid}-g*.json")
+    expected = json.loads(original.read_bytes())
+    copy = root.parent / "replay"
+    shutil.copytree(root, copy, symlinks=True, ignore=shutil.ignore_patterns("file_reservations"))
+    repaired = copy / original.relative_to(root)
+    require(not repaired.exists(), "lease fixture already repaired")
+    # Record the unkeyed v1 journal exactly in writer order. This is a
+    # synthetic pending input, not proof of a live failed foreground write.
+    intent = dict(schema_version=1, kind="acknowledge_message_intent", created_ts=time.time_ns() // 1000,
+                  project_key=first, agent_name="RedStone", message_id=messages[0],
+                  failure=dict(stage="synthetic", error_detail="private fixture"))
+    checksum = hashlib.sha256(json.dumps(intent, separators=(",", ":")).encode()).hexdigest()
+    intent.update(intent_id=checksum[:16], content_sha256=checksum)
+    journal = copy / "degraded_intents/acknowledge_message.jsonl"
+    journal.parent.mkdir(exist_ok=True)
+    with journal.open("x") as stream:
+        stream.write(json.dumps(intent) + "\n")
+    database = copy / "storage.sqlite3"
+    env.update(STORAGE_ROOT=str(copy), DATABASE_URL=f"sqlite:///{database}",
+               MESSAGES_RETENTION_DAYS="0", QUOTA_ENABLED="false",
+               AM_ATC_ENABLED="true", AM_ATC_EXECUTOR_MODE="shadow")
+    with session(command, project, env, report):
+        # No inbox, lease or ACK calls during the idle recovery interval.
+        started = time.monotonic()
+        while not (repaired.is_file() and len(journal.read_bytes().splitlines()) >= 2):
+            require(time.monotonic() - started < 40, "idle repair or ACK replay timed out")
+            time.sleep(0.1)
+        report["idle_ms"] = round((time.monotonic() - started) * 1000)
+    record, marker = (json.loads(line) for line in journal.read_bytes().splitlines())
+    marker_digest = marker.pop("content_sha256")
+    require(record == intent and marker["kind"] == "acknowledge_message_replay"
+            and marker["intent_content_sha256"] == checksum and marker["intent_id"] == checksum[:16]
+            and marker["status"] == "replayed" and marker["replayed_ts"] >= intent["created_ts"]
+            and marker_digest == hashlib.sha256(json.dumps(marker, separators=(",", ":")).encode()).hexdigest(),
+            "incorrect replay marker")
+    actual = json.loads(repaired.read_bytes())
+    require(all(actual[k] == expected[k] for k in ("project", "id", "agent", "exclusive", "path_pattern",
+                                                  "db_generation", "revision", "expires_ts"))
+            and actual.get("released_ts") is None, "wrong repaired lease generation")
+    with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as db:
+        rows = db.execute("""
+            SELECT p.slug, a.name, m.id, r.read_ts IS NOT NULL, r.ack_ts IS NOT NULL
+            FROM messages m JOIN projects p ON m.project_id=p.id
+            JOIN message_recipients r ON m.id=r.message_id
+            JOIN agents a ON r.agent_id=a.id AND a.project_id=p.id ORDER BY m.id
+        """).fetchall()
+    require(rows == [(first, "RedStone", messages[0], 1, 1), (second, "RedStone", messages[1], 0, 0)],
+            "unexpected replay or shadow effect")
+    report.update(replayed=1, repaired=1, outstanding=messages[1:])
+
+
 def check_inbox(call, slug, message_id, report, layer):
     inbox = call("fetch_inbox", agent_name="RedStone", project_key=slug, include_bodies=True)
     ids = [m["id"] for m in inbox if m["body_md"] == "Synthetic delivery"]
@@ -1178,7 +1549,7 @@ def check_refusal(command, project, env, root, report):
 
 def exercise(command, case, report, full=False):
     neutral = case in REFUSALS or case in ("cold", "empty", "diagnostic", "diagnostic-damaged",
-                                          "identity", "archive", "cli-private", "search")
+                                          "identity", "archive", "cli-private", "search", *SIGNAL_CASES)
     parent = ordinary_parent() if full or neutral else None
     home = Path(tempfile.mkdtemp(prefix="am-session-", dir=parent)).resolve()
     report["fixture"] = home.name
@@ -1207,6 +1578,20 @@ def exercise(command, case, report, full=False):
             check_refusal(command, project, env, default, report)
             return
         check_initial_state(home, default, not precreate, report)
+        if case in SIGNAL_CASES:
+            root = home / "chosen"
+            root.mkdir()
+            env.update(STORAGE_ROOT=str(root), DATABASE_URL=f"sqlite:///{root}/storage.sqlite3",
+                       RETENTION_REPORT_ENABLED="false", AM_ATC_ENABLED="false")
+            if case == "workers":
+                check_workers(command, project, env, root, report)
+            elif case == "escalation":
+                check_escalation(command, project, env, root, report)
+            elif case == "replay":
+                check_replay(command, project, env, root, report)
+            else:
+                check_notifications(command, project, env, home, root, report)
+            return
         if case == "cli-private":
             check_private_cli(command[0], project, env, root, report)
             return
@@ -1397,10 +1782,11 @@ def main(argv):
     startup = argv[:1] == ["--startup"]
     identity = argv[:1] == ["--identity"]
     search = argv[:1] == ["--search"]
-    if full or startup or identity or search:
+    signals = argv[:1] == ["--signals"]
+    if full or startup or identity or search or signals:
         argv = argv[1:]
     if not argv:
-        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup|--identity|--search] /path/to/mcp-agent-mail [serve] | /path/to/am {serve-stdio,serve-http}")
+        raise SystemExit("usage: check_stdio_mailbox.py [--full|--startup|--identity|--search|--signals] /path/to/mcp-agent-mail [serve] | /path/to/am {serve-stdio,serve-http}")
     command = select_command(argv)
     executable = Path(command[0])
     before = executable.stat()
@@ -1420,8 +1806,12 @@ def main(argv):
             cases.append("cli-private")
     if search:
         cases = ["search"]
+    if signals:
+        cases = SIGNAL_CASES
     if full:
-        cases.extend(["ordinary", "search"])
+        # Both existing transport suites exercise BCC privacy and immutable
+        # receipts. The full worker matrix also needs Linux and real TTL waits.
+        cases.extend(["ordinary", "search", "signals-debounce"])
     if startup or full:
         cases.extend(["cold", "empty", *REFUSALS])
         if executable.name == "am":
@@ -1443,7 +1833,7 @@ def main(argv):
             report["status"] = "fail"
             report["reason"] = str(error) if isinstance(error, AssertionError) else type(error).__name__
         report["seconds"] = round(time.monotonic() - started, 3)
-        if identity:
+        if identity or case in SIGNAL_CASES:
             report.pop("fixture", None)
         print(json.dumps(report), flush=True)
     return int(failures != 0)

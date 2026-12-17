@@ -292,12 +292,17 @@ pub fn start(config: &Config) {
     drop(worker);
 }
 
+pub(super) fn request_shutdown() {
+    SHUTDOWN.store(true, Ordering::Release);
+}
+
 /// Signal the worker to stop and wait for it to finish.
 pub fn shutdown() {
-    SHUTDOWN.store(true, Ordering::Release);
     let mut worker = WORKER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A concurrent start clears the flag under this same lock.
+    request_shutdown();
     if let Some(handle) = worker.take() {
         let _ = handle.join();
     }
@@ -310,8 +315,7 @@ fn cleanup_pool_config(config: &Config) -> DbPoolConfig {
     pool_config.min_connections = 1;
     pool_config.max_connections = 1;
     pool_config.warmup_connections = 0;
-    // HTTP/TUI startup already runs readiness_check with migrations before
-    // this worker starts, so keep the worker path lean.
+    // Both HTTP readiness and stdio initialization finish migrations first.
     pool_config.run_migrations = false;
     pool_config
 }

@@ -1,6 +1,7 @@
 """Negative controls for the transport inspector, using real Git objects and SQLite."""
 
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ import unittest
 
 from scripts.check_stdio_mailbox import (
     CONTACT, LEASE, call_suppressed, check_ids, check_inbox, check_initial_state, check_tooling,
-    contains_credential, empty_recovery_state, inspect_store, inventory, read_catalog,
+    check_public_receipt, check_scan_progress, contains_credential, empty_recovery_state, inspect_signals, inspect_store,
+    inventory, read_catalog,
     record_startup, rpc_result, select_command, stdio_exchange, supports_suppression, unread_projection_matches,
     uses_http, verify_omission, verify_sql_state,
 )
@@ -169,6 +171,38 @@ class MailboxInspectorTests(unittest.TestCase):
         self.git("init", "-q", "-b", "main")
         self.write("project.json", dict(slug="alpha", human_key=str(self.project)))
 
+    def test_signals_reject_content_and_equal_count_identity_swaps(self):
+        path = self.root / "signals/projects/alpha/agents/RedStone.signal"
+        path.parent.mkdir(parents=True)
+        value = dict(agent="RedStone", project="alpha", message_id=1, timestamp="2026-12-17T00:00:00Z")
+        expected = {("alpha", "RedStone"): 1}
+        path.write_text(json.dumps(value))
+        inspect_signals(self.home, self.root, expected, False)
+        for patch in (dict(agent="PurpleCat"), dict(project="beta"), dict(message_id=True),
+                      dict(message_id=2), dict(message=dict(subject="private")), dict(body_md="private")):
+            path.write_text(json.dumps(dict(value, **patch)))
+            with self.assertRaises(AssertionError):
+                inspect_signals(self.home, self.root, expected, False)
+        with self.assertRaises(AssertionError):
+            inspect_signals(self.home, self.root, {}, False)
+
+    def test_public_receipts_exclude_blind_copies_and_bind_real_signal_path(self):
+        path = self.root / "signals/projects/alpha/agents/RedStone.signal"
+        event = dict(delivery_route="filesystem_signal", observed_at="2026-12-17T00:00:00Z",
+                     signal_path_digest=hashlib.sha256(str(path).encode()).hexdigest())
+        base = dict(persisted=True, acknowledged=False, acknowledged_at=None)
+        to = dict(base, recipient="RedStone", kind="to", signaled=True, signal_receipts=[event])
+        cc = dict(base, recipient="BlueBear", kind="cc", signaled=False, signal_receipts=[])
+        receipt = dict(message_id=1, persisted=True, recipients=[cc, to])
+        check_public_receipt(receipt, self.root, "alpha", 1, {"RedStone"})
+        with self.assertRaises(AssertionError):
+            check_public_receipt(receipt, self.root, "beta", 1, {"RedStone"})
+        for rows in ([to, cc, dict(cc, kind="bcc", recipient="PurpleCat")], [to, to],
+                     [cc, dict(to, signal_receipts=[])], [to, dict(cc, signaled=True)],
+                     [cc, dict(to, acknowledged=True, acknowledged_at="now")]):
+            with self.assertRaises(AssertionError):
+                check_public_receipt(dict(receipt, recipients=rows), self.root, "alpha", 1, {"RedStone"})
+
     def git(self, *args):
         subprocess.run(
             ["git", "-C", self.root, "-c", "user.email=inspector@example.invalid",
@@ -241,6 +275,24 @@ sys.exit(int(sys.argv[1]))
         self.assertEqual(report["phases"], [["database"]])
         self.assertEqual(report["console_signals"], [["permission denied", "corrupt_no_lock"]])
         self.assertNotIn(sentinel, json.dumps(report))
+
+    def test_scan_progress_requires_distinct_complete_laps_before_and_after_release(self):
+        report = {"case": "escalation"}
+        sentinel = secrets.token_hex(16)
+        sample = (b'event="ack_escalation_deferred"\n' * 4 + b'event="quota_exceeded"\n' * 2
+                  + sentinel.encode() + b'\n')
+        for cutoff, scanned, consumed, pending in (
+                (1, 4, 1, "true"), (1, 3, 3, "false"), (6, 4, 4, "false"), (11, 2, 2, "false")):
+            sample += (f'event="ack_ttl_page" overdue_before_us={cutoff * 1_000_000} '
+                       f'scanned={scanned} consumed={consumed} lap_incomplete={pending}\n').encode()
+        record_startup(report, sample)
+        self.assertNotIn(sentinel, json.dumps(report))
+        check_scan_progress(report, 10_000_000)
+        pages = report["pages"]
+        for bad in (pages[:-1], pages[1:], [*pages[:2], *pages[:2], pages[-1]],
+                    [pages[0], dict(pages[1], cutoff_us=2), *pages[2:]]):
+            with self.assertRaises(AssertionError):
+                check_scan_progress(dict(report, pages=bad), 10_000_000)
 
     def test_transport_names_match_both_binary_entrypoints(self):
         for cli in (["am", "serve-http"], ["mcp-agent-mail", "serve"]):

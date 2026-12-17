@@ -93,12 +93,17 @@ pub fn start(config: &Config) {
     drop(worker);
 }
 
-/// Signal the worker to stop.
-pub fn shutdown() {
+pub(super) fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::Release);
+}
+
+/// Signal the worker to stop and join any in-flight snapshot.
+pub fn shutdown() {
     let mut worker = WORKER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // A concurrent start clears the flag under this same lock.
+    request_shutdown();
     if let Some(handle) = worker.take() {
         let _ = handle.join();
     }
