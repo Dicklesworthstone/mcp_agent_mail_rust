@@ -1209,15 +1209,55 @@ where
     }
     // Non-Unix platforms retain the existing admission path; memory-backed
     // fixtures never create a journal or a control path on disk.
-    run_automatic_backup_with(schedule, clock, |kind| {
-        backup_budget::with_admission(primary, |admission| {
-            if let Some(policy) = retention {
-                prepare_periodic_publication(primary, policy, admission)
-                    .map_err(|error| error.to_string())?;
+    run_automatic_backup_attempt_with(schedule, clock, |kind| match backup_budget::with_admission(
+        primary,
+        |admission| {
+            if let Some(policy) = retention
+                && let Err(error) = prepare_periodic_publication(primary, policy, admission)
+            {
+                return if crate::backup_rotation::rotation_work_deferred(&error) {
+                    Ok(AutomaticBackupAttempt::RetentionDeferred(error.to_string()))
+                } else {
+                    Err(error.to_string())
+                };
             }
-            produce(kind, &mut || Ok(()), admission)
-        })
+            produce(kind, &mut || Ok(()), admission).map(|published| {
+                if published {
+                    AutomaticBackupAttempt::Published
+                } else {
+                    AutomaticBackupAttempt::Skipped
+                }
+            })
+        },
+    ) {
+        Ok(attempt) => attempt,
+        Err(error) => AutomaticBackupAttempt::Failed(error),
     })
+}
+
+enum AutomaticBackupAttempt {
+    Published,
+    Skipped,
+    RetentionDeferred(String),
+    Failed(String),
+}
+
+impl AutomaticBackupAttempt {
+    const fn completion(&self) -> BackupCompletion {
+        match self {
+            Self::Published => BackupCompletion::Published,
+            Self::Skipped => BackupCompletion::Skipped,
+            Self::RetentionDeferred(_) => BackupCompletion::RetentionDeferred,
+            Self::Failed(_) => BackupCompletion::Failed,
+        }
+    }
+}
+
+#[cfg(unix)]
+enum PeriodicPreparation {
+    Ready { repair_required: bool },
+    RetentionDeferred(String),
+    Failed(String),
 }
 
 /// Complete one admitted attempt while its caller retains parent admission.
@@ -1240,71 +1280,96 @@ where
     ) -> Result<bool, String>,
     C: Fn() -> Instant,
 {
-    let ready = admission.revalidate_for(primary).map_err(|error| error.to_string()).and_then(|()| retention.map_or(Ok(false), |policy| {
-        match prepare_periodic_publication(primary, policy, Some(admission)) {
-            Ok(()) => lease
-                .clear_retention_repair_after_admission()
-                .map(|()| false)
-                .map_err(|error| error.to_string()),
-            Err(error)
-                if crate::backup_rotation::periodic_reclamation_enabled()
-                    && crate::backup_rotation::periodic_publication_budget_exhausted(&error) =>
-            {
-                if lease.retention_repair_spent() {
-                    tracing::warn!(
-                        path = %primary.display(),
-                        %error,
-                        "automatic backups have stopped: retention cannot delete enough old backups to make room, so no new backup is taken until it can; existing backups are kept"
-                    );
+    let preparation = match admission.revalidate_for(primary) {
+        Err(error) => PeriodicPreparation::Failed(error.to_string()),
+        Ok(()) => retention.map_or(
+            PeriodicPreparation::Ready {
+                repair_required: false,
+            },
+            |policy| match prepare_periodic_publication(primary, policy, Some(admission)) {
+                Ok(()) => match lease.clear_retention_repair_after_admission() {
+                    Ok(()) => PeriodicPreparation::Ready {
+                        repair_required: false,
+                    },
+                    Err(error) => PeriodicPreparation::Failed(error.to_string()),
+                },
+                Err(error)
+                    if crate::backup_rotation::periodic_reclamation_enabled()
+                        && crate::backup_rotation::periodic_publication_budget_exhausted(
+                            &error,
+                        ) =>
+                {
+                    if lease.retention_repair_spent() {
+                        tracing::warn!(
+                            path = %primary.display(),
+                            %error,
+                            "automatic backups have stopped: retention cannot delete enough old backups to make room, so no new backup is taken until it can; existing backups are kept"
+                        );
+                    }
+                    match lease.prepare_retention_repair() {
+                        Ok(()) => {
+                            tracing::warn!(
+                                path = %primary.display(),
+                                %error,
+                                "automatic retention is over budget; one verified repair export may reserve the durable allowance after snapshot admission and live verification"
+                            );
+                            PeriodicPreparation::Ready {
+                                repair_required: true,
+                            }
+                        }
+                        Err(error) => PeriodicPreparation::Failed(error.to_string()),
+                    }
                 }
-                lease
-                    .prepare_retention_repair()
-                    .map_err(|error| error.to_string())?;
-                tracing::warn!(
-                    path = %primary.display(),
-                    %error,
-                    "automatic retention is over budget; one verified repair export may reserve the durable allowance after snapshot admission and live verification"
-                );
-                Ok(true)
-            }
-            Err(error) => Err(error.to_string()),
-        }
-    }));
+                Err(error) if crate::backup_rotation::rotation_work_deferred(&error) => {
+                    PeriodicPreparation::RetentionDeferred(error.to_string())
+                }
+                Err(error) => PeriodicPreparation::Failed(error.to_string()),
+            },
+        ),
+    };
     if lease.kind() == BackupKind::Verified {
         schedule.request_verified();
     }
-    run_automatic_backup_with(schedule, &clock, |kind| {
-        let result = ready.and_then(|repair_required| {
-            let mut called = false;
-            produce(
-                kind,
-                &mut || {
-                    if called {
-                        return Err("automatic export admission was already consumed".to_string());
-                    }
-                    called = true;
-                    admission
-                        .revalidate_for(primary)
-                        .map_err(|error| error.to_string())?;
-                    if repair_required {
-                        lease
-                            .reserve_retention_repair()
+    run_automatic_backup_attempt_with(schedule, &clock, |kind| {
+        let attempt = match preparation {
+            PeriodicPreparation::Ready { repair_required } => {
+                let mut called = false;
+                match produce(
+                    kind,
+                    &mut || {
+                        if called {
+                            return Err(
+                                "automatic export admission was already consumed".to_string()
+                            );
+                        }
+                        called = true;
+                        admission
+                            .revalidate_for(primary)
                             .map_err(|error| error.to_string())?;
-                    }
-                    Ok(())
-                },
-                Some(admission),
-            )
-        });
+                        if repair_required {
+                            lease
+                                .reserve_retention_repair()
+                                .map_err(|error| error.to_string())?;
+                        }
+                        Ok(())
+                    },
+                    Some(admission),
+                ) {
+                    Ok(true) => AutomaticBackupAttempt::Published,
+                    Ok(false) => AutomaticBackupAttempt::Skipped,
+                    Err(error) => AutomaticBackupAttempt::Failed(error),
+                }
+            }
+            PeriodicPreparation::RetentionDeferred(detail) => {
+                AutomaticBackupAttempt::RetentionDeferred(detail)
+            }
+            PeriodicPreparation::Failed(error) => AutomaticBackupAttempt::Failed(error),
+        };
         // Replenish the repair allowance only at the next attempt's ordinary
         // admission above. Post-producer cleanup may have completed an unlink
         // but failed its durability check: a smaller inventory does not erase
         // that receipt, and completion alone must not replenish the allowance.
-        let completion = match &result {
-            Ok(true) => BackupCompletion::Published,
-            Ok(false) => BackupCompletion::Skipped,
-            Err(_) => BackupCompletion::Failed,
-        };
+        let completion = attempt.completion();
         if let Err(error) = lease.finish(completion) {
             // A torn update retains the preceding synced intent. Keep the
             // producer's actual result and its fresh-verification requirement.
@@ -1313,7 +1378,7 @@ where
                 "integrity guard: automatic backup completion journal update failed; subsequent admission remains conservative"
             );
         }
-        result
+        attempt
     })
 }
 
@@ -1330,6 +1395,22 @@ where
     F: FnOnce(BackupKind) -> Result<bool, String>,
     C: Fn() -> Instant,
 {
+    run_automatic_backup_attempt_with(schedule, clock, |kind| match produce(kind) {
+        Ok(true) => AutomaticBackupAttempt::Published,
+        Ok(false) => AutomaticBackupAttempt::Skipped,
+        Err(error) => AutomaticBackupAttempt::Failed(error),
+    })
+}
+
+fn run_automatic_backup_attempt_with<F, C>(
+    schedule: &mut AutomaticBackupSchedule,
+    clock: C,
+    produce: F,
+) -> bool
+where
+    F: FnOnce(BackupKind) -> AutomaticBackupAttempt,
+    C: Fn() -> Instant,
+{
     let Some(kind) = schedule.next_attempt(clock()) else {
         tracing::debug!(
             retry_after_secs = schedule.retry_remaining(clock()).as_secs(),
@@ -1338,30 +1419,33 @@ where
         );
         return true;
     };
-    let result = produce(kind);
-    let completion = match &result {
-        Ok(true) => BackupCompletion::Published,
-        Ok(false) => BackupCompletion::Skipped,
-        Err(_) => BackupCompletion::Failed,
-    };
+    let attempt = produce(kind);
+    let completion = attempt.completion();
     let completed_at = clock();
     schedule.complete(kind, completion, completed_at);
-    match result {
-        Err(error) => tracing::warn!(
+    match attempt {
+        AutomaticBackupAttempt::Failed(error) => tracing::warn!(
             ?kind,
             %error,
             consecutive_failures = schedule.consecutive_failures(),
             retry_after_secs = schedule.retry_remaining(completed_at).as_secs(),
             "integrity guard: automatic backup failed; preserving evidence and backing off both backup routes"
         ),
-        Ok(false) if kind == BackupKind::Verified => {
+        AutomaticBackupAttempt::RetentionDeferred(detail) => tracing::info!(
+            ?kind,
+            %detail,
+            consecutive_failures = schedule.consecutive_failures(),
+            retry_after_secs = schedule.retry_remaining(completed_at).as_secs(),
+            "integrity guard: automatic backup deferred while bounded retention completes; retrying on short bounded pacing"
+        ),
+        AutomaticBackupAttempt::Skipped if kind == BackupKind::Verified => {
             tracing::warn!(
                 retry_after_secs = schedule.retry_remaining(completed_at).as_secs(),
                 "integrity guard: verified snapshot was not published; retaining pending request and requiring fresh full evidence"
             );
             return false;
         }
-        Ok(_) => {}
+        AutomaticBackupAttempt::Published | AutomaticBackupAttempt::Skipped => {}
     }
     true
 }
@@ -2653,7 +2737,11 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert_eq!(schedule.consecutive_failures(), 1);
+        assert_eq!(schedule.consecutive_failures(), 0);
+        assert_eq!(
+            schedule.retry_remaining(now),
+            schedule::BACKUP_RETENTION_DEFERRED_RETRY
+        );
         assert_eq!(
             crate::backup_rotation::inspect_storage_backups(&primary)
                 .unwrap()
@@ -5617,6 +5705,272 @@ mod tests {
             (cp, an, va, atc),
             before,
             "fresh cursors must not re-run within the interval"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gh425_deferred_rotation_uses_short_retry_pacing_and_publishes_after_drain() {
+        use mcp_agent_mail_db::snapshot::{record_snapshot_metadata, snapshot_bak_path};
+
+        if !isolated_default_retention_child() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (primary, pool) = retention_mailbox(&root);
+        let backup = snapshot_bak_path(&primary);
+        std::fs::copy(&primary, &backup).unwrap();
+        record_snapshot_metadata(&primary, 2_000_000_000_000_000).unwrap();
+        for day in 1..=6 {
+            std::fs::copy(
+                &primary,
+                root.join(format!("mail.sqlite3.bak.200001{day:02}_000000")),
+            )
+            .unwrap();
+        }
+        let policy = PeriodicBackupPolicy {
+            rotation_budget: Duration::from_secs(3600),
+            ..PeriodicBackupPolicy::new(&root, 3)
+        };
+        let expired = PeriodicBackupPolicy {
+            rotation_budget: Duration::ZERO,
+            ..policy
+        };
+        let mut now = Instant::now();
+        let mut schedule = AutomaticBackupSchedule::default();
+
+        // Repeated ordinary deferred-rotation passes must stay on short bounded
+        // pacing instead of escalating into multi-hour export-failure backoff.
+        for _ in 0..5 {
+            let wall_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + schedule::BACKUP_RETENTION_DEFERRED_RETRY.as_secs();
+            backup_budget::with_admission(&primary, |admission| {
+                let lease = backup_journal::AutomaticBackupLease::try_begin_at(
+                    &primary,
+                    BackupKind::Proactive,
+                    wall_now,
+                )
+                .unwrap()
+                .expect("short deferred pacing must admit the next bounded pass");
+                assert!(!lease.retention_repair_spent());
+                assert!(run_with_backup_lease(
+                    &primary,
+                    &mut schedule,
+                    || now,
+                    Some(expired),
+                    admission.unwrap(),
+                    lease,
+                    |_, _, _| panic!("deferred rotation must not publish or reserve repair"),
+                ));
+                Ok(())
+            })
+            .unwrap();
+            let finished_wall = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            assert_eq!(schedule.consecutive_failures(), 0);
+            assert_eq!(
+                schedule.retry_remaining(now),
+                schedule::BACKUP_RETENTION_DEFERRED_RETRY
+            );
+            assert!(
+                backup_journal::AutomaticBackupLease::try_begin_at(
+                    &primary,
+                    BackupKind::Proactive,
+                    finished_wall + schedule::BACKUP_RETENTION_DEFERRED_RETRY.as_secs() - 2,
+                )
+                .unwrap()
+                .is_none()
+            );
+            now += schedule::BACKUP_RETENTION_DEFERRED_RETRY;
+        }
+
+        // Once retention has time budget, the very next pass at +60s reclaims
+        // the superseded generations and publishes cleanly.
+        let published = std::cell::Cell::new(0);
+        let ready_wall = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + schedule::BACKUP_RETENTION_DEFERRED_RETRY.as_secs()
+            + 2;
+        backup_budget::with_admission(&primary, |admission| {
+            let lease = backup_journal::AutomaticBackupLease::try_begin_at(
+                &primary,
+                BackupKind::Proactive,
+                ready_wall,
+            )
+            .unwrap()
+            .expect("retry after short deferred pacing must be admitted");
+            assert!(!lease.retention_repair_spent());
+            assert!(run_with_backup_lease(
+                &primary,
+                &mut schedule,
+                || now,
+                Some(policy),
+                admission.unwrap(),
+                lease,
+                |kind, before_export, admission| {
+                    published.set(published.get() + 1);
+                    publish_automatic_backup(&pool, policy, kind, before_export, admission)
+                },
+            ));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(published.get(), 1);
+        assert_eq!(schedule.consecutive_failures(), 0);
+        assert_eq!(schedule.retry_remaining(now), Duration::ZERO);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh425_large_shared_table_workload_still_reclaims_and_publishes_automatic_backup() {
+        use mcp_agent_mail_db::snapshot::{record_snapshot_metadata, snapshot_bak_path};
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        if !isolated_default_retention_child() {
+            return;
+        }
+        struct Workload(std::process::Child);
+        impl Drop for Workload {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        const WORKLOAD: &str = r"
+import os, sys, threading
+ready_path = sys.argv[1]
+fds = [os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC) for _ in range(550)]
+stop = threading.Event()
+barrier = threading.Barrier(256)
+threads = []
+for _ in range(255):
+    t = threading.Thread(target=lambda: (barrier.wait(), stop.wait()), daemon=True)
+    t.start()
+    threads.append(t)
+barrier.wait()
+with open(ready_path + '.tmp', 'w', encoding='utf-8') as out:
+    out.write('ready\n')
+os.replace(ready_path + '.tmp', ready_path)
+sys.stdin.readline()
+stop.set()
+for t in threads:
+    t.join()
+for fd in fds:
+    os.close(fd)
+";
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (primary, pool) = retention_mailbox(&root);
+        let backup = snapshot_bak_path(&primary);
+        std::fs::copy(&primary, &backup).unwrap();
+        record_snapshot_metadata(&primary, 2_000_000_000_000_000).unwrap();
+        for day in 1..=6 {
+            std::fs::copy(
+                &primary,
+                root.join(format!("mail.sqlite3.bak.200001{day:02}_000000")),
+            )
+            .unwrap();
+        }
+        let budget_err = crate::backup_rotation::admit_periodic_publication(&root, &primary, 3)
+            .expect_err("fixture must start over periodic publication budget");
+        assert!(crate::backup_rotation::periodic_publication_budget_exhausted(&budget_err));
+        let ready = root.join("gh425-workload-ready");
+        // ubs:ignore -- Fixed test-only Python workload; ready path passed via argv[1].
+        let mut workload = Workload(
+            Command::new("python3")
+                .args(["-u", "-c", WORKLOAD])
+                .arg(&ready)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let wait_deadline = Instant::now() + Duration::from_secs(15);
+        while !ready.exists() {
+            assert!(
+                Instant::now() < wait_deadline,
+                "256-thread workload did not become ready in time"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let policy = PeriodicBackupPolicy {
+            rotation_budget: Duration::from_secs(20),
+            ..PeriodicBackupPolicy::new(&root, 3)
+        };
+        let mut now = Instant::now();
+        let mut schedule = AutomaticBackupSchedule::default();
+        let produced = std::cell::Cell::new(0);
+        for pass in 0..8 {
+            let wall_now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + pass * (schedule::BACKUP_RETENTION_DEFERRED_RETRY.as_secs() + 2);
+            backup_budget::with_admission(&primary, |admission| {
+                let lease = backup_journal::AutomaticBackupLease::try_begin_at(
+                    &primary,
+                    BackupKind::Proactive,
+                    wall_now,
+                )
+                .unwrap()
+                .expect("short deferred pacing must admit bounded reclamation retries");
+                assert!(!lease.retention_repair_spent());
+                assert!(run_with_backup_lease(
+                    &primary,
+                    &mut schedule,
+                    || now,
+                    Some(policy),
+                    admission.unwrap(),
+                    lease,
+                    |kind, before_export, admission| {
+                        let res =
+                            publish_automatic_backup(&pool, policy, kind, before_export, admission);
+                        if matches!(res, Ok(true)) {
+                            produced.set(produced.get() + 1);
+                        }
+                        res
+                    },
+                ));
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(schedule.consecutive_failures(), 0);
+            if produced.get() == 1 {
+                break;
+            }
+            assert_eq!(
+                schedule.retry_remaining(now),
+                schedule::BACKUP_RETENTION_DEFERRED_RETRY
+            );
+            now += schedule::BACKUP_RETENTION_DEFERRED_RETRY;
+        }
+        if let Some(mut stdin) = workload.0.stdin.take() {
+            let _ = writeln!(stdin, "release");
+        }
+        let status = workload.0.wait().unwrap();
+        assert!(status.success(), "workload exited with {status}");
+        assert_eq!(
+            produced.get(),
+            1,
+            "automatic backup must reclaim and publish even with a 256-thread x 550-FD host process"
+        );
+        assert_eq!(schedule.consecutive_failures(), 0);
+        assert_eq!(
+            crate::backup_rotation::inspect_storage_backups(&primary)
+                .unwrap()
+                .artifact_count,
+            3
         );
     }
 }

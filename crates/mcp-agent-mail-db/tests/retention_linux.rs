@@ -934,3 +934,157 @@ fn concurrent_cleanup_and_process_restart_preserve_recovery_evidence() {
     assert_eq!(fs::read(&partial).unwrap(), INCOMPLETE);
     mailbox.assert_recovery_unchanged();
 }
+
+const SHARED_TABLE_WORKLOAD: &str = r"
+import ctypes, hashlib, json, mmap, os, sys, threading
+
+mode, source, ready, thread_count, fd_count = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), int(sys.argv[5])
+libc = ctypes.CDLL(None, use_errno=True)
+fds = [os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC) for _ in range(fd_count)]
+pipe_r, pipe_w = os.pipe()
+fds.extend([pipe_r, pipe_w])
+
+stop = threading.Event()
+ready_barrier = threading.Barrier(thread_count)
+mapping = None
+expected = None
+
+def idle_worker():
+    ready_barrier.wait()
+    stop.wait()
+
+def unshared_reader_worker():
+    assert libc.unshare(0x400) == 0, ctypes.get_errno()
+    # Reuse the exact descriptor number of an existing shared /dev/null fd so
+    # leader and worker share the same fd number with different kernel inodes.
+    target_fd = fds[0]
+    os.close(target_fd)
+    reopened = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    if reopened != target_fd:
+        os.dup2(reopened, target_fd)
+        os.close(reopened)
+    ready_barrier.wait()
+    stop.wait()
+    os.close(target_fd)
+
+if mode == 'mmap':
+    with open(source, 'rb') as fh:
+        expected = hashlib.sha256(fh.read()).digest()
+    fh = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    ident = os.fstat(fh)
+    mapping = mmap.mmap(fh, 0, access=mmap.ACCESS_READ)
+    for entry in os.listdir('/proc/thread-self/fd'):
+        num = int(entry)
+        try:
+            st = os.fstat(num)
+        except OSError:
+            continue
+        if (st.st_dev, st.st_ino) == (ident.st_dev, ident.st_ino):
+            os.close(num)
+
+threads = []
+for idx in range(thread_count - 1):
+    target = unshared_reader_worker if (mode == 'unshared' and idx == 0) else idle_worker
+    t = threading.Thread(target=target, daemon=True)
+    t.start()
+    threads.append(t)
+
+ready_barrier.wait()
+record = {'proc_pid': int(os.readlink('/proc/self')), 'threads': thread_count, 'fds': len(fds)}
+with open(ready + '.tmp', 'w', encoding='utf-8') as out:
+    json.dump(record, out)
+os.replace(ready + '.tmp', ready)
+assert sys.stdin.readline().strip() == 'release'
+if mapping is not None:
+    assert hashlib.sha256(mapping[:]).digest() == expected
+    mapping.close()
+stop.set()
+for t in threads:
+    t.join()
+for fd in fds:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+";
+
+#[test]
+fn gh425_large_shared_table_allows_reclamation_and_protects_private_and_mapped_readers() {
+    let _serial = reader_fixture_guard();
+    let mailbox = Mailbox::new();
+
+    // 1. Large shared-table workload (256 threads x 552 FDs > 131,072) must
+    // not exhaust the bounded reader inventory and must allow reclaiming a
+    // verified superseded backup generation.
+    let reclaimable = mailbox.generation(1);
+    let ready = mailbox.root.join("shared-ready.json");
+    // ubs:ignore -- Fixed test-only Python workload; arguments passed via argv.
+    let mut shared_cmd = Command::new("python3");
+    shared_cmd
+        .args(["-u", "-c", SHARED_TABLE_WORKLOAD, "shared"])
+        .arg(&reclaimable)
+        .arg(&ready)
+        .args(["256", "550"]);
+    let mut shared_proc = TestProcess::spawn(&mut shared_cmd);
+    shared_proc.wait_for(&ready);
+    let guard = SnapshotRetentionGuard::acquire(&mailbox.primary).unwrap();
+    let meta = fs::metadata(&reclaimable).unwrap();
+    let deleted = guard
+        .delete_superseded_generation(&mailbox.primary, &reclaimable, &meta)
+        .expect("256-thread x 550-FD shared-table process must not exhaust reader scan budget");
+    assert_eq!(deleted.logical_bytes, meta.len());
+    assert!(!reclaimable.exists());
+    drop(guard);
+    assert_success(&shared_proc.release());
+
+    // 2. A private unshare(CLONE_FILES) worker holding the candidate on a
+    // reused FD number inside a multi-threaded process must still refuse
+    // reclamation with WouldBlock.
+    let unshared_target = mailbox.generation(2);
+    let ready_unshared = mailbox.root.join("unshared-ready.json");
+    // ubs:ignore -- Fixed test-only Python workload; arguments passed via argv.
+    let mut unshared_cmd = Command::new("python3");
+    unshared_cmd
+        .args(["-u", "-c", SHARED_TABLE_WORKLOAD, "unshared"])
+        .arg(&unshared_target)
+        .arg(&ready_unshared)
+        .args(["64", "550"]);
+    let mut unshared_proc = TestProcess::spawn(&mut unshared_cmd);
+    unshared_proc.wait_for(&ready_unshared);
+    let guard = SnapshotRetentionGuard::acquire(&mailbox.primary).unwrap();
+    let meta = fs::metadata(&unshared_target).unwrap();
+    let err = guard
+        .delete_superseded_generation(&mailbox.primary, &unshared_target, &meta)
+        .expect_err("private unshare(CLONE_FILES) worker holding candidate must refuse cleanup");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+    assert!(err.to_string().contains("active file reader"), "{err}");
+    assert_eq!(fs::read(&unshared_target).unwrap(), mailbox.bytes);
+    drop(guard);
+    assert_success(&unshared_proc.release());
+
+    // 3. A descriptorless mapping-only (mmap + close) reader inside a large
+    // multi-threaded process must still refuse reclamation with WouldBlock.
+    let mmap_target = mailbox.generation(3);
+    let ready_mmap = mailbox.root.join("mmap-ready.json");
+    // ubs:ignore -- Fixed test-only Python workload; arguments passed via argv.
+    let mut mmap_cmd = Command::new("python3");
+    mmap_cmd
+        .args(["-u", "-c", SHARED_TABLE_WORKLOAD, "mmap"])
+        .arg(&mmap_target)
+        .arg(&ready_mmap)
+        .args(["64", "550"]);
+    let mut mmap_proc = TestProcess::spawn(&mut mmap_cmd);
+    mmap_proc.wait_for(&ready_mmap);
+    let guard = SnapshotRetentionGuard::acquire(&mailbox.primary).unwrap();
+    let meta = fs::metadata(&mmap_target).unwrap();
+    let err = guard
+        .delete_superseded_generation(&mailbox.primary, &mmap_target, &meta)
+        .expect_err("mapping-only reader must refuse cleanup");
+    assert_eq!(err.kind(), io::ErrorKind::WouldBlock, "{err}");
+    assert!(err.to_string().contains("active memory mapping"), "{err}");
+    assert_eq!(fs::read(&mmap_target).unwrap(), mailbox.bytes);
+    drop(guard);
+    assert_success(&mmap_proc.release());
+
+    mailbox.assert_recovery_unchanged();
+}

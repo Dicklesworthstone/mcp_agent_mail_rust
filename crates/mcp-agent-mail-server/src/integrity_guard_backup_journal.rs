@@ -22,7 +22,10 @@
 //! version 3 instead of overlooking this bound; version 1 and 2 records remain
 //! readable without forgiving any outstanding retry debt.
 
-use super::schedule::{BACKUP_RETRY_INITIAL, BACKUP_RETRY_MAX, BackupCompletion, BackupKind};
+use super::schedule::{
+    BACKUP_RETENTION_DEFERRED_RETRY, BACKUP_RETRY_INITIAL, BACKUP_RETRY_MAX, BackupCompletion,
+    BackupKind,
+};
 use super::{BACKUP_MAX_AGE_SECS, BackupParentAdmission};
 use sha2::{Digest as _, Sha256};
 use std::ffi::OsString;
@@ -422,6 +425,16 @@ impl AutomaticBackupLease {
                     .saturating_mul(1_u32 << exponent)
                     .min(BACKUP_RETRY_MAX)
                     .as_secs();
+            }
+            BackupCompletion::RetentionDeferred => {
+                // Ordinary bounded retention deferral happened before any
+                // export started. Preserve prior failure debt/backoff and any
+                // pending verified obligation without escalating fresh
+                // deferrals into multi-hour export-failure backoff.
+                self.state.failures = self.previous_failures;
+                self.state.delay_secs = self
+                    .previous_delay
+                    .max(BACKUP_RETENTION_DEFERRED_RETRY.as_secs());
             }
             BackupCompletion::Skipped => {
                 self.state.failures = self.previous_failures;
@@ -1585,5 +1598,66 @@ mod tests {
             _ => panic!("invalid fixture expectation"),
         }
         eprintln!("GH326_CHILD_PROBE_EXECUTED");
+    }
+
+    #[test]
+    fn retention_deferred_journal_stays_bounded_and_preserves_prior_failure_debt() {
+        let (_directory, database) = fixture();
+        let mut now = NOW;
+        for _ in 0..8 {
+            let lease = begin(&database, BackupKind::Proactive, now);
+            assert_eq!(lease.kind(), BackupKind::Proactive);
+            assert!(!lease.retention_repair_spent());
+            lease
+                .finish_at(BackupCompletion::RetentionDeferred, now)
+                .unwrap();
+            assert!(
+                AutomaticBackupLease::try_begin_at(
+                    &database,
+                    BackupKind::Proactive,
+                    now + BACKUP_RETENTION_DEFERRED_RETRY.as_secs() - 1,
+                )
+                .unwrap()
+                .is_none()
+            );
+            now += BACKUP_RETENTION_DEFERRED_RETRY.as_secs();
+        }
+        let verified = begin(&database, BackupKind::Verified, now);
+        assert_eq!(verified.previous_failures, 0);
+        assert_eq!(verified.state.verification_anchor, 0);
+        verified
+            .finish_at(BackupCompletion::RetentionDeferred, now)
+            .unwrap();
+        now += BACKUP_RETENTION_DEFERRED_RETRY.as_secs();
+        let after_verified_defer = begin(&database, BackupKind::Proactive, now);
+        assert_eq!(after_verified_defer.kind(), BackupKind::Verified);
+        assert_eq!(after_verified_defer.previous_failures, 0);
+
+        // A genuine failure followed by retention deferral keeps prior backoff.
+        after_verified_defer
+            .finish_at(BackupCompletion::Failed, now)
+            .unwrap();
+        now += BACKUP_RETRY_INITIAL.as_secs();
+        let after_fail = begin(&database, BackupKind::Proactive, now);
+        assert_eq!(after_fail.previous_failures, 1);
+        after_fail
+            .finish_at(BackupCompletion::RetentionDeferred, now)
+            .unwrap();
+        assert!(
+            AutomaticBackupLease::try_begin_at(
+                &database,
+                BackupKind::Proactive,
+                now + BACKUP_RETRY_INITIAL.as_secs() - 1,
+            )
+            .unwrap()
+            .is_none()
+        );
+        let recovered = begin(
+            &database,
+            BackupKind::Proactive,
+            now + BACKUP_RETRY_INITIAL.as_secs(),
+        );
+        assert_eq!(recovered.previous_failures, 1);
+        assert_eq!(recovered.kind(), BackupKind::Verified);
     }
 }

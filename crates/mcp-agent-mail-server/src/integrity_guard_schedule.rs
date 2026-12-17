@@ -23,6 +23,10 @@ use std::time::{Duration, Instant};
 
 pub(super) const BACKUP_RETRY_INITIAL: Duration = Duration::from_secs(15 * 60);
 pub(super) const BACKUP_RETRY_MAX: Duration = Duration::from_secs(6 * 60 * 60);
+/// Bounded retry pacing when ordinary required backup retention deferred
+/// unfinished work before any export started (GH#425). Unlike hard export
+/// failures, repeated deferrals stay bounded rather than escalating to hours.
+pub(super) const BACKUP_RETENTION_DEFERRED_RETRY: Duration = Duration::from_secs(60);
 const VERIFIED_REFRESH_INTERVAL: Duration = Duration::from_secs(super::BACKUP_MAX_AGE_SECS);
 const FULL_RETRY_INITIAL: Duration = Duration::from_secs(5 * 60);
 const FULL_RETRY_MAX: Duration = Duration::from_secs(60 * 60);
@@ -108,6 +112,7 @@ pub(super) enum BackupKind {
 pub(super) enum BackupCompletion {
     Published,
     Skipped,
+    RetentionDeferred,
     Failed,
 }
 
@@ -173,6 +178,14 @@ impl AutomaticBackupSchedule {
             }
             BackupCompletion::Failed => {
                 self.retry.fail(now, BACKUP_RETRY_INITIAL, BACKUP_RETRY_MAX);
+            }
+            BackupCompletion::RetentionDeferred => {
+                // Ordinary bounded retention deferral happened before any
+                // export started. Preserve any pre-existing failure debt and
+                // pending verified obligation, but keep fresh deferrals on a
+                // short bounded retry instead of escalating into multi-hour
+                // export-failure backoff.
+                self.retry.defer(now, BACKUP_RETENTION_DEFERRED_RETRY);
             }
             BackupCompletion::Skipped => {
                 if kind == BackupKind::Proactive {
@@ -565,5 +578,62 @@ mod tests {
         assert_eq!(failed.next_attempt(now), None);
         assert_eq!(healthy.next_attempt(now), Some(BackupKind::Proactive));
         assert_eq!(healthy.consecutive_failures(), 0);
+    }
+
+    #[test]
+    fn retention_deferred_retries_shortly_without_escalating_or_forgiving_failures() {
+        let mut now = Instant::now();
+        let mut schedule = AutomaticBackupSchedule::default();
+        for _ in 0..10 {
+            assert_eq!(schedule.next_attempt(now), Some(BackupKind::Proactive));
+            schedule.complete(
+                BackupKind::Proactive,
+                BackupCompletion::RetentionDeferred,
+                now,
+            );
+            assert_eq!(schedule.consecutive_failures(), 0);
+            assert_eq!(
+                schedule.retry_remaining(now),
+                BACKUP_RETENTION_DEFERRED_RETRY
+            );
+            assert_eq!(
+                schedule.next_attempt(
+                    now + BACKUP_RETENTION_DEFERRED_RETRY.saturating_sub(Duration::from_nanos(1))
+                ),
+                None
+            );
+            now += BACKUP_RETENTION_DEFERRED_RETRY;
+            assert_eq!(schedule.next_attempt(now), Some(BackupKind::Proactive));
+        }
+        assert_eq!(schedule.verified_refresh_anchor, None);
+
+        // Verified obligation survives retention deferral without escalation.
+        schedule.request_verified();
+        assert_eq!(schedule.next_attempt(now), Some(BackupKind::Verified));
+        schedule.complete(
+            BackupKind::Verified,
+            BackupCompletion::RetentionDeferred,
+            now,
+        );
+        assert_eq!(schedule.consecutive_failures(), 0);
+        assert_eq!(
+            schedule.retry_remaining(now),
+            BACKUP_RETENTION_DEFERRED_RETRY
+        );
+        now += BACKUP_RETENTION_DEFERRED_RETRY;
+        assert_eq!(schedule.next_attempt(now), Some(BackupKind::Verified));
+
+        // Prior real export-failure debt and backoff are never forgiven.
+        schedule.complete(BackupKind::Verified, BackupCompletion::Failed, now);
+        assert_eq!(schedule.consecutive_failures(), 1);
+        assert_eq!(schedule.retry_remaining(now), BACKUP_RETRY_INITIAL);
+        now += BACKUP_RETRY_INITIAL;
+        schedule.complete(
+            BackupKind::Verified,
+            BackupCompletion::RetentionDeferred,
+            now,
+        );
+        assert_eq!(schedule.consecutive_failures(), 1);
+        assert_eq!(schedule.retry_remaining(now), BACKUP_RETRY_INITIAL);
     }
 }

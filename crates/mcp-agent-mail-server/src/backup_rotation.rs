@@ -460,6 +460,15 @@ pub(crate) fn periodic_publication_budget_exhausted(error: &std::io::Error) -> b
         .is_some_and(|error| error.is::<PeriodicBudgetExceeded>())
 }
 
+/// Ordinary bounded retention deferral happened before any export started and
+/// should retry on a short bounded cadence rather than escalating into
+/// multi-hour export-failure backoff.
+pub(crate) fn rotation_work_deferred(error: &std::io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|error| error.is::<RotationWorkDeferred>())
+}
+
 fn is_periodic_backup(primary: &Path, name: &std::ffi::OsStr) -> bool {
     primary
         .file_name()
