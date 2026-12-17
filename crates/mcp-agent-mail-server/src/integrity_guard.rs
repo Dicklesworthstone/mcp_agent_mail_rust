@@ -1468,34 +1468,31 @@ fn run_atc_age_maintenance(pool: &DbPool) {
         mcp_agent_mail_db::atc_queries::sweep_experience_age(pool, mcp_agent_mail_db::now_micros());
     let elapsed = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     metrics.db.maintenance_duration_us.record(elapsed);
-    match result {
-        Ok(report) => {
-            metrics
-                .atc
-                .record_sweep("retention_age", elapsed, report.expired);
-            if report.held > 0 {
-                tracing::warn!(
-                    held = report.held,
-                    "ATC age sweep retained rows without a verifiable summary"
-                );
-            }
-            if report != mcp_agent_mail_db::atc_queries::ExperienceAgeSweep::default() {
-                tracing::info!(
-                    expired = report.expired,
-                    summarized = report.summarized,
-                    compacted = report.compacted,
-                    stale_open = report.stale_open,
-                    more = report.more,
-                    "ATC age sweep committed"
-                );
-            }
-        }
-        Err(_) => {
-            metrics.db.maintenance_failures_total.inc();
-            metrics.atc.record_derivation_error("retention_age");
-            metrics.atc.record_sweep("retention_age_failed", elapsed, 0);
-            tracing::warn!("ATC age sweep failed; retrying on the next maintenance interval");
-        }
+    let Ok(report) = result else {
+        metrics.db.maintenance_failures_total.inc();
+        metrics.atc.record_derivation_error("retention_age");
+        metrics.atc.record_sweep("retention_age_failed", elapsed, 0);
+        tracing::warn!("ATC age sweep failed; retrying on the next maintenance interval");
+        return;
+    };
+    metrics
+        .atc
+        .record_sweep("retention_age", elapsed, report.expired);
+    if report.held > 0 {
+        tracing::warn!(
+            held = report.held,
+            "ATC age sweep retained rows without a verifiable summary"
+        );
+    }
+    if report != mcp_agent_mail_db::atc_queries::ExperienceAgeSweep::default() {
+        tracing::info!(
+            expired = report.expired,
+            summarized = report.summarized,
+            compacted = report.compacted,
+            stale_open = report.stale_open,
+            more = report.more,
+            "ATC age sweep committed"
+        );
     }
 }
 
