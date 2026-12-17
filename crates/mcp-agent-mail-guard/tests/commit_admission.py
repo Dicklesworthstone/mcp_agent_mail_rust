@@ -4,6 +4,8 @@
 Cargo supplies native-rendered templates. The standalone mode extracts the
 same literal template and performs the renderer's substitutions; it is useful
 when the full Rust workspace cannot be built, but is not a native CLI test.
+The push budget and directory cost cases also run with CLI-installed hooks
+via --install-with in tests/e2e/test_guard.sh.
 Every fixture is private and retained, including failures.
 """
 
@@ -21,13 +23,15 @@ import unittest
 
 
 OPTIONS = argparse.ArgumentParser(add_help=False)
-OPTIONS.add_argument("--templates", type=Path)
+RENDERER = OPTIONS.add_mutually_exclusive_group()
+RENDERER.add_argument("--templates", type=Path)
+RENDERER.add_argument("--install-with", type=Path)
 ARGS, REMAINING = OPTIONS.parse_known_args()
 ROOT = Path(tempfile.mkdtemp(prefix="am-guard-commit-admission-"))
 SOURCE = Path(__file__).resolve().parents[1] / "src" / "lib.rs"
 TEMPLATE = SOURCE.read_text().split('    let template = r##"', 1)[1].split('"##;', 1)[0]
 POLICY = hashlib.sha256(TEMPLATE.encode()).hexdigest()
-PROJECT_TOKEN = "__ADMISSION_TEST_PROJECT__"
+PROJECT_PLACEHOLDER = "__ADMISSION_TEST_PROJECT__"
 
 
 def render(project, hook):
@@ -35,8 +39,8 @@ def render(project, hook):
         script = (ARGS.templates / hook).read_text()
         if f'ADMISSION_POLICY = "{POLICY}"' not in script:
             raise AssertionError("native renderer policy digest differs from its literal template")
-        return script.replace(json.dumps(PROJECT_TOKEN), json.dumps(str(project))).replace(
-            PROJECT_TOKEN, str(project)
+        return script.replace(json.dumps(PROJECT_PLACEHOLDER), json.dumps(str(project))).replace(
+            PROJECT_PLACEHOLDER, str(project)
         )
     return (
         TEMPLATE.replace("__HOOK_NAME_TEXT__", hook)
@@ -94,6 +98,22 @@ class Repository:
             path.write_text(render(self.repo, hook))
             path.chmod(0o755)
 
+    def install_push_hooks(self):
+        hooks = self.repo / ".git" / "hooks"
+        if not ARGS.install_with:
+            self.install("post-commit", "pre-push")
+            return hooks / "pre-push"
+        self.run(str(ARGS.install_with.resolve()), "guard", "install",
+                 str(self.repo), str(self.repo), "--prepush",
+                 env={"DATABASE_URL": f"sqlite:///{self.root}/private.sqlite3"})
+        for hook in ("post-commit", "pre-push"):
+            plugin = hooks / "hooks.d" / hook / "50-agent-mail.py"
+            if not os.access(hooks / hook, os.X_OK) or not os.access(plugin, os.X_OK):
+                raise AssertionError(f"missing executable {hook} chain or plugin")
+            if f'ADMISSION_POLICY = "{POLICY}"' not in plugin.read_text():
+                raise AssertionError(f"installed {hook} policy differs from the checkout")
+        return hooks / "hooks.d" / "pre-push" / "50-agent-mail.py"
+
     def commit_file(self, path, content, message, env=None):
         target = self.repo / path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +153,9 @@ class CommitAdmissionTests(unittest.TestCase):
         return Repository(self._testMethodName + suffix, initial)
 
     def assert_refused(self, result):
-        self.assertNotEqual(result.returncode, 0, result.stderr)
+        # A confirmed conflict has its own exit status. Exit 2 would mean
+        # inspection failed without establishing a conflicting path.
+        self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("reservation conflict", result.stderr)
 
     def test_later_lease_allows_real_push_without_touching_dirty_index(self):
@@ -161,8 +183,8 @@ class CommitAdmissionTests(unittest.TestCase):
         repo = self.repository()
         remote = repo.root / "remote.git"
         repo.git("init", "-q", "--bare", str(remote))
-        repo.git("push", "-q", str(remote), "main")
-        repo.install("post-commit", "pre-push")
+        repo.git("push", "-q", str(remote), "main", "main:refs/heads/control")
+        repo.install_push_hooks()
         for number in range(10):
             repo.commit_file("admitted.txt", f"{number}\n", f"admitted {number}")
         for number in range(5):
@@ -170,16 +192,36 @@ class CommitAdmissionTests(unittest.TestCase):
                              env={"AGENT_MAIL_BYPASS": "1"})
         self.assertEqual(len(repo.records()), 10)
         repo.lease()
+        limit = {"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "5"}
         started = time.monotonic()
-        pushed = repo.run("git", "push", "-q", str(remote), "main",
-                          env={"AGENT_MAIL_GUARD_PUSH_MAX_COMMITS": "5"}, check=False)
+        pushed = repo.run("git", "push", "-q", str(remote), "main", env=limit, check=False)
         elapsed = time.monotonic() - started
         self.assertEqual(pushed.returncode, 0, pushed.stderr)
         self.assertIn(repo.git("rev-parse", "HEAD"),
                       repo.git("ls-remote", str(remote), "refs/heads/main"))
         print(json.dumps({"case": "admitted-history-push", "commits": 15,
                           "admitted": 10, "inspection_cap": 5,
+                          "policy_sha256": POLICY, "installed": bool(ARGS.install_with),
                           "elapsed_seconds": round(elapsed, 3)}), flush=True)
+
+        # Keep the same base, receipts and foreign lease. Only the number of
+        # unadmitted commits changes. Git maps the hook's exit 2 to push exit 1.
+        repo.commit_file("fresh.txt", "extra\n", "sixth unchecked",
+                         env={"AGENT_MAIL_BYPASS": "1"})
+        self.assertEqual(len(repo.records()), 10)
+        capped = repo.guard("pre-push", env=limit)
+        self.assertEqual(capped.returncode, 2, capped.stderr)
+        self.assertIn("more than 5 commits without valid admission", capped.stderr)
+        self.assertIn("AGENT_MAIL_GUARD_PUSH_MAX_COMMITS", capped.stderr)
+        rejected = repo.run("git", "push", "-q", str(remote), "main:refs/heads/control",
+                            env=limit, check=False)
+        self.assertNotEqual(rejected.returncode, 0, rejected.stderr)
+        self.assertIn("AGENT_MAIL_GUARD_PUSH_MAX_COMMITS", rejected.stderr)
+        self.assertEqual(repo.git("ls-remote", str(remote), "refs/heads/control").split()[0],
+                         repo.base)
+        print(json.dumps({"case": "unadmitted-overflow", "unadmitted": 6,
+                          "hook_exit": capped.returncode, "push_exit": rejected.returncode}),
+              flush=True)
 
     def test_unadmitted_commit_cap_still_refuses_and_warn_mode_still_warns(self):
         repo = self.repository()
@@ -200,18 +242,23 @@ class CommitAdmissionTests(unittest.TestCase):
 
     def test_pre_push_walks_directory_chains_per_scan_not_per_receipt(self):
         repo = self.repository()
-        repo.install("post-commit", "pre-push")
+        program = repo.install_push_hooks()
         tips = [repo.commit_file("leased.txt", f"{n}\n", f"checked {n}") for n in range(12)]
         self.assertEqual(len(repo.records()), len(tips))
         repo.lease()
-        program = repo.repo / ".git" / "hooks" / "pre-push"
         probe = """
-import json, runpy, sys
+import json, os, runpy, sys
 guard = runpy.run_path(sys.argv[1], run_name='guard_walk_cost_probe')
 open_chain = guard['_open_directory_chain']
 read_regular = guard['_read_regular']
 walks = []
 reads = []
+directory_opens = 0
+def audit(event, args):
+    global directory_opens
+    if event == 'open' and args[2] & os.O_DIRECTORY:
+        directory_opens += 1
+sys.addaudithook(audit)
 def counted_open(path):
     walks.append(path)
     return open_chain(path)
@@ -225,7 +272,8 @@ scope['_read_regular'] = counted_read
 try:
     guard['main']()
 finally:
-    print(json.dumps({'directory_walks': len(walks), 'receipt_reads': len(reads)}))
+    print(json.dumps({'directory_walks': len(walks), 'receipt_reads': len(reads),
+                      'directory_opens': directory_opens}))
 """
         counts = []
         for commits in (1, len(tips)):
@@ -234,7 +282,8 @@ finally:
             stats = json.loads(result.stdout)
             self.assertEqual(stats["receipt_reads"], commits)
             self.assertGreater(stats["directory_walks"], 0)
-            counts.append(stats["directory_walks"])
+            self.assertGreaterEqual(stats["directory_opens"], stats["directory_walks"])
+            counts.append((stats["directory_walks"], stats["directory_opens"]))
             print(json.dumps({"case": "push-directory-walks", **stats}), flush=True)
         self.assertEqual(counts[0], counts[1])
 

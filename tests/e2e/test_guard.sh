@@ -10,6 +10,7 @@
 # 6. Rename scenario: both old and new paths checked
 # 7. stdin-nul: NUL-delimited path input
 # 8. Uninstall guard and verify cleanup
+# 9. Exercise the installed pre-push inspection budget against a private remote
 
 E2E_SUITE="guard"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -482,6 +483,25 @@ e2e_assert_contains "ignorecase conflict mentions pattern" "$ic_true_output" "Ca
 
 e2e_save_artifact "case11_ignorecase_false.txt" "$ic_false_output"
 e2e_save_artifact "case11_ignorecase_true.txt" "$ic_true_output"
+
+# Run the same Git fixture as the native renderer tests, this time using the
+# actual --prepush installation and chain runners. A skipped case is a failure.
+e2e_case_banner "Installed pre-push guard counts only unadmitted commits"
+admission_rc=0
+admission_output="$(TMPDIR="$WORK" python3 \
+    "${SCRIPT_DIR}/../../crates/mcp-agent-mail-guard/tests/commit_admission.py" \
+    --install-with "$(command -v am)" \
+    CommitAdmissionTests.test_commit_cap_counts_only_unadmitted_commits_on_real_push \
+    CommitAdmissionTests.test_pre_push_walks_directory_chains_per_scan_not_per_receipt \
+    2>&1)" || admission_rc=$?
+e2e_save_artifact "push_admission.txt" "$admission_output"
+e2e_assert_exit_code "installed admission probes succeeded" "0" "$admission_rc"
+e2e_assert_contains "installed guard accepted ten receipts and five unchecked commits" \
+    "$admission_output" '"installed": true'
+e2e_assert_contains "sixth unchecked commit blocked without advancing remote" \
+    "$admission_output" '"case": "unadmitted-overflow"'
+e2e_assert_contains "measured directory opens for twelve receipts" \
+    "$admission_output" '"receipt_reads": 12'
 
 # ---------------------------------------------------------------------------
 # Case 12: Uninstall guard
