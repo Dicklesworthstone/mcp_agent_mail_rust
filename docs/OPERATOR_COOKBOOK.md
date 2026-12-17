@@ -1295,6 +1295,36 @@ files by hand, keeping `storage.sqlite3.bak` and the newest few. Generations
 that retention cannot tie to this mailbox also stay where they are; if
 `backup_images` stops falling, remove them the same way.
 
+### Check recovery against known history in a disposable mailbox
+
+Use this check to qualify a Linux CLI build. It creates two synthetic
+projects under a fresh private directory, starts its own stdio servers and
+accepts no existing mailbox path. From the repository root, put the trusted
+directory containing `am` first on PATH and supply the executable's SHA-256
+from the build receipt. Use Python 3.11 or newer and Git.
+
+```bash
+python3 -B -m unittest scripts.tests.test_check_recovery_history
+python3 -B -m scripts.check_recovery_history \
+    --am "$(command -v am)" --sha256 "$am_sha256"
+```
+
+The first six messages include a shared delivery, two replies and an
+acknowledgment. A seventh arrives after the first verified backup while
+publication to Git is pending. The check restarts from that captured
+state and waits up to 75 seconds for the exact canonical, inbox and outbox
+objects to appear in a commit. An empty queue, a new commit ID or a
+successful health probe alone cannot establish that the message survived.
+
+Inspect `report.json` under the printed evidence path. A backup may match
+its earlier cutoff and still be behind the latest delivery. The stale
+backup case advances the inspector clock by two days. The retention check
+uses six real backup files and the actual `am doctor health` exit code.
+Missing generation evidence makes a comparison indeterminate and fails the
+run. Retry keys are checked in SQLite and its backup only. Keep the private
+fixture directories local. They contain synthetic message bodies and
+identity state. This experiment makes no diagnosis of a live mailbox.
+
 ## 14. Plan archive pack maintenance [read-only]
 
 **Goal:** Measure mailbox archive bloat without changing the Git archive.
