@@ -351,7 +351,7 @@ fn open_live_resource_read_pool() -> McpResult<ResourceReadPool> {
         )));
     }
 
-    let mut pool_config = mcp_agent_mail_db::DbPoolConfig::from_env();
+    let mut pool_config = crate::tool_util::live_read_pool_config(&config);
     // Resource handlers are read surfaces. They may inspect an existing live
     // mailbox, but must not perform startup migrations or archive reconciliation.
     pool_config.database_url =
@@ -360,10 +360,6 @@ fn open_live_resource_read_pool() -> McpResult<ResourceReadPool> {
         } else {
             config.database_url
         };
-    pool_config.storage_root = Some(config.storage_root);
-    pool_config.run_migrations = false;
-    pool_config.warmup_connections = 0;
-
     // Shared across resource reads: a per-read pool leaked one live-mailbox
     // descriptor per read wherever the engine cannot reuse it (GH#333).
     mcp_agent_mail_db::get_or_create_live_query_only_pool(&pool_config)
@@ -9394,6 +9390,47 @@ mod resource_shape_tests {
     /// guard) drops at the end of this statement.
     fn seed_pool() -> mcp_agent_mail_db::DbPool {
         get_db_pool().expect("db pool").clone()
+    }
+
+    #[test]
+    fn live_read_pool_shares_four_lazy_readers_across_tools_and_resources() {
+        with_serialized_resources_env(
+            &[
+                ("DATABASE_POOL_SIZE", "auto"),
+                ("DATABASE_MAX_OVERFLOW", ""),
+            ],
+            || {
+                run_async(|cx| async move {
+                    let writer = seed_pool();
+                    let _project = ensure_project(&cx, &writer, "/live-readers").await;
+                    let tool = crate::tool_util::get_live_read_db_pool().unwrap();
+                    let resource = open_live_resource_read_pool().unwrap();
+                    let expected = mcp_agent_mail_db::get_or_create_live_query_only_pool(
+                        &mcp_agent_mail_db::DbPoolConfig {
+                            min_connections: 0,
+                            max_connections: 4,
+                            run_migrations: false,
+                            warmup_connections: 0,
+                            ..mcp_agent_mail_db::DbPoolConfig::from_env()
+                        },
+                    )
+                    .unwrap();
+                    assert_eq!(tool.engine_identity_key(), expected.engine_identity_key());
+                    assert_eq!(tool.engine_identity_key(), resource.engine_identity_key());
+                    assert_ne!(tool.engine_identity_key(), writer.engine_identity_key());
+                    assert_eq!(resource.pool_stats().total_connections, 0);
+
+                    let mut readers = Vec::new();
+                    for _ in 0..4 {
+                        readers.push(acquire_resource_conn(&cx, &resource).await.unwrap());
+                    }
+                    assert_eq!(tool.pool_stats().active_connections, 4);
+                    drop(readers);
+                    let _reused = acquire_resource_conn(&cx, &tool).await.unwrap();
+                    assert_eq!(resource.pool_stats().connections_created, 4);
+                });
+            },
+        );
     }
 
     fn agent_mail_resource_router() -> fastmcp_server::Router {

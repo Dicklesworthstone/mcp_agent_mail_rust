@@ -58,7 +58,7 @@ class InboxBurstTests(unittest.TestCase):
         trace = ('5 99.5 clone(flags=CLONE_THREAD) = 6\n'
                  '5 101.0 clone(flags=CLONE_THREAD) = 7\n'
                  '5 104.1 clone(flags=CLONE_THREAD) = 8\n'
-                 '5 105.1 --- SIGTERM {si_signo=SIGTERM} ---\n')
+                 '5 108.1 --- SIGTERM {si_signo=SIGTERM} ---\n')
         events = [(1.2, 1.8, 0, 'ok'), (2.0, 2.9, 1, 'wrong_inbox')]
         rows = [dict(at=t, wall=100 + t, cpu_s=t / 2, Threads=2, fds=5, VmHWM=5120,
                      VmRSS=4096, completed=count) for t, count in
@@ -80,6 +80,13 @@ class InboxBurstTests(unittest.TestCase):
                 samples = [json.loads(row) for row in (path / 'intervals.jsonl').read_text().splitlines()]
                 self.assertEqual(sum(s['births'] for s in samples), 2)
                 self.assertEqual(sum(s['errors'] for s in samples), 1)
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            (path / 'clone.log').write_text(trace)
+            rows[-1].update(at=7, wall=107)
+            with self.assertRaisesRegex(ValueError, r'longest gap 3\.000s.*wrong_inbox'):
+                burst.summarize(path, 100, 4, rows, events, 2, (1, 2, 1))
+            self.assertEqual(len((path / 'attempts.jsonl').read_text().splitlines()), 2)
 
     def test_count_completed_thread_creations_even_when_tid_reused(self):
         lines = [

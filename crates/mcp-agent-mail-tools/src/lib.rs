@@ -1967,16 +1967,32 @@ pub mod tool_util {
         }
     }
 
+    /// Tools and resources must agree on the pool key. Each live reader retains
+    /// an engine worker and its own working set even after a burst subsides.
+    /// Use the same lazy four-reader limit as TUI search (GH#417). Explicit
+    /// sizing and the shared in-memory writer keep their configured shape.
+    pub(crate) fn live_read_pool_config(config: &Config) -> DbPoolConfig {
+        let mut cfg = DbPoolConfig::from_config(config);
+        if mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&cfg.database_url) {
+            return cfg;
+        }
+        if config.database_pool_size.is_none() && config.database_max_overflow.is_none() {
+            cfg.min_connections = 0;
+            cfg.max_connections = 4;
+        }
+        cfg.run_migrations = false;
+        cfg.warmup_connections = 0;
+        cfg
+    }
+
     /// Open the live mailbox for a read surface without migrations, recovery,
     /// reconciliation, directory creation, or writer-generation changes.
     pub(crate) fn get_live_read_db_pool() -> McpResult<DbPool> {
-        let mut cfg = DbPoolConfig::from_env();
+        let cfg = live_read_pool_config(&Config::from_env());
         if mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&cfg.database_url) {
             return get_or_create_pool(&cfg)
                 .map_err(|error| McpError::internal_error(error.to_string()));
         }
-        cfg.run_migrations = false;
-        cfg.warmup_connections = 0;
         // Shared, not per call: a per-call pool opened and closed one engine
         // connection per read, leaking a descriptor wherever the engine
         // cannot reuse it (GH#333, br-8r6dl).
@@ -3628,6 +3644,35 @@ body
             assert_eq!(policy["class"], "connection_or_config_error");
             assert_eq!(policy["safe_to_retry"], false);
             assert_eq!(policy["blocks_edits"], true);
+        }
+
+        #[test]
+        fn live_read_pool_preserves_operator_limits_and_memory_writer() {
+            for (size, overflow) in [(Some(6), Some(2)), (Some(3), None), (None, Some(0))] {
+                let config = Config {
+                    database_url: "sqlite:///mail.sqlite3".into(),
+                    database_pool_size: size,
+                    database_max_overflow: overflow,
+                    ..Config::default()
+                };
+                let reader = live_read_pool_config(&config);
+                let writer = DbPoolConfig::from_config(&config);
+                assert_eq!(reader.min_connections, writer.min_connections);
+                assert_eq!(reader.max_connections, writer.max_connections);
+                assert_eq!(reader.warmup_connections, 0);
+                assert!(!reader.run_migrations);
+            }
+
+            let memory = Config {
+                database_url: "sqlite:///:memory:".into(),
+                ..Config::default()
+            };
+            let reader = live_read_pool_config(&memory);
+            let writer = DbPoolConfig::from_config(&memory);
+            assert_eq!(reader.min_connections, writer.min_connections);
+            assert_eq!(reader.max_connections, writer.max_connections);
+            assert_eq!(reader.run_migrations, writer.run_migrations);
+            assert_eq!(reader.warmup_connections, writer.warmup_connections);
         }
 
         #[test]

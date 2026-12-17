@@ -328,14 +328,17 @@ def summarize(root, wall, drained, samples, events, clients, durations):
     burst_calls = [e for e in events if warmup <= e[0] < cutoff]
     latencies = [(e[1] - e[0]) * 1000 for e in burst_calls]
     active = [s for s in samples if warmup <= s["at"] <= cutoff]
+    errors = Counter(e[3] for e in events if e[3] != "ok")
+    gaps = [s["interval_s"] for s in samples if not 0 < s["interval_s"] <= 2.5]
     require({e[2] for e in burst_calls} == set(range(clients)), "missing burst client")
-    require(len(active) >= 2 and all(0 < s["interval_s"] <= 2.5 for s in samples),
-            "insufficient samples")
+    require(len(active) >= 2 and not gaps,
+            f"insufficient samples ({len(active)} burst samples, {len(gaps)} invalid intervals, "
+            f"longest gap {max(gaps, default=0):.3f}s, {len(events)} calls, errors {dict(errors)})")
     require(samples[-1]["completed"] == len(events), "incomplete call ledger")
     return {
         "phases": phases, "calls": len(events), "burst_calls": len(burst_calls),
         "calls_per_second": len(burst_calls) / burst,
-        "errors": dict(Counter(e[3] for e in events if e[3] != "ok")),
+        "errors": dict(errors),
         "latency_ms": {f"p{q}": smoke.percentile(latencies, q / 100) for q in (50, 95, 99)},
         "cpu_s": samples[-1]["cpu_s"] - samples[0]["cpu_s"],
         "peak_threads": max(s["Threads"] for s in samples),
@@ -500,10 +503,12 @@ def main():
         fixture = receipt["seed"] = seed(directory / "seed", control, signed["sha256"])
         for name in ORDER:
             print(f"Starting {name}", flush=True)
+            receipt["incomplete_arm"] = name
             binary, expected = ((candidate, digest) if name.startswith("B")
                                 else (control, signed["sha256"]))
             arm = run_arm(name, binary, expected, directory, fixture, clients, durations)
             receipt["arms"].append(arm)
+            receipt.pop("incomplete_arm")
         receipt.update(judge(receipt["arms"], args.diagnostic))
     except Exception as exc:
         receipt["error"] = f"{type(exc).__name__} {exc}"
