@@ -20,6 +20,7 @@ pub mod ci;
 pub mod context;
 pub mod doctor;
 pub mod doctor_orphan_refs;
+mod doctor_scoped_repair;
 pub mod e2e_artifacts;
 pub mod e2e_runner;
 pub mod flags;
@@ -2631,8 +2632,11 @@ pub enum DoctorCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Repair the entire mailbox database.
+    /// Repair the mailbox database (entire store, or a single project when `<PROJECT>` is given).
     Repair {
+        /// Restrict repair to a single project (slug, canonical path, human key, or alias).
+        /// Never widens automatically to the whole store; empty, unknown, or ambiguous selectors fail closed.
+        project: Option<String>,
         #[arg(long)]
         dry_run: bool,
         /// Skip confirmation prompts (also accepted as --force).
@@ -2640,6 +2644,9 @@ pub enum DoctorCommand {
         yes: bool,
         #[arg(long)]
         backup_dir: Option<PathBuf>,
+        /// Output JSON (shorthand for machine-readable output).
+        #[arg(long)]
+        json: bool,
         /// Also delete `message_recipients` rows whose `agent_id` no longer exists
         /// (issue #113).
         ///
@@ -11318,16 +11325,20 @@ fn handle_doctor(action: DoctorCommand) -> CliResult<()> {
             json,
         } => handle_doctor_check(project, verbose, format, json),
         DoctorCommand::Repair {
+            project,
             dry_run,
             yes,
             backup_dir,
+            json,
             prune_orphan_recipients,
             allow_live_owner,
             take_ownership,
         } => handle_doctor_repair(
+            project,
             dry_run,
             yes,
             backup_dir,
+            json,
             prune_orphan_recipients,
             allow_live_owner,
             take_ownership,
@@ -65957,17 +65968,21 @@ http_headers = { Authorization = "Bearer secret" }
             Commands::Doctor {
                 action:
                     DoctorCommand::Repair {
+                        project,
                         dry_run,
                         yes,
                         backup_dir,
+                        json,
                         prune_orphan_recipients,
                         allow_live_owner,
                         take_ownership,
                     },
             } => {
+                assert!(project.is_none());
                 assert!(!dry_run);
                 assert!(!yes);
                 assert!(backup_dir.is_none());
+                assert!(!json);
                 assert!(
                     !prune_orphan_recipients,
                     "--prune-orphan-recipients must default off (drops data)"
@@ -65991,10 +66006,12 @@ http_headers = { Authorization = "Bearer secret" }
             "am",
             "doctor",
             "repair",
+            "demo-project",
             "--dry-run",
             "-y",
             "--backup-dir",
             "/tmp/bak",
+            "--json",
             "--prune-orphan-recipients",
             "--allow-live-owner",
             "--take-ownership",
@@ -66004,17 +66021,21 @@ http_headers = { Authorization = "Bearer secret" }
             Commands::Doctor {
                 action:
                     DoctorCommand::Repair {
+                        project,
                         dry_run,
                         yes,
                         backup_dir,
+                        json,
                         prune_orphan_recipients,
                         allow_live_owner,
                         take_ownership,
                     },
             } => {
+                assert_eq!(project.as_deref(), Some("demo-project"));
                 assert!(dry_run);
                 assert!(yes);
                 assert_eq!(backup_dir.unwrap(), PathBuf::from("/tmp/bak"));
+                assert!(json);
                 assert!(prune_orphan_recipients);
                 assert!(allow_live_owner);
                 assert!(take_ownership);
@@ -66024,21 +66045,25 @@ http_headers = { Authorization = "Bearer secret" }
     }
 
     #[test]
-    fn doctor_repair_rejects_unimplemented_project_scope() {
-        // An empty selector from a shell variable must never widen a repair to all projects.
+    fn doctor_repair_parses_project_scope_and_preserves_empty_selector_without_widening() {
+        // Explicit project selectors parse into `Some(...)` (including empty/whitespace
+        // values from shell variables so dispatch fails closed instead of widening to `None`).
         for project in ["demo-project", "", " \t"] {
             for args in [
                 ["am", "doctor", "repair", project, "--dry-run"],
                 ["am", "doctor", "repair", project, "--yes"],
                 ["am", "doctor", "repair", "--yes", project],
             ] {
-                let err = Cli::try_parse_from(args).expect_err("reject project before dispatch");
-                assert_eq!(
-                    err.kind(),
-                    clap::error::ErrorKind::UnknownArgument,
-                    "{args:?}"
-                );
-                assert_eq!(err.exit_code(), 2, "{args:?}");
+                let cli = Cli::try_parse_from(args).expect("parse scoped repair selector");
+                match cli.command.expect("expected command") {
+                    Commands::Doctor {
+                        action:
+                            DoctorCommand::Repair {
+                                project: parsed, ..
+                            },
+                    } => assert_eq!(parsed.as_deref(), Some(project), "{args:?}"),
+                    _ => panic!("expected Doctor Repair for {args:?}"),
+                }
             }
         }
     }
@@ -75399,7 +75424,18 @@ startup_timeout_sec = 42
                 ("DATABASE_URL", db_url.as_str()),
                 ("STORAGE_ROOT", storage_root_text.as_str()),
             ],
-            || handle_doctor_repair(false, true, Some(backup_dir.clone()), false, true, false),
+            || {
+                handle_doctor_repair(
+                    None,
+                    false,
+                    true,
+                    Some(backup_dir.clone()),
+                    false,
+                    false,
+                    true,
+                    false,
+                )
+            },
         );
         assert!(
             result.is_ok(),
@@ -79188,14 +79224,14 @@ startup_timeout_sec = 42
     #[test]
     fn help_doctor_repair_lists_flags() {
         let h = help_text_for(&["am", "doctor", "repair", "--help"]);
-        assert!(h.contains("Repair the entire mailbox database"), "{h}");
-        assert!(!h.contains("PROJECT"), "{h}");
+        assert!(h.contains("Repair the mailbox database"), "{h}");
+        assert!(h.contains("[PROJECT]"), "{h}");
         assert!(
             h.lines()
-                .any(|line| line == "Usage: am doctor repair [OPTIONS]"),
+                .any(|line| line == "Usage: am doctor repair [OPTIONS] [PROJECT]"),
             "{h}"
         );
-        for flag in ["--dry-run", "--yes", "--backup-dir"] {
+        for flag in ["--dry-run", "--yes", "--backup-dir", "--json"] {
             assert!(
                 h.contains(flag),
                 "doctor repair help missing flag '{flag}'\n{h}"
@@ -92979,6 +93015,7 @@ startup_timeout_sec = 42
             true,
             DoctorRepairOptions {
                 prune_orphan_recipients: true,
+                ..DoctorRepairOptions::default()
             },
         )
         .expect("repair with prune");
@@ -99025,9 +99062,11 @@ fn capture_doctor_forensic_bundle(
 }
 
 fn handle_doctor_repair(
+    project: Option<String>,
     dry_run: bool,
     yes: bool,
     backup_dir: Option<PathBuf>,
+    json: bool,
     prune_orphan_recipients: bool,
     allow_live_owner: bool,
     take_ownership: bool,
@@ -99039,14 +99078,26 @@ fn handle_doctor_repair(
     // mailbox unless the operator drained it first (or passed --allow-live-owner).
     // br-z41ij: --take-ownership performs a supervised takeover of a provably
     // dead owner instead of refusing forever.
-    enforce_supervised_owner_guard(
-        database_url,
-        &config.storage_root,
-        "repair",
-        dry_run,
-        allow_live_owner,
-        take_ownership,
-    )?;
+    if let Some(project_selector) = project.as_deref() {
+        doctor_scoped_repair::enforce_scoped_supervised_owner_guard(
+            database_url,
+            &config.storage_root,
+            project_selector,
+            dry_run,
+            json,
+            allow_live_owner,
+            take_ownership,
+        )?;
+    } else {
+        enforce_supervised_owner_guard(
+            database_url,
+            &config.storage_root,
+            "repair",
+            dry_run,
+            allow_live_owner,
+            take_ownership,
+        )?;
+    }
     let bak_dir = backup_dir.unwrap_or_else(|| config.storage_root.join("backups"));
     handle_doctor_repair_with_options(
         database_url,
@@ -99055,6 +99106,8 @@ fn handle_doctor_repair(
         dry_run,
         yes,
         DoctorRepairOptions {
+            project,
+            json,
             prune_orphan_recipients,
         },
     )
@@ -99065,8 +99118,14 @@ fn handle_doctor_repair(
 /// Kept on its own struct so callers and tests cannot silently drift the flag
 /// surface as new options land.  All fields default to safe (data-preserving)
 /// behavior.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct DoctorRepairOptions {
+    /// Optional single-project selector (`am doctor repair <PROJECT>`).
+    /// When `Some(_)`, repair is strictly confined to that canonical project
+    /// and never widens to the entire store (empty/whitespace selectors fail closed).
+    pub project: Option<String>,
+    /// Emit machine-readable JSON output.
+    pub json: bool,
     /// Issue #113: also delete `message_recipients` rows whose `agent_id` no
     /// longer exists.  Off by default — see the CLI flag docs for context.
     pub prune_orphan_recipients: bool,
@@ -99238,6 +99297,18 @@ fn handle_doctor_repair_with_options(
     yes: bool,
     options: DoctorRepairOptions,
 ) -> CliResult<()> {
+    if let Some(project_selector) = options.project.as_deref() {
+        return doctor_scoped_repair::run_project_scoped_doctor_repair(
+            database_url,
+            storage_root,
+            backup_dir,
+            project_selector,
+            dry_run,
+            yes,
+            &options,
+        );
+    }
+
     let _mailbox_storage_root_lock =
         acquire_doctor_mailbox_activity_lock_for_storage_root(storage_root, dry_run)?;
     let _mailbox_sqlite_lock =

@@ -11932,6 +11932,159 @@ fn doctor_repair_dry_run_exits_zero() {
     );
 }
 
+#[test]
+fn doctor_repair_project_scoped_cli_e2e_and_fail_closed_limits() {
+    let env = TestEnv::new();
+    init_cli_schema(&env.db_path);
+
+    let alpha_dir = env.tmp.path().join("alpha");
+    let beta_dir = env.tmp.path().join("beta");
+    std::fs::create_dir_all(&alpha_dir).expect("mkdir alpha");
+    std::fs::create_dir_all(&beta_dir).expect("mkdir beta");
+
+    let beta_archive_file = env
+        .storage_root
+        .join("projects/beta-proj/messages/2026/12/msg.md");
+    std::fs::create_dir_all(beta_archive_file.parent().unwrap()).expect("mkdir beta archive");
+    std::fs::write(&beta_archive_file, b"beta archive immutable bytes\n")
+        .expect("write beta archive");
+
+    {
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(env.db_path.display().to_string())
+            .expect("open seeded db");
+        conn.execute_raw("PRAGMA foreign_keys = OFF;")
+            .expect("fk off");
+        conn.execute_raw(
+            "INSERT OR REPLACE INTO db_identity (singleton, generation_id) VALUES (0, 'e2e-gh432-gen');",
+        )
+        .expect("seed db_identity");
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'alpha-proj', ?, 100)",
+            &[mcp_agent_mail_db::sqlmodel_core::Value::Text(
+                alpha_dir.display().to_string(),
+            )],
+        )
+        .expect("insert alpha");
+        conn.execute_sync(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (2, 'beta-proj', ?, 200)",
+            &[mcp_agent_mail_db::sqlmodel_core::Value::Text(
+                beta_dir.display().to_string(),
+            )],
+        )
+        .expect("insert beta");
+        conn.execute_raw(
+            "INSERT INTO agents (id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES \
+             (1, 1, 'AlphaOne', 'codex', 'gpt-5', 'alpha', 100, 100), \
+             (2, 2, 'BetaOne', 'codex', 'gpt-5', 'beta', 200, 200);",
+        )
+        .expect("insert agents");
+        conn.execute_raw(
+            "INSERT INTO message_recipients (message_id, agent_id, kind) VALUES \
+             (90001, 1, 'to'), \
+             (90002, 2, 'to');",
+        )
+        .expect("insert dangling recipients in both projects");
+    }
+
+    // 1. Empty selector must fail closed (exit 2) without widening.
+    let empty_out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["doctor", "repair", "", "--yes", "--json"],
+        None,
+    );
+    assert_eq!(empty_out.status.code(), Some(2));
+    let empty_json: serde_json::Value =
+        serde_json::from_slice(&empty_out.stdout).expect("empty selector json");
+    assert_eq!(empty_json["status"], "refused");
+    assert_eq!(empty_json["widened_scope"], false);
+    assert_eq!(empty_json["implicit_unscoped_retry"], false);
+    assert_eq!(empty_json["limits"][0]["kind"], "empty_project_selector");
+
+    // 2. Unknown selector fails closed (exit 2) without widening.
+    let unknown_out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["doctor", "repair", "missing-proj", "--yes", "--json"],
+        None,
+    );
+    assert_eq!(unknown_out.status.code(), Some(2));
+    let unknown_json: serde_json::Value =
+        serde_json::from_slice(&unknown_out.stdout).expect("unknown selector json");
+    assert_eq!(
+        unknown_json["limits"][0]["kind"],
+        "unknown_project_selector"
+    );
+    assert_eq!(unknown_json["widened_scope"], false);
+    assert_eq!(unknown_json["implicit_unscoped_retry"], false);
+
+    // 3. Dry-run and apply on alpha-proj repairs ONLY alpha-proj, leaving beta-proj untouched.
+    let dry_out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["doctor", "repair", "alpha-proj", "--dry-run", "--json"],
+        None,
+    );
+    assert!(
+        dry_out.status.success(),
+        "dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&dry_out.stdout),
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let dry_json: serde_json::Value =
+        serde_json::from_slice(&dry_out.stdout).expect("dry-run json");
+    assert_eq!(dry_json["status"], "ok");
+    assert_eq!(dry_json["summary"]["deleted_dangling_recipients"], 1);
+    assert_eq!(
+        dry_json["out_of_scope_untouched"]["other_project_dangling_recipients"],
+        1
+    );
+
+    let apply_out = run_am(
+        &env.base_env(),
+        Some(env.tmp.path()),
+        &["doctor", "repair", "alpha-proj", "--yes", "--json"],
+        None,
+    );
+    assert!(
+        apply_out.status.success(),
+        "apply failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&apply_out.stdout),
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let apply_json: serde_json::Value =
+        serde_json::from_slice(&apply_out.stdout).expect("apply json");
+    assert_eq!(apply_json["status"], "ok");
+    assert_eq!(apply_json["summary"]["deleted_dangling_recipients"], 1);
+    assert_eq!(apply_json["widened_scope"], false);
+    assert_eq!(apply_json["implicit_unscoped_retry"], false);
+
+    let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(env.db_path.display().to_string())
+        .expect("reopen db");
+    let alpha_rem: i64 = conn
+        .query_sync(
+            "SELECT COUNT(*) FROM message_recipients WHERE message_id = 90001",
+            &[],
+        )
+        .unwrap()[0]
+        .get_as(0)
+        .unwrap();
+    let beta_rem: i64 = conn
+        .query_sync(
+            "SELECT COUNT(*) FROM message_recipients WHERE message_id = 90002",
+            &[],
+        )
+        .unwrap()[0]
+        .get_as(0)
+        .unwrap();
+    assert_eq!(alpha_rem, 0, "alpha dangling recipient should be repaired");
+    assert_eq!(beta_rem, 1, "beta dangling recipient must remain untouched");
+    assert_eq!(
+        std::fs::read(&beta_archive_file).expect("read beta archive"),
+        b"beta archive immutable bytes\n"
+    );
+}
+
 // ---- Service install: descriptor limit (br-kp1in.17) ----
 
 /// `am service install` renders `LimitNOFILE=65536` into the systemd user unit,

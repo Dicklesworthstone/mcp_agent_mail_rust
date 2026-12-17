@@ -1,6 +1,10 @@
-Repair the entire mailbox database
+Repair the mailbox database (entire store, or a single project when `<PROJECT>` is given)
 
-Usage: am doctor repair [OPTIONS]
+Usage: am doctor repair [OPTIONS] [PROJECT]
+
+Arguments:
+  [PROJECT]
+          Restrict repair to a single project (slug, canonical path, human key, or alias). Never widens automatically to the whole store; empty, unknown, or ambiguous selectors fail closed
 
 Options:
       --dry-run
@@ -11,6 +15,9 @@ Options:
 
       --backup-dir <BACKUP_DIR>
 
+
+      --json
+          Output JSON (shorthand for machine-readable output)
 
       --prune-orphan-recipients
           Also delete `message_recipients` rows whose `agent_id` no longer exists (issue #113).

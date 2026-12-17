@@ -22,7 +22,7 @@ Commands:
   pack-archive       Run git maintenance (loose-object repack) on the archive repository
   reclaim            Reclaim stale recovery debris (forensic bundles + corrupt-DB quarantines)
   reconstruct        Reconstruct the database from the Git archive
-  repair             Repair the entire mailbox database
+  repair             Repair the mailbox database (entire store, or a single project when `<PROJECT>` is given)
   restore
   robot-docs         Print the paste-ready agent handbook (Markdown)
   selftest           End-to-end self-test of the mutate() chokepoint primitives
