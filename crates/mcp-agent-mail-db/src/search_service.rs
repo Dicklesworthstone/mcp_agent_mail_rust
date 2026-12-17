@@ -10859,10 +10859,19 @@ mod tests {
             passthrough_governor(),
         );
         let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().canonicalize().unwrap().join("ledger.jsonl");
+        let path = directory
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("ledger.jsonl");
         mcp_agent_mail_core::append_evidence_entry_to_path(&path, &entry).unwrap();
         let line = std::fs::read_to_string(path).unwrap();
-        for forbidden in ["private proposal", "/home/example", "private-thread-id", "query_text"] {
+        for forbidden in [
+            "private proposal",
+            "/home/example",
+            "private-thread-id",
+            "query_text",
+        ] {
             assert!(!line.contains(forbidden));
         }
         let saved: EvidenceLedgerEntry = serde_json::from_str(&line).unwrap();

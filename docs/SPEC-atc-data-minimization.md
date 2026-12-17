@@ -181,14 +181,14 @@ the shared bounds and secret checks before persistence.
 
 ## Retention & Archive Rules
 
-| Artifact | SQLite TTL | Git Archive | Enforced By |
+| Artifact | Policy window | Git Archive | Current handling |
 |----------|-----------|-------------|-------------|
-| Open experience rows | Max 30d | Never | Denylist |
-| Resolved experience rows | 365d | Never | Denylist |
-| Experience rollups | 730d | Never | Denylist |
-| Evidence ledger entries | 30d | Never | BoundedDebugTail |
-| Transparency cards | 365d | Never (folded) | Batched audit |
-| Audit summaries | 730d | Archived | Aggregated only |
+| Open experience rows | 7d stale, 30d terminalize or hold | Never | Scheduled age sweep for open and executed rows |
+| Resolved experience rows | 30d detail, 365d with verified rollup | Never | Bounded age sweep and independent hard cap |
+| Experience rollups | 730d minimum availability | Never | Aggregate only, no automatic drop |
+| Evidence ledger entries | 7d hot, 30d limit | Never | JSONL disposal pending summary and authorization |
+| Transparency cards | 180d hot, 365d limit | Never (folded) | Pending batched audit witness |
+| Audit summaries | 730d minimum discoverability | Archived | Aggregated only |
 | Feature vectors | With parent | Never | Parent denylist |
 
 ## Operator Privacy Report
@@ -203,6 +203,8 @@ the local SQLite mailbox is available. The report is intentionally inventory-onl
 - per-stratum counts using `{subsystem}:{effect_kind}:{state}` only
 - retention windows, redaction options, and schema classification summary from
   this document
+- outstanding age counts and last committed cursor progress in `retention_debt`
+  (see the [operator runbook](OPERATOR_RUNBOOK.md#atc-retention))
 
 The report never renders raw `subject`, `project_key`, `evidence_summary`,
 `outcome_json`, or `context_json` values. Rows are counted as redaction

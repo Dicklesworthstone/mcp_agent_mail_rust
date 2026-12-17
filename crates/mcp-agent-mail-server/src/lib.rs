@@ -8468,36 +8468,24 @@ fn build_atc_experience_row(effect: &atc::AtcEffectPlan) -> Result<ExperienceRow
         decision.action.clone(),
         decision.posterior.clone(),
         decision.expected_loss,
-        decision.evidence_summary.clone(),
+        effect_kind.to_string(),
         decision.calibration_healthy,
         decision.safe_mode_active,
     )
     .features(build_atc_feature_vector(&decision, effect_kind))
     .context(serde_json::json!({
-        "action_family": {
-            "kind": effect.kind.clone(),
-            "category": effect.category.clone(),
-        },
+        "effect_kind": effect_kind,
         "effect_semantics": {
-            "family": effect.semantics.family.clone(),
-            "risk_level": effect.semantics.risk_level.clone(),
-            "utility_model": effect.semantics.utility_model.clone(),
-            "operator_action": effect.semantics.operator_action.clone(),
-            "remediation": effect.semantics.remediation.clone(),
-            "escalation_policy": effect.semantics.escalation_policy.clone(),
-            "evidence_summary": effect.semantics.evidence_summary.clone(),
-            "cooldown_key": effect.semantics.cooldown_key.clone(),
             "cooldown_micros": effect.semantics.cooldown_micros,
             "requires_project": effect.semantics.requires_project,
             "ack_required": effect.semantics.ack_required,
             "high_risk_intervention": effect.semantics.high_risk_intervention,
-            "preconditions": effect.semantics.preconditions.clone(),
+            "precondition_count": effect.semantics.preconditions.len(),
         },
         "decision_timestamp_micros": decision.timestamp_micros,
-        "effect_id_raw": effect.effect_id.clone(),
         "policy_revision": effect.policy_revision,
         "explicit_message_present": atc_effect_has_explicit_message(effect),
-        "fallback_reason": decision.fallback_reason.clone(),
+        "fallback_used": decision.fallback_reason.is_some(),
     }));
     if let Some(project_key) = effect.project_key.as_ref() {
         builder = builder.project_key(project_key.clone());
@@ -8732,36 +8720,22 @@ fn atc_execution_capture(raw_status: &str) -> AtcExecutionCapture {
 fn atc_execution_context_patch(
     capture: &AtcExecutionCapture,
     execution_mode: &str,
-    raw_status: &str,
     ts_micros: i64,
 ) -> serde_json::Value {
-    let mut execution = serde_json::Map::from_iter([
-        (
-            "status".to_string(),
-            serde_json::Value::String(capture.snapshot_status.to_string()),
-        ),
-        (
-            "classification".to_string(),
-            serde_json::Value::String(capture.classification.to_string()),
-        ),
-        (
-            "mode".to_string(),
-            serde_json::Value::String(execution_mode.to_string()),
-        ),
-        (
-            "raw_status".to_string(),
-            serde_json::Value::String(bounded_atc_execution_detail(raw_status)),
-        ),
-        (
-            "captured_ts_micros".to_string(),
-            serde_json::Value::Number(ts_micros.into()),
-        ),
-    ]);
-    if let Some(detail) = capture.detail.as_ref() {
-        execution.insert(
-            "detail".to_string(),
-            serde_json::Value::String(detail.clone()),
-        );
+    let mode = match execution_mode {
+        "live" | "shadow" | "dry_run" | "off" => execution_mode,
+        _ => "unknown",
+    };
+    let mut execution = serde_json::json!({
+        "status": capture.snapshot_status,
+        "classification": capture.classification,
+        "mode": mode,
+        "captured_ts_micros": ts_micros,
+    });
+    if capture.state == ExperienceState::Executed {
+        // The sole success token is fixed. Other statuses can carry a
+        // diagnostic suffix intended only for the operator snapshot.
+        execution["raw_status"] = serde_json::json!("executed");
     }
     serde_json::json!({ "execution": execution })
 }
@@ -8790,11 +8764,34 @@ fn capture_atc_execution_result(
         return;
     };
 
-    let capture = atc_execution_capture(status);
+    if [status, execution_mode]
+        .into_iter()
+        .any(mcp_agent_mail_core::experience::contains_secret)
+    {
+        mcp_agent_mail_core::global_metrics()
+            .atc
+            .record_derivation_error("transition_execution_result");
+        tracing::warn!(
+            event = "atc.content_rejected",
+            category = "execution_metadata",
+            "ATC execution rejected before lifecycle mutation"
+        );
+        return;
+    }
+    let mut capture = atc_execution_capture(status);
+    match &mut capture.non_execution_reason {
+        Some(NonExecutionReason::SafetyGate { gate_name, .. }) => {
+            *gate_name = capture.classification.into();
+        }
+        Some(NonExecutionReason::BudgetExhausted { budget_name, .. }) => {
+            *budget_name = capture.classification.into();
+        }
+        _ => {}
+    }
 
     // Validate and persist Planned → Dispatched → execution result atomically.
     // A rejected context or reason must not leave an intermediate state behind.
-    let context_patch = atc_execution_context_patch(&capture, execution_mode, status, ts_micros);
+    let context_patch = atc_execution_context_patch(&capture, execution_mode, ts_micros);
     let cx = runtime_request_cx(Budget::INFINITE);
     match block_on(mcp_agent_mail_db::queries::record_atc_execution_outcome(
         &cx,
@@ -9097,7 +9094,7 @@ fn sweep_open_experiences_with_before_message_mutation(
         }
 
         if let Some(candidate) = ack_overdue_candidate {
-            let outcome = build_ack_overdue_message_resolution(experience, candidate, now_micros);
+            let outcome = build_ack_overdue_message_resolution(candidate, now_micros);
             if !atc_resolution_content_is_valid(experience, &outcome, "ack_overdue_sweep") {
                 ack_overdue_rows_skipped = ack_overdue_rows_skipped.saturating_add(1);
                 continue;
@@ -15987,7 +15984,7 @@ fn build_message_sent_observation_row(
         "MessageSent",
         vec![("observed".to_string(), 1.0)],
         0.0,
-        format!("observed send_message success for message {message_id}"),
+        "message_sent",
         calibration_healthy,
         safe_mode_active,
     )
@@ -15995,11 +15992,10 @@ fn build_message_sent_observation_row(
     .features(features)
     .context(serde_json::json!({
         "message_id": message_id,
-        "thread_id": thread_id,
-        "sender": from,
+        "thread_present": thread_id.is_some(),
         "recipient_count": recipients.len(),
         "ack_required": payload.get("ack_required").and_then(serde_json::Value::as_bool).unwrap_or(false),
-        "importance": payload.get("importance").and_then(serde_json::Value::as_str),
+        "importance": atc_ack_overdue_importance_tier(payload.get("importance").and_then(serde_json::Value::as_str)),
         "subject_hash": format!("{:016x}", stable_fnv1a64(subject.as_bytes())),
     }))
     .build(0, timestamp_micros);
@@ -16013,7 +16009,6 @@ fn build_message_received_observation_row(
     project: &str,
     message_id: i64,
     agent: &str,
-    from: &str,
     thread_id: Option<&str>,
     payload: &serde_json::Value,
     inbox_batch_size: usize,
@@ -16053,7 +16048,7 @@ fn build_message_received_observation_row(
         "MessageReceived",
         vec![("observed".to_string(), 1.0)],
         0.0,
-        format!("observed fetch_inbox receipt for message {message_id}"),
+        "message_received",
         calibration_healthy,
         safe_mode_active,
     )
@@ -16061,9 +16056,7 @@ fn build_message_received_observation_row(
     .features(features)
     .context(serde_json::json!({
         "message_id": message_id,
-        "thread_id": thread_id,
-        "agent": agent,
-        "from": from,
+        "thread_present": thread_id.is_some(),
         "inbox_batch_size": inbox_batch_size,
         "subject_hash": format!("{:016x}", stable_fnv1a64(subject.as_bytes())),
     }))
@@ -16099,6 +16092,18 @@ fn atc_build_slot_feature_vector(
 
 fn atc_build_slot_observation_numeric_id(namespace: &str, observation_key: &str) -> u64 {
     (stable_fnv1a64(format!("{namespace}:{observation_key}").as_bytes()) & (i64::MAX as u64)).max(1)
+}
+
+// The feature extension carries a numeric slot hash even for an arbitrary
+// caller-provided name. Only simple identifiers belong in the context.
+fn atc_slot_identifier(slot: &str) -> Option<&str> {
+    (!slot.is_empty()
+        && slot.len() <= 64
+        && slot
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        && !mcp_agent_mail_core::experience::contains_secret(slot))
+    .then_some(slot)
 }
 
 fn build_slot_feature_ext(
@@ -16160,7 +16165,7 @@ fn build_build_slot_observation_row(
         action,
         vec![("observed".to_string(), 1.0)],
         0.0,
-        format!("observed {decision_class} for build slot {slot}"),
+        decision_class,
         calibration_healthy,
         safe_mode_active,
     )
@@ -16216,11 +16221,10 @@ fn record_acquire_build_slot_observation(
         .get("acquired_ts")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("unknown");
-    let conflicts = payload
+    let conflict_count = payload
         .get("conflicts")
         .and_then(serde_json::Value::as_array)
-        .cloned()
-        .unwrap_or_default();
+        .map_or(0, Vec::len);
     let observation_key = format!("build_slot_acquired:{project}:{slot}:{agent}:{acquired_ts}");
     if !claim_atc_build_slot_observation(&observation_key) {
         return;
@@ -16243,19 +16247,15 @@ fn record_acquire_build_slot_observation(
             branch,
             ttl_seconds,
             exclusive,
-            conflicts.len(),
+            conflict_count,
             &observation_key,
             "build_slot_acquired",
             "BuildSlotAcquired",
             serde_json::json!({
-                "slot": slot,
-                "branch": branch,
+                "slot": atc_slot_identifier(&slot),
                 "ttl_seconds": ttl_seconds,
                 "exclusive": exclusive,
-                "acquired_ts": granted.get("acquired_ts").and_then(serde_json::Value::as_str),
-                "expires_ts": granted.get("expires_ts").and_then(serde_json::Value::as_str),
-                "conflict_count": conflicts.len(),
-                "conflicts": conflicts,
+                "conflict_count": conflict_count,
             }),
             timestamp_micros,
         );
@@ -16311,9 +16311,8 @@ fn record_renew_build_slot_observation(
             "build_slot_renewed",
             "BuildSlotRenewed",
             serde_json::json!({
-                "slot": slot,
+                "slot": atc_slot_identifier(&slot),
                 "extend_seconds": extend_seconds,
-                "expires_ts": payload.get("expires_ts").and_then(serde_json::Value::as_str),
             }),
             timestamp_micros,
         );
@@ -16368,8 +16367,7 @@ fn record_release_build_slot_observation(
             "build_slot_released",
             "BuildSlotReleased",
             serde_json::json!({
-                "slot": slot,
-                "released_at": payload.get("released_at").and_then(serde_json::Value::as_str),
+                "slot": atc_slot_identifier(&slot),
             }),
             timestamp_micros,
         );
@@ -16426,10 +16424,6 @@ fn record_fetch_inbox_message_observation(
     let Some(message_id) = json_i64_field(payload, "id") else {
         return;
     };
-    let from = payload
-        .get("from")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("unknown");
     let thread_id = payload.get("thread_id").and_then(serde_json::Value::as_str);
     let normalized_thread = normalize_atc_thread_id(thread_id);
     let observation_key = format!("message_received:{project}:{message_id}:{agent}");
@@ -16443,7 +16437,6 @@ fn record_fetch_inbox_message_observation(
             project,
             message_id,
             agent,
-            from,
             normalized_thread,
             payload,
             inbox_batch_size,
@@ -16676,9 +16669,10 @@ fn build_message_outcome_resolution(
     agent: Option<&str>,
     project: Option<&str>,
     observed_ts_micros: i64,
-    note: &str,
-) -> ExperienceOutcome {
-    ExperienceOutcome {
+) -> Result<ExperienceOutcome, &'static str> {
+    // Reject sensitive request metadata before lookup or diagnostics, even
+    // though feedback only persists the typed tool and numeric correlation ID.
+    let mut outcome = ExperienceOutcome {
         observed_ts_micros,
         label: label.to_string(),
         correct: true,
@@ -16689,9 +16683,14 @@ fn build_message_outcome_resolution(
             "message_id": message_id,
             "agent": agent,
             "project": project,
-            "note": note,
         })),
-    }
+    };
+    outcome.validate_content()?;
+    outcome.evidence = Some(serde_json::json!({
+        "tool": tool_name,
+        "message_id": message_id,
+    }));
+    Ok(outcome)
 }
 
 const ACK_OVERDUE_WINDOW_URGENT_MICROS: i64 = 30 * 60 * 1_000_000;
@@ -16777,7 +16776,6 @@ fn ack_overdue_candidate_for_experience(
 }
 
 fn build_ack_overdue_message_resolution(
-    experience: &ExperienceRow,
     candidate: AckOverdueCandidate<'_>,
     observed_ts_micros: i64,
 ) -> ExperienceOutcome {
@@ -16790,12 +16788,9 @@ fn build_ack_overdue_message_resolution(
         evidence: Some(serde_json::json!({
             "tool": "ack_overdue_sweep",
             "message_id": candidate.message_id,
-            "agent": experience.subject,
-            "project": experience.project_key,
-            "importance": candidate.importance,
+            "importance": atc_ack_overdue_importance_tier(Some(candidate.importance)),
             "age_micros": candidate.age_micros,
             "attribution_window_micros": candidate.window_micros,
-            "note": "resolved message_sent experience after ack-overdue attribution window elapsed",
         })),
     }
 }
@@ -16843,28 +16838,29 @@ fn record_atc_message_outcome_with_before_mutation(
         return;
     };
 
-    let outcome = build_message_outcome_resolution(
+    let outcome = match build_message_outcome_resolution(
         target_label,
         tool_name,
         message_id,
         ctx.agent.as_deref(),
         ctx.project.as_deref(),
         mcp_agent_mail_db::now_micros(),
-        "message_outcome_signal",
-    );
-    if let Err(category) = outcome.validate_content() {
-        mcp_agent_mail_core::global_metrics()
-            .atc
-            .record_derivation_error("resolution_content_rejected");
-        tracing::warn!(
-            event = "atc.content_rejected",
-            api = "message_outcome",
-            state = "unfetched",
-            category,
-            "ATC message outcome rejected before lookup or diagnostics"
-        );
-        return;
-    }
+    ) {
+        Ok(outcome) => outcome,
+        Err(category) => {
+            mcp_agent_mail_core::global_metrics()
+                .atc
+                .record_derivation_error("resolution_content_rejected");
+            tracing::warn!(
+                event = "atc.content_rejected",
+                api = "message_outcome",
+                state = "unfetched",
+                category,
+                "ATC message outcome rejected before lookup or diagnostics"
+            );
+            return;
+        }
+    };
     let write_mode = atc_write_mode_label(&config);
     if config.atc_write_mode.is_shadow() {
         mcp_agent_mail_core::global_metrics()
@@ -28408,10 +28404,37 @@ first body
     }
 
     #[test]
+    fn atc_learning_context_excludes_free_text_and_identifiers_from_feedback() {
+        let private = "Review draft for /home/example/design";
+        let capture = atc_execution_capture(&format!("failed:{private}"));
+        let patch = atc_execution_context_patch(&capture, private, 42);
+        assert_eq!(capture.detail.as_deref(), Some(private));
+        assert_eq!(patch["execution"]["classification"], "runtime_failure");
+        assert_eq!(patch["execution"]["mode"], "unknown");
+        assert!(!patch.to_string().contains(private));
+        assert_eq!(atc_slot_identifier("cargo-build"), Some("cargo-build"));
+        assert!(atc_slot_identifier(private).is_none());
+        assert!(atc_slot_identifier("src/main.rs").is_none());
+        assert!(atc_slot_identifier("").is_none());
+        let feedback = build_message_outcome_resolution(
+            "acknowledged",
+            "acknowledge_message",
+            42,
+            Some("BlueLake"),
+            Some(private),
+            43,
+        )
+        .unwrap();
+        assert_eq!(
+            feedback.evidence,
+            Some(serde_json::json!({"tool":"acknowledge_message","message_id":42}))
+        );
+    }
+
+    #[test]
     fn atc_execution_context_patch_omits_detail_for_success() {
         let capture = atc_execution_capture("executed");
-        let patch =
-            atc_execution_context_patch(&capture, "live", "executed", 1_700_000_000_000_111);
+        let patch = atc_execution_context_patch(&capture, "live", 1_700_000_000_000_111);
 
         let execution = patch
             .get("execution")
@@ -40779,12 +40802,12 @@ first body
                     "granted": {
                         "slot": "cargo-build",
                         "agent": "GoldFox",
-                        "branch": "main",
+                        "branch": "private/customer-branch",
                         "exclusive": true,
                         "acquired_ts": "2026-04-18T20:41:00Z",
                         "expires_ts": "2026-04-18T20:46:00Z"
                     },
-                    "conflicts": []
+                    "conflicts": [{"agent": "BlueLake", "reason": "private customer draft"}]
                 });
                 let renew_args = serde_json::json!({
                     "project_key": "/tmp/alpha",
@@ -40841,6 +40864,15 @@ first body
                 .expect("fetch build slot ATC experiences");
 
                 assert_eq!(rows.len(), 3);
+                let acquired = rows
+                    .iter()
+                    .find(|row| row.decision_class == "build_slot_acquired")
+                    .unwrap();
+                let context = acquired.context.as_ref().unwrap();
+                assert_eq!(context["conflict_count"], 1);
+                assert!(context.get("conflicts").is_none());
+                assert!(context.get("branch").is_none());
+                assert!(!context.to_string().contains("private"));
                 assert!(
                     rows.iter()
                         .all(|row| row.state == ExperienceState::Executed)
@@ -41068,6 +41100,12 @@ first body
                         .and_then(serde_json::Value::as_i64),
                     Some(4201)
                 );
+                let context = rows[0].context.as_ref().unwrap();
+                assert_eq!(context["importance"], "urgent");
+                assert_eq!(context["thread_present"], true);
+                for private in ["br-bn0vb.6", "Seam 3.1 send", "RedFox", "GrayWolf"] {
+                    assert!(!context.to_string().contains(private));
+                }
                 assert_eq!(
                     rows[0]
                         .context
@@ -41989,8 +42027,8 @@ first body
                         Some("BlueLake"),
                         Some("feedback-privacy-project"),
                         now + 1,
-                        "privacy fixture",
-                    );
+                    )
+                    .expect("valid acknowledgement metadata");
                     block_on(mcp_agent_mail_db::queries::resolve_atc_message_outcome(
                         &cx,
                         &pool,

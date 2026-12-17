@@ -605,6 +605,24 @@ fn upsert_compacted_rollup_entry(
         .map_err(|error| DbError::Sqlite(format!("retention_compact baseline upsert: {error}")))
 }
 
+fn compacted_baseline(
+    conn: &impl RollupConn,
+    touched: &BTreeMap<String, TouchedStratum>,
+) -> Result<BTreeMap<String, RollupEntry>, DbError> {
+    if touched.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let sql = build_existing_rollups_query(touched.len());
+    let keys = touched.keys().cloned().map(Value::Text).collect::<Vec<_>>();
+    let rows = conn
+        .rollup_query_sync(&sql, &keys)
+        .map_err(DbError::Sqlite)?;
+    Ok(decode_existing_rollups(&rows)
+        .into_iter()
+        .map(|(key, entry)| (key, entry.compacted))
+        .collect())
+}
+
 /// Recompute the policy-visible rollup for strata whose terminal history was
 /// just compacted.
 ///
@@ -620,19 +638,7 @@ fn refresh_visible_rollups_after_compaction(
     if touched.is_empty() {
         return Ok(());
     }
-    let existing_sql = build_existing_rollups_query(touched.len());
-    let existing_params = touched.keys().cloned().map(Value::Text).collect::<Vec<_>>();
-    let existing_rows = conn
-        .rollup_query_sync(&existing_sql, &existing_params)
-        .map_err(|error| {
-            DbError::Sqlite(format!(
-                "retention_compact visible rollup baseline: {error}"
-            ))
-        })?;
-    let compacted_seed = decode_existing_rollups(&existing_rows)
-        .into_iter()
-        .map(|(stratum_key, entry)| (stratum_key, entry.compacted))
-        .collect::<BTreeMap<_, _>>();
+    let compacted_seed = compacted_baseline(conn, touched)?;
     let (raw_sql, raw_params) = build_rollup_refresh_scan_query(touched.values().cloned());
     let surviving_rows = conn
         .rollup_query_sync(&raw_sql, &raw_params)
@@ -1300,40 +1306,14 @@ fn fold_compacted_experiences(
     verify_publication: bool,
 ) -> Result<BTreeMap<String, TouchedStratum>, DbError> {
     let touched = query_touched_strata_from_experience_rows(doomed_rows);
-    let existing = if touched.is_empty() {
-        BTreeMap::new()
-    } else {
-        let existing_sql = build_existing_rollups_query(touched.len());
-        let existing_params = touched.keys().cloned().map(Value::Text).collect::<Vec<_>>();
-        let existing_rows = conn
-            .rollup_query_sync(&existing_sql, &existing_params)
-            .map_err(|error| {
-                DbError::Sqlite(format!("retention_compact existing rows: {error}"))
-            })?;
-        decode_existing_rollups(&existing_rows)
-    };
-    let compacted_seed = existing
-        .iter()
-        .map(|(stratum_key, row)| (stratum_key.clone(), row.compacted.clone()))
-        .collect::<BTreeMap<_, _>>();
+    let compacted_seed = compacted_baseline(conn, &touched)?;
     let updated_compacted = finalize_rollups_with_seed(doomed_rows, &compacted_seed);
 
     for entry in updated_compacted.values() {
         upsert_compacted_rollup_entry(conn, entry)?;
     }
-    if verify_publication {
-        let sql = build_existing_rollups_query(touched.len());
-        let keys = touched.keys().cloned().map(Value::Text).collect::<Vec<_>>();
-        let rows = conn
-            .rollup_query_sync(&sql, &keys)
-            .map_err(DbError::Sqlite)?;
-        let stored = decode_existing_rollups(&rows);
-        if updated_compacted
-            .iter()
-            .any(|(key, expected)| stored.get(key).is_none_or(|row| row.compacted != *expected))
-        {
-            return Err(DbError::Internal("ATC rollup publication mismatch".into()));
-        }
+    if verify_publication && compacted_baseline(conn, &touched)? != updated_compacted {
+        return Err(DbError::Internal("ATC rollup publication mismatch".into()));
     }
     Ok(touched)
 }
@@ -1437,7 +1417,7 @@ const EXPIRE_OPEN_SQL: &str = "UPDATE atc_experiences
         WHERE state IN ('open', 'executed') AND resolved_ts IS NULL
           AND created_ts > 0 AND created_ts <= ?
         ORDER BY created_ts, experience_id LIMIT ?
-    )";
+    ) RETURNING subsystem, effect_kind";
 const AGE_CANDIDATES_SQL: &str = "SELECT experience_id, subsystem, effect_kind, state,
     outcome_json, created_ts, resolved_ts,
     (context_json IS NOT warm_context OR features_json IS NOT NULL OR feature_ext_json IS NOT NULL
@@ -1455,6 +1435,67 @@ const AGE_CANDIDATES_SQL: &str = "SELECT experience_id, subsystem, effect_kind, 
             ORDER BY resolved_ts, experience_id LIMIT ?
         )
     ) ORDER BY resolved_ts, experience_id";
+
+const AGE_ORDER_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_atc_age_order
+    ON atc_experiences(resolved_ts, experience_id)
+    WHERE state IN ('resolved', 'censored', 'expired')";
+const AGE_ROLLUP_ORDER_SQL: &str = "CREATE INDEX IF NOT EXISTS idx_atc_age_rollup_order
+    ON atc_experiences(subsystem, effect_kind, COALESCE(resolved_ts, created_ts), experience_id)";
+const AGE_ROLLUP_PAGE_SQL: &str = "SELECT experience_id, subsystem, effect_kind, state,
+    outcome_json, created_ts, resolved_ts
+    FROM atc_experiences WHERE subsystem = ? AND effect_kind = ?
+      AND (COALESCE(resolved_ts, created_ts), experience_id) > (?, ?)
+    ORDER BY COALESCE(resolved_ts, created_ts), experience_id LIMIT ?";
+
+// A small compaction may touch a stratum with many thousands of surviving
+// outcomes. Preserve the ordinary refresh order for EWMA without retaining
+// every surviving JSON payload in memory while holding the write lease.
+fn refresh_age_rollups(
+    conn: &crate::CanonicalDbConn,
+    touched: &BTreeMap<String, TouchedStratum>,
+) -> Result<(), DbError> {
+    if touched.is_empty() {
+        return Ok(());
+    }
+    crate::queries::canonical_execute_atc(conn, AGE_ROLLUP_ORDER_SQL, &[], "ATC age rollup order")?;
+    let mut visible = compacted_baseline(conn, touched)?;
+    for stratum in touched.values() {
+        let mut cursor = (i64::MIN, i64::MIN);
+        loop {
+            let rows = crate::queries::canonical_query_atc_rows(
+                conn,
+                AGE_ROLLUP_PAGE_SQL,
+                &[
+                    Value::Text(stratum.subsystem.clone()),
+                    Value::Text(stratum.effect_kind.clone()),
+                    Value::BigInt(cursor.0),
+                    Value::BigInt(cursor.1),
+                    Value::BigInt(saturating_u64_to_i64(AGE_BATCH as u64)),
+                ],
+                "ATC age rollup page",
+            )?;
+            for row in &rows {
+                let raw = decode_experience_aggregate_row(row);
+                let next = (
+                    raw.resolved_ts_micros.unwrap_or(raw.created_ts_micros),
+                    row_i64_idx(row, 0),
+                );
+                if next <= cursor {
+                    return Err(DbError::Internal("invalid ATC rollup cursor".into()));
+                }
+                cursor = next;
+                accumulate_rollup_row(&mut visible, raw);
+            }
+            if rows.len() < AGE_BATCH {
+                break;
+            }
+        }
+    }
+    for entry in visible.values() {
+        upsert_rollup_entry(conn, entry)?;
+    }
+    Ok(())
+}
 
 /// Counts from a single committed age pass, never raw evidence or identities.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -1507,6 +1548,7 @@ fn process_age_batch(
     conn: &crate::CanonicalDbConn,
     rows: Vec<Row>,
     drop_before: i64,
+    mut touched: BTreeMap<String, TouchedStratum>,
     report: &mut ExperienceAgeSweep,
 ) -> Result<(), DbError> {
     let mut doomed = Vec::new();
@@ -1544,7 +1586,7 @@ fn process_age_batch(
         report.summarized += changed;
     }
     if !doomed.is_empty() {
-        let touched = fold_compacted_experiences(conn, &doomed, true)?;
+        touched.extend(fold_compacted_experiences(conn, &doomed, true)?);
         for row in &doomed {
             report.compacted += crate::queries::canonical_execute_atc(
                 conn,
@@ -1558,9 +1600,8 @@ fn process_age_batch(
                 "ATC age compaction count mismatch".into(),
             ));
         }
-        refresh_visible_rollups_after_compaction(conn, &touched)?;
     }
-    Ok(())
+    refresh_age_rollups(conn, &touched)
 }
 
 fn sweep_age_transaction(
@@ -1582,17 +1623,19 @@ fn sweep_age_transaction(
     }
     let since = |days: u16| now.saturating_sub(i64::from(days) * MICROS_PER_DAY);
     let batch = saturating_u64_to_i64(AGE_BATCH as u64);
+    execute(conn, AGE_ORDER_SQL, &[], "ATC age order")?;
+    let expired = query(
+        conn,
+        EXPIRE_OPEN_SQL,
+        &[
+            Value::BigInt(now),
+            Value::BigInt(since(OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS)),
+            Value::BigInt(batch),
+        ],
+        "ATC open expiry",
+    )?;
     let mut report = ExperienceAgeSweep {
-        expired: execute(
-            conn,
-            EXPIRE_OPEN_SQL,
-            &[
-                Value::BigInt(now),
-                Value::BigInt(since(OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS)),
-                Value::BigInt(batch),
-            ],
-            "ATC open expiry",
-        )?,
+        expired: expired.len() as u64,
         ..ExperienceAgeSweep::default()
     };
     let stale = query(
@@ -1634,10 +1677,16 @@ fn sweep_age_transaction(
         .map_or((i64::MIN, i64::MIN), |row| {
             (row_i64_idx(row, 6), row_i64_idx(row, 0))
         });
+    // Both boundaries belong to the same pass. Reconstruct its original
+    // clock from the saved detail cutoff, even if the server was offline
+    // between batches.
+    let pass_started =
+        cutoff.saturating_add(i64::from(RESOLVED_EXPERIENCE_FULL_FIDELITY_DAYS) * MICROS_PER_DAY);
     process_age_batch(
         conn,
         rows,
-        now.saturating_sub(minimum_retention_drop_age_micros()?),
+        pass_started.saturating_sub(minimum_retention_drop_age_micros()?),
+        query_touched_strata(&expired),
         &mut report,
     )?;
     let saved = execute(
@@ -2540,7 +2589,9 @@ mod tests {
         let runtime = RuntimeBuilder::current_thread().build().unwrap();
         let cx = Cx::for_testing();
         let stored = runtime
-            .block_on(crate::queries::fetch_message_sent_atc_experience(&cx, &pool, 42))
+            .block_on(crate::queries::fetch_message_sent_atc_experience(
+                &cx, &pool, 42,
+            ))
             .into_result()
             .unwrap()
             .unwrap();
@@ -2559,7 +2610,10 @@ mod tests {
             ))
             .into_result()
             .unwrap();
-        assert_eq!(update, crate::queries::AtcMessageOutcomeUpdate::AcknowledgedAfterRead);
+        assert_eq!(
+            update,
+            crate::queries::AtcMessageOutcomeUpdate::AcknowledgedAfterRead
+        );
     }
 
     #[test]
@@ -2614,15 +2668,24 @@ mod tests {
         assert!(first.more);
         assert_eq!(first.compacted, AGE_BATCH as u64);
         seed_age_row(&pool, 500, "expired", cutoff - 1);
+        // This crosses the drop age between passes. The resumed pass must
+        // use the original drop boundary, not the new wall clock.
+        seed_age_row(&pool, 501, "expired", cutoff + 1);
         let second = sweep_experience_age(&pool, AGE_NOW + 1).unwrap();
         assert!(!second.more);
         assert_eq!(second.compacted, 1);
         let replay = run_replay(&pool, SequenceRange::default());
-        assert_eq!(replay.rows.len(), 1);
-        assert_eq!(replay.rows[0].experience_id, 500);
+        assert_eq!(
+            replay
+                .rows
+                .iter()
+                .map(|row| row.experience_id)
+                .collect::<Vec<_>>(),
+            [500, 501]
+        );
         let third = sweep_experience_age(&pool, AGE_NOW + 2).unwrap();
-        assert_eq!(third.compacted, 1);
-        assert_eq!(fetch_rollups(&pool)[0].expired_count, 258);
+        assert_eq!(third.compacted, 2);
+        assert_eq!(fetch_rollups(&pool)[0].expired_count, 259);
         assert_eq!(
             sweep_experience_age(&pool, AGE_NOW + 3).unwrap().compacted,
             0

@@ -2569,8 +2569,31 @@ struct AtcPrivacyStratumData {
 struct AtcPrivacyRetentionWindow {
     artifact: &'static str,
     sqlite_ttl_days: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary_required_after_days: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    minimum_discoverable_days: Option<u16>,
     git_archive: &'static str,
     enforced_by: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AtcAgeProgress {
+    last_success_ts_micros: i64,
+    cutoff_ts_micros: i64,
+    more: bool,
+    expired_total: u64,
+    summarized_total: u64,
+    compacted_total: u64,
+    held_in_pass: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct AtcRetentionDebt {
+    stale_open_rows: u64,
+    open_past_terminalization: u64,
+    terminal_past_drop: u64,
+    progress: Option<AtcAgeProgress>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -2603,6 +2626,7 @@ struct AtcPrivacyReportData {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     strata: Vec<AtcPrivacyStratumData>,
     retention_windows: Vec<AtcPrivacyRetentionWindow>,
+    retention_debt: Option<AtcRetentionDebt>,
     redaction_options: Vec<AtcPrivacyRedactionOption>,
     schema_classification_summary: Vec<AtcPrivacySchemaClass>,
     safety_notes: Vec<&'static str>,
@@ -14909,46 +14933,65 @@ fn atc_privacy_identifier_hash(value: &str) -> String {
 }
 
 fn atc_privacy_retention_windows() -> Vec<AtcPrivacyRetentionWindow> {
+    use mcp_agent_mail_core::atc_retention as policy;
+
     vec![
         AtcPrivacyRetentionWindow {
             artifact: "open_experience_rows",
-            sqlite_ttl_days: Some(30),
+            sqlite_ttl_days: Some(policy::OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS),
+            summary_required_after_days: None,
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "scheduled_age_sweep",
         },
         AtcPrivacyRetentionWindow {
             artifact: "resolved_experience_rows",
-            sqlite_ttl_days: Some(365),
+            sqlite_ttl_days: Some(policy::RESOLVED_EXPERIENCE_DROP_AFTER_DAYS),
+            summary_required_after_days: Some(policy::RESOLVED_EXPERIENCE_FULL_FIDELITY_DAYS),
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "witnessed_age_compaction",
         },
         AtcPrivacyRetentionWindow {
             artifact: "experience_rollups",
-            sqlite_ttl_days: Some(730),
+            sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: Some(policy::ROLLUP_LIVE_DAYS),
             git_archive: "never",
-            enforced_by: "denylist",
+            enforced_by: "aggregate_only",
         },
         AtcPrivacyRetentionWindow {
             artifact: "evidence_ledger_entries",
-            sqlite_ttl_days: Some(30),
+            sqlite_ttl_days: None,
+            summary_required_after_days: Some(policy::EVIDENCE_LEDGER_DROP_AFTER_DAYS),
+            minimum_discoverable_days: None,
             git_archive: "never",
-            enforced_by: "bounded_debug_tail",
+            enforced_by: "pending_summary_witness",
         },
         AtcPrivacyRetentionWindow {
             artifact: "transparency_cards",
-            sqlite_ttl_days: Some(365),
+            sqlite_ttl_days: None,
+            summary_required_after_days: policy::retention_rule(
+                policy::LearningArtifactKind::TransparencyCards,
+            )
+            .and_then(|rule| rule.drop_after_days),
+            minimum_discoverable_days: None,
             git_archive: "never_folded",
-            enforced_by: "batched_audit",
+            enforced_by: "pending_summary_witness",
         },
         AtcPrivacyRetentionWindow {
             artifact: "audit_summaries",
-            sqlite_ttl_days: Some(730),
+            sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: Some(policy::ARCHIVE_DISCOVERABILITY_MIN_DAYS),
             git_archive: "archived",
             enforced_by: "aggregated_only",
         },
         AtcPrivacyRetentionWindow {
             artifact: "feature_vectors",
             sqlite_ttl_days: None,
+            summary_required_after_days: None,
+            minimum_discoverable_days: None,
             git_archive: "never",
             enforced_by: "parent_denylist",
         },
@@ -15032,6 +15075,7 @@ fn atc_privacy_report_unavailable() -> AtcPrivacyReportData {
         projects: Vec::new(),
         strata: Vec::new(),
         retention_windows: atc_privacy_retention_windows(),
+        retention_debt: None,
         redaction_options: atc_privacy_redaction_options(),
         schema_classification_summary: atc_privacy_schema_classification_summary(),
         safety_notes: vec![
@@ -15043,6 +15087,78 @@ fn atc_privacy_report_unavailable() -> AtcPrivacyReportData {
 
 fn atc_privacy_count(row: &sqlmodel_core::Row, name: &str) -> u64 {
     row.get_named::<i64>(name).unwrap_or(0).max(0) as u64
+}
+
+// Read the backlog even before the first scheduled pass. A missing cursor
+// means no committed progress, never a successful sweep with zero work.
+fn atc_retention_debt(
+    conn: &mcp_agent_mail_db::CanonicalDbConn,
+    now: i64,
+) -> Result<AtcRetentionDebt, CliError> {
+    use mcp_agent_mail_core::atc_retention as policy;
+
+    let cutoff = |days: u16| Value::BigInt(now.saturating_sub(i64::from(days) * 86_400_000_000));
+    let rows = conn
+        .query_sync(
+            "SELECT
+             COUNT(CASE WHEN state IN ('open','executed','planned','dispatched')
+                         AND created_ts <= ? THEN 1 END) AS stale,
+             COUNT(CASE WHEN state IN ('open','executed','planned','dispatched')
+                         AND created_ts <= ? THEN 1 END) AS overdue,
+             COUNT(CASE WHEN state IN ('resolved','censored','expired')
+                         AND resolved_ts <= ? THEN 1 END) AS past_drop,
+             EXISTS(SELECT 1 FROM sqlite_master WHERE type='table'
+                    AND name='atc_retention_progress') AS has_cursor
+             FROM atc_experiences",
+            &[
+                cutoff(policy::OPEN_EXPERIENCE_STALE_AFTER_DAYS),
+                cutoff(policy::OPEN_EXPERIENCE_TERMINALIZE_AFTER_DAYS),
+                cutoff(policy::RESOLVED_EXPERIENCE_DROP_AFTER_DAYS),
+            ],
+        )
+        .map_err(|_| CliError::Other("ATC retention inventory unavailable".into()))?;
+    let row = rows
+        .first()
+        .ok_or_else(|| CliError::Other("ATC retention inventory missing".into()))?;
+    let progress = if atc_privacy_count(row, "has_cursor") == 0 {
+        None
+    } else {
+        let stored = conn
+            .query_sync(
+                "SELECT last_success_ts, cutoff_ts, cursor_ts, expired_total,
+                        summarized_total, compacted_total, held_in_pass
+                 FROM atc_retention_progress WHERE singleton=1",
+                &[],
+            )
+            .map_err(|_| CliError::Other("ATC retention progress unavailable".into()))?;
+        let cursor = stored
+            .first()
+            .ok_or_else(|| CliError::Other("ATC retention cursor missing".into()))?;
+        let number = |key| {
+            cursor
+                .get_named::<i64>(key)
+                .map_err(|_| CliError::Other("Invalid ATC retention cursor".into()))
+        };
+        let count = |key| {
+            u64::try_from(number(key)?)
+                .map_err(|_| CliError::Other("Invalid ATC retention count".into()))
+        };
+        Some(AtcAgeProgress {
+            last_success_ts_micros: number("last_success_ts")?,
+            cutoff_ts_micros: number("cutoff_ts")?,
+            more: number("cursor_ts")? != i64::MIN,
+            expired_total: count("expired_total")?,
+            summarized_total: count("summarized_total")?,
+            compacted_total: count("compacted_total")?,
+            held_in_pass: count("held_in_pass")?,
+        })
+    };
+    Ok(AtcRetentionDebt {
+        stale_open_rows: atc_privacy_count(row, "stale"),
+        open_past_terminalization: atc_privacy_count(row, "overdue"),
+        terminal_past_drop: atc_privacy_count(row, "past_drop"),
+        progress,
+    })
 }
 
 fn atc_privacy_report_from_conn(
@@ -15114,17 +15230,18 @@ fn atc_privacy_report_from_conn(
 
     let classification_rows = conn
         .query_sync(
-            "SELECT privacy_classification, COUNT(*) AS row_count \
+            "SELECT CASE WHEN privacy_classification IN ('legacy_unclassified', 'metadata_only', \
+                'derived_pseudonymous', 'redacted_due_to_secret') THEN privacy_classification \
+                ELSE 'unknown' END AS class, COUNT(*) AS row_count \
              FROM atc_experiences \
-             GROUP BY privacy_classification \
-             ORDER BY privacy_classification",
+             GROUP BY class ORDER BY class",
             &[],
         )
         .map_err(|error| CliError::Other(format!("ATC privacy class query failed: {error}")))?;
     let mut privacy_classifications = std::collections::BTreeMap::new();
     for row in &classification_rows {
         let class: String = row
-            .get_named("privacy_classification")
+            .get_named("class")
             .unwrap_or_else(|_| "unknown".to_string());
         privacy_classifications.insert(class, atc_privacy_count(row, "row_count"));
     }
@@ -15161,9 +15278,12 @@ fn atc_privacy_report_from_conn(
         .query_sync(
             &format!(
                 "SELECT \
-                    COALESCE(subsystem, 'unknown') || ':' || \
-                    COALESCE(effect_kind, 'unknown') || ':' || \
-                    COALESCE(state, 'unknown') AS stratum, \
+                    CASE WHEN subsystem IN ('liveness','conflict','load_routing','synthesis','calibration') \
+                         THEN subsystem ELSE 'unknown' END || ':' || \
+                    CASE WHEN effect_kind IN ('advisory','probe','release','force_reservation', \
+                         'routing_suggestion','backpressure','no_action') THEN effect_kind ELSE 'unknown' END || ':' || \
+                    CASE WHEN state IN ('planned','dispatched','executed','failed','throttled','suppressed', \
+                         'skipped','open','resolved','censored','expired') THEN state ELSE 'unknown' END AS stratum, \
                     COUNT(*) AS total_rows, \
                     SUM(CASE WHEN contained_suspected_secret = 1 THEN 1 ELSE 0 END) AS suspected_secret_rows, \
                     SUM({candidate_sql}) AS redaction_candidate_rows \
@@ -15196,6 +15316,9 @@ fn atc_privacy_report_from_conn(
         projects,
         strata,
         retention_windows: atc_privacy_retention_windows(),
+        retention_debt: atc_retention_debt(conn, mcp_agent_mail_db::now_micros())
+            .inspect_err(|_| tracing::warn!("ATC retention inventory unavailable"))
+            .ok(),
         redaction_options: atc_privacy_redaction_options(),
         schema_classification_summary: atc_privacy_schema_classification_summary(),
         safety_notes: vec![
@@ -20689,6 +20812,8 @@ mod tests {
                 subsystem TEXT,
                 effect_kind TEXT,
                 state TEXT,
+                created_ts INTEGER NOT NULL DEFAULT 1,
+                resolved_ts INTEGER,
                 evidence_summary TEXT,
                 outcome_json TEXT,
                 context_json TEXT,
@@ -20714,6 +20839,52 @@ mod tests {
         )
         .expect("seed atc_experiences");
         (temp_dir, conn)
+    }
+
+    #[test]
+    fn atc_privacy_report_bounds_labels_and_distinguishes_missing_progress() {
+        let (_temp, conn) = setup_atc_privacy_test_db();
+        let before = atc_privacy_report_from_conn(&conn).unwrap();
+        let debt = before.retention_debt.unwrap();
+        assert_eq!(
+            (debt.stale_open_rows, debt.open_past_terminalization),
+            (1, 1)
+        );
+        assert!(debt.progress.is_none());
+        assert!(
+            conn.query_sync(
+                "SELECT 1 FROM sqlite_master WHERE name = 'atc_retention_progress'",
+                &[],
+            )
+            .unwrap()
+            .is_empty()
+        );
+        conn.execute_raw(
+            "UPDATE atc_experiences SET subsystem='/private/repo', effect_kind='private text',
+                state='private subject', privacy_classification='private body' WHERE experience_id=1;
+             UPDATE atc_experiences SET resolved_ts=1 WHERE experience_id=2;
+             CREATE TABLE atc_retention_progress AS SELECT 1 AS singleton, 123 AS last_success_ts,
+                83 AS cutoff_ts, 45 AS cursor_ts, 4 AS expired_total, 2 AS summarized_total,
+                1 AS compacted_total, 3 AS held_in_pass;",
+        )
+        .unwrap();
+        let report = atc_privacy_report_from_conn(&conn).unwrap();
+        let json = serde_json::to_string(&report).unwrap();
+        assert!(!json.contains("private"));
+        assert!(json.contains("unknown:unknown:unknown"));
+        assert_eq!(report.privacy_classifications["unknown"], 1);
+        let after = report.retention_debt.unwrap();
+        assert_eq!(after.terminal_past_drop, 1);
+        let progress = after.progress.unwrap();
+        assert_eq!(progress.last_success_ts_micros, 123);
+        assert!(progress.more);
+        assert_eq!(progress.held_in_pass, 3);
+        for window in report.retention_windows {
+            if matches!(window.artifact, "audit_summaries" | "experience_rollups") {
+                assert_eq!(window.minimum_discoverable_days, Some(730));
+                assert_eq!(window.sqlite_ttl_days, None);
+            }
+        }
     }
 
     #[test]

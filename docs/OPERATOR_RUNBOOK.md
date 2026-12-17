@@ -1216,6 +1216,34 @@ When ATC learning is enabled, watch these signals together:
 
 Use [`docs/ATC_ALERTS_EXAMPLE.yaml`](ATC_ALERTS_EXAMPLE.yaml) as the baseline alert contract for Prometheus-compatible rules. The file is intentionally small and focuses on operator actionability rather than exhaustive coverage.
 
+### ATC retention
+
+Run `am robot atc --project /absolute/project --format json` and inspect
+`privacy.retention_debt` for the local ATC sidecar. The counts span the whole
+sidecar. A null inventory means the data could not be read. A null `progress`
+means no age sweep has committed yet. Neither indicates zero backlog.
+
+- `stale_open_rows` counts unresolved work at least 7 days old.
+  `open_past_terminalization` counts the subset at least 30 days old.
+  A sweep expires up to 256 open or executed rows. Planned and dispatched
+  rows stay visible because execution is unconfirmed.
+- Each sweep examines up to 256 resolved, censored or expired rows in
+  resolution order. After 30 days it removes feature detail and free-form
+  evidence. The numeric message ID and feedback label still support late
+  acknowledgements. `terminal_past_drop` counts rows at least 365 days past
+  resolution. The age sweep removes them only after checking the stored rollup.
+- `progress.last_success_ts_micros` is the last committed sweep time.
+  `more` indicates another terminal batch is pending at the saved cutoff.
+  `held_in_pass` counts rows the current or most recently completed pass
+  could not summarize. A failed batch rolls back its changes and cursor.
+  Check maintenance failures and subsequent sweep timestamps before assuming
+  the backlog is clearing.
+
+These are eligibility ages. Sweep cadence, holds and backlog affect actual
+residence time. The independent emergency row ceiling can evict earlier.
+This job does not prune the operator's evidence JSONL, individual cards or
+Git history.
+
 ### ATC historical backfill policy
 
 ATC learns only from events observed going forward — there is no backfill of prior messaging history from the Git archive. The archive contains Markdown artifacts and commit metadata, but these lack the feature-vector context (posterior distributions, calibration state, safe-mode flags, timing signals) that live-captured experiences carry, so any reconstructed rows would be systematically lower quality and could bias the learning pipeline. This is an intentional design decision (Option A from br-bn0vb.23). If a future release adds an optional `am atc ingest-archive` tool for exploratory backfill, ingested rows will be tagged `backfilled=true` so policies can down-weight or exclude them.

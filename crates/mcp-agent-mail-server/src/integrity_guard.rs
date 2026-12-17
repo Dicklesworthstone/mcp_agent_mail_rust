@@ -1492,6 +1492,7 @@ fn run_atc_age_maintenance(pool: &DbPool) {
         }
         Err(_) => {
             metrics.db.maintenance_failures_total.inc();
+            metrics.atc.record_derivation_error("retention_age");
             metrics.atc.record_sweep("retention_age_failed", elapsed, 0);
             tracing::warn!("ATC age sweep failed; retrying on the next maintenance interval");
         }

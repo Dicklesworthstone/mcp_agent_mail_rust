@@ -12,7 +12,7 @@
 
 use std::collections::VecDeque;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -136,14 +136,16 @@ pub fn append_evidence_entry_if_configured(entry: &EvidenceLedgerEntry) -> io::R
 ///
 /// Parent directories are created automatically.
 pub fn append_evidence_entry_to_path(path: &Path, entry: &EvidenceLedgerEntry) -> io::Result<()> {
-    with_write_lock(|| -> io::Result<()> {
-        let file = open_ledger_append_file(path)?;
-        let mut writer = BufWriter::new(file);
-        serde_json::to_writer(&mut writer, entry).map_err(io::Error::other)?;
-        writer.write_all(b"\n")?;
-        writer.flush()?;
-        Ok(())
-    })
+    append_ledger_line(path, entry)
+}
+
+// All in-process writers share one append boundary. Reopen the configured
+// path so an operator rotation cannot leave subsequent decisions or feedback
+// on the old inode. Stage the complete line before touching the file.
+fn append_ledger_line(path: &Path, record: &impl Serialize) -> io::Result<()> {
+    let mut line = serde_json::to_vec(record).map_err(io::Error::other)?;
+    line.push(b'\n');
+    with_write_lock(|| open_ledger_append_file(path)?.write_all(&line))
 }
 
 fn ledger_append_open_options() -> OpenOptions {
@@ -153,7 +155,7 @@ fn ledger_append_open_options() -> OpenOptions {
     {
         use std::os::unix::fs::OpenOptionsExt;
         options
-            .mode(0o644)
+            .mode(0o600)
             .custom_flags(nix::libc::O_CLOEXEC | nix::libc::O_NOFOLLOW);
     }
     options
@@ -268,8 +270,8 @@ pub struct EvidenceLedger {
     entries: Mutex<VecDeque<EvidenceLedgerEntry>>,
     /// Atomic monotonic sequence counter.
     seq: AtomicU64,
-    /// Optional JSONL file writer.
-    writer: Mutex<Option<BufWriter<std::fs::File>>>,
+    /// Absolute path, independent of later changes to the working directory.
+    path: Option<PathBuf>,
     /// Maximum entries retained in memory.
     max_entries: usize,
 }
@@ -281,7 +283,7 @@ impl EvidenceLedger {
         Self {
             entries: Mutex::new(VecDeque::with_capacity(max_entries.min(4096))),
             seq: AtomicU64::new(0),
-            writer: Mutex::new(None),
+            path: None,
             max_entries,
         }
     }
@@ -290,12 +292,11 @@ impl EvidenceLedger {
     ///
     /// Parent directories are created automatically.
     pub fn with_file(path: &Path, max_entries: usize) -> io::Result<Self> {
-        let file = open_ledger_append_file(path)?;
+        let path = std::path::absolute(path)?;
+        open_ledger_append_file(&path)?;
         Ok(Self {
-            entries: Mutex::new(VecDeque::with_capacity(max_entries.min(4096))),
-            seq: AtomicU64::new(0),
-            writer: Mutex::new(Some(BufWriter::new(file))),
-            max_entries,
+            path: Some(path),
+            ..Self::new(max_entries)
         })
     }
 
@@ -328,12 +329,12 @@ impl EvidenceLedger {
         };
 
         // Write to JSONL if configured
-        if let Ok(mut guard) = self.writer.lock()
-            && let Some(ref mut w) = *guard
+        if let Some(path) = &self.path
+            && append_evidence_entry_to_path(path, &entry).is_err()
         {
-            let _ = serde_json::to_writer(&mut *w, &entry);
-            let _ = w.write_all(b"\n");
-            let _ = w.flush();
+            crate::global_metrics()
+                .atc
+                .record_derivation_error("ledger_append");
         }
 
         // Push to ring buffer
@@ -368,18 +369,19 @@ impl EvidenceLedger {
         }
 
         // Also write an outcome line to JSONL
-        if let Ok(mut guard) = self.writer.lock()
-            && let Some(ref mut w) = *guard
-        {
+        if let Some(path) = &self.path {
             let line = serde_json::json!({
                 "type": "outcome",
+                "ts_micros": crate::timestamps::now_micros(),
                 "seq": seq,
                 "actual": actual_str,
                 "correct": correct,
             });
-            let _ = serde_json::to_writer(&mut *w, &line);
-            let _ = w.write_all(b"\n");
-            let _ = w.flush();
+            if append_ledger_line(path, &line).is_err() {
+                crate::global_metrics()
+                    .atc
+                    .record_derivation_error("ledger_outcome");
+            }
         }
     }
 
@@ -732,6 +734,38 @@ mod tests {
 
         let limited = ledger.query("cache.eviction", 2);
         assert_eq!(limited.len(), 2);
+    }
+
+    #[test]
+    fn evidence_rotation_keeps_feedback_on_the_active_path() {
+        let dir = evidence_real_tempdir();
+        let path = dir.path().join("evidence.jsonl");
+        let rotated = dir.path().join("rotated.jsonl");
+        let ledger = EvidenceLedger::with_file(&path, 2).unwrap();
+        let seq = ledger.record("cache.eviction", ev("first"), "evict", None, 0.9, "test");
+        std::fs::rename(&path, &rotated).unwrap();
+        let original = std::fs::read(&rotated).unwrap();
+        ledger.record_outcome(seq, "success", true);
+        let next = ledger.record("cache.eviction", ev("second"), "evict", None, 0.9, "test");
+        assert_eq!(std::fs::read(&rotated).unwrap(), original);
+        let active = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = active
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0]["seq"], seq);
+        assert_eq!(lines[0]["correct"], true);
+        assert!(lines[0]["ts_micros"].as_i64().unwrap() > 0);
+        assert_eq!(lines[1]["seq"], next);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(path).unwrap().permissions().mode() & 0o077,
+                0
+            );
+        }
     }
 
     /// 6. Write to tempfile, read back, verify valid JSONL.

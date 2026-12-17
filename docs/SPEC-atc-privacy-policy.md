@@ -76,8 +76,10 @@ capped, revealing operational tempo but not schedules.
 4. **No secrets** in any field. Message content may contain AWS keys, tokens,
    etc. — ATC must never copy this into the learning pipeline.
 
-5. **Evidence ledger entries are ephemeral.** Dropped after 30 days,
-   never archived to Git (GIT_ARCHIVE_DENYLIST).
+5. **Evidence ledger entries are ephemeral.** Keep detail hot for 7 days.
+   The 30-day limit requires a verified summary of material decisions.
+   Do not archive individual entries to Git. The configured JSONL writer
+   currently appends without automatic age rotation.
 
 6. **Raw experience rows are never archived to Git.** The denylist in
    `atc_retention.rs` enforces this for OpenExperienceRows,
@@ -88,14 +90,14 @@ capped, revealing operational tempo but not schedules.
 
 ## Retention Summary
 
-| Artifact | SQLite Retention | Git Archive | Notes |
+| Artifact | Policy window | Git Archive | Notes |
 |----------|-----------------|-------------|-------|
-| Open experience rows | Until resolved (max 30d) | Never | Denylist enforced |
-| Resolved experience rows | 365 days | Never | Denylist enforced |
-| Experience rollups | 730 days | Never | Denylist enforced |
-| Evidence ledger entries | 30 days | Never | BoundedDebugTail strategy |
-| Transparency cards | 365 days | Never (folded into summaries) | Batched audit |
-| Audit summaries | 730 days | Archived | Aggregated, no raw content |
+| Open experience rows | Stale at 7 days, terminalize or hold at 30 days | Never | Executed and open rows can expire. Unconfirmed execution remains visible. |
+| Resolved experience rows | 30 days of detail, 365 days to witnessed compaction | Never | The hard cap may evict earlier. |
+| Experience rollups | At least 730 days of live availability | Never | Aggregate only. The retention registry defines no automatic drop. |
+| Evidence ledger entries | 7 days hot, 30 days to disposal | Never | Pending summary and authorized disposal |
+| Transparency cards | 180 days hot, 365 days to disposal | Never (folded into summaries) | Pending batched audit witness |
+| Audit summaries | At least 730 days of discoverability | Archived | Aggregated, no raw content |
 | Feature vectors | With parent row | Never | Quantized only |
 
 ## Validation Contract
@@ -113,6 +115,5 @@ work should add content validation:
 1. FeatureVector is pure quantized numerics — no content leakage possible
 2. Git archive denylist prevents raw ATC data from reaching auditable history
 3. Agent names are structurally pseudonymous (adjective+noun)
-4. Evidence ledger auto-purges after 30 days
-5. Participation events track counts and pairs, not message content
-6. File paths are never stored — only reservation counts
+4. Hybrid search evidence uses query class and numeric budgets without the query text or thread ID.
+5. Build-slot observations store conflict counts without copying conflict objects.

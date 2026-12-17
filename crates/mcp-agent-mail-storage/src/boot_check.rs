@@ -1037,31 +1037,92 @@ fn emit_auto_repair_failed(
     );
 }
 
-fn record_auto_repair_evidence(candidate: &ArchiveRepoCandidate, outcome: &AutoRepairOutcome) {
-    if outcome.pruned_refs.is_empty() {
-        return;
+fn repair_evidence_id(domain: &str, value: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"boot-repair-v1\0");
+    hasher.update(domain.as_bytes());
+    hasher.update([0]);
+    hasher.update(value.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn repair_ref_id(name: &str) -> String {
+    if name == "refs/stash" {
+        name.to_owned()
+    } else {
+        repair_evidence_id("ref", name)
     }
+}
+
+// Keep the repair diff correlatable without copying operator paths, arbitrary
+// ref names or error messages into the shared decision ledger. The backup
+// writer generates a numeric timestamp filename under backups/refs/<project>.
+fn auto_repair_evidence(
+    candidate: &ArchiveRepoCandidate,
+    outcome: &AutoRepairOutcome,
+) -> EvidenceLedgerEntry {
+    let project_hash = repair_evidence_id("project", &candidate.project);
+    let backup = outcome
+        .backup_path
+        .as_deref()
+        .and_then(Path::file_name)
+        .and_then(|name| name.to_str())
+        .filter(|name| {
+            name.strip_suffix(".txt")
+                .is_some_and(|ts| !ts.is_empty() && ts.bytes().all(|c| c.is_ascii_digit()))
+        });
+    let actions: Vec<_> = outcome
+        .actions
+        .iter()
+        .map(|action| {
+            if action.starts_with("backup_refs:") {
+                format!("backup_refs:{}", backup.unwrap_or("unknown"))
+            } else if let Some(name) = action.strip_prefix("prune_ref:") {
+                format!("prune_ref:{}", repair_ref_id(name))
+            } else if action.starts_with("skip_ref:") {
+                "skip_ref".into()
+            } else if action == "repack_refs" {
+                "repack_refs".into()
+            } else if action.starts_with("repair_stopped:") {
+                "repair_stopped".into()
+            } else {
+                "unknown".into()
+            }
+        })
+        .collect();
+    let names = |refs: &[String]| {
+        refs.iter()
+            .map(|name| repair_ref_id(name))
+            .collect::<Vec<_>>()
+    };
     let evidence = json!({
-        "project": candidate.project,
-        "repo": candidate.path,
-        "actions": outcome.actions,
-        "backup_path": outcome.backup_path,
-        "before_state": { "missing_refs": outcome.before_refs },
-        "after_state": repair_after_state(outcome),
-        "pruned_refs": outcome.pruned_refs,
+        "project_hash": project_hash,
+        "actions": actions,
+        "backup_path": backup,
+        "before_state": { "missing_refs": names(&outcome.before_refs) },
+        "after_state": {
+            "missing_refs": outcome.after_verified.then(|| names(&outcome.after_refs)),
+            "verified": outcome.after_verified,
+        },
+        "pruned_refs": names(&outcome.pruned_refs),
     });
-    let entry = EvidenceLedgerEntry::new(
-        format!("boot_check_auto_repair:{}", candidate.project),
+    EvidenceLedgerEntry::new(
+        format!("boot_check_auto_repair:{project_hash}"),
         "boot_check.auto_repair",
         "prune_safe_missing_refs",
         1.0,
         evidence,
-    );
-    if let Err(error) = append_evidence_entry_if_configured(&entry) {
+    )
+}
+
+fn record_auto_repair_evidence(candidate: &ArchiveRepoCandidate, outcome: &AutoRepairOutcome) {
+    if outcome.pruned_refs.is_empty() {
+        return;
+    }
+    let entry = auto_repair_evidence(candidate, outcome);
+    if append_evidence_entry_if_configured(&entry).is_err() {
         tracing::warn!(
             target: TARGET,
-            project = %candidate.project,
-            err = %error,
             "boot_check_auto_repair_evidence_write_failed"
         );
     }
@@ -1118,6 +1179,43 @@ mod tests {
         assert_eq!(BootCheckMode::parse("enforce"), None);
         assert_eq!(BootCheckMode::parse("auto-repair"), None);
         assert_eq!(BootCheckMode::parse("other"), None);
+    }
+
+    #[test]
+    fn repair_evidence_keeps_verified_diff_without_paths_or_diagnostics() {
+        let candidate = ArchiveRepoCandidate {
+            project: "private-project".into(),
+            path: PathBuf::from("/home/private/repo"),
+        };
+        let mut outcome = AutoRepairOutcome {
+            actions: vec![
+                "backup_refs:/home/private/1234.txt".into(),
+                "prune_ref:refs/stash".into(),
+                "prune_ref:refs/heads/private-topic".into(),
+                "repack_refs".into(),
+            ],
+            backup_path: Some(PathBuf::from("/home/private/1234.txt")),
+            before_refs: vec!["refs/stash".into(), "refs/heads/private-topic".into()],
+            after_refs: Vec::new(),
+            after_verified: true,
+            pruned_refs: vec!["refs/stash".into(), "refs/heads/private-topic".into()],
+        };
+        let entry = auto_repair_evidence(&candidate, &outcome);
+        assert!(!serde_json::to_string(&entry).unwrap().contains("private"));
+        let data = entry.evidence;
+        assert_eq!(data["actions"][0], "backup_refs:1234.txt");
+        assert_eq!(data["backup_path"], "1234.txt");
+        assert_eq!(data["actions"][1], "prune_ref:refs/stash");
+        assert_eq!(data["pruned_refs"], data["before_state"]["missing_refs"]);
+        assert_eq!(data["after_state"]["missing_refs"], json!([]));
+        outcome.after_verified = false;
+        outcome
+            .actions
+            .push("repair_stopped:private diagnostic".into());
+        let partial = auto_repair_evidence(&candidate, &outcome);
+        assert!(!serde_json::to_string(&partial).unwrap().contains("private"));
+        assert!(partial.evidence["after_state"]["missing_refs"].is_null());
+        assert_eq!(partial.evidence["actions"][4], "repair_stopped");
     }
 
     #[test]
