@@ -28,7 +28,138 @@ assert spec is not None and spec.loader is not None
 smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
+burst_spec = importlib.util.spec_from_file_location(
+    'inbox_burst', Path(smoke.__file__).with_name('inbox_burst.py'),
+)
+assert burst_spec is not None and burst_spec.loader is not None
+burst = importlib.util.module_from_spec(burst_spec)
+with patch.dict(sys.modules, {'release_smoke': smoke}):
+    burst_spec.loader.exec_module(burst)
+
 TIMEOUT_ERROR = {'code': -32603, 'message': 'Request timed out after 30s (method=tools/call:file_reservation_paths)'}
+
+
+class InboxBurstTests(unittest.TestCase):
+    def test_wal_belongs_to_the_fixture_even_when_main_db_is_unchanged(self):
+        with tempfile.TemporaryDirectory() as root:
+            storage = Path(root)
+            (storage / 'storage.sqlite3').write_bytes(b'main')
+            before = burst.storage_digest(storage)
+            (storage / 'storage.sqlite3-wal').write_bytes(b'wal')
+            self.assertNotEqual(before, burst.storage_digest(storage))
+
+    def test_error_labels_never_include_mail_content(self):
+        self.assertEqual(burst.mcp_failure({'error': {'type': 'RESOURCE_BUSY'}}),
+                         'mcp_RESOURCE_BUSY')
+        self.assertEqual(burst.mcp_failure({'code': -32603, 'message': 'private'}), 'rpc_-32603')
+        self.assertEqual(burst.mcp_failure('private'), 'tool_error')
+
+    def test_interval_alignment_and_missing_clients(self):
+        trace = ('5 99.5 clone(flags=CLONE_THREAD) = 6\n'
+                 '5 101.0 clone(flags=CLONE_THREAD) = 7\n'
+                 '5 104.1 clone(flags=CLONE_THREAD) = 8\n'
+                 '5 105.1 --- SIGTERM {si_signo=SIGTERM} ---\n')
+        events = [(1.2, 1.8, 0, 'ok'), (2.0, 2.9, 1, 'wrong_inbox')]
+        rows = [dict(at=t, wall=100 + t, cpu_s=t / 2, Threads=2, fds=5, VmHWM=5120,
+                     VmRSS=4096, completed=count) for t, count in
+                [(0.1, 0), (1, 0), (2, 1), (3, 2), (4, 2), (5, 2)]]
+        for clients in (2, 3):
+            with tempfile.TemporaryDirectory() as root:
+                path = Path(root)
+                (path / 'clone.log').write_text(trace)
+                args = (path, 100, 4, rows, events, clients, (1, 2, 1))
+                if clients == 3:
+                    with self.assertRaisesRegex(ValueError, 'missing burst client'):
+                        burst.summarize(*args)
+                    continue
+                result = burst.summarize(*args)
+                self.assertEqual(result['errors'], {'wrong_inbox': 1})
+                self.assertEqual(result['phases']['burst']['births_per_second'], 0.5)
+                self.assertEqual(result['phases']['idle']['thread_births'], 1)
+                self.assertEqual(result['phases']['warmup']['thread_births'], 0)
+                samples = [json.loads(row) for row in (path / 'intervals.jsonl').read_text().splitlines()]
+                self.assertEqual(sum(s['births'] for s in samples), 2)
+                self.assertEqual(sum(s['errors'] for s in samples), 1)
+
+    def test_count_completed_thread_creations_even_when_tid_reused(self):
+        lines = [
+            '12 1.000 clone(child_stack=NULL, flags=CLONE_VM|SIGCHLD) = 42',
+            '12 2.000 clone(child_stack=0xff, flags=CLONE_VM|CLONE_THREAD, tls=0x2) = 43',
+            '12 2.001 clone3({flags=CLONE_THREAD|CLONE_VM, tls=0x3} => {parent_tid=[43]}, 88) = 43',
+            '12 3.000 --- SIGTERM {si_signo=SIGTERM} ---',
+        ]
+        self.assertEqual(list(burst.thread_births(lines, 2.9)), [2.0, 2.001])
+        for broken in (lines[:-1], lines + ['12 3.001 clone3(<unfinished ...>'],
+                       lines + ['12 3.002 clone3(NULL, 1) = 44']):
+            with self.assertRaises(ValueError):
+                list(burst.thread_births(broken, 2.9))
+        with self.assertRaisesRegex(ValueError, 'before shutdown'):
+            list(burst.thread_births(lines, 3.1))
+
+    def test_rss_slope_uses_requests_and_kib(self):
+        rows = [{'completed': x, 'VmRSS': 4096 + 2 * x} for x in (40, 44, 180, 680)]
+        self.assertAlmostEqual(burst.rss_slope(rows), 2000 / 1024)
+        with self.assertRaisesRegex(ValueError, 'no progress'):
+            burst.rss_slope([rows[0], rows[0]])
+
+    def test_pin_control_substitution_and_target(self):
+        candidate = Path(sys.executable)
+        control = {'target': burst.target(candidate), 'sha256': 'a' * 64}
+        digest = smoke.sha256(candidate)
+        self.assertEqual(burst.validate_candidate(candidate, control, digest, False), digest)
+        for bad in (None, '', 'b' * 64):
+            with self.assertRaisesRegex(ValueError, 'pin'):
+                burst.validate_candidate(candidate, control, bad, False)
+        for substitution in ({'target': 'other'}, {'sha256': digest}):
+            with self.assertRaises(ValueError):
+                burst.validate_candidate(candidate, control | substitution, digest, False)
+
+    def arms(self):
+        return [
+            dict(arm=name, errors={}, clean_shutdown=True, db_sha256='seed', storage_sha256='tree',
+                 executable_sha256=name[0], settled_mib=349, rss_mib_per_1k=1,
+                 phases={'warmup': {'seconds': 10}, 'idle': {'seconds': 15},
+                         'burst': {'seconds': 120, 'births_per_second': rate}})
+            for name, rate in zip(('AA1', 'AA2', 'A1', 'B1', 'B2', 'A2'),
+                                  (99, 102, 91, 1, 0, 92), strict=True)
+        ]
+
+    def test_both_candidate_runs_must_meet_limits(self):
+        arms = self.arms()
+        self.assertEqual(burst.judge(arms, False)['verdict'], 'PASS')
+        self.assertEqual(burst.judge(arms, True)['verdict'], 'NO_VERDICT')
+        for index in (3, 4):
+            for key, bad in [('settled_mib', 350), ('rss_mib_per_1k', 1.01),
+                             ('errors', {'wrong_inbox': 1}), ('clean_shutdown', False)]:
+                arms = self.arms()
+                arms[index][key] = bad
+                self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+            arms = self.arms()
+            arms[index]['phases']['burst']['births_per_second'] = 1.01
+            self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+
+    def test_missing_negative_control_noise_and_short_arms_never_qualify(self):
+        for index, rate in [(0, 500), (2, 0), (5, 1)]:
+            arms = self.arms()
+            arms[index]['phases']['burst']['births_per_second'] = rate
+            self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+        for phase in ('warmup', 'burst', 'idle'):
+            arms = self.arms()
+            arms[1]['phases'][phase]['seconds'] -= 1
+            self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+        arms = self.arms()
+        arms[2]['errors'] = {'HTTPError': 1}
+        self.assertEqual(burst.judge(arms, False)['verdict'], 'FAIL')
+
+    def test_unpaired_or_substituted_evidence_rejected(self):
+        for bad in (self.arms()[:-1], list(reversed(self.arms()))):
+            with self.assertRaisesRegex(ValueError, 'comparison'):
+                burst.judge(bad, False)
+        for key in ('executable_sha256', 'db_sha256', 'storage_sha256'):
+            arms = self.arms()
+            arms[3][key] = 'substituted'
+            with self.assertRaises(ValueError):
+                burst.judge(arms, False)
 
 
 class StartupTests(unittest.TestCase):

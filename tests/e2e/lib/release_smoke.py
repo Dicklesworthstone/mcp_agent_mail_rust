@@ -764,6 +764,7 @@ class Arm:
         return {
             "PATH": "/usr/local/bin:/usr/bin:/bin",
             "HOME": str(home),
+            "TMPDIR": str(home),
             "XDG_CONFIG_HOME": str(home / ".config"),
             "XDG_DATA_HOME": str(home / ".local/share"),
             "XDG_CACHE_HOME": str(home / ".cache"),
@@ -792,6 +793,10 @@ class Arm:
                  "--host", "127.0.0.1", "--port", str(self.port), "--no-auth", "--no-tui"],
                 cwd=self.root, env=self.env(), stdout=log_file, stderr=log_file,
             )
+        self.wait_for_http(wait_for_readiness=wait_for_readiness)
+
+    def wait_for_http(self, *, wait_for_readiness: bool) -> None:
+        """Admit a launched server using the same health and MCP handshake."""
         # Initial qualification starts with an admitted mailbox. Deliberate
         # crash and restart phases still resume as soon as HTTP is live.
         health_path = "/health/readiness" if wait_for_readiness else "/healthz"
