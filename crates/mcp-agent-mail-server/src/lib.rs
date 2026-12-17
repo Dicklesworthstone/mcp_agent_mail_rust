@@ -15865,12 +15865,77 @@ where
     })
 }
 
+// A credential scan cannot recognize ordinary prose. Check the complete
+// producer-specific shape before scheduling a write, including unexpected
+// fields that would otherwise ride along with valid counters.
+fn valid_hot_path_observation(row: &ExperienceRow, family: &str) -> bool {
+    if row.decision_class != family
+        || row.evidence_summary != family
+        || row.outcome.is_some()
+        || row.non_execution_reason.is_some()
+        || row.state != ExperienceState::Executed
+    {
+        return false;
+    }
+    let Some(context) = row.context.as_ref().and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let field = |key: &str| context.get(key).unwrap_or(&serde_json::Value::Null);
+    let slot = || {
+        context.get("slot").is_some_and(|value| {
+            value.is_null() || value.as_str().and_then(atc_slot_identifier).is_some()
+        })
+    };
+    let duration = |key| context.get(key).is_some_and(|v| v.is_null() || v.is_i64());
+    let message = || {
+        field("message_id").is_i64()
+            && field("thread_present").is_boolean()
+            && field("subject_hash").as_str().is_some_and(|hash| {
+                hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    };
+    match family {
+        "message_sent" => {
+            context.len() == 6
+                && message()
+                && field("recipient_count").is_u64()
+                && field("ack_required").is_boolean()
+                && matches!(
+                    field("importance").as_str(),
+                    Some("low" | "normal" | "urgent")
+                )
+        }
+        "message_received" => context.len() == 4 && message() && field("inbox_batch_size").is_u64(),
+        "build_slot_acquired" => {
+            context.len() == 4
+                && slot()
+                && duration("ttl_seconds")
+                && field("exclusive").is_boolean()
+                && field("conflict_count").is_u64()
+        }
+        "build_slot_renewed" => context.len() == 2 && slot() && duration("extend_seconds"),
+        "build_slot_released" => context.len() == 1 && slot(),
+        _ => false,
+    }
+}
+
 fn append_atc_hot_path_observation_row(
     pool: &mcp_agent_mail_db::DbPool,
     row: &ExperienceRow,
     observation_family: &str,
 ) {
     if !atc_durable_experience_store_writable(pool) {
+        return;
+    }
+    if !valid_hot_path_observation(row, observation_family) {
+        mcp_agent_mail_core::global_metrics()
+            .atc
+            .record_derivation_error("hot_path_observation_content");
+        tracing::warn!(
+            event = "atc.content_rejected",
+            category = "observation_shape",
+            "ATC observation rejected before publication"
+        );
         return;
     }
     let started_at = Instant::now();
@@ -15888,38 +15953,30 @@ fn append_atc_hot_path_observation_row(
                 event = "atc.hot_path_observation.append",
                 observation_family,
                 experience_id = stored.experience_id,
-                decision_class = %stored.decision_class,
-                subject = %stored.subject,
-                project_slug = %atc_effect_project_slug(stored.project_key.as_deref()),
                 stratum = %stratum_key,
                 feature_vector_size,
                 latency_micros,
                 "ATC hot-path observation appended"
             );
         }
-        asupersync::Outcome::Err(error) => {
+        asupersync::Outcome::Err(_) => {
             mcp_agent_mail_core::global_metrics()
                 .atc
                 .record_derivation_error("hot_path_observation_append");
             tracing::warn!(
                 event = "atc.hot_path_observation.append",
                 observation_family,
-                decision_id = row.decision_id,
                 state = %row.state,
-                %error,
                 "failed to append ATC hot-path observation"
             );
         }
-        asupersync::Outcome::Cancelled(reason) => {
+        asupersync::Outcome::Cancelled(_) => {
             mcp_agent_mail_core::global_metrics()
                 .atc
                 .record_derivation_error("hot_path_observation_cancelled");
             tracing::warn!(
                 event = "atc.hot_path_observation.append",
                 observation_family,
-                decision_class = %row.decision_class,
-                subject = %row.subject,
-                reason = ?reason,
                 "ATC hot-path observation append cancelled"
             );
         }
@@ -15930,8 +15987,6 @@ fn append_atc_hot_path_observation_row(
             tracing::warn!(
                 event = "atc.hot_path_observation.append",
                 observation_family,
-                decision_class = %row.decision_class,
-                subject = %row.subject,
                 "ATC hot-path observation append panicked"
             );
         }
@@ -29062,6 +29117,28 @@ first body
                     "message content must not enter ATC"
                 );
 
+                for (field, value) in [
+                    ("subject", serde_json::json!("Meeting on Tuesday")),
+                    ("thread_id", serde_json::json!("topic-7")),
+                    ("message_id", serde_json::json!("42")),
+                    ("importance", serde_json::json!("private priority note")),
+                    ("subject_hash", serde_json::json!("/tmp/secret-plan")),
+                    (
+                        "thread_present",
+                        serde_json::json!({"name": "Project update"}),
+                    ),
+                ] {
+                    let mut invalid = observation.clone();
+                    invalid.decision_id = 7402;
+                    invalid.effect_id = 7402;
+                    invalid.context.as_mut().unwrap()[field] = value;
+                    assert!(!valid_hot_path_observation(&invalid, "message_sent"));
+                    append_atc_hot_path_observation_row(&pool, &invalid, "message_sent");
+                    assert!(
+                        reopened_atc_content_snapshot(&db_path_str) == baseline,
+                        "rejected {field} changed persisted rows or rollups"
+                    );
+                }
                 let mut rejected = observation;
                 rejected.decision_id = 7402;
                 rejected.effect_id = 7402;

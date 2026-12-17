@@ -14831,7 +14831,7 @@ fn build_local_atc_fallback_snapshot(
                 .experiences_open_by_stratum
                 .values()
                 .copied()
-                .sum::<u64>() as usize,
+                .fold(0_u64, u64::saturating_add) as usize,
             experiences_resolved: observability
                 .experiences_resolved_by_outcome
                 .get("resolved")
@@ -14844,6 +14844,27 @@ fn build_local_atc_fallback_snapshot(
         },
         reservation_conflicts,
     ))
+}
+
+// Treat persisted labels as untrusted even when the rollup was produced by
+// an older engine. Decode using the same enum vocabulary as the writer.
+fn atc_rollup_label(raw: &str) -> &str {
+    use mcp_agent_mail_core::{EffectKind, ExperienceSubsystem};
+    use serde::de::value::{Error, StrDeserializer};
+
+    let mut parts = raw.split(':');
+    let (Some(subsystem), Some(effect), Some("0" | "1" | "2"), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return "unknown";
+    };
+    if ExperienceSubsystem::deserialize(StrDeserializer::<Error>::new(subsystem)).is_ok()
+        && EffectKind::deserialize(StrDeserializer::<Error>::new(effect)).is_ok()
+    {
+        raw
+    } else {
+        "unknown"
+    }
 }
 
 fn atc_rollup_observability_from_conn(
@@ -14879,7 +14900,10 @@ fn atc_rollup_observability_from_conn(
         let resolved = row.get_named::<i64>("resolved_count").unwrap_or(0).max(0) as u64;
         let censored = row.get_named::<i64>("censored_count").unwrap_or(0).max(0) as u64;
         let expired = row.get_named::<i64>("expired_count").unwrap_or(0).max(0) as u64;
-        let open = total.saturating_sub(resolved + censored + expired);
+        let open = total
+            .saturating_sub(resolved)
+            .saturating_sub(censored)
+            .saturating_sub(expired);
 
         observability.experiences_written_total = observability
             .experiences_written_total
@@ -14888,10 +14912,12 @@ fn atc_rollup_observability_from_conn(
         censored_total = censored_total.saturating_add(censored);
         expired_total = expired_total.saturating_add(expired);
 
-        if open > 0 && !stratum_key.is_empty() {
-            observability
+        if open > 0 {
+            let count = observability
                 .experiences_open_by_stratum
-                .insert(stratum_key, open);
+                .entry(atc_rollup_label(&stratum_key).to_owned())
+                .or_default();
+            *count = count.saturating_add(open);
         }
     }
 
@@ -15592,7 +15618,7 @@ fn atc_open_total_for_filter(snapshot: &AtcRobotSnapshot, stratum_filter: Option
         .iter()
         .filter(|(stratum, _)| atc_stratum_matches(stratum, stratum_filter))
         .map(|(_, count)| *count)
-        .sum()
+        .fold(0_u64, u64::saturating_add)
 }
 
 fn atc_summary_data(
@@ -20839,6 +20865,35 @@ mod tests {
         )
         .expect("seed atc_experiences");
         (temp_dir, conn)
+    }
+
+    #[test]
+    fn atc_privacy_report_rollup_fallback_counts_unknown_labels_without_echoing_them() {
+        let (_temp, conn) = setup_atc_privacy_test_db();
+        conn.execute_raw(
+            "CREATE TABLE atc_experience_rollups(
+                stratum_key TEXT PRIMARY KEY, total_count INTEGER, resolved_count INTEGER,
+                censored_count INTEGER, expired_count INTEGER
+             );
+             INSERT INTO atc_experience_rollups VALUES
+             ('liveness:probe:0', 9, 2, 2, 1),
+             ('/private/project:probe:0', 5, 2, 0, 0),
+             ('liveness:private subject:1', 4, 0, 1, 1),
+             ('liveness:probe:0:extra', 2, 0, 0, 0),
+             ('liveness:probe:unknown', 1, 0, 0, 0),
+             ('', 3, 0, 0, 0)",
+        )
+        .unwrap();
+        let report = atc_rollup_observability_from_conn(&conn).unwrap();
+        assert_eq!(report.experiences_written_total, 24);
+        assert_eq!(report.experiences_resolved_total, 9);
+        assert_eq!(
+            report.experiences_open_by_stratum,
+            std::collections::BTreeMap::from([
+                ("liveness:probe:0".to_string(), 4),
+                ("unknown".to_string(), 11),
+            ])
+        );
     }
 
     #[test]

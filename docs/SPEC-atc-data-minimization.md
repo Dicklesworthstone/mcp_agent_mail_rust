@@ -164,6 +164,13 @@ Rejected mutations report fixed field/reason categories without echoing rejected
 bytes. Invalid updates preserve the existing row and rollups. These checks do
 not redact historical rows or change retention or default ATC write/executor modes.
 
+Before scheduling a message or build-slot observation, the server also checks
+the exact fields and scalar types for that event. The summary must match the
+event class. A message can carry a numeric ID, thread presence, a subject hash
+and delivery metrics. Build-slot events accept a bounded slot identifier,
+durations, exclusivity and conflict counts. Both reject extra keys. The generic
+database API still accepts other bounded metric contexts for direct callers.
+
 `ExperienceRow::validate()` retains the stricter Bayesian/lifecycle requirements
 for learning inserts. Direct append also serves event-only observations such as
 deadlock advisories with no posterior, so it enforces shared content validation
@@ -205,6 +212,9 @@ the local SQLite mailbox is available. The report is intentionally inventory-onl
   this document
 - outstanding age counts and last committed cursor progress in `retention_debt`
   (see the [operator runbook](OPERATOR_RUNBOOK.md#atc-retention))
+
+The local rollup fallback groups unrecognized subsystem, effect or risk
+labels under `unknown` and includes their counts in the total.
 
 The report never renders raw `subject`, `project_key`, `evidence_summary`,
 `outcome_json`, or `context_json` values. Rows are counted as redaction
