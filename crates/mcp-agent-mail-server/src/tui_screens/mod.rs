@@ -930,14 +930,16 @@ impl DeepLinkTarget {
 }
 
 // ──────────────────────────────────────────────────────────────────────
-// Placeholder screen for unimplemented screens
+// Minimal screen for trait default tests
 // ──────────────────────────────────────────────────────────────────────
 
 /// Placeholder screen rendering a centered label.
-pub struct PlaceholderScreen {
+#[cfg(test)]
+struct PlaceholderScreen {
     id: MailScreenId,
 }
 
+#[cfg(test)]
 impl PlaceholderScreen {
     #[must_use]
     pub const fn new(id: MailScreenId) -> Self {
@@ -945,6 +947,7 @@ impl PlaceholderScreen {
     }
 }
 
+#[cfg(test)]
 impl MailScreen for PlaceholderScreen {
     fn update(&mut self, _event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
         Cmd::None

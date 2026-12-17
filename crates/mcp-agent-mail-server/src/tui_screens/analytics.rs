@@ -178,6 +178,7 @@ pub struct AnalyticsScreen {
     feed_source: AnalyticsFeedSource,
     selected: usize,
     table_state: TableState,
+    hits: crate::tui_hit_regions::PaneHits,
     detail_scroll: u16,
     last_detail_max_scroll: Cell<u16>,
     last_refresh_tick: Option<u64>,
@@ -218,6 +219,7 @@ impl AnalyticsScreen {
             feed_source,
             selected: 0,
             table_state: TableState::default(),
+            hits: crate::tui_hit_regions::PaneHits::default(),
             detail_scroll: 0,
             last_detail_max_scroll: Cell::new(0),
             last_refresh_tick: None,
@@ -393,7 +395,8 @@ impl AnalyticsScreen {
     }
 
     fn active_card_count(&self) -> usize {
-        self.active_card_indices().len()
+        self.ensure_active_indices_fresh();
+        self.cached_active_indices.borrow().3.len()
     }
 
     fn clamp_selected_to_active_cards(&mut self) {
@@ -1325,6 +1328,7 @@ fn render_card_list(
     cards: &[&InsightCard],
     selected: usize,
     table_state: &mut TableState,
+    hits: &crate::tui_hit_regions::PaneHits,
     severity_filter: AnalyticsSeverityFilter,
     sort_mode: AnalyticsSortMode,
     alerts_processed: usize,
@@ -1424,23 +1428,24 @@ fn render_card_list(
         compact_suffix
     );
 
+    let block = Block::new()
+        .title(title.as_str())
+        .border_type(BorderType::Rounded)
+        .border_style(if focus == AnalyticsFocus::List {
+            Style::default().fg(tp.panel_border_focused)
+        } else {
+            Style::default().fg(tp.panel_border_dim)
+        });
+    let inner = block.inner(table_area);
     let table = Table::new(rows, widths)
         .header(header)
         .style(Style::default().fg(tp.text_secondary).bg(table_base_bg))
-        .block(
-            Block::new()
-                .title(title.as_str())
-                .border_type(BorderType::Rounded)
-                .border_style(if focus == AnalyticsFocus::List {
-                    Style::default().fg(tp.panel_border_focused)
-                } else {
-                    Style::default().fg(tp.panel_border_dim)
-                }),
-        )
+        .block(block)
         .highlight_style(Style::default().fg(tp.selection_fg).bg(tp.selection_bg));
 
     table_state.select(Some(selected));
     StatefulWidget::render(&table, table_area, frame, table_state);
+    hits.table(inner, table_state.offset);
 
     if compact_meta_panel && meta_area.height >= 3 && meta_area.width >= 12 {
         let guide_title = format!(" Navigator · {} ", focus.label());
@@ -1476,6 +1481,7 @@ fn render_card_detail(
     scroll: u16,
     focus: AnalyticsFocus,
     max_scroll_cell: &Cell<u16>,
+    hits: &crate::tui_hit_regions::PaneHits,
 ) {
     use ftui::text::{Line, Span, Text};
 
@@ -1623,6 +1629,7 @@ fn render_card_detail(
         });
     let inner = block.inner(area);
     block.render(area, frame);
+    hits.detail(inner);
     if inner.is_empty() {
         return;
     }
@@ -2463,6 +2470,27 @@ fn render_runtime_viz_fallback(
 
 impl MailScreen for AnalyticsScreen {
     fn update(&mut self, event: &Event, state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event {
+            use crate::tui_hit_regions::PaneAction;
+            match self
+                .hits
+                .action(mouse, Some(self.selected), self.active_card_count())
+            {
+                Some(PaneAction::Select(index)) => {
+                    self.focus = AnalyticsFocus::List;
+                    if self.selected != index {
+                        self.selected = index;
+                        self.detail_scroll = 0;
+                    }
+                }
+                Some(PaneAction::Detail(delta)) => {
+                    self.focus = AnalyticsFocus::Detail;
+                    self.detail_scroll = self.detail_scroll.saturating_add_signed(delta);
+                    self.clamp_detail_scroll();
+                }
+                None => {}
+            }
+        }
         let Event::Key(key) = event else {
             return Cmd::None;
         };
@@ -2570,6 +2598,7 @@ impl MailScreen for AnalyticsScreen {
 
     #[allow(clippy::too_many_lines)]
     fn view(&self, frame: &mut Frame<'_>, area: Rect, _state: &TuiSharedState) {
+        self.hits.clear();
         if area.width == 0 || area.height == 0 {
             self.detail_focus_available.set(false);
             return;
@@ -2767,6 +2796,7 @@ impl MailScreen for AnalyticsScreen {
                 &active_cards,
                 selected,
                 &mut table_state,
+                &self.hits,
                 self.severity_filter,
                 self.sort_mode,
                 self.feed.alerts_processed,
@@ -2830,6 +2860,7 @@ impl MailScreen for AnalyticsScreen {
                     self.detail_scroll,
                     self.focus,
                     &self.last_detail_max_scroll,
+                    &self.hits,
                 );
                 render_runtime_viz_fallback(
                     frame,
@@ -2896,6 +2927,7 @@ impl MailScreen for AnalyticsScreen {
                     self.detail_scroll,
                     self.focus,
                     &self.last_detail_max_scroll,
+                    &self.hits,
                 );
                 render_context_lens(frame, lens_area, selected_card, runtime_snapshot);
             } else {
@@ -2906,6 +2938,7 @@ impl MailScreen for AnalyticsScreen {
                     self.detail_scroll,
                     self.focus,
                     &self.last_detail_max_scroll,
+                    &self.hits,
                 );
             }
             if status_h > 0 {
@@ -2976,6 +3009,7 @@ impl MailScreen for AnalyticsScreen {
                 &active_cards,
                 selected,
                 &mut table_state,
+                &self.hits,
                 self.severity_filter,
                 self.sort_mode,
                 self.feed.alerts_processed,
@@ -3042,6 +3076,7 @@ impl MailScreen for AnalyticsScreen {
                     self.detail_scroll,
                     self.focus,
                     &self.last_detail_max_scroll,
+                    &self.hits,
                 );
                 render_context_lens(frame, lens_area, selected_card, runtime_snapshot);
             } else {
@@ -3052,6 +3087,7 @@ impl MailScreen for AnalyticsScreen {
                     self.detail_scroll,
                     self.focus,
                     &self.last_detail_max_scroll,
+                    &self.hits,
                 );
             }
             if status_h > 0 {
@@ -3079,6 +3115,7 @@ impl MailScreen for AnalyticsScreen {
             &active_cards,
             selected,
             &mut table_state,
+            &self.hits,
             self.severity_filter,
             self.sort_mode,
             self.feed.alerts_processed,
@@ -3419,6 +3456,25 @@ mod tests {
         let back_tab = Event::Key(ftui::KeyEvent::new(KeyCode::BackTab));
         screen.update(&back_tab, &state);
         assert_eq!(screen.focus, AnalyticsFocus::List);
+    }
+
+    #[test]
+    fn mouse_selects_insights_and_switches_pane_focus() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = AnalyticsScreen::new();
+        screen.feed.cards = vec![
+            sample_card("alpha", AnomalySeverity::High, 0.9),
+            sample_card("beta", AnomalySeverity::Medium, 0.7),
+        ];
+        screen.focus = AnalyticsFocus::Detail;
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &state, "beta headline", |s| {
+            Some(s.selected)
+        });
+        assert_eq!(screen.focus, AnalyticsFocus::List);
+        let target = crate::tui_hit_regions::mouse_target(&screen, &state, "beta rationale");
+        screen.update(&Event::Mouse(target), &state);
+        assert_eq!(screen.focus, AnalyticsFocus::Detail);
+        assert_eq!(screen.selected_card().unwrap().id, "beta");
     }
 
     #[test]

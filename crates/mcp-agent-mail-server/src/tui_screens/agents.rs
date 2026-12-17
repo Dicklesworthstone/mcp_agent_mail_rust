@@ -94,14 +94,13 @@ impl AgentStatus {
         }
     }
 
-    fn rgb(self) -> (u8, u8, u8) {
+    fn color(self) -> PackedRgba {
         let tp = crate::tui_theme::TuiThemePalette::current();
-        let c = match self {
+        match self {
             Self::Active => tp.activity_active,
             Self::Idle => tp.activity_idle,
             Self::Inactive => tp.activity_stale,
-        };
-        (c.r(), c.g(), c.b())
+        }
     }
 
     const fn icon(self) -> &'static str {
@@ -135,23 +134,6 @@ impl StatusFadeState {
         }
         self.ticks_remaining == 0
     }
-}
-
-fn blend_rgb(from: (u8, u8, u8), to: (u8, u8, u8), progress: f32) -> (u8, u8, u8) {
-    let t = progress.clamp(0.0, 1.0);
-    let blend = |start: u8, end: u8| -> u8 {
-        let start = f32::from(start);
-        let end = f32::from(end);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            (end - start).mul_add(t, start).round() as u8
-        }
-    };
-    (
-        blend(from.0, to.0),
-        blend(from.1, to.1),
-        blend(from.2, to.2),
-    )
 }
 
 fn env_flag_enabled(name: &str) -> bool {
@@ -423,6 +405,7 @@ const fn trend_for(current: u64, previous: u64) -> MetricTrend {
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct AgentsScreen {
+    hits: crate::tui_hit_regions::PaneHits,
     table_state: TableState,
     agents: Vec<AgentRow>,
     sort_col: usize,
@@ -493,6 +476,7 @@ impl AgentsScreen {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            hits: crate::tui_hit_regions::PaneHits::default(),
             table_state: TableState::default(),
             agents: Vec::new(),
             sort_col: COL_LAST_ACTIVE,
@@ -886,17 +870,14 @@ impl AgentsScreen {
     fn status_color(&self, agent: &AgentRow, now_ts: i64) -> PackedRgba {
         let target = AgentStatus::from_last_active(agent.last_active_ts, now_ts);
         if self.reduced_motion {
-            let (r, g, b) = target.rgb();
-            return PackedRgba::rgb(r, g, b);
+            return target.color();
         }
         if let Some(fade) = self.status_fades.get(&agent.identity) {
             let progress =
                 1.0 - (f32::from(fade.ticks_remaining) / f32::from(STATUS_FADE_TICKS.max(1)));
-            let (r, g, b) = blend_rgb(fade.from.rgb(), fade.to.rgb(), progress);
-            return PackedRgba::rgb(r, g, b);
+            return crate::tui_theme::lerp_color(fade.from.color(), fade.to.color(), progress);
         }
-        let (r, g, b) = target.rgb();
-        PackedRgba::rgb(r, g, b)
+        target.color()
     }
 
     fn row_style(&self, row_index: usize, agent: &AgentRow, now_ts: i64) -> Style {
@@ -914,14 +895,8 @@ impl AgentsScreen {
             && let Some(remaining) = self.message_flash_ticks.get(&agent.identity)
         {
             let intensity = f32::from(*remaining) / f32::from(MESSAGE_FLASH_TICKS.max(1));
-            let dim = (tp.text_muted.r(), tp.text_muted.g(), tp.text_muted.b());
-            let bright = (
-                tp.selection_bg.r(),
-                tp.selection_bg.g(),
-                tp.selection_bg.b(),
-            );
-            let (r, g, b) = blend_rgb(dim, bright, intensity);
-            style = style.bg(PackedRgba::rgb(r, g, b)).fg(tp.selection_fg);
+            let bg = crate::tui_theme::lerp_color(tp.text_muted, tp.selection_bg, intensity);
+            style = style.bg(bg).fg(tp.selection_fg);
         }
         style
     }
@@ -951,6 +926,17 @@ impl Default for AgentsScreen {
 
 impl MailScreen for AgentsScreen {
     fn update(&mut self, event: &Event, state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event
+            && self.hits.navigate(
+                mouse,
+                &mut self.table_state.selected,
+                self.agents.len(),
+                &mut self.detail_scroll,
+                self.last_detail_max_scroll.get(),
+            )
+        {
+            self.sync_focused_event();
+        }
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
@@ -1078,6 +1064,7 @@ impl MailScreen for AgentsScreen {
     }
 
     fn view(&self, frame: &mut Frame<'_>, area: Rect, _state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 3 || area.width < 20 {
             return;
         }
@@ -1291,6 +1278,7 @@ impl AgentsScreen {
         let inner = block.inner(area);
         block.render(area, frame);
 
+        self.hits.detail(inner);
         let Some(selected_idx) = self.table_state.selected else {
             crate::tui_panel_helpers::render_empty_state(
                 frame,
@@ -1575,6 +1563,7 @@ impl AgentsScreen {
             .title("Agents")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
+        let inner = block.inner(area);
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
@@ -1582,6 +1571,7 @@ impl AgentsScreen {
 
         let mut ts = self.table_state.clone();
         StatefulWidget::render(&table, area, frame, &mut ts);
+        self.hits.table(inner, ts.offset);
     }
 
     fn render_footer(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -1887,6 +1877,21 @@ mod tests {
         let mut pool = ftui::GraphemePool::new();
         let mut frame = Frame::new(140, 30, &mut pool);
         screen.view(&mut frame, Rect::new(0, 0, 140, 30), &state);
+    }
+
+    #[test]
+    fn mouse_selects_agent_and_refreshes_focused_event() {
+        let mut screen = AgentsScreen::new();
+        screen.agents = vec![
+            test_agent_row("RedLake", "p", "a", "m", 1, 1),
+            test_agent_row("BlueFox", "p", "a", "m", 2, 2),
+        ];
+        screen.detail_scroll = 5;
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &test_state(), "BlueFox", |s| {
+            s.table_state.selected
+        });
+        assert_eq!(screen.detail_scroll, 0);
+        assert!(screen.focused_event().is_some());
     }
 
     #[test]

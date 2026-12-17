@@ -44,6 +44,8 @@ use ftui_widgets::progress::ProgressBar;
 use ftui_widgets::sparkline::Sparkline;
 use ftui_widgets::tree::TreeNode;
 
+use crate::tui_theme::{TuiThemePalette, lerp_color};
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // WidgetState — loading / empty / error / ready state envelope
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -321,16 +323,8 @@ impl<'a> HeatmapGrid<'a> {
 }
 
 pub(crate) fn truncate_width(s: &str, max_width: u16) -> std::borrow::Cow<'_, str> {
-    let mut w = 0;
-    for (idx, ch) in s.char_indices() {
-        let mut b = [0; 4];
-        let cw = u16::try_from(display_width(ch.encode_utf8(&mut b))).unwrap_or(u16::MAX);
-        if w + cw > max_width {
-            return std::borrow::Cow::Borrowed(&s[..idx]);
-        }
-        w += cw;
-    }
-    std::borrow::Cow::Borrowed(s)
+    let (prefix, _) = ftui::text::truncate_to_width_with_info(s, usize::from(max_width));
+    std::borrow::Cow::Borrowed(prefix)
 }
 
 impl Widget for HeatmapGrid<'_> {
@@ -340,6 +334,7 @@ impl Widget for HeatmapGrid<'_> {
             return;
         }
 
+        let tp = TuiThemePalette::current();
         let deg = frame.buffer.degradation;
         if !deg.render_content() {
             return;
@@ -433,19 +428,8 @@ impl Widget for HeatmapGrid<'_> {
                 }
                 let max_w = cell_w.min(inner.right().saturating_sub(x));
                 let truncated = truncate_width(label, max_w);
-                let mut dx = 0;
-                for ch in truncated.chars() {
-                    let mut b = [0; 4];
-                    let cw =
-                        u16::try_from(display_width(ch.encode_utf8(&mut b))).unwrap_or(u16::MAX);
-                    let cx = x + dx;
-                    if cx < inner.right() {
-                        let mut cell = Cell::from_char(ch);
-                        cell.fg = PackedRgba::rgb(180, 180, 180);
-                        frame.buffer.set_fast(cx, y, cell);
-                    }
-                    dx += cw;
-                }
+                Paragraph::new(Line::styled(truncated, Style::new().fg(tp.text_secondary)))
+                    .render(Rect::new(x, y, max_w, 1), frame);
             }
         }
 
@@ -466,19 +450,8 @@ impl Widget for HeatmapGrid<'_> {
             {
                 let max_w = effective_label_width.saturating_sub(1);
                 let lbl = truncate_width(label, max_w);
-                let mut dx = 0;
-                for ch in lbl.chars() {
-                    let mut b = [0; 4];
-                    let cw =
-                        u16::try_from(display_width(ch.encode_utf8(&mut b))).unwrap_or(u16::MAX);
-                    let cx = inner.x + dx;
-                    if cx < grid_left {
-                        let mut cell = Cell::from_char(ch);
-                        cell.fg = PackedRgba::rgb(180, 180, 180);
-                        frame.buffer.set_fast(cx, y, cell);
-                    }
-                    dx += cw;
-                }
+                Paragraph::new(Line::styled(lbl, Style::new().fg(tp.text_secondary)))
+                    .render(Rect::new(inner.x, y, max_w, 1), frame);
             }
 
             // Data cells.
@@ -572,14 +545,15 @@ pub struct PercentileRibbon<'a> {
 impl<'a> PercentileRibbon<'a> {
     /// Create a ribbon from a time series of percentile samples.
     #[must_use]
-    pub const fn new(samples: &'a [PercentileSample]) -> Self {
+    pub fn new(samples: &'a [PercentileSample]) -> Self {
+        let tp = TuiThemePalette::current();
         Self {
             samples,
             max: None,
             block: None,
-            color_p50: PackedRgba::rgb(80, 180, 80),  // green
-            color_p95: PackedRgba::rgb(220, 180, 50), // gold
-            color_p99: PackedRgba::rgb(255, 80, 80),  // red
+            color_p50: tp.severity_ok,
+            color_p95: tp.severity_warn,
+            color_p99: tp.severity_error,
             label: None,
         }
     }
@@ -648,16 +622,9 @@ impl Widget for PercentileRibbon<'_> {
         // Optional title row.
         let mut data_area = inner;
         if let Some(lbl) = self.label {
-            for (i, ch) in lbl.chars().enumerate() {
-                #[allow(clippy::cast_possible_truncation)]
-                let x = inner.x + i as u16;
-                if x >= inner.right() {
-                    break;
-                }
-                let mut cell = Cell::from_char(ch);
-                cell.fg = PackedRgba::rgb(180, 180, 180);
-                frame.buffer.set_fast(x, inner.y, cell);
-            }
+            Paragraph::new(lbl)
+                .style(Style::new().fg(TuiThemePalette::current().text_secondary))
+                .render(Rect::new(inner.x, inner.y, inner.width, 1), frame);
             if data_area.height > 1 {
                 data_area.y = data_area.y.saturating_add(1);
                 data_area.height = data_area.height.saturating_sub(1);
@@ -792,16 +759,17 @@ pub struct Leaderboard<'a> {
 impl<'a> Leaderboard<'a> {
     /// Create a leaderboard from pre-sorted entries.
     #[must_use]
-    pub const fn new(entries: &'a [LeaderboardEntry<'a>]) -> Self {
+    pub fn new(entries: &'a [LeaderboardEntry<'a>]) -> Self {
+        let tp = TuiThemePalette::current();
         Self {
             entries,
             block: None,
             value_suffix: None,
             max_visible: 0,
-            color_up: PackedRgba::rgb(80, 200, 80),   // green
-            color_down: PackedRgba::rgb(255, 80, 80), // red
-            color_new: PackedRgba::rgb(80, 180, 255), // blue
-            color_top: PackedRgba::rgb(255, 215, 0),  // gold
+            color_up: tp.severity_ok,
+            color_down: tp.severity_error,
+            color_new: tp.status_accent,
+            color_top: tp.severity_warn,
         }
     }
 
@@ -982,12 +950,16 @@ pub enum AnomalySeverity {
 impl AnomalySeverity {
     /// Color for the severity badge.
     #[must_use]
-    pub const fn color(self) -> PackedRgba {
+    pub fn color(self) -> PackedRgba {
+        let tp = TuiThemePalette::current();
         match self {
-            Self::Low => PackedRgba::rgb(100, 180, 100),
-            Self::Medium => PackedRgba::rgb(220, 180, 50),
-            Self::High => PackedRgba::rgb(255, 120, 50),
-            Self::Critical => PackedRgba::rgb(255, 60, 60),
+            Self::Low => tp.severity_ok,
+            Self::Medium => tp.severity_warn,
+            Self::High if tp.severity_error == tp.severity_critical => {
+                lerp_color(tp.severity_warn, tp.severity_error, 0.6)
+            }
+            Self::High => tp.severity_error,
+            Self::Critical => tp.severity_critical,
         }
     }
 
@@ -1259,16 +1231,7 @@ impl Widget for AnomalyCard<'_> {
 
 /// Choose black or white text for optimal contrast against a background color.
 fn contrast_text(bg: PackedRgba) -> PackedRgba {
-    // Relative luminance (simplified sRGB).
-    let lum = 0.114f64.mul_add(
-        f64::from(bg.b()),
-        0.299f64.mul_add(f64::from(bg.r()), 0.587 * f64::from(bg.g())),
-    );
-    if lum > 128.0 {
-        PackedRgba::rgb(0, 0, 0)
-    } else {
-        PackedRgba::rgb(255, 255, 255)
-    }
+    TuiThemePalette::contrasting_text(bg)
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1326,11 +1289,12 @@ impl MetricTrend {
 
     /// Color for this trend indicator.
     #[must_use]
-    pub const fn color(self) -> PackedRgba {
+    pub fn color(self) -> PackedRgba {
+        let tp = TuiThemePalette::current();
         match self {
-            Self::Up => PackedRgba::rgb(80, 200, 80),
-            Self::Down => PackedRgba::rgb(255, 80, 80),
-            Self::Flat => PackedRgba::rgb(140, 140, 140),
+            Self::Up => tp.severity_ok,
+            Self::Down => tp.severity_error,
+            Self::Flat => tp.text_muted,
         }
     }
 }
@@ -1338,15 +1302,16 @@ impl MetricTrend {
 impl<'a> MetricTile<'a> {
     /// Create a new metric tile.
     #[must_use]
-    pub const fn new(label: &'a str, value: &'a str, trend: MetricTrend) -> Self {
+    pub fn new(label: &'a str, value: &'a str, trend: MetricTrend) -> Self {
+        let tp = TuiThemePalette::current();
         Self {
             label,
             value,
             trend,
             sparkline: None,
             block: None,
-            value_color: PackedRgba::rgb(240, 240, 240),
-            sparkline_color: PackedRgba::rgb(100, 160, 200),
+            value_color: tp.text_primary,
+            sparkline_color: tp.sparkline_hi,
         }
     }
 
@@ -1578,12 +1543,13 @@ impl<'a> ReservationGauge<'a> {
 
     fn bar_color(&self) -> PackedRgba {
         let ratio = self.ratio();
+        let tp = TuiThemePalette::current();
         if ratio >= self.critical_threshold {
-            PackedRgba::rgb(255, 60, 60)
+            tp.severity_critical
         } else if ratio >= self.warning_threshold {
-            PackedRgba::rgb(220, 180, 50)
+            tp.severity_warn
         } else {
-            PackedRgba::rgb(80, 200, 80)
+            tp.severity_ok
         }
     }
 }
@@ -1616,10 +1582,8 @@ impl Widget for ReservationGauge<'_> {
         let header = format!("{} {count_str}{ttl_suffix}", self.label);
         let header_truncated = truncate_width(&header, inner.width);
 
-        let label_line = Line::styled(
-            header_truncated,
-            Style::new().fg(PackedRgba::rgb(200, 200, 200)),
-        );
+        let tp = TuiThemePalette::current();
+        let label_line = Line::styled(header_truncated, Style::new().fg(tp.text_secondary));
         Paragraph::new(label_line).render(
             Rect {
                 x: inner.x,
@@ -1637,24 +1601,11 @@ impl Widget for ReservationGauge<'_> {
         // Line 2: ProgressBar-backed gauge bar.
         let ratio = self.ratio();
         let bar_color = self.bar_color();
-        let bar_luma = (299_u32
-            .saturating_mul(u32::from(bar_color.r()))
-            .saturating_add(587_u32.saturating_mul(u32::from(bar_color.g())))
-            .saturating_add(114_u32.saturating_mul(u32::from(bar_color.b()))))
-            / 1000;
-        let gauge_fg = if bar_luma >= 140 {
-            PackedRgba::rgb(24, 24, 24)
-        } else {
-            PackedRgba::rgb(244, 244, 244)
-        };
+        let gauge_fg = contrast_text(bar_color);
         let pct_str = format!("{:.0}%", ratio * 100.0);
         ProgressBar::new()
             .ratio(ratio)
-            .style(
-                Style::new()
-                    .bg(PackedRgba::rgb(40, 40, 40))
-                    .fg(PackedRgba::rgb(220, 220, 220)),
-            )
+            .style(Style::new().bg(tp.bg_deep).fg(tp.text_primary))
             .gauge_style(Style::new().fg(gauge_fg).bg(bar_color))
             .label(&pct_str)
             .render(
@@ -1795,33 +1746,35 @@ impl A11yConfig {
         // Map to 4-level high-contrast palette.
         let clamped = value.clamp(0.0, 1.0);
         if clamped < 0.25 {
-            PackedRgba::rgb(0, 0, 180) // blue (cold)
+            TuiThemePalette::CONTRAST_HEAT[0]
         } else if clamped < 0.50 {
-            PackedRgba::rgb(0, 180, 0) // green (warm)
+            TuiThemePalette::CONTRAST_HEAT[1]
         } else if clamped < 0.75 {
-            PackedRgba::rgb(220, 180, 0) // yellow (hot)
+            TuiThemePalette::CONTRAST_HEAT[2]
         } else {
-            PackedRgba::rgb(220, 0, 0) // red (critical)
+            TuiThemePalette::CONTRAST_HEAT[3]
         }
     }
 
     /// Text color for high-contrast mode.
     #[must_use]
-    pub const fn text_fg(&self) -> PackedRgba {
+    pub fn text_fg(&self) -> PackedRgba {
+        let tp = TuiThemePalette::current();
         if self.high_contrast {
-            PackedRgba::rgb(255, 255, 255)
+            contrast_text(tp.panel_bg)
         } else {
-            PackedRgba::rgb(240, 240, 240)
+            tp.text_primary
         }
     }
 
     /// Muted/secondary text color for high-contrast mode.
     #[must_use]
-    pub const fn muted_fg(&self) -> PackedRgba {
+    pub fn muted_fg(&self) -> PackedRgba {
+        let tp = TuiThemePalette::current();
         if self.high_contrast {
-            PackedRgba::rgb(200, 200, 200)
+            tp.text_primary
         } else {
-            PackedRgba::rgb(160, 160, 160)
+            tp.text_muted
         }
     }
 }
@@ -2337,7 +2290,7 @@ impl AmbientEffectRenderer {
 
         let tint_strength = severity.clamp(0.0, 1.0).mul_add(0.70, 0.30);
         for pixel in &mut self.effect_buffer[..len] {
-            *pixel = blend_rgb(*pixel, theme_inputs.accent_primary, tint_strength);
+            *pixel = lerp_color(*pixel, theme_inputs.accent_primary, tint_strength);
         }
     }
 
@@ -2435,7 +2388,7 @@ impl AmbientEffectRenderer {
                 let Some(bottom) = self.effect_buffer.get(bottom_row + sub_x).copied() else {
                     continue;
                 };
-                let merged = average_rgb(top, bottom);
+                let merged = lerp_color(top, bottom, 0.5);
                 let overlay = merged.with_opacity(opacity);
                 if overlay.a() == 0 {
                     continue;
@@ -2504,20 +2457,20 @@ fn build_ambient_theme_inputs(state: AmbientHealthState) -> ThemeInputs {
         ),
         AmbientHealthState::Warning => (
             tui.severity_warn,
-            blend_rgb(tui.severity_warn, tui.status_warn, 0.5),
+            lerp_color(tui.severity_warn, tui.status_warn, 0.5),
             [
                 tui.severity_warn,
-                blend_rgb(tui.severity_warn, tui.status_warn, 0.5),
-                blend_rgb(tui.severity_warn, tui.severity_critical, 0.25),
+                lerp_color(tui.severity_warn, tui.status_warn, 0.5),
+                lerp_color(tui.severity_warn, tui.severity_critical, 0.25),
                 tui.status_warn,
             ],
         ),
         AmbientHealthState::Critical => (
             tui.severity_critical,
-            blend_rgb(tui.severity_critical, tui.status_warn, 0.5),
+            lerp_color(tui.severity_critical, tui.status_warn, 0.5),
             [
                 tui.severity_critical,
-                blend_rgb(tui.severity_critical, tui.status_warn, 0.5),
+                lerp_color(tui.severity_critical, tui.status_warn, 0.5),
                 tui.severity_error,
                 tui.status_warn,
             ],
@@ -2543,26 +2496,6 @@ fn build_ambient_theme_inputs(state: AmbientHealthState) -> ThemeInputs {
         accent_primary,
         accent_secondary,
         accent_slots,
-    )
-}
-
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn blend_rgb(left: PackedRgba, right: PackedRgba, mix: f32) -> PackedRgba {
-    let t = mix.clamp(0.0, 1.0);
-    let inv = 1.0 - t;
-    PackedRgba::rgb(
-        f32::from(left.r()).mul_add(inv, f32::from(right.r()) * t) as u8,
-        f32::from(left.g()).mul_add(inv, f32::from(right.g()) * t) as u8,
-        f32::from(left.b()).mul_add(inv, f32::from(right.b()) * t) as u8,
-    )
-}
-
-#[allow(clippy::cast_possible_truncation)]
-fn average_rgb(top: PackedRgba, bottom: PackedRgba) -> PackedRgba {
-    PackedRgba::rgb(
-        u16::midpoint(u16::from(top.r()), u16::from(bottom.r())) as u8,
-        u16::midpoint(u16::from(top.g()), u16::from(bottom.g())) as u8,
-        u16::midpoint(u16::from(top.b()), u16::from(bottom.b())) as u8,
     )
 }
 
@@ -2687,8 +2620,8 @@ impl DrillDownWidget for AnomalyCard<'_> {
 pub struct FocusRingCache {
     /// The area these cells were computed for.
     computed_for_area: Rect,
-    /// Whether high contrast was active when computed.
-    high_contrast: bool,
+    /// The resolved color changes with the theme and accessibility settings.
+    color: Option<PackedRgba>,
     /// Pre-computed `(x, y, Cell)` triples for the entire border.
     cells: Vec<(u16, u16, Cell)>,
     /// Number of times the ring cells have been recomputed.
@@ -2701,7 +2634,7 @@ impl FocusRingCache {
     pub fn new() -> Self {
         Self {
             computed_for_area: Rect::default(),
-            high_contrast: false,
+            color: None,
             cells: Vec::new(),
             compute_count: 0,
         }
@@ -2780,17 +2713,22 @@ pub fn render_focus_ring_cached(
         return;
     }
 
+    let tp = TuiThemePalette::current();
     let color = if a11y.high_contrast {
-        PackedRgba::rgb(255, 255, 0)
+        if contrast_text(tp.panel_bg) == TuiThemePalette::INK {
+            TuiThemePalette::INK
+        } else {
+            TuiThemePalette::CONTRAST_FOCUS
+        }
     } else {
-        PackedRgba::rgb(100, 160, 255)
+        tp.panel_border_focused
     };
 
     if let Some(cache) = cache {
-        if cache.computed_for_area != area || cache.high_contrast != a11y.high_contrast {
+        if cache.computed_for_area != area || cache.color != Some(color) {
             cache.cells = build_focus_ring_cells(area, color);
             cache.computed_for_area = area;
-            cache.high_contrast = a11y.high_contrast;
+            cache.color = Some(color);
             cache.compute_count += 1;
         }
         for &(x, y, cell) in &cache.cells {
@@ -2898,13 +2836,14 @@ impl<'a> TransparencyWidget<'a> {
     }
 
     /// Badge color for an entry based on its correctness.
-    const fn badge_color(
+    fn badge_color(
         entry: &mcp_agent_mail_core::evidence_ledger::EvidenceLedgerEntry,
     ) -> PackedRgba {
+        let tp = TuiThemePalette::current();
         match entry.correct {
-            Some(true) => PackedRgba::rgb(80, 200, 80),  // green
-            Some(false) => PackedRgba::rgb(220, 60, 60), // red
-            None => PackedRgba::rgb(220, 200, 60),       // yellow
+            Some(true) => tp.severity_ok,
+            Some(false) => tp.severity_error,
+            None => tp.severity_warn,
         }
     }
 
@@ -2935,21 +2874,15 @@ impl<'a> TransparencyWidget<'a> {
             let pct = (entry.confidence * 100.0) as u32;
             let line = format!("{}: {} ({pct}%)", entry.decision_point, entry.action);
             let color = Self::badge_color(entry);
-            for (j, ch) in line.chars().enumerate() {
-                #[allow(clippy::cast_possible_truncation)]
-                let x = inner.x + j as u16;
-                if x >= inner.right() {
-                    break;
-                }
-                let mut cell = Cell::from_char(ch);
-                cell.fg = color;
-                frame.buffer.set_fast(x, y, cell);
-            }
+            Paragraph::new(line)
+                .style(Style::new().fg(color))
+                .render(Rect::new(inner.x, y, inner.width, 1), frame);
         }
     }
 
     /// Render L2 detail view.
     fn render_detail(&self, inner: Rect, frame: &mut Frame) {
+        let tp = TuiThemePalette::current();
         let fields = [
             "decision_point",
             "action",
@@ -2985,18 +2918,11 @@ impl<'a> TransparencyWidget<'a> {
                 let fg = if fi == 0 {
                     Self::badge_color(entry)
                 } else {
-                    PackedRgba::rgb(180, 180, 180)
+                    tp.text_secondary
                 };
-                for (j, ch) in line.chars().enumerate() {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let x = inner.x + j as u16;
-                    if x >= inner.right() {
-                        break;
-                    }
-                    let mut cell = Cell::from_char(ch);
-                    cell.fg = fg;
-                    frame.buffer.set_fast(x, y, cell);
-                }
+                Paragraph::new(line)
+                    .style(Style::new().fg(fg))
+                    .render(Rect::new(inner.x, y, inner.width, 1), frame);
                 y += 1;
             }
             y += 1; // blank line between entries
@@ -3010,6 +2936,7 @@ impl<'a> TransparencyWidget<'a> {
         }
 
         // Group entries by decision_point, render sparkline for each.
+        let tp = TuiThemePalette::current();
         let mut seen_points: Vec<&str> = Vec::new();
         for entry in self.entries {
             if !seen_points.contains(&entry.decision_point.as_str()) {
@@ -3024,16 +2951,9 @@ impl<'a> TransparencyWidget<'a> {
             }
             // Label
             let label = format!("{dp}:");
-            for (j, ch) in label.chars().enumerate() {
-                #[allow(clippy::cast_possible_truncation)]
-                let x = inner.x + j as u16;
-                if x >= inner.right() {
-                    break;
-                }
-                let mut cell = Cell::from_char(ch);
-                cell.fg = PackedRgba::rgb(180, 180, 220);
-                frame.buffer.set_fast(x, y, cell);
-            }
+            Paragraph::new(label)
+                .style(Style::new().fg(tp.panel_title_fg))
+                .render(Rect::new(inner.x, y, inner.width, 1), frame);
             y += 1;
 
             // Confidence sparkline
@@ -3055,7 +2975,7 @@ impl<'a> TransparencyWidget<'a> {
                         break;
                     }
                     let mut cell = Cell::from_char(ch);
-                    cell.fg = PackedRgba::rgb(100, 180, 255);
+                    cell.fg = tp.sparkline_hi;
                     frame.buffer.set_fast(x, y, cell);
                 }
             }
@@ -3441,27 +3361,15 @@ impl MessageImportance {
 
     /// Badge color.
     #[must_use]
-    pub const fn badge_color(self) -> PackedRgba {
+    pub fn badge_color(self) -> PackedRgba {
+        let tp = TuiThemePalette::current();
         match self {
-            Self::Normal | Self::Low => PackedRgba::rgb(140, 140, 140),
-            Self::High => PackedRgba::rgb(220, 160, 50), // amber
-            Self::Urgent => PackedRgba::rgb(255, 80, 80), // red
+            Self::Normal | Self::Low => tp.text_muted,
+            Self::High => tp.severity_warn,
+            Self::Urgent => tp.severity_error,
         }
     }
 }
-
-/// Palette of 8 distinct colors for sender initial badges.
-/// Chosen for good contrast on dark backgrounds and color-blindness friendliness.
-const SENDER_BADGE_COLORS: [PackedRgba; 8] = [
-    PackedRgba::rgb(66, 133, 244), // blue
-    PackedRgba::rgb(52, 168, 83),  // green
-    PackedRgba::rgb(251, 188, 4),  // gold
-    PackedRgba::rgb(234, 67, 53),  // red
-    PackedRgba::rgb(103, 58, 183), // purple
-    PackedRgba::rgb(0, 172, 193),  // cyan
-    PackedRgba::rgb(255, 112, 67), // orange
-    PackedRgba::rgb(124, 179, 66), // lime
-];
 
 /// Compute a deterministic color index from a sender name.
 ///
@@ -3474,7 +3382,7 @@ pub fn sender_color_hash(name: &str) -> PackedRgba {
         hash = hash.wrapping_mul(33).wrapping_add(u32::from(byte));
     }
     let idx = (hash % 8) as usize;
-    SENDER_BADGE_COLORS[idx]
+    TuiThemePalette::current().agent_palette[idx]
 }
 
 /// Truncate a body string to approximately `max_chars` characters, breaking at word boundary.
@@ -3742,11 +3650,9 @@ impl<'a> MessageCard<'a> {
                 // Borders: 2 lines
                 let mut body_lines = 0u16;
                 for line in self.body.lines() {
-                    let chars = line.chars().count();
-                    // Estimate wrapping at 80 chars (safe default for thread view).
-                    let wrapped = u16::try_from(chars / 80)
-                        .unwrap_or(u16::MAX)
-                        .saturating_add(1);
+                    // Estimate wrapping at 80 terminal cells for the thread view.
+                    let wrapped =
+                        u16::try_from(display_width(line).div_ceil(80).max(1)).unwrap_or(u16::MAX);
                     body_lines = body_lines.saturating_add(wrapped);
                 }
                 body_lines = body_lines.max(1);
@@ -4052,27 +3958,31 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 
     let mut lines = Vec::new();
     let mut current_line = String::new();
+    let mut cells = 0;
 
     for line in text.lines() {
         if line.is_empty() {
             if !current_line.is_empty() {
-                lines.push(current_line.clone());
-                current_line.clear();
+                lines.push(std::mem::take(&mut current_line));
+                cells = 0;
             }
             lines.push(String::new());
             continue;
         }
 
         for word in line.split_whitespace() {
-            if current_line.is_empty() {
-                current_line = word.to_string();
-            } else if current_line.len() + 1 + word.len() <= width {
-                current_line.push(' ');
-                current_line.push_str(word);
-            } else {
-                lines.push(current_line.clone());
-                current_line = word.to_string();
+            let word_width = display_width(word);
+            if !current_line.is_empty() {
+                if cells + 1 + word_width > width {
+                    lines.push(std::mem::take(&mut current_line));
+                    cells = 0;
+                } else {
+                    current_line.push(' ');
+                    cells += 1;
+                }
             }
+            current_line.push_str(word);
+            cells += word_width;
         }
     }
 
@@ -4813,14 +4723,15 @@ pub struct EvidenceLedgerWidget<'a> {
 
 impl<'a> EvidenceLedgerWidget<'a> {
     #[must_use]
-    pub const fn new(entries: &'a [EvidenceLedgerRow<'a>]) -> Self {
+    pub fn new(entries: &'a [EvidenceLedgerRow<'a>]) -> Self {
+        let tp = TuiThemePalette::current();
         Self {
             entries,
             block: None,
             max_visible: 0,
-            color_correct: PackedRgba::rgb(80, 200, 80),
-            color_incorrect: PackedRgba::rgb(220, 60, 60),
-            color_pending: PackedRgba::rgb(200, 180, 60),
+            color_correct: tp.severity_ok,
+            color_incorrect: tp.severity_error,
+            color_pending: tp.severity_warn,
         }
     }
 
@@ -4835,6 +4746,19 @@ impl<'a> EvidenceLedgerWidget<'a> {
         self.max_visible = n;
         self
     }
+}
+
+fn ledger_column(value: &str, width: usize) -> String {
+    let mut cell = if display_width(value) > width {
+        let suffix = ".".repeat(width.min(3));
+        let (prefix, _) = ftui::text::truncate_to_width_with_info(value, width - suffix.len());
+        format!("{prefix}{suffix}")
+    } else {
+        value.to_owned()
+    };
+    let padding = width.saturating_sub(display_width(&cell));
+    cell.extend(std::iter::repeat_n(' ', padding));
+    cell
 }
 
 impl Widget for EvidenceLedgerWidget<'_> {
@@ -4895,31 +4819,8 @@ impl Widget for EvidenceLedgerWidget<'_> {
         for entry in self.entries.iter().take(data_rows) {
             let seq_str = format!("{:>4}", entry.seq);
 
-            // Truncate decision_point to fit
-            let dp_width = 22;
-            let dp: String = if entry.decision_point.chars().count() > dp_width {
-                let head: String = entry
-                    .decision_point
-                    .chars()
-                    .take(dp_width.saturating_sub(3))
-                    .collect();
-                format!("{head}...")
-            } else {
-                format!("{:<dp_width$}", entry.decision_point)
-            };
-
-            // Truncate action
-            let act_width = 14;
-            let act: String = if entry.action.chars().count() > act_width {
-                let head: String = entry
-                    .action
-                    .chars()
-                    .take(act_width.saturating_sub(3))
-                    .collect();
-                format!("{head}...")
-            } else {
-                format!("{:<act_width$}", entry.action)
-            };
+            let dp = ledger_column(entry.decision_point, 22);
+            let act = ledger_column(entry.action, 14);
 
             let conf_str = format!("{:.2}", entry.confidence);
 
@@ -5761,6 +5662,16 @@ mod tests {
     }
 
     #[test]
+    fn heatmap_label_clipping_never_splits_graphemes() {
+        for cluster in ["⚠️", "❤️", "👨‍👩‍👧‍👦", "界", "é"] {
+            let width = u16::try_from(display_width(cluster)).unwrap();
+            let label = format!("{cluster}X");
+            assert_eq!(truncate_width(&label, width), cluster);
+            assert_eq!(truncate_width(&label, width - 1), "");
+        }
+    }
+
+    #[test]
     fn heatmap_with_labels() {
         let data = vec![vec![0.0, 1.0], vec![0.5, 0.8]];
         let row_labels: &[&str] = &["A", "B"];
@@ -6267,26 +6178,15 @@ mod tests {
 
     #[test]
     fn reservation_gauge_color_thresholds() {
+        let tp = TuiThemePalette::current();
         let low = ReservationGauge::new("L", 3, 10);
-        assert_eq!(
-            low.bar_color(),
-            PackedRgba::rgb(80, 200, 80),
-            "below warning = green"
-        );
+        assert_eq!(low.bar_color(), tp.severity_ok);
 
         let warn = ReservationGauge::new("W", 8, 10);
-        assert_eq!(
-            warn.bar_color(),
-            PackedRgba::rgb(220, 180, 50),
-            "warning = gold"
-        );
+        assert_eq!(warn.bar_color(), tp.severity_warn);
 
         let crit = ReservationGauge::new("C", 10, 10);
-        assert_eq!(
-            crit.bar_color(),
-            PackedRgba::rgb(255, 60, 60),
-            "critical = red"
-        );
+        assert_eq!(crit.bar_color(), tp.severity_critical);
     }
 
     // ─── AgentHeatmap tests ────────────────────────────────────────────
@@ -6508,12 +6408,11 @@ mod tests {
             ..A11yConfig::none()
         };
 
-        // High contrast text should be brighter.
-        assert_eq!(hc.text_fg(), PackedRgba::rgb(255, 255, 255));
-        assert_eq!(normal.text_fg(), PackedRgba::rgb(240, 240, 240));
-
-        // High contrast muted should be brighter than normal muted.
-        assert!(hc.muted_fg().r() > normal.muted_fg().r());
+        let tp = TuiThemePalette::current();
+        assert_eq!(hc.text_fg(), contrast_text(tp.panel_bg));
+        assert_eq!(normal.text_fg(), tp.text_primary);
+        assert_eq!(hc.muted_fg(), tp.text_primary);
+        assert_eq!(normal.muted_fg(), tp.text_muted);
     }
 
     // ─── DrillDown tests ──────────────────────────────────────────────
@@ -6621,7 +6520,7 @@ mod tests {
     }
 
     #[test]
-    fn focus_ring_high_contrast_uses_yellow() {
+    fn focus_ring_high_contrast_adapts_to_panel_brightness() {
         let a11y = A11yConfig {
             high_contrast: true,
             ..A11yConfig::none()
@@ -6631,11 +6530,13 @@ mod tests {
         render_focus_ring(Rect::new(0, 0, 10, 5), &mut frame, &a11y);
 
         let cell = frame.buffer.get(1, 0).unwrap(); // top edge
-        assert_eq!(
-            cell.fg,
-            PackedRgba::rgb(255, 255, 0),
-            "high-contrast ring should be yellow"
-        );
+        let bg = TuiThemePalette::current().panel_bg;
+        let expected = if contrast_text(bg) == TuiThemePalette::INK {
+            TuiThemePalette::INK
+        } else {
+            PackedRgba::rgb(255, 255, 0)
+        };
+        assert_eq!(cell.fg, expected);
     }
 
     #[test]
@@ -6965,6 +6866,15 @@ mod tests {
         let high = MessageImportance::High.badge_color();
         let urgent = MessageImportance::Urgent.badge_color();
         assert_ne!(high, urgent, "high and urgent should have different colors");
+    }
+
+    #[test]
+    fn wrapped_messages_and_evidence_columns_count_display_cells() {
+        assert_eq!(wrap_text("界 界", 5), ["界 界"]);
+        assert_eq!(wrap_text("界 界", 4), ["界", "界"]);
+        assert_eq!(ledger_column("界", 4), "界  ");
+        assert_eq!(ledger_column("A界界界", 5), "A... ");
+        assert_eq!(ledger_column("é", 1), "é");
     }
 
     #[test]
@@ -8156,15 +8066,16 @@ mod tests {
         );
     }
 
-    /// Color coding: correct=green, incorrect=red, pending=yellow.
+    /// Correct, incorrect and pending use the theme's severity colors.
     #[test]
     fn evidence_widget_color_coding() {
         let entries = make_ledger_entries();
         let widget = EvidenceLedgerWidget::new(&entries);
         // Verify the widget has the expected default colors
-        assert_eq!(widget.color_correct, PackedRgba::rgb(80, 200, 80));
-        assert_eq!(widget.color_incorrect, PackedRgba::rgb(220, 60, 60));
-        assert_eq!(widget.color_pending, PackedRgba::rgb(200, 180, 60));
+        let tp = TuiThemePalette::current();
+        assert_eq!(widget.color_correct, tp.severity_ok);
+        assert_eq!(widget.color_incorrect, tp.severity_error);
+        assert_eq!(widget.color_pending, tp.severity_warn);
         // Verify rendering doesn't panic with all three status types
         let output = render_widget(&widget, 80, 10);
         assert_ne!(output, "");
@@ -8357,6 +8268,11 @@ mod tests {
         let mut frame = Frame::new(20, 10, &mut pool);
         render_focus_ring_cached(new_area, &mut frame, &a11y, Some(&mut cache));
         assert_eq!(cache.compute_count, 2, "different area should recompute");
+        let stale_color = PackedRgba::rgb(1, 2, 3);
+        cache.color = Some(stale_color);
+        render_focus_ring_cached(new_area, &mut frame, &a11y, Some(&mut cache));
+        assert_eq!(cache.compute_count, 3, "stale theme color must be replaced");
+        assert_ne!(cache.color, Some(stale_color));
     }
 
     #[test]
@@ -8640,26 +8556,15 @@ mod tests {
         widget.render(area, &mut frame);
 
         // Check that badge cells have the expected colors.
+        let tp = TuiThemePalette::current();
         let cell0 = frame.buffer.get(0, 0).unwrap();
-        assert_eq!(
-            cell0.fg,
-            PackedRgba::rgb(80, 200, 80),
-            "entry 0: correct=true -> green"
-        );
+        assert_eq!(cell0.fg, tp.severity_ok);
 
         let cell1 = frame.buffer.get(2, 0).unwrap();
-        assert_eq!(
-            cell1.fg,
-            PackedRgba::rgb(220, 60, 60),
-            "entry 1: correct=false -> red"
-        );
+        assert_eq!(cell1.fg, tp.severity_error);
 
         let cell2 = frame.buffer.get(4, 0).unwrap();
-        assert_eq!(
-            cell2.fg,
-            PackedRgba::rgb(220, 200, 60),
-            "entry 2: correct=None -> yellow"
-        );
+        assert_eq!(cell2.fg, tp.severity_warn);
     }
 
     /// 2. Render L1 summary, verify summary text matches expected format.

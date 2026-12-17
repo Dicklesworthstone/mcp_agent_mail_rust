@@ -6385,6 +6385,9 @@ mod tests {
         // requiring a database just to verify the UI scheduling contract.
         screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('"'))), &state);
         assert!(screen.prefers_fast_tick(&state));
+        let now = Instant::now();
+        let deadline = screen.search_debounce.deadline.unwrap();
+        assert!(deadline <= now + Duration::from_millis(120));
         screen.search_debounce.deadline = Some(Instant::now() + Duration::from_secs(60));
         screen.tick(100_000, &state);
         assert_eq!(
@@ -6410,8 +6413,10 @@ mod tests {
         );
         assert!(!screen.prefers_fast_tick(&state));
 
+        // Twenty 500 ms idle ticks cover ten seconds of quiescent scheduling.
         for tick in 100_002..100_022 {
             screen.tick(tick, &state);
+            assert!(!screen.prefers_fast_tick(&state));
         }
         assert_eq!(
             screen.search_exec_count, 1,

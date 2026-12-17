@@ -120,23 +120,6 @@ pub enum EventSeverity {
     Error,
 }
 
-// ── Severity visual design tokens ─────────────────────────────────
-//
-// Centralised color palette so every screen renders severity badges
-// identically.  The palette is tuned for dark terminals (light-on-dark)
-// and degrades gracefully on terminals without true-color support.
-
-/// Trace — dim gray; background noise, nearly invisible.
-pub const SEV_TRACE_FG: PackedRgba = PackedRgba::rgb(100, 105, 120);
-/// Debug — cyan; routine detail, visible but subdued.
-pub const SEV_DEBUG_FG: PackedRgba = PackedRgba::rgb(100, 200, 230);
-/// Info — green; noteworthy business events, clearly visible.
-pub const SEV_INFO_FG: PackedRgba = PackedRgba::rgb(120, 220, 150);
-/// Warn — amber/yellow; abnormal conditions, draws attention.
-pub const SEV_WARN_FG: PackedRgba = PackedRgba::rgb(255, 184, 108);
-/// Error — red; failures requiring immediate triage.
-pub const SEV_ERROR_FG: PackedRgba = PackedRgba::rgb(255, 100, 100);
-
 impl EventSeverity {
     /// Short badge label for rendering.
     #[must_use]
@@ -152,13 +135,14 @@ impl EventSeverity {
 
     /// Foreground color for this severity level.
     #[must_use]
-    pub const fn color(self) -> PackedRgba {
+    pub fn color(self) -> PackedRgba {
+        let tp = crate::tui_theme::TuiThemePalette::current();
         match self {
-            Self::Trace => SEV_TRACE_FG,
-            Self::Debug => SEV_DEBUG_FG,
-            Self::Info => SEV_INFO_FG,
-            Self::Warn => SEV_WARN_FG,
-            Self::Error => SEV_ERROR_FG,
+            Self::Trace => tp.text_muted,
+            Self::Debug => tp.status_accent,
+            Self::Info => tp.severity_ok,
+            Self::Warn => tp.severity_warn,
+            Self::Error => tp.severity_error,
         }
     }
 
@@ -168,12 +152,11 @@ impl EventSeverity {
     /// push noise into the background.
     #[must_use]
     pub fn style(self) -> Style {
+        let style = Style::default().fg(self.color());
         match self {
-            Self::Trace => Style::default().fg(SEV_TRACE_FG).dim(),
-            Self::Debug => Style::default().fg(SEV_DEBUG_FG),
-            Self::Info => Style::default().fg(SEV_INFO_FG),
-            Self::Warn => Style::default().fg(SEV_WARN_FG).bold(),
-            Self::Error => Style::default().fg(SEV_ERROR_FG).bold(),
+            Self::Trace => style.dim(),
+            Self::Debug | Self::Info => style,
+            Self::Warn | Self::Error => style.bold(),
         }
     }
 

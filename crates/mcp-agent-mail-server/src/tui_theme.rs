@@ -376,6 +376,33 @@ pub struct TuiThemePalette {
 }
 
 impl TuiThemePalette {
+    // Contrast guard endpoints must remain available even when the terminal
+    // surface is transparent or every authored foreground fails contrast.
+    pub(crate) const INK: PackedRgba = PackedRgba::rgb(0, 0, 0);
+    pub(crate) const PAPER: PackedRgba = PackedRgba::rgb(255, 255, 255);
+    pub(crate) const DARK_RULE: PackedRgba = PackedRgba::rgb(68, 68, 68);
+    pub(crate) const LIGHT_RULE: PackedRgba = PackedRgba::rgb(190, 190, 190);
+    pub(crate) const DARK_TEXT: PackedRgba = PackedRgba::rgb(10, 10, 10);
+    pub(crate) const LIGHT_TEXT: PackedRgba = PackedRgba::rgb(245, 245, 245);
+
+    // Explicit accessibility overrides use four distinct heat bands even
+    // when a monochrome theme maps several severity levels to one color.
+    pub(crate) const CONTRAST_HEAT: [PackedRgba; 4] = [
+        PackedRgba::rgb(0, 0, 180),
+        PackedRgba::rgb(0, 180, 0),
+        PackedRgba::rgb(220, 180, 0),
+        PackedRgba::rgb(220, 0, 0),
+    ];
+    pub(crate) const CONTRAST_FOCUS: PackedRgba = PackedRgba::rgb(255, 255, 0);
+
+    pub(crate) fn contrasting_text(bg: PackedRgba) -> PackedRgba {
+        if contrast_ratio(Self::INK, bg) >= contrast_ratio(Self::PAPER, bg) {
+            Self::INK
+        } else {
+            Self::PAPER
+        }
+    }
+
     /// Frankenstein's Monster Theme (Showcase)
     #[allow(clippy::too_many_lines)] // Literal palette table is clearer than splitting into indirections.
     #[must_use]
@@ -3153,7 +3180,87 @@ mod tests {
 
     #[test]
     fn named_theme_registry_count() {
+        assert_eq!(NAMED_THEME_COUNT, 42);
         assert_eq!(NAMED_THEMES.len(), NAMED_THEME_COUNT);
+    }
+
+    #[test]
+    fn sender_and_gauge_text_remain_readable_over_theme_colors() {
+        for (name, palette) in named_theme_samples() {
+            for bg in palette.agent_palette.into_iter().chain([
+                palette.severity_ok,
+                palette.severity_warn,
+                palette.severity_critical,
+            ]) {
+                let fg = TuiThemePalette::contrasting_text(bg);
+                assert!(contrast_ratio(fg, bg) >= 4.5, "{name} {fg:?} on {bg:?}");
+            }
+        }
+    }
+
+    /// Scan production Rust including nested screen and widget modules.
+    /// Test fixtures may supply colors to exercise rendering and contrast.
+    fn off_palette_lines(path: &std::path::Path, source: &str) -> Vec<usize> {
+        let mut violations = Vec::new();
+        let mut in_tests = false;
+        let mut decoder = false;
+        for (i, line) in source.lines().enumerate() {
+            if line == "mod tests {" {
+                in_tests = true;
+            }
+            if in_tests {
+                if line == "}" {
+                    in_tests = false;
+                }
+                continue;
+            }
+            if path == std::path::Path::new("console.rs") {
+                if line.starts_with("const ANSI_PALETTE:")
+                    || line.starts_with("const ANSI_BRIGHT_PALETTE:")
+                    || line.starts_with("fn ansi_256_to_rgb(")
+                    || line.starts_with("fn apply_sgr_to_style(")
+                {
+                    decoder = true;
+                } else if line == "}" || line == "];" {
+                    decoder = false;
+                }
+            }
+            if !decoder && line.contains("PackedRgba::rgb(") {
+                violations.push(i + 1);
+            }
+        }
+        violations
+    }
+
+    #[test]
+    fn ui_colors_come_from_the_theme_except_ansi_decoding() {
+        use std::path::Path;
+        let sample = "let fg = PackedRgba::rgb(1, 2, 3);";
+        assert_eq!(off_palette_lines(Path::new("widget.rs"), sample), [1]);
+        assert_eq!(off_palette_lines(Path::new("console.rs"), sample), [1]);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut directories = vec![root.clone()];
+        let mut violations = Vec::new();
+        while let Some(dir) = directories.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if entry.file_type().unwrap().is_dir() {
+                    directories.push(path);
+                    continue;
+                }
+                let rel = path.strip_prefix(&root).unwrap();
+                if path.extension().is_some_and(|ext| ext == "rs")
+                    && rel != Path::new("tui_theme.rs")
+                {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for line in off_palette_lines(rel, &source) {
+                        violations.push(format!("{}:{line}", rel.display()));
+                    }
+                }
+            }
+        }
+        assert!(violations.is_empty(), "Off-palette calls: {violations:?}");
     }
 
     #[test]

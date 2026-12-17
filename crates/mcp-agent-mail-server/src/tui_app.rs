@@ -1673,7 +1673,7 @@ pub struct MailAppModel {
 }
 
 impl MailAppModel {
-    /// Create a new application model with placeholder screens (no persistence).
+    /// Create a new application model without persistence.
     #[must_use]
     pub fn new(state: Arc<TuiSharedState>) -> Self {
         let screen_manager = ScreenManager::new(&state);
@@ -7813,7 +7813,7 @@ const fn contrast_guard_surface(tp: &crate::tui_theme::TuiThemePalette) -> Packe
     } else if tp.bg_deep.a() != 0 {
         tp.bg_deep
     } else {
-        PackedRgba::rgb(0, 0, 0)
+        crate::tui_theme::TuiThemePalette::INK
     }
 }
 
@@ -7875,9 +7875,9 @@ fn best_readable_decorative_fg(
 ) -> PackedRgba {
     let target = if perceived_luma(bg) >= 150 { 3.0 } else { 2.5 };
     let fallback = if perceived_luma(bg) >= 128 {
-        PackedRgba::rgb(68, 68, 68)
+        crate::tui_theme::TuiThemePalette::DARK_RULE
     } else {
-        PackedRgba::rgb(190, 190, 190)
+        crate::tui_theme::TuiThemePalette::LIGHT_RULE
     };
     let candidates = [
         tp.panel_border_dim,
@@ -7915,8 +7915,8 @@ fn best_readable_fg(bg: PackedRgba, tp: &crate::tui_theme::TuiThemePalette) -> P
         tp.text_primary
     };
     let candidates = [
-        PackedRgba::rgb(10, 10, 10),
-        PackedRgba::rgb(245, 245, 245),
+        crate::tui_theme::TuiThemePalette::DARK_TEXT,
+        crate::tui_theme::TuiThemePalette::LIGHT_TEXT,
         tp.text_primary,
         tp.text_secondary,
         tp.text_muted,
@@ -10023,6 +10023,7 @@ mod tests {
         )))));
         assert!(contains_tick(&cmd, FAST_TICK_INTERVAL));
         assert_eq!(model.scheduled_tick_interval, FAST_TICK_INTERVAL);
+        assert!(model.scheduled_tick_interval <= Duration::from_millis(120));
         assert_eq!(
             model.tick_count, before_tick,
             "input must not wait for an idle tick"

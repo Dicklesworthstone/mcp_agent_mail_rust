@@ -434,14 +434,164 @@ impl Default for MouseDispatcher {
 pub const fn point_in_rect(rect: Rect, x: u16, y: u16) -> bool {
     !rect.is_empty()
         && x >= rect.x
-        && x < rect.x + rect.width
+        && x < rect.x.saturating_add(rect.width)
         && y >= rect.y
-        && y < rect.y + rect.height
+        && y < rect.y.saturating_add(rect.height)
+}
+
+/// Geometry of a rendered list of equally tall items and its optional detail
+/// pane. Reset at the start of each view so hidden panes lose their targets.
+#[derive(Debug, Default)]
+pub(crate) struct PaneHits {
+    rows: Cell<(Rect, usize, u16)>,
+    detail: Cell<Rect>,
+}
+
+pub(crate) enum PaneAction {
+    Select(usize),
+    /// A left click focuses the pane without scrolling (delta zero).
+    Detail(i16),
+}
+
+impl PaneHits {
+    pub(crate) fn clear(&self) {
+        self.rows.set((Rect::default(), 0, 0));
+        self.detail.set(Rect::default());
+    }
+
+    /// The widget resolves the first visible row during render. Its block
+    /// interior includes one header line, which must never select a row.
+    pub(crate) fn table(&self, mut inner: Rect, offset: usize) {
+        inner.y = inner.y.saturating_add(1);
+        inner.height = inner.height.saturating_sub(1);
+        self.rows(inner, offset, 1);
+    }
+
+    pub(crate) fn rows(&self, area: Rect, offset: usize, height: u16) {
+        self.rows.set((area, offset, height));
+    }
+
+    pub(crate) fn detail(&self, inner: Rect) {
+        self.detail.set(inner);
+    }
+
+    pub(crate) fn action(
+        &self,
+        mouse: &MouseEvent,
+        selected: Option<usize>,
+        count: usize,
+    ) -> Option<PaneAction> {
+        let delta: i16 = match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => 0,
+            MouseEventKind::ScrollUp => -1,
+            MouseEventKind::ScrollDown => 1,
+            _ => return None,
+        };
+        if point_in_rect(self.detail.get(), mouse.x, mouse.y) {
+            return Some(PaneAction::Detail(delta));
+        }
+        let (rows, offset, height) = self.rows.get();
+        if !point_in_rect(rows, mouse.x, mouse.y) || count == 0 || height == 0 {
+            return None;
+        }
+        let index = if delta == 0 {
+            offset.checked_add(usize::from((mouse.y - rows.y) / height))?
+        } else if let Some(current) = selected {
+            current
+                .min(count - 1)
+                .saturating_add_signed(isize::from(delta))
+                .min(count - 1)
+        } else if delta > 0 {
+            0
+        } else {
+            count - 1
+        };
+        (index < count).then_some(PaneAction::Select(index))
+    }
+
+    /// Apply navigation on screens whose detail pane has no keyboard focus.
+    /// Return true when a new selection needs its associated event refreshed.
+    pub(crate) fn navigate(
+        &self,
+        mouse: &MouseEvent,
+        selected: &mut Option<usize>,
+        count: usize,
+        scroll: &mut usize,
+        max_scroll: usize,
+    ) -> bool {
+        match self.action(mouse, *selected, count) {
+            Some(PaneAction::Select(index)) if *selected != Some(index) => {
+                *selected = Some(index);
+                *scroll = 0;
+                return true;
+            }
+            Some(PaneAction::Detail(delta)) if delta != 0 => {
+                *scroll = (*scroll)
+                    .min(max_scroll)
+                    .saturating_add_signed(isize::from(delta))
+                    .min(max_scroll);
+            }
+            _ => {}
+        }
+        false
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────
 // Tests
 // ──────────────────────────────────────────────────────────────────────
+
+/// Find the requested label in the actual frame, independently of the
+/// screen's recorded geometry. Every character in the scan models one cell.
+#[cfg(test)]
+pub(crate) fn mouse_target(
+    screen: &impl crate::tui_screens::MailScreen,
+    state: &crate::tui_bridge::TuiSharedState,
+    label: &str,
+) -> MouseEvent {
+    let mut pool = ftui::GraphemePool::new();
+    let mut frame = ftui::Frame::new(190, 62, &mut pool);
+    screen.view(&mut frame, Rect::new(4, 3, 180, 56), state);
+    for y in 0..frame.buffer.height() {
+        let line = (0..frame.buffer.width())
+            .map(|x| {
+                frame
+                    .buffer
+                    .get(x, y)
+                    .and_then(|cell| cell.content.as_char())
+                    .unwrap_or(' ')
+            })
+            .collect::<String>();
+        if let Some(start) = line.find(label) {
+            return MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                x: u16::try_from(line[..start].chars().count()).unwrap(),
+                y,
+                modifiers: ftui::Modifiers::empty(),
+            };
+        }
+    }
+    panic!("Missing rendered mouse target {label:?}");
+}
+
+#[cfg(test)]
+pub(crate) fn exercise_mouse_rows<S: crate::tui_screens::MailScreen>(
+    screen: &mut S,
+    state: &crate::tui_bridge::TuiSharedState,
+    second: &str,
+    selected: impl Fn(&S) -> Option<usize>,
+) {
+    let mut mouse = mouse_target(screen, state, second);
+    assert_ne!(selected(screen), Some(1));
+    let _ = screen.update(&ftui::Event::Mouse(mouse), state);
+    assert_eq!(selected(screen), Some(1), "click on {second}");
+    mouse.kind = MouseEventKind::ScrollUp;
+    let _ = screen.update(&ftui::Event::Mouse(mouse), state);
+    assert_eq!(selected(screen), Some(0), "wheel up over {second}");
+    mouse.kind = MouseEventKind::ScrollDown;
+    let _ = screen.update(&ftui::Event::Mouse(mouse), state);
+    assert_eq!(selected(screen), Some(1), "wheel down over {second}");
+}
 
 #[cfg(test)]
 mod tests {
@@ -625,6 +775,31 @@ mod tests {
             y,
             modifiers: ftui::Modifiers::empty(),
         }
+    }
+
+    #[test]
+    fn mouse_table_excludes_chrome_blank_rows_and_stale_geometry() {
+        let hits = PaneHits::default();
+        hits.table(Rect::new(4, 5, 10, 8), 50);
+        hits.detail(Rect::new(20, 5, 8, 8));
+        let click = MouseEventKind::Down(MouseButton::Left);
+        let action = |kind, x, y| hits.action(&make_mouse(kind, x, y), Some(51), 53);
+        assert!(matches!(action(click, 4, 6), Some(PaneAction::Select(50))));
+        assert!(matches!(action(click, 13, 8), Some(PaneAction::Select(52))));
+        assert!(action(click, 4, 5).is_none());
+        assert!(action(click, 4, 9).is_none());
+        assert!(action(click, 14, 6).is_none());
+        assert!(action(MouseEventKind::Down(MouseButton::Right), 4, 6).is_none());
+        let mut selected = Some(51);
+        let mut scroll = 0;
+        for _ in 0..4 {
+            let wheel = make_mouse(MouseEventKind::ScrollDown, 20, 6);
+            assert!(!hits.navigate(&wheel, &mut selected, 53, &mut scroll, 2));
+        }
+        assert_eq!((selected, scroll), (Some(51), 2));
+        hits.clear();
+        assert!(action(click, 4, 6).is_none());
+        assert!(action(click, 20, 6).is_none());
     }
 
     #[test]

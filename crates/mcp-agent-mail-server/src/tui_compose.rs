@@ -2246,6 +2246,24 @@ mod tests {
     }
 
     #[test]
+    fn compose_cursor_and_clipping_match_emoji_and_cjk_cell_widths() {
+        for cluster in ["⚠️", "❤️", "👨‍👩‍👧‍👦", "界"] {
+            let width = ftui::text::display_width(cluster);
+            let text = format!("{cluster}!");
+            let end = cluster.chars().count();
+            assert_eq!(display_width_up_to_char_index(&text, end), width);
+            assert_eq!(char_index_at_display_column(&text, width), end);
+            assert_eq!(truncate_to_display_width(&text, width), cluster);
+            assert_eq!(truncate_to_display_width(&text, width - 1), "");
+        }
+        // A stale scalar cursor inside the variation sequence belongs at its
+        // start. The old per-character sum incorrectly advanced a column.
+        let old_column = ftui::core::text_width::char_width('⚠').max(1);
+        assert_ne!(old_column, 0);
+        assert_eq!(display_width_up_to_char_index("⚠️", 1), 0);
+    }
+
+    #[test]
     fn unicode_compose_measurement_and_clipping_preserve_clusters() {
         let text = "Ae\u{0301}👩\u{200d}💻界Z";
         assert_eq!(display_width(text), 7);

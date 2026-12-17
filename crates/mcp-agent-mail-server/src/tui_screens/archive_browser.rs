@@ -264,6 +264,7 @@ pub struct ArchiveBrowserScreen {
     entries: Vec<ArchiveEntry>,
     /// Table state for the directory tree pane.
     tree_state: TableState,
+    hits: crate::tui_hit_regions::PaneHits,
     /// Currently loaded file content (if any).
     preview_content: Option<String>,
     /// Content type of the currently previewed file.
@@ -303,6 +304,7 @@ impl ArchiveBrowserScreen {
         Self {
             entries: Vec::new(),
             tree_state: TableState::default(),
+            hits: crate::tui_hit_regions::PaneHits::default(),
             preview_content: None,
             preview_type: ContentType::PlainText,
             preview_path: String::new(),
@@ -886,6 +888,7 @@ impl ArchiveBrowserScreen {
 
         let mut ts = self.tree_state.clone();
         StatefulWidget::render(&table, inner, frame, &mut ts);
+        self.hits.rows(inner, ts.offset, 1);
     }
 
     /// Render the file preview pane.
@@ -917,6 +920,7 @@ impl ArchiveBrowserScreen {
 
         let inner = block.inner(area);
         block.render(area, frame);
+        self.hits.detail(inner);
         let content_inner = if inner.width > 2 {
             Rect::new(
                 inner.x.saturating_add(1),
@@ -1150,6 +1154,29 @@ impl Default for ArchiveBrowserScreen {
 
 impl MailScreen for ArchiveBrowserScreen {
     fn update(&mut self, event: &Event, state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event {
+            use crate::tui_hit_regions::PaneAction;
+            match self
+                .hits
+                .action(mouse, self.tree_state.selected, self.entries.len())
+            {
+                Some(PaneAction::Select(index)) => {
+                    self.preview_focused = false;
+                    if self.tree_state.selected != Some(index) {
+                        self.tree_state.selected = Some(index);
+                        self.load_preview();
+                    }
+                }
+                Some(PaneAction::Detail(delta)) => {
+                    self.preview_focused = true;
+                    self.preview_scroll = self
+                        .preview_scroll
+                        .saturating_add_signed(delta)
+                        .min(self.preview_max_scroll());
+                }
+                None => {}
+            }
+        }
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
@@ -1167,6 +1194,7 @@ impl MailScreen for ArchiveBrowserScreen {
     }
 
     fn view(&self, frame: &mut Frame<'_>, area: Rect, state: &TuiSharedState) {
+        self.hits.clear();
         // Layout: [tree | preview](dynamic) + footer(1)
         let footer_h: u16 = u16::from(area.height >= 6);
         let content_h = area.height.saturating_sub(footer_h);
@@ -1529,6 +1557,29 @@ mod tests {
         let _ = screen.update(&esc, &state);
         assert!(!screen.preview_focused);
         assert!(!screen.claims_key(&KeyEvent::new(KeyCode::Escape)));
+    }
+
+    #[test]
+    fn mouse_selects_headerless_tree_entries_and_leaves_preview_focus() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = ArchiveBrowserScreen::new();
+        screen.entries = ["alpha.md", "beta.md"]
+            .into_iter()
+            .map(|name| ArchiveEntry {
+                name: name.into(),
+                rel_path: name.into(),
+                is_dir: false,
+                size: 1,
+                depth: 0,
+                expanded: false,
+                child_count: 0,
+            })
+            .collect();
+        screen.preview_focused = true;
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &state, "beta.md", |s| {
+            s.tree_state.selected
+        });
+        assert!(!screen.preview_focused);
     }
 
     #[test]

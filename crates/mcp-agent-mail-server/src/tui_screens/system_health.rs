@@ -1134,7 +1134,18 @@ enum ViewMode {
     Dashboard,
 }
 
+struct FindingCard {
+    name: &'static str,
+    severity: AnomalySeverity,
+    confidence: f64,
+    title: String,
+    rationale: Option<String>,
+    next_steps: Vec<String>,
+}
+
 pub struct SystemHealthScreen {
+    hits: crate::tui_hit_regions::PaneHits,
+    finding_count: std::cell::Cell<usize>,
     snapshot: Arc<Mutex<DiagnosticsSnapshot>>,
     refresh_requested: Arc<AtomicBool>,
     last_visible_at: Arc<Mutex<Instant>>,
@@ -1255,6 +1266,8 @@ impl SystemHealthScreen {
             detail_scroll: 0,
             last_detail_max_scroll: std::cell::Cell::new(0),
             anomaly_cursor: 0,
+            hits: crate::tui_hit_regions::PaneHits::default(),
+            finding_count: std::cell::Cell::new(0),
             last_data_gen: super::DataGeneration::stale(),
             git_segfault_last_seq: state.event_ring_stats().next_seq.saturating_sub(1),
             git_segfault_badge: GitSegfaultRetryBadge::default(),
@@ -1972,8 +1985,21 @@ impl SystemHealthScreen {
 
     /// Render the widget dashboard view.
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
-    fn render_dashboard_view(&self, frame: &mut Frame<'_>, area: Rect, state: &TuiSharedState) {
+    fn render_dashboard_view(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        state: &TuiSharedState,
+        detail: Option<Rect>,
+    ) {
         let snap = self.snapshot();
+        // A probe may finish mid-frame. Resolve both panes from one snapshot
+        // and one severity ordering so a card always opens its own details.
+        let findings = Self::findings(&snap);
+        self.finding_count.set(findings.len());
+        if let Some(detail) = detail {
+            self.render_anomaly_detail_panel(frame, detail, &snap, &findings);
+        }
         let effects_enabled = state.config_snapshot().tui_effects;
         let probing =
             diagnostics_probe_in_progress(&snap, self.refresh_requested.load(Ordering::Relaxed));
@@ -2073,7 +2099,7 @@ impl SystemHealthScreen {
                     self.render_git_ref_integrity_widget(frame, git_area, &snap);
                 }
                 if cards_h >= 3 {
-                    self.render_anomaly_cards(frame, cards_area, &snap);
+                    self.render_anomaly_cards(frame, cards_area, findings);
                 }
             }
             WidthClass::Medium => {
@@ -2101,10 +2127,10 @@ impl SystemHealthScreen {
                     );
                     self.render_atc_health_widget(frame, atc_area, &snap);
                     if findings_area.height >= 3 {
-                        self.render_anomaly_cards(frame, findings_area, &snap);
+                        self.render_anomaly_cards(frame, findings_area, findings);
                     }
                 } else if cards_h >= 3 {
-                    self.render_anomaly_cards(frame, cards_area, &snap);
+                    self.render_anomaly_cards(frame, cards_area, findings);
                 }
             }
             WidthClass::Narrow => {
@@ -2128,7 +2154,7 @@ impl SystemHealthScreen {
                 // Force narrow rendering path for metric tiles
                 self.render_metric_tiles(frame, summary_area, state, &snap);
                 if cards_h >= 3 {
-                    self.render_anomaly_cards(frame, cards_area, &snap);
+                    self.render_anomaly_cards(frame, cards_area, findings);
                 }
             }
         }
@@ -2399,26 +2425,11 @@ impl SystemHealthScreen {
             .render(area, frame);
     }
 
-    /// Render diagnostic findings as anomaly cards.
-    #[allow(clippy::too_many_lines, clippy::unused_self)]
-    fn render_anomaly_cards(&self, frame: &mut Frame<'_>, area: Rect, snap: &DiagnosticsSnapshot) {
-        if area.is_empty() {
-            return;
-        }
-
-        #[derive(Debug)]
-        #[allow(clippy::items_after_statements)]
-        struct FindingCard {
-            severity: AnomalySeverity,
-            confidence: f64,
-            title: String,
-            rationale: Option<String>,
-            next_steps: Vec<String>,
-        }
-
+    fn findings(snap: &DiagnosticsSnapshot) -> Vec<FindingCard> {
         let mut findings: Vec<FindingCard> = Vec::new();
         if let Some(err) = &snap.tcp_error {
             findings.push(FindingCard {
+                name: "TCP connection",
                 severity: AnomalySeverity::Critical,
                 confidence: 0.95,
                 title: "TCP connection failed".to_string(),
@@ -2430,6 +2441,7 @@ impl SystemHealthScreen {
             && let Some(remediation) = boot_archive_preflight_remediation(boot)
         {
             findings.push(FindingCard {
+                name: "Boot archive check",
                 severity: if boot.should_abort {
                     AnomalySeverity::High
                 } else {
@@ -2443,6 +2455,7 @@ impl SystemHealthScreen {
         }
         if let Some(banner) = snap.git_ref_integrity.banner() {
             findings.push(FindingCard {
+                name: "Git ref integrity",
                 severity: AnomalySeverity::Medium,
                 confidence: 0.9,
                 title: "Git ref integrity findings".to_string(),
@@ -2457,6 +2470,7 @@ impl SystemHealthScreen {
                 Level::Fail => AnomalySeverity::High,
             };
             findings.push(FindingCard {
+                name: line.name,
                 severity,
                 confidence: 0.8,
                 title: line.detail.clone(),
@@ -2466,6 +2480,7 @@ impl SystemHealthScreen {
         }
         for recommendation in &snap.operator_recommendations {
             findings.push(FindingCard {
+                name: "Recommendation",
                 severity: recommendation.severity,
                 confidence: recommendation.confidence,
                 title: format!("Recommended: {}", recommendation.action),
@@ -2480,7 +2495,20 @@ impl SystemHealthScreen {
         // Anomaly-first prioritization: sort by severity (Critical > High > Medium > Low)
         // so the most actionable findings are always visible, even on narrow/short terminals.
         findings.sort_by_key(|f| std::cmp::Reverse(severity_priority(f.severity)));
+        findings
+    }
 
+    /// Render diagnostic findings as anomaly cards.
+    #[allow(clippy::too_many_lines)]
+    fn render_anomaly_cards(
+        &self,
+        frame: &mut Frame<'_>,
+        area: Rect,
+        mut findings: Vec<FindingCard>,
+    ) {
+        if area.is_empty() {
+            return;
+        }
         if findings.is_empty() {
             // All healthy — render a single OK card
             let card = AnomalyCard::new(AnomalySeverity::Low, 1.0, "All diagnostics passed")
@@ -2491,10 +2519,14 @@ impl SystemHealthScreen {
 
         // Narrow-width fallback: when cards can't render properly (< 30 cols),
         // fall back to compact text lines showing severity + title.
-        if area.width < 30 {
+        let cursor = self.anomaly_cursor.min(findings.len() - 1);
+        if area.width < 30 || area.height < 3 {
             let tp = crate::tui_theme::TuiThemePalette::current();
             let mut compact_lines: Vec<Line<'static>> = Vec::new();
-            for f in &findings {
+            let visible = usize::from(area.height);
+            let offset = (cursor + 1).saturating_sub(visible);
+            self.hits.rows(area, offset, 1);
+            for (i, f) in findings.iter().enumerate().skip(offset).take(visible) {
                 let (badge, badge_style) = match f.severity {
                     AnomalySeverity::Critical => ("[CRIT]", crate::tui_theme::text_critical(&tp)),
                     AnomalySeverity::High => ("[HIGH]", crate::tui_theme::text_error(&tp)),
@@ -2502,14 +2534,13 @@ impl SystemHealthScreen {
                     AnomalySeverity::Low => ("[ OK ]", crate::tui_theme::text_success(&tp)),
                 };
                 compact_lines.push(Line::from_spans([
+                    Span::raw(if i == cursor { ">" } else { " " }),
                     Span::styled(badge.to_string(), badge_style),
                     Span::raw(" "),
                     Span::raw(f.title.clone()),
                 ]));
             }
-            let visible = usize::from(area.height);
-            let truncated: Vec<Line<'static>> = compact_lines.into_iter().take(visible).collect();
-            Paragraph::new(Text::from_lines(truncated)).render(area, frame);
+            Paragraph::new(Text::from_lines(compact_lines)).render(area, frame);
             return;
         }
 
@@ -2520,10 +2551,20 @@ impl SystemHealthScreen {
             .max(4)
             .min(area.height);
         let max_cards = usize::from((area.height / card_h).max(1));
+        let visible = if total_findings > max_cards {
+            max_cards.saturating_sub(1).max(1)
+        } else {
+            total_findings
+        };
+        let offset = (cursor + 1).saturating_sub(visible);
+        let mut targets = area;
+        // Exclude the overflow summary and the unused tail of the last card.
+        targets.height = card_h * u16::try_from(visible).unwrap_or_default();
+        self.hits.rows(targets, offset, card_h);
 
         let render_cards: Vec<FindingCard> = if total_findings > max_cards {
             if max_cards == 1 {
-                let mut first = findings.remove(0);
+                let mut first = findings.swap_remove(cursor);
                 let hidden = total_findings.saturating_sub(1);
                 if hidden > 0 {
                     let mut rationale = first.rationale.unwrap_or_default();
@@ -2538,14 +2579,15 @@ impl SystemHealthScreen {
                 }
                 vec![first]
             } else {
-                let visible = max_cards - 1;
                 let hidden = total_findings.saturating_sub(visible);
-                let mut cards: Vec<FindingCard> = findings.into_iter().take(visible).collect();
+                let mut cards: Vec<FindingCard> =
+                    findings.into_iter().skip(offset).take(visible).collect();
                 cards.push(FindingCard {
+                    name: "Overflow",
                     severity: AnomalySeverity::Medium,
                     confidence: 0.6,
                     title: format!("{hidden} more findings"),
-                    rationale: Some("Enlarge this pane to view all diagnostics.".to_string()),
+                    rationale: Some("Scroll over a card to view more diagnostics.".to_string()),
                     next_steps: Vec::new(),
                 });
                 cards
@@ -2555,7 +2597,7 @@ impl SystemHealthScreen {
         };
 
         let mut y_offset = area.y;
-        for card_data in render_cards {
+        for (i, mut card_data) in render_cards.into_iter().enumerate() {
             let consumed_h = y_offset.saturating_sub(area.y);
             let remaining_h = area.height.saturating_sub(consumed_h);
             if remaining_h < 3 {
@@ -2564,6 +2606,9 @@ impl SystemHealthScreen {
 
             let current_h = card_h.min(remaining_h);
             let card_area = Rect::new(area.x, y_offset, area.width, current_h);
+            if i + offset == cursor {
+                card_data.title.insert_str(0, "> ");
+            }
             let mut card =
                 AnomalyCard::new(card_data.severity, card_data.confidence, &card_data.title);
             if let Some(rationale) = card_data.rationale.as_deref() {
@@ -2589,34 +2634,12 @@ impl SystemHealthScreen {
         frame: &mut Frame<'_>,
         area: Rect,
         snap: &DiagnosticsSnapshot,
+        findings: &[FindingCard],
     ) {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = crate::tui_panel_helpers::panel_block(" Anomaly Detail ");
         let inner = block.inner(area);
         block.render(area, frame);
-
-        let mut findings: Vec<(&str, AnomalySeverity, &str, Option<&str>)> = Vec::new();
-        if let Some(err) = &snap.tcp_error {
-            findings.push((
-                "TCP connection",
-                AnomalySeverity::Critical,
-                err.as_str(),
-                None,
-            ));
-        }
-        for line in &snap.lines {
-            let severity = match line.level {
-                Level::Ok => AnomalySeverity::Low,
-                Level::Warn => AnomalySeverity::Medium,
-                Level::Fail => AnomalySeverity::High,
-            };
-            findings.push((
-                line.name,
-                severity,
-                line.detail.as_str(),
-                line.remediation.as_deref(),
-            ));
-        }
 
         if findings.is_empty() {
             crate::tui_panel_helpers::render_empty_state(
@@ -2630,7 +2653,9 @@ impl SystemHealthScreen {
         }
 
         let cursor = self.anomaly_cursor.min(findings.len().saturating_sub(1));
-        let (name, severity, detail, remediation) = findings[cursor];
+        self.hits.detail(inner);
+        let finding = &findings[cursor];
+        let severity = finding.severity;
 
         let sev_color = match severity {
             AnomalySeverity::Critical => tp.severity_critical,
@@ -2645,11 +2670,14 @@ impl SystemHealthScreen {
             format!("{}/{}", cursor + 1, findings.len()),
             None,
         ));
-        lines.push(("Name".into(), name.to_string(), None));
+        lines.push(("Name".into(), finding.name.to_string(), None));
         lines.push(("Severity".into(), format!("{severity:?}"), Some(sev_color)));
-        lines.push(("Detail".into(), detail.to_string(), None));
-        if let Some(fix) = remediation {
-            lines.push(("Remediation".into(), fix.to_string(), None));
+        lines.push(("Detail".into(), finding.title.clone(), None));
+        if let Some(reason) = &finding.rationale {
+            lines.push(("Rationale".into(), reason.clone(), None));
+        }
+        for step in &finding.next_steps {
+            lines.push(("Next step".into(), step.clone(), None));
         }
 
         // Related probes
@@ -2681,6 +2709,7 @@ impl SystemHealthScreen {
         let block = crate::tui_panel_helpers::panel_block(" Findings ");
         let inner = block.inner(area);
         block.render(area, frame);
+        self.hits.detail(inner);
 
         let snap = self.snapshot();
         if snap.lines.is_empty()
@@ -2846,6 +2875,17 @@ impl Drop for SystemHealthScreen {
 
 impl MailScreen for SystemHealthScreen {
     fn update(&mut self, event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event {
+            let mut cursor = Some(self.anomaly_cursor);
+            self.hits.navigate(
+                mouse,
+                &mut cursor,
+                self.finding_count.get(),
+                &mut self.detail_scroll,
+                self.last_detail_max_scroll.get(),
+            );
+            self.anomaly_cursor = cursor.unwrap_or_default();
+        }
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
@@ -2861,11 +2901,17 @@ impl MailScreen for SystemHealthScreen {
                     self.detail_visible = !self.detail_visible;
                 }
                 KeyCode::Char('j') | KeyCode::Down => {
-                    self.anomaly_cursor = self.anomaly_cursor.saturating_add(1);
+                    self.anomaly_cursor = self
+                        .anomaly_cursor
+                        .saturating_add(1)
+                        .min(self.finding_count.get().saturating_sub(1));
                     self.detail_scroll = 0;
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
-                    self.anomaly_cursor = self.anomaly_cursor.saturating_sub(1);
+                    self.anomaly_cursor = self
+                        .anomaly_cursor
+                        .min(self.finding_count.get().saturating_sub(1))
+                        .saturating_sub(1);
                     self.detail_scroll = 0;
                 }
                 KeyCode::Char('J') => {
@@ -2882,6 +2928,8 @@ impl MailScreen for SystemHealthScreen {
     }
 
     fn view(&self, frame: &mut Frame<'_>, area: Rect, state: &TuiSharedState) {
+        self.hits.clear();
+        self.last_detail_max_scroll.set(0);
         // Keep background probes active only while this screen is visible.
         self.note_visible();
         // Outer bordered panel
@@ -2907,22 +2955,15 @@ impl MailScreen for SystemHealthScreen {
         };
         let main_area = split.rects[0];
 
+        let detail = split.rects.get(1).copied();
         match self.view_mode {
-            ViewMode::Text => self.render_text_view(frame, main_area, state),
-            ViewMode::Dashboard => self.render_dashboard_view(frame, main_area, state),
-        }
-
-        // Render detail panel if visible (Lg+)
-        if split.rects.len() >= 2 && self.detail_visible {
-            match self.view_mode {
-                ViewMode::Dashboard => {
-                    let snap = self.snapshot();
-                    self.render_anomaly_detail_panel(frame, split.rects[1], &snap);
-                }
-                ViewMode::Text => {
-                    self.render_findings_panel(frame, split.rects[1]);
+            ViewMode::Text => {
+                self.render_text_view(frame, main_area, state);
+                if let Some(detail) = detail {
+                    self.render_findings_panel(frame, detail);
                 }
             }
+            ViewMode::Dashboard => self.render_dashboard_view(frame, main_area, state, detail),
         }
     }
 
@@ -4673,6 +4714,8 @@ mod tests {
             detail_scroll: 0,
             last_detail_max_scroll: std::cell::Cell::new(0),
             anomaly_cursor: 0,
+            hits: crate::tui_hit_regions::PaneHits::default(),
+            finding_count: std::cell::Cell::new(0),
             last_data_gen: crate::tui_screens::DataGeneration::default(),
             git_segfault_last_seq: 0,
             git_segfault_badge: GitSegfaultRetryBadge::default(),
@@ -6869,6 +6912,41 @@ reason = "manual prune"
     }
 
     #[test]
+    fn mouse_selects_severity_sorted_card_and_matching_detail() {
+        let state = test_state();
+        let mut snap = DiagnosticsSnapshot {
+            checked_at: Some(Utc::now()),
+            ..Default::default()
+        };
+        for (level, name, detail) in [
+            (Level::Ok, "Network", "Reachable"),
+            (Level::Warn, "Archive", "Slow writes"),
+            (Level::Fail, "Database", "Unavailable"),
+        ] {
+            snap.lines.push(ProbeLine {
+                level,
+                name,
+                detail: detail.into(),
+                remediation: None,
+            });
+        }
+        let mut screen = test_screen(snap);
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &state, "Slow writes", |s| {
+            Some(s.anomaly_cursor)
+        });
+        let mut wheel = crate::tui_hit_regions::mouse_target(&screen, &state, "Reachable");
+        wheel.kind = ftui::MouseEventKind::ScrollDown;
+        screen.update(&Event::Mouse(wheel), &state);
+        assert_eq!(screen.anomaly_cursor, 2);
+        let mut pool = ftui::GraphemePool::new();
+        let mut frame = Frame::new(180, 48, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 180, 48), &state);
+        let text = buffer_to_text(&frame.buffer);
+        assert!(text.contains("Network"), "{text}");
+        assert!(!text.contains("Database"), "{text}");
+    }
+
+    #[test]
     fn anomaly_cards_overflow_shows_overflow_indicator() {
         let mut snap = DiagnosticsSnapshot {
             tcp_error: Some("connection refused".to_string()),
@@ -6886,7 +6964,11 @@ reason = "manual prune"
 
         let mut pool = ftui::GraphemePool::new();
         let mut frame = Frame::new(80, 8, &mut pool);
-        screen.render_anomaly_cards(&mut frame, Rect::new(0, 0, 80, 8), &snap);
+        screen.render_anomaly_cards(
+            &mut frame,
+            Rect::new(0, 0, 80, 8),
+            SystemHealthScreen::findings(&snap),
+        );
 
         let text = buffer_to_text(&frame.buffer);
         assert!(
@@ -6913,7 +6995,11 @@ reason = "manual prune"
 
         let mut pool = ftui::GraphemePool::new();
         let mut frame = Frame::new(80, 4, &mut pool);
-        screen.render_anomaly_cards(&mut frame, Rect::new(0, 0, 80, 4), &snap);
+        screen.render_anomaly_cards(
+            &mut frame,
+            Rect::new(0, 0, 80, 4),
+            SystemHealthScreen::findings(&snap),
+        );
 
         let text = buffer_to_text(&frame.buffer);
         assert!(
@@ -6938,7 +7024,11 @@ reason = "manual prune"
 
         let mut pool = ftui::GraphemePool::new();
         let mut frame = Frame::new(120, 7, &mut pool);
-        screen.render_anomaly_cards(&mut frame, Rect::new(0, 0, 120, 7), &snap);
+        screen.render_anomaly_cards(
+            &mut frame,
+            Rect::new(0, 0, 120, 7),
+            SystemHealthScreen::findings(&snap),
+        );
 
         let text = buffer_to_text(&frame.buffer);
         assert!(text.contains("Recommended: Review ack"), "{text}");
@@ -7068,7 +7158,11 @@ reason = "manual prune"
         // Render at very narrow width (25 cols) — should use compact fallback
         let mut pool = ftui::GraphemePool::new();
         let mut frame = Frame::new(25, 5, &mut pool);
-        screen.render_anomaly_cards(&mut frame, Rect::new(0, 0, 25, 5), &snap);
+        screen.render_anomaly_cards(
+            &mut frame,
+            Rect::new(0, 0, 25, 5),
+            SystemHealthScreen::findings(&snap),
+        );
 
         let text = buffer_to_text(&frame.buffer);
         // Should show severity badge in compact format

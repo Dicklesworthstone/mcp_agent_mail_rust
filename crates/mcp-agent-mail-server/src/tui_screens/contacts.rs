@@ -152,6 +152,7 @@ impl StatusFilter {
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct ContactsScreen {
+    hits: crate::tui_hit_regions::PaneHits,
     table_state: TableState,
     contacts: Vec<ContactSummary>,
     sort_col: usize,
@@ -195,7 +196,7 @@ pub struct ContactsScreen {
     /// Latest `db_stats` generation that this screen has actually rebuilt from.
     applied_db_stats_gen: u64,
     /// Tracks the last query/view inputs that produced the current contacts list.
-    last_query_signature: Option<ContactsQuerySignature>,
+    last_view_options: Option<ContactsViewOptions>,
     /// Serialize responses while the worker owns an authorization change.
     pending_response: Option<PendingContactResponse>,
 }
@@ -236,7 +237,7 @@ struct ContactResponseUpdate {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ContactsQuerySignature {
+struct ContactsViewOptions {
     filter: String,
     status_filter: StatusFilter,
     sort_col: usize,
@@ -247,6 +248,7 @@ impl ContactsScreen {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            hits: crate::tui_hit_regions::PaneHits::default(),
             table_state: TableState::default(),
             contacts: Vec::new(),
             sort_col: COL_UPDATED,
@@ -275,13 +277,13 @@ impl ContactsScreen {
             db_context_unavailable: false,
             db_context_banner: super::POLLER_DB_WAITING_BANNER,
             applied_db_stats_gen: 0,
-            last_query_signature: None,
+            last_view_options: None,
             pending_response: None,
         }
     }
 
-    fn current_query_signature(&self) -> ContactsQuerySignature {
-        ContactsQuerySignature {
+    fn view_options(&self) -> ContactsViewOptions {
+        ContactsViewOptions {
             filter: self.filter.clone(),
             status_filter: self.status_filter,
             sort_col: self.sort_col,
@@ -291,11 +293,11 @@ impl ContactsScreen {
 
     fn rebuild_from_state(&mut self, state: &TuiSharedState) {
         let (db, db_stats_gen) = state.db_stats_snapshot_with_generation();
-        let query_signature = self.current_query_signature();
+        let view_options = self.view_options();
         let preserve_stale = db.contact_links > 0
             && db.contacts_list.is_empty()
             && !self.contacts.is_empty()
-            && self.last_query_signature.as_ref() == Some(&query_signature);
+            && self.last_view_options.as_ref() == Some(&view_options);
         let total_rows = if preserve_stale {
             db.contact_links
         } else {
@@ -390,7 +392,7 @@ impl ContactsScreen {
                 Some(self.contacts.len() - 1)
             };
         }
-        self.last_query_signature = Some(query_signature);
+        self.last_view_options = Some(view_options);
         self.applied_db_stats_gen = db_stats_gen;
     }
 
@@ -680,6 +682,15 @@ impl Default for ContactsScreen {
 
 impl MailScreen for ContactsScreen {
     fn update(&mut self, event: &Event, state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event {
+            self.hits.navigate(
+                mouse,
+                &mut self.table_state.selected,
+                self.contacts.len(),
+                &mut self.detail_scroll,
+                self.last_detail_max_scroll.get(),
+            );
+        }
         let Event::Key(key) = event else {
             return Cmd::None;
         };
@@ -720,6 +731,7 @@ impl MailScreen for ContactsScreen {
 
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     fn view(&self, frame: &mut Frame<'_>, area: Rect, state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 3 || area.width < 20 {
             return;
         }
@@ -1380,6 +1392,7 @@ impl ContactsScreen {
         let inner = block.inner(area);
         block.render(area, frame);
 
+        self.hits.detail(inner);
         let Some(selected_idx) = self.table_state.selected else {
             crate::tui_panel_helpers::render_empty_state(
                 frame,
@@ -1566,6 +1579,7 @@ impl ContactsScreen {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
+        let inner = block.inner(area);
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
@@ -1573,6 +1587,7 @@ impl ContactsScreen {
 
         let mut ts = self.table_state.clone();
         StatefulWidget::render(&table, area, frame, &mut ts);
+        self.hits.table(inner, ts.offset);
     }
 }
 
@@ -2281,6 +2296,22 @@ mod tests {
         let _ = status_color("pending");
         let _ = status_color("blocked");
         let _ = status_color("unknown");
+    }
+
+    #[test]
+    fn mouse_selects_rendered_contact() {
+        let mut screen = ContactsScreen::new();
+        screen.contacts = ["RedLake", "BlueFox"]
+            .into_iter()
+            .map(|name| ContactSummary {
+                from_agent: name.into(),
+                to_agent: "GoldHill".into(),
+                ..Default::default()
+            })
+            .collect();
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &test_state(), "BlueFox", |s| {
+            s.table_state.selected
+        });
     }
 
     #[test]

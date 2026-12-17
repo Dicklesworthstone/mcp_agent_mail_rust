@@ -7,7 +7,6 @@
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 
-use ftui::PackedRgba;
 use ftui::text::Text;
 use ftui::text::{Line, Span};
 pub use ftui_extras::markdown::{MarkdownRenderer, MarkdownTheme, is_likely_markdown};
@@ -324,13 +323,6 @@ fn stable_hash<T: Hash>(value: T) -> u64 {
     hasher.finish()
 }
 
-const JSON_KEY_FG: PackedRgba = PackedRgba::rgb(17, 168, 205);
-const JSON_STRING_FG: PackedRgba = PackedRgba::rgb(13, 188, 121);
-const JSON_NUMBER_FG: PackedRgba = PackedRgba::rgb(229, 229, 16);
-const JSON_BOOL_FG: PackedRgba = PackedRgba::rgb(188, 63, 188);
-const JSON_NULL_FG: PackedRgba = PackedRgba::rgb(120, 120, 120);
-const JSON_PUNCT_FG: PackedRgba = PackedRgba::rgb(180, 180, 190);
-
 #[allow(clippy::needless_pass_by_value)]
 fn flatten_json_rows(
     value: &serde_json::Value,
@@ -429,6 +421,7 @@ fn build_json_tree_line(
     expandable: bool,
     expanded: bool,
 ) -> Line<'static> {
+    let tp = crate::tui_theme::TuiThemePalette::current();
     let mut spans: Vec<Span<'static>> = Vec::new();
     if depth > 0 {
         spans.push(Span::raw("  ".repeat(depth)));
@@ -440,7 +433,7 @@ fn build_json_tree_line(
     };
     spans.push(Span::styled(
         marker.to_string(),
-        ftui::Style::default().fg(JSON_PUNCT_FG),
+        ftui::Style::default().fg(tp.json_punctuation),
     ));
     if let Some(label) = key_label {
         let rendered_label = if label.starts_with('[') {
@@ -450,26 +443,26 @@ fn build_json_tree_line(
         };
         spans.push(Span::styled(
             rendered_label,
-            ftui::Style::default().fg(JSON_KEY_FG),
+            ftui::Style::default().fg(tp.json_key),
         ));
         spans.push(Span::styled(
             ": ".to_string(),
-            ftui::Style::default().fg(JSON_PUNCT_FG),
+            ftui::Style::default().fg(tp.json_punctuation),
         ));
     } else {
         spans.push(Span::styled(
             "root: ".to_string(),
-            ftui::Style::default().fg(JSON_PUNCT_FG),
+            ftui::Style::default().fg(tp.json_punctuation),
         ));
     }
 
     let value_style = match value {
-        serde_json::Value::String(_) => ftui::Style::default().fg(JSON_STRING_FG),
-        serde_json::Value::Number(_) => ftui::Style::default().fg(JSON_NUMBER_FG),
-        serde_json::Value::Bool(_) => ftui::Style::default().fg(JSON_BOOL_FG),
-        serde_json::Value::Null => ftui::Style::default().fg(JSON_NULL_FG),
+        serde_json::Value::String(_) => ftui::Style::default().fg(tp.json_string),
+        serde_json::Value::Number(_) => ftui::Style::default().fg(tp.json_number),
+        serde_json::Value::Bool(_) => ftui::Style::default().fg(tp.json_literal),
+        serde_json::Value::Null => ftui::Style::default().fg(tp.text_muted),
         serde_json::Value::Object(_) | serde_json::Value::Array(_) => {
-            ftui::Style::default().fg(JSON_PUNCT_FG)
+            ftui::Style::default().fg(tp.json_punctuation)
         }
     };
     spans.push(Span::styled(value_preview.to_string(), value_style));

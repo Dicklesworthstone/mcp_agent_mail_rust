@@ -11870,16 +11870,15 @@ fn render_dashboard_frame(
         return;
     }
 
+    let tp = tui_theme::TuiThemePalette::current();
     let header_style = ftui::Style::default()
-        .fg(ftui::PackedRgba::rgb(218, 244, 255))
-        .bg(ftui::PackedRgba::rgb(12, 36, 84))
+        .fg(tp.tab_active_fg)
+        .bg(tp.tab_active_bg)
         .bold();
-    let card_style = ftui::Style::default().fg(ftui::PackedRgba::rgb(222, 231, 255));
-    let title_style = ftui::Style::default().fg(ftui::PackedRgba::rgb(144, 205, 255));
-    let warn_style = ftui::Style::default().fg(ftui::PackedRgba::rgb(255, 184, 108));
-    let good_style = ftui::Style::default()
-        .fg(ftui::PackedRgba::rgb(116, 255, 177))
-        .bold();
+    let card_style = ftui::Style::default().fg(tp.text_primary);
+    let title_style = ftui::Style::default().fg(tp.panel_title_fg);
+    let warn_style = ftui::Style::default().fg(tp.severity_warn);
+    let good_style = ftui::Style::default().fg(tp.severity_ok).bold();
 
     let rows = Flex::vertical()
         .constraints([
@@ -11979,9 +11978,7 @@ fn render_dashboard_frame(
         ]),
     ];
     // Apply highlight style to changed rows (br-1m6a.7)
-    let highlight_style = ftui::Style::default()
-        .fg(ftui::PackedRgba::rgb(120, 255, 180))
-        .bold();
+    let highlight_style = good_style;
     let db_rows: Vec<Row> = db_rows
         .into_iter()
         .enumerate()
@@ -11996,13 +11993,12 @@ fn render_dashboard_frame(
 
     // Breathing glow on header: use phase to modulate header brightness
     let glow = (phase * std::f32::consts::TAU).sin().mul_add(0.5, 0.5) * 0.3;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let hdr_r = (144.0 + glow * 80.0).min(255.0) as u8;
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let hdr_g = (205.0 + glow * 40.0).min(255.0) as u8;
-    let hdr_b = 255u8;
     let animated_title_style = ftui::Style::default()
-        .fg(ftui::PackedRgba::rgb(hdr_r, hdr_g, hdr_b))
+        .fg(tui_theme::lerp_color(
+            tp.panel_title_fg,
+            tp.text_primary,
+            glow,
+        ))
         .bold();
 
     let table = Table::new(

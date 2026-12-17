@@ -1036,50 +1036,11 @@ enum AnsiState {
 
 /// Strip ANSI escape sequences and return the visible character width.
 fn strip_ansi_len(s: &str) -> usize {
-    let mut count = 0usize;
-    let mut state = AnsiState::Normal;
-    let mut buf = [0u8; 4];
-    for c in s.chars() {
-        match state {
-            AnsiState::Normal => {
-                if c == '\x1b' {
-                    state = AnsiState::Esc;
-                } else {
-                    let s_char = c.encode_utf8(&mut buf);
-                    count += ftui::text::display_width(s_char);
-                }
-            }
-            AnsiState::Esc => {
-                if c == '[' {
-                    state = AnsiState::Csi;
-                } else if c == ']' {
-                    state = AnsiState::Osc;
-                } else {
-                    state = AnsiState::Normal;
-                }
-            }
-            AnsiState::Csi => {
-                if c.is_ascii_alphabetic() {
-                    state = AnsiState::Normal;
-                }
-            }
-            AnsiState::Osc => {
-                if c == '\x07' {
-                    state = AnsiState::Normal;
-                } else if c == '\x1b' {
-                    state = AnsiState::OscEsc;
-                }
-            }
-            AnsiState::OscEsc => {
-                if c == '\\' {
-                    state = AnsiState::Normal;
-                } else {
-                    state = AnsiState::Osc;
-                }
-            }
-        }
+    if s.contains('\x1b') {
+        ftui::text::display_width(&strip_ansi_content(s))
+    } else {
+        ftui::text::display_width(s)
     }
-    count
 }
 
 /// Truncate a string (possibly containing ANSI escapes) so that at most
@@ -1087,33 +1048,32 @@ fn strip_ansi_len(s: &str) -> usize {
 /// sequence at the truncation point is completed so the output remains valid.
 /// An ellipsis `…` is appended when truncation occurs.
 fn truncate_to_vis_width(s: &str, max_vis: usize) -> String {
-    let total_vis = strip_ansi_len(s);
-    if total_vis <= max_vis {
+    if max_vis == 0 {
+        return String::new();
+    }
+    let plain = s.contains('\x1b').then(|| strip_ansi_content(s));
+    let visible = plain.as_deref().unwrap_or(s);
+    if ftui::text::display_width(visible) <= max_vis {
         return s.to_string();
     }
-    // Reserve 1 cell for the ellipsis
-    let keep = max_vis.saturating_sub(1);
+    // Locate a grapheme boundary in plain text first. Then copy the original
+    // escapes, even when they occur between code points of a single emoji.
+    let (prefix, _) = ftui::text::truncate_to_width_with_info(visible, max_vis - 1);
     let mut out = String::with_capacity(s.len());
-    let mut vis = 0usize;
+    let mut remaining = prefix.len();
     let mut state = AnsiState::Normal;
-    let mut buf = [0u8; 4];
     for c in s.chars() {
         match state {
             AnsiState::Normal => {
                 if c == '\x1b' {
                     state = AnsiState::Esc;
                     out.push(c);
+                } else if remaining == 0 {
+                    out.push('…');
+                    return out;
                 } else {
-                    let s_char = c.encode_utf8(&mut buf);
-                    let w = ftui::text::display_width(s_char);
-                    if vis + w <= keep {
-                        out.push(c);
-                        vis += w;
-                    } else {
-                        // Ellipsis is width 1
-                        out.push('…');
-                        return out;
-                    }
+                    remaining -= c.len_utf8();
+                    out.push(c);
                 }
             }
             AnsiState::Esc => {
@@ -1416,6 +1376,7 @@ pub fn ansi_to_line(input: &str) -> ftui::text::Line<'static> {
 }
 
 /// Parse an ANSI-escaped multi-line string into a styled `ftui::text::Text`.
+#[cfg(test)]
 pub fn ansi_to_text(input: &str) -> ftui::text::Text<'static> {
     let lines: Vec<ftui::text::Line> = input.split('\n').map(ansi_to_line).collect();
     ftui::text::Text::from_lines(lines)
@@ -2513,7 +2474,7 @@ impl TimelinePane {
         let header_style = ftui::Style::default()
             .fg(ftui_extras::theme::fg::SECONDARY.resolve())
             .bold();
-        let selected_bg = ftui::PackedRgba::rgb(35, 35, 35);
+        let tp = crate::tui_theme::TuiThemePalette::current();
 
         let max_rows = usize::from(list_area.height.saturating_sub(2)).max(1);
         let start = self.scroll_offset.min(visible.len());
@@ -2534,8 +2495,8 @@ impl TimelinePane {
             {
                 row = row.style(
                     ftui::Style::default()
-                        .fg(ev.severity.fg())
-                        .bg(selected_bg)
+                        .fg(tp.selection_fg)
+                        .bg(tp.selection_bg)
                         .bold(),
                 );
             }
@@ -3691,6 +3652,21 @@ mod tests {
     }
 
     // ── Helper tests ──
+
+    #[test]
+    fn ansi_width_and_clipping_preserve_graphemes_across_style_changes() {
+        for text in ["⚠️", "❤️", "👨‍👩‍👧‍👦", "漢", "e\u{301}"] {
+            let styled = format!("\x1b[31m{text}\x1b[0m");
+            let width = ftui::text::display_width(text);
+            assert_eq!(strip_ansi_len(&styled), width);
+            let clipped = truncate_to_vis_width(&format!("{styled}xyz"), width + 1);
+            assert_eq!(super::strip_ansi_content(&clipped), format!("{text}…"));
+            assert_eq!(truncate_to_vis_width(&styled, 0), "");
+        }
+        let split = "👨\x1b[31m‍👩‍👧‍👦\x1b[0m";
+        assert_eq!(strip_ansi_len(split), ftui::text::display_width("👨‍👩‍👧‍👦"));
+        assert_eq!(ansi_to_text(&format!("{split}\ntext")).lines().len(), 2);
+    }
 
     #[test]
     fn test_strip_ansi_len() {

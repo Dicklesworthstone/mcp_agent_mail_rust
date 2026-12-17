@@ -70,6 +70,9 @@ pub struct AtcScreen {
     snapshot: Option<AtcOperatorSnapshot>,
     /// Agent table state.
     agent_table: TableState,
+    agent_hits: crate::tui_hit_regions::PaneHits,
+    decision_hits: crate::tui_hit_regions::PaneHits,
+    detail_max_scroll: std::cell::Cell<usize>,
     /// Agent sort column.
     agent_sort_col: usize,
     /// Agent sort ascending.
@@ -99,6 +102,9 @@ impl AtcScreen {
         Self {
             snapshot: None,
             agent_table: TableState::default(),
+            agent_hits: crate::tui_hit_regions::PaneHits::default(),
+            decision_hits: crate::tui_hit_regions::PaneHits::default(),
+            detail_max_scroll: std::cell::Cell::new(0),
             agent_sort_col: COL_AGENT,
             agent_sort_asc: true,
             decision_table: TableState::default(),
@@ -352,11 +358,13 @@ impl AtcScreen {
         ];
 
         let mut table_state = self.agent_table.clone();
+        let inner = block.inner(area);
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
             .highlight_style(Style::default().bg(tp.selection_bg).fg(tp.selection_fg));
         <Table as StatefulWidget>::render(&table, area, frame, &mut table_state);
+        self.agent_hits.table(inner, table_state.offset);
     }
 
     fn render_decision_log(&self, frame: &mut Frame<'_>, area: Rect) {
@@ -429,11 +437,13 @@ impl AtcScreen {
         ];
 
         let mut table_state = self.decision_table.clone();
+        let inner = block.inner(area);
         let table = Table::new(rows, widths)
             .header(header)
             .block(block)
             .highlight_style(Style::default().bg(tp.selection_bg).fg(tp.selection_fg));
         <Table as StatefulWidget>::render(&table, area, frame, &mut table_state);
+        self.decision_hits.table(inner, table_state.offset);
     }
 
     #[allow(clippy::cast_precision_loss)] // u64 micros → f64 ms for display only
@@ -659,9 +669,10 @@ impl AtcScreen {
 
         // Apply scroll
         let visible_height = inner.height as usize;
-        let scroll = self
-            .detail_scroll
-            .min(lines.len().saturating_sub(visible_height));
+        let max_scroll = lines.len().saturating_sub(visible_height);
+        self.agent_hits.detail(inner);
+        self.detail_max_scroll.set(max_scroll);
+        let scroll = self.detail_scroll.min(max_scroll);
         let visible_lines: Vec<String> = lines
             .into_iter()
             .skip(scroll)
@@ -717,6 +728,44 @@ impl AtcScreen {
 
 impl MailScreen for AtcScreen {
     fn update(&mut self, event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event
+            && let Some(snapshot) = &self.snapshot
+        {
+            use crate::tui_hit_regions::PaneAction;
+            for (focus, hits, table, count) in [
+                (
+                    FocusPanel::Agents,
+                    &self.agent_hits,
+                    &mut self.agent_table,
+                    snapshot.tracked_agents.len(),
+                ),
+                (
+                    FocusPanel::Decisions,
+                    &self.decision_hits,
+                    &mut self.decision_table,
+                    snapshot.recent_decisions.len().min(MAX_VISIBLE_DECISIONS),
+                ),
+            ] {
+                match hits.action(mouse, table.selected, count) {
+                    Some(PaneAction::Select(index)) => {
+                        self.focus = focus;
+                        self.detail_mode = DetailMode::Selection;
+                        self.detail_scroll = 0;
+                        table.selected = Some(index);
+                    }
+                    Some(PaneAction::Detail(delta)) => {
+                        let max = self.detail_max_scroll.get();
+                        self.detail_scroll = self
+                            .detail_scroll
+                            .min(max)
+                            .saturating_add_signed(isize::from(delta))
+                            .min(max);
+                    }
+                    None => continue,
+                }
+                break;
+            }
+        }
         let Event::Key(key) = event else {
             return Cmd::None;
         };
@@ -834,6 +883,8 @@ impl MailScreen for AtcScreen {
     }
 
     fn view(&self, frame: &mut Frame<'_>, area: Rect, _state: &TuiSharedState) {
+        self.agent_hits.clear();
+        self.decision_hits.clear();
         tracing::debug!(
             event = "tui.atc.render_start",
             viewport = format!("{}x{}", area.width, area.height),
@@ -1333,6 +1384,24 @@ mod tests {
         let _ = screen.update(&Event::Key(tab), &state);
         assert_eq!(screen.focus, FocusPanel::Agents);
         assert!(!screen.claims_key(&tab));
+    }
+
+    #[test]
+    fn mouse_switches_between_agent_and_decision_tables() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = AtcScreen::new();
+        let mut snapshot = sample_snapshot();
+        snapshot.recent_decisions[0].action = "probe_now".into();
+        screen.snapshot = Some(snapshot);
+        screen.focus = FocusPanel::Decisions;
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &state, "BetaAgent", |s| {
+            s.agent_table.selected
+        });
+        assert_eq!(screen.focus, FocusPanel::Agents);
+        let target = crate::tui_hit_regions::mouse_target(&screen, &state, "probe_now");
+        screen.update(&Event::Mouse(target), &state);
+        assert_eq!(screen.focus, FocusPanel::Decisions);
+        assert_eq!(screen.decision_table.selected, Some(0));
     }
 
     #[test]

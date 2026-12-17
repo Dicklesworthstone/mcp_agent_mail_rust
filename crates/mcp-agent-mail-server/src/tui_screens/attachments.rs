@@ -215,6 +215,7 @@ impl MediaFilter {
 
 #[allow(clippy::struct_excessive_bools)]
 pub struct AttachmentExplorerScreen {
+    hits: crate::tui_hit_regions::PaneHits,
     table_state: TableState,
     /// All loaded attachment entries.
     entries: Vec<AttachmentEntry>,
@@ -253,6 +254,7 @@ impl AttachmentExplorerScreen {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            hits: crate::tui_hit_regions::PaneHits::default(),
             table_state: TableState::default(),
             entries: Vec::new(),
             display_indices: Vec::new(),
@@ -791,6 +793,7 @@ impl AttachmentExplorerScreen {
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
+        let inner = block.inner(table_area);
         let table = Table::new(rows, col_widths)
             .header(header_row)
             .block(block)
@@ -798,6 +801,7 @@ impl AttachmentExplorerScreen {
 
         let mut ts = self.table_state.clone();
         StatefulWidget::render(&table, table_area, frame, &mut ts);
+        self.hits.table(inner, ts.offset);
 
         if section_gap > 0 {
             let gap_area = Rect::new(area.x, y, area.width, section_gap);
@@ -831,6 +835,7 @@ impl AttachmentExplorerScreen {
         let block = crate::tui_panel_helpers::panel_block(" Attachment Detail ");
         let inner = block.inner(area);
         block.render(area, frame);
+        self.hits.detail(inner);
 
         let Some(entry) = self.selected_entry() else {
             crate::tui_panel_helpers::render_empty_state(
@@ -882,6 +887,7 @@ impl AttachmentExplorerScreen {
         if area.height < 2 || area.width < 20 {
             return;
         }
+        self.hits.detail(area);
 
         let mut lines = Vec::new();
         lines.push(format!("Type: {}", entry.media_type));
@@ -1041,6 +1047,17 @@ impl Default for AttachmentExplorerScreen {
 
 impl MailScreen for AttachmentExplorerScreen {
     fn update(&mut self, event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+        if let Event::Mouse(mouse) = event
+            && self.hits.navigate(
+                mouse,
+                &mut self.table_state.selected,
+                self.display_indices.len(),
+                &mut self.detail_scroll,
+                self.last_detail_max_scroll.get(),
+            )
+        {
+            self.sync_focused_event();
+        }
         if let Event::Key(key) = event {
             if key.kind != KeyEventKind::Press {
                 return Cmd::None;
@@ -1168,6 +1185,7 @@ impl MailScreen for AttachmentExplorerScreen {
 
     #[allow(clippy::cast_possible_truncation)]
     fn view(&self, frame: &mut Frame<'_>, area: Rect, _state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 3 || area.width < 40 {
             return;
         }
@@ -1801,6 +1819,35 @@ mod tests {
 
         let not_handled = screen.receive_deep_link(&DeepLinkTarget::MessageById(99));
         assert!(!not_handled);
+    }
+
+    #[test]
+    fn mouse_selects_attachment_in_display_order() {
+        let mut screen = AttachmentExplorerScreen::new();
+        screen.entries = ["BlueFox", "RedLake"]
+            .into_iter()
+            .map(|sender| AttachmentEntry {
+                media_type: "image/webp".into(),
+                bytes: 500,
+                sha1: String::new(),
+                width: 0,
+                height: 0,
+                mode: "inline".into(),
+                path: None,
+                message_id: 1,
+                sender_name: sender.into(),
+                subject: "Photo".into(),
+                thread_id: None,
+                created_ts: 0,
+                project_slug: "p".into(),
+            })
+            .collect();
+        screen.display_indices = vec![1, 0];
+        crate::tui_hit_regions::exercise_mouse_rows(&mut screen, &test_state(), "BlueFox", |s| {
+            s.table_state.selected
+        });
+        assert_eq!(screen.selected_entry().unwrap().sender_name, "BlueFox");
+        assert!(screen.focused_event().is_some());
     }
 
     #[test]
