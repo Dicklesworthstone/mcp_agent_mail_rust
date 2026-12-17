@@ -91,7 +91,11 @@ def inspect_graph(metadata, expected):
             for edge in dep["dep_kinds"]:
                 kind = edge["kind"] or "normal"
                 if role == kind == "normal" and child["name"] == "asupersync":
-                    callers[key] = {"id": child["id"], "source": child["source"]}
+                    callers[key] = {
+                        "name": name, "id": child["id"], "source": child["source"],
+                        "version": child["version"],
+                        "workspace_pin": (child["version"], child["source"]) == expected["asupersync"],
+                    }
                 if kind == "normal" and any("proc-macro" in t["kind"] for t in child["targets"]):
                     kind = "proc-macro"
                 queue.append((child["id"], kind if role == "normal" else role, parents + [key]))
@@ -111,12 +115,17 @@ def inspect_graph(metadata, expected):
 def accepted(graph, control):
     if graph["missing"] or graph["missing_callers"] or graph["forbidden"]:
         return False
-    runtimes = {runtime["source"] for runtime in graph["runtime_callers"].values()}
+    callers = graph["runtime_callers"].values()
+    runtimes = {runtime["id"] for runtime in callers}
     if control:
+        # A split in an unrelated dependency cannot stand in for the host
+        # and the mailbox receiving incompatible Cx types.
+        host = next(c for c in callers if c["name"] == "mail-host")
         return (
-            "asupersync" in graph["mismatches"] and len(runtimes) == 2
-            and any(key.startswith("registry+") for key in runtimes)
-            and any(key.startswith("git+") for key in runtimes)
+            "asupersync" in graph["mismatches"] and set(graph["mismatches"]) <= set(PINS)
+            and len(runtimes) == 2 and host["workspace_pin"]
+            and all(c["version"] == host["version"] and (c["source"] or "").startswith("registry+")
+                    for c in callers if c["name"] in ("mcp-agent-mail-storage", "mcp-agent-mail-db"))
         )
     return not graph["mismatches"] and len(runtimes) == 1
 
