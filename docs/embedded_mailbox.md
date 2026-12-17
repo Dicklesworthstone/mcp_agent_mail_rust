@@ -270,6 +270,42 @@ Canonical Git archives do **not** contain these idempotency claims: archive-only
 reconstruction does not restore their retry protection. Claims have finite
 retention, so callers must not assume a key prevents duplicates forever.
 
+## Advisory vs. host-enforced leases
+
+Ordinary MCP/CLI clients and standalone `Mailbox` handles operate in
+`LeaseEnforcementMode::AdvisoryOnly` (reported by `Mailbox::enforcement_mode()`).
+Cooperative reservations detect overlapping claims in the database and archive,
+but a display name, cooperative Git hook, or SQLite generation does not prevent
+a delayed or misbehaving writer from modifying a file after a lease expires or
+changes hands.
+
+Hosts that own an actual write boundary may opt in to mandatory enforcement via
+`mcp_agent_mail_storage::host_authority::{HostLeaseAuthority, HostFencedMailbox}`
+(`LeaseEnforcementMode::HostEnforced`):
+
+- **Authenticated principal & session binding:** `HostLeaseAuthority::register_session`
+  binds a host-authenticated `principal_id` and non-recycled `session_incarnation`
+  to a canonical project and an exclusive `display_name`. Another authenticated
+  session cannot steal or reuse an active display name, and revoking a session
+  invalidates its leases immediately.
+- **Canonical resource objects:** paths resolve canonically across `.`, `..`,
+  trailing slashes, and symlinks (including dangling symlinks) inside the
+  project's canonical root and reject escapes.
+- **Monotonic issuer-qualified fencing generations:** every grant, renewal,
+  reacquisition, or atomic rename allocates a strictly higher persisted
+  `generation: u64` qualified by a persisted `issuer_id` — never recycled across
+  release, expiry, or restart.
+- **Atomic commit-boundary validation:** `HostFencedMailbox::commit_write` and
+  `HostLeaseAuthority::commit_protected_write` / `rename_protected_object`
+  revalidate issuer, live session incarnation, canonical path/inode identity,
+  current generation, and strict expiry (`now_us < expires_at_us`) **under the
+  exclusive boundary flock** together with the filesystem mutation. Stale,
+  expired, released, or revoked tokens fail closed with zero byte changes.
+- **Fail-closed mandatory semantics:** unavailable/offline authority,
+  unavailable/regressed clock, or unsupported enforcement mode return typed
+  `HostAuthorityError` values and **never** silently downgrade a mandatory lease
+  to advisory mode.
+
 ## Run the real consumer fixture
 
 ```bash

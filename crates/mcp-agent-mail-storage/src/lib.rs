@@ -12,6 +12,7 @@
 //! - Notification signals
 
 pub mod boot_check;
+pub mod host_authority;
 pub mod mailbox;
 pub mod recovery;
 

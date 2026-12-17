@@ -40,6 +40,7 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::StorageError;
+pub use crate::host_authority::LeaseEnforcementMode;
 use crate::recovery::active_reservations::{
     ActiveReservationCursor, ActiveReservationReport, reconcile_active_reservations,
     reconcile_mailbox_reservation,
@@ -240,6 +241,18 @@ impl<'a> Mailbox<'a> {
             queries::authenticate_mailbox_actor(cx, pool, project_id, agent_id, proof).await
         );
         Outcome::Ok(mailbox)
+    }
+
+    /// Report the reservation enforcement mode of this standalone embedded
+    /// mailbox handle.
+    ///
+    /// Standalone [`Mailbox`] reservations are always
+    /// [`LeaseEnforcementMode::AdvisoryOnly`]. Hosts that own an actual write
+    /// boundary and require mandatory generation-fenced leases should wrap this
+    /// handle with [`crate::host_authority::HostFencedMailbox`].
+    #[must_use]
+    pub const fn enforcement_mode(&self) -> LeaseEnforcementMode {
+        LeaseEnforcementMode::AdvisoryOnly
     }
 
     // Cold pool initialization can acquire recovery promotion. Always finish
