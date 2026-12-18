@@ -1899,6 +1899,19 @@ fn handle_integrity_error_with_log(
 mod tests {
     use super::*;
 
+    /// Lower-case hex of a digest: sha2 0.11 output does not implement
+    /// `LowerHex`.
+    #[cfg(target_os = "linux")]
+    fn lower_hex(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        bytes
+            .iter()
+            .fold(String::with_capacity(bytes.len() * 2), |mut hex, byte| {
+                let _ = write!(hex, "{byte:02x}");
+                hex
+            })
+    }
+
     fn exercise_startup_skip(maintenance: bool) {
         // The actual worker, integrity evidence and maintenance counters are
         // process-global. Run this exact regression in its own libtest child.
@@ -5874,7 +5887,8 @@ mod tests {
             .map(|row| (row.get_as::<i64>(0).unwrap(), row.get_as::<String>(1).unwrap()))
             .collect::<Vec<_>>();
         assert_eq!(messages, [(17, "alpha".to_owned()), (83, "omega".to_owned())]);
-        eprintln!("gh425 restore sha256={digest:x} age={age:?} integrity=ok ids=[17,83]");
+        let digest = lower_hex(&digest);
+        eprintln!("gh425 restore sha256={digest} age={age:?} integrity=ok ids=[17,83]");
     }
 
     #[cfg(target_os = "linux")]
@@ -6112,8 +6126,9 @@ for fd in fds:
         for path in &held {
             assert_eq!(hash(path), seed);
         }
+        let seed = lower_hex(&seed);
         eprintln!(
-            "gh425 held sha256={seed:x} readers=private-fd,mmap refusals={} retry={:?}",
+            "gh425 held sha256={seed} readers=private-fd,mmap refusals={} retry={:?}",
             report.failures.len(),
             schedule.retry_remaining(now)
         );
