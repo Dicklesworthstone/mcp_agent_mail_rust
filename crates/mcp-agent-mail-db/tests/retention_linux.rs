@@ -578,8 +578,23 @@ fn nondumpable_readers_keep_exact_bytes_after_admitted_unlink() {
             let (process, proc) = reader(&mailbox.root, &generation, mode, true, name, false);
             // Real nondumpability, not a synthetic PermissionDenied error.
             assert_real_procfs_denial(&proc);
-            let inventoried = fs::metadata(&generation).unwrap();
             let guard = SnapshotRetentionGuard::acquire(&mailbox.primary).unwrap();
+            if name == "retention-read" && mode == "fd" {
+                // Incomplete visibility is never sufficient for a shared
+                // generation, even with a fully verified replacement.
+                fs::set_permissions(&generation, fs::Permissions::from_mode(0o660)).unwrap();
+                let error = guard
+                    .delete_superseded_generation(
+                        &mailbox.primary,
+                        &generation,
+                        &fs::metadata(&generation).unwrap(),
+                    )
+                    .unwrap_err();
+                assert!(error.to_string().contains("unobservable readers"), "{error}");
+                assert_eq!(fs::read(&generation).unwrap(), mailbox.bytes);
+                fs::set_permissions(&generation, fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let inventoried = fs::metadata(&generation).unwrap();
             let result =
                 guard.delete_superseded_generation(&mailbox.primary, &generation, &inventoried);
             // No process name grants an exemption. The fully verified,
@@ -945,27 +960,32 @@ pipe_r, pipe_w = os.pipe()
 fds.extend([pipe_r, pipe_w])
 
 stop = threading.Event()
+private_table = threading.Event()
 ready_barrier = threading.Barrier(thread_count)
 mapping = None
 expected = None
+if mode == 'unshared':
+    inherited = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
+    original = os.fstat(inherited)
+    expected = hashlib.sha256(os.pread(inherited, original.st_size, 0)).digest()
 
 def idle_worker():
     ready_barrier.wait()
     stop.wait()
 
 def unshared_reader_worker():
-    assert libc.unshare(0x400) == 0, ctypes.get_errno()
-    # Reuse the exact descriptor number of an existing shared /dev/null fd so
-    # leader and worker share the same fd number with different kernel inodes.
-    target_fd = fds[0]
-    os.close(target_fd)
-    reopened = os.open(source, os.O_RDONLY | os.O_CLOEXEC)
-    if reopened != target_fd:
-        os.dup2(reopened, target_fd)
-        os.close(reopened)
-    ready_barrier.wait()
-    stop.wait()
-    os.close(target_fd)
+    try:
+        assert libc.unshare(0x400) == 0, ctypes.get_errno()
+        private_table.set()
+        ready_barrier.wait()
+        stop.wait()
+        assert os.path.samestat(os.fstat(inherited), original)
+        assert hashlib.sha256(os.pread(inherited, original.st_size, 0)).digest() == expected
+        os.close(inherited)
+    except BaseException:
+        import traceback
+        traceback.print_exc()
+        os._exit(1)
 
 if mode == 'mmap':
     with open(source, 'rb') as fh:
@@ -989,7 +1009,15 @@ for idx in range(thread_count - 1):
     t.start()
     threads.append(t)
 
+if mode == 'unshared':
+    assert private_table.wait(10)
+    # Close the leader's copy and reuse its number. Only the worker still
+    # has the original open file description.
+    os.dup2(fds[0], inherited)
+    assert not os.path.samestat(os.fstat(inherited), original)
 ready_barrier.wait()
+assert len(os.listdir('/proc/self/task')) == thread_count
+assert len(os.listdir('/proc/self/fd')) >= fd_count
 record = {'proc_pid': int(os.readlink('/proc/self')), 'threads': thread_count, 'fds': len(fds)}
 with open(ready + '.tmp', 'w', encoding='utf-8') as out:
     json.dump(record, out)

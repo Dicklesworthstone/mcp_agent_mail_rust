@@ -839,38 +839,61 @@ const MAX_READER_INVENTORY_ENTRIES: usize = 131_072;
 #[cfg(target_os = "linux")]
 const MAX_SHARED_WORKER_FD_RECHECKS: usize = 4_194_304;
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum ReaderEntry {
+    Proc,
+    Task,
+    Mapping,
+    Descriptor,
+    WorkerRecheck,
+}
+
 /// Tracks both the primary bounded inventory budget (top-level processes, task
 /// entries, memory mappings, leader descriptors, and novel/divergent worker
 /// descriptors) and a separate bounded recheck cap for worker descriptors whose
 /// kernel identity matches the leader's already-charged entry (GH#425).
 #[cfg(target_os = "linux")]
+#[derive(Debug, Default)]
 struct ReaderInventoryBudget {
-    primary_remaining: usize,
-    duplicate_worker_rechecks_remaining: usize,
+    proc_entries: usize,
+    task_entries: usize,
+    mappings: usize,
+    descriptors: usize,
+    worker_rechecks: usize,
 }
 
 #[cfg(target_os = "linux")]
 impl ReaderInventoryBudget {
-    const fn new() -> Self {
-        Self {
-            primary_remaining: MAX_READER_INVENTORY_ENTRIES,
-            duplicate_worker_rechecks_remaining: MAX_SHARED_WORKER_FD_RECHECKS,
+    const fn primary_used(&self) -> usize {
+        self.proc_entries + self.task_entries + self.mappings + self.descriptors
+    }
+
+    fn charge(&mut self, entry: ReaderEntry) -> io::Result<()> {
+        let exhausted = match entry {
+            ReaderEntry::WorkerRecheck => self.worker_rechecks >= MAX_SHARED_WORKER_FD_RECHECKS,
+            _ => self.primary_used() >= MAX_READER_INVENTORY_ENTRIES,
+        };
+        if exhausted {
+            return Err(io::Error::other(format!(
+                "open-reader inventory exceeded its bounded scan at {entry:?} \
+                 (primary={}/{MAX_READER_INVENTORY_ENTRIES}, proc_entries={}, tasks={}, \
+                 mappings={}, descriptors={}, worker_rechecks={}/{MAX_SHARED_WORKER_FD_RECHECKS})",
+                self.primary_used(),
+                self.proc_entries,
+                self.task_entries,
+                self.mappings,
+                self.descriptors,
+                self.worker_rechecks,
+            )));
         }
-    }
-
-    fn charge_primary(&mut self) -> io::Result<()> {
-        self.primary_remaining = self
-            .primary_remaining
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::other("open-reader inventory exceeded its bounded scan"))?;
-        Ok(())
-    }
-
-    fn charge_duplicate_worker_fd(&mut self) -> io::Result<()> {
-        self.duplicate_worker_rechecks_remaining = self
-            .duplicate_worker_rechecks_remaining
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::other("open-reader inventory exceeded its bounded scan"))?;
+        match entry {
+            ReaderEntry::Proc => self.proc_entries += 1,
+            ReaderEntry::Task => self.task_entries += 1,
+            ReaderEntry::Mapping => self.mappings += 1,
+            ReaderEntry::Descriptor => self.descriptors += 1,
+            ReaderEntry::WorkerRecheck => self.worker_rechecks += 1,
+        }
         Ok(())
     }
 }
@@ -887,22 +910,17 @@ enum ReaderInventoryCharge<'a> {
 
 #[cfg(target_os = "linux")]
 impl ReaderInventoryCharge<'_> {
-    fn charge_primary(&mut self) -> io::Result<()> {
+    fn charge(&mut self, entry: ReaderEntry) -> io::Result<()> {
         match self {
-            Self::Budget(budget) => budget.charge_primary(),
-            #[cfg(test)]
-            Self::Callback { primary, .. } => primary(),
-        }
-    }
-
-    fn charge_duplicate_worker_fd(&mut self) -> io::Result<()> {
-        match self {
-            Self::Budget(budget) => budget.charge_duplicate_worker_fd(),
+            Self::Budget(budget) => budget.charge(entry),
             #[cfg(test)]
             Self::Callback {
                 duplicate_worker_rechecks_remaining,
-                ..
+                primary,
             } => {
+                if !matches!(entry, ReaderEntry::WorkerRecheck) {
+                    return primary();
+                }
                 *duplicate_worker_rechecks_remaining = duplicate_worker_rechecks_remaining
                     .checked_sub(1)
                     .ok_or_else(|| {
@@ -1007,6 +1025,36 @@ fn inspect_file_readers(
     superseded_snapshot: bool,
     own_process_only: bool,
 ) -> io::Result<SnapshotReaderEvidence> {
+    let mut budget = ReaderInventoryBudget::default();
+    let result = inspect_file_readers_with_budget(
+        source,
+        retained_identity,
+        excluded_descriptor,
+        superseded_snapshot,
+        own_process_only,
+        &mut budget,
+    );
+    tracing::debug!(
+        ?budget,
+        primary_limit = MAX_READER_INVENTORY_ENTRIES,
+        recheck_limit = MAX_SHARED_WORKER_FD_RECHECKS,
+        own_process_only,
+        superseded_snapshot,
+        outcome = ?result.as_ref().map_err(io::Error::kind),
+        "Linux backup reader inventory"
+    );
+    result
+}
+
+#[cfg(target_os = "linux")]
+fn inspect_file_readers_with_budget(
+    source: &Path,
+    retained_identity: &Metadata,
+    excluded_descriptor: Option<&File>,
+    superseded_snapshot: bool,
+    own_process_only: bool,
+    budget: &mut ReaderInventoryBudget,
+) -> io::Result<SnapshotReaderEvidence> {
     use std::os::unix::ffi::OsStrExt as _;
 
     let canonical_source = source.canonicalize()?;
@@ -1026,8 +1074,7 @@ fn inspect_file_readers(
     if let Some(excluded) = &excluded_descriptor {
         excluded.validate(retained_identity)?;
     }
-    let mut budget = ReaderInventoryBudget::new();
-    let mut charge = ReaderInventoryCharge::Budget(&mut budget);
+    let mut charge = ReaderInventoryCharge::Budget(budget);
     let own_ctx = ReaderScanContext {
         self_status: &self_status,
         retained_identity,
@@ -1072,7 +1119,7 @@ fn inspect_file_readers(
         ..own_ctx
     };
     for entry in std::fs::read_dir("/proc")? {
-        charge.charge_primary()?;
+        charge.charge(ReaderEntry::Proc)?;
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if is_proc_task_gone(&error) => continue,
@@ -1410,7 +1457,7 @@ fn inspect_process_file_readers_with_fd(
                 process_id,
                 ctx.self_status,
                 ctx.retained_identity,
-                || charge.charge_primary(),
+                || charge.charge(ReaderEntry::Mapping),
             )
             .map(|covered| *mappings_covered = covered),
             &mut unobservable,
@@ -1611,7 +1658,7 @@ fn inspect_process_descriptor_readers_with_fd(
                 if is_proc_task_gone(&error) {
                     break;
                 }
-                charge.charge_primary()?;
+                charge.charge(ReaderEntry::Descriptor)?;
                 if error.kind() == io::ErrorKind::PermissionDenied {
                     record_reader_inventory_result(
                         unobservable_reader_inventory(process, &process.join("fd"), &error),
@@ -1643,7 +1690,7 @@ fn inspect_process_descriptor_readers_with_fd(
                     &mut unobservable,
                 )?
                 else {
-                    charge.charge_primary()?;
+                    charge.charge(ReaderEntry::Descriptor)?;
                     continue;
                 };
                 match excluded.matches_in_dirs(
@@ -1655,19 +1702,19 @@ fn inspect_process_descriptor_readers_with_fd(
                 ) {
                     Ok(true) => {
                         if matches!(leader_obs, Some(LeaderFdObservation::ExcludedVerifier)) {
-                            charge.charge_duplicate_worker_fd()?;
+                            charge.charge(ReaderEntry::WorkerRecheck)?;
                         } else {
-                            charge.charge_primary()?;
+                            charge.charge(ReaderEntry::Descriptor)?;
                         }
                         continue;
                     }
                     Ok(false) => {}
                     Err(error) if is_proc_task_gone(&error) => {
-                        charge.charge_duplicate_worker_fd()?;
+                        charge.charge(ReaderEntry::WorkerRecheck)?;
                         continue;
                     }
                     Err(error) => {
-                        charge.charge_primary()?;
+                        charge.charge(ReaderEntry::Descriptor)?;
                         return Err(proc_entry_error(&entry_path(), &error));
                     }
                 }
@@ -1687,15 +1734,15 @@ fn inspect_process_descriptor_readers_with_fd(
                             fdinfo_state,
                             FdinfoDirState::TaskGone | FdinfoDirState::SkippedDenied
                         ) {
-                            charge.charge_duplicate_worker_fd()?;
+                            charge.charge(ReaderEntry::WorkerRecheck)?;
                         } else {
-                            charge.charge_primary()?;
+                            charge.charge(ReaderEntry::Descriptor)?;
                         }
                         continue;
                     };
                     match read_descriptor_inode_in_dir(fdinfo_dir, name) {
                         Ok(inode) if inode == ctx.retained_identity.ino() => {
-                            charge.charge_primary()?;
+                            charge.charge(ReaderEntry::Descriptor)?;
                             match descriptor_matches_inode_in_fd_dir(
                                 &fd_dir,
                                 name,
@@ -1715,16 +1762,16 @@ fn inspect_process_descriptor_readers_with_fd(
                             }
                         }
                         Ok(inode) if inode == *leader_ino => {
-                            charge.charge_duplicate_worker_fd()?;
+                            charge.charge(ReaderEntry::WorkerRecheck)?;
                         }
                         Ok(_) => {
-                            charge.charge_primary()?;
+                            charge.charge(ReaderEntry::Descriptor)?;
                         }
                         Err(error) if is_proc_task_gone(&error) => {
-                            charge.charge_duplicate_worker_fd()?;
+                            charge.charge(ReaderEntry::WorkerRecheck)?;
                         }
                         Err(error) => {
-                            charge.charge_primary()?;
+                            charge.charge(ReaderEntry::Descriptor)?;
                             handle_descriptor_io_error(
                                 &error,
                                 process,
@@ -1742,13 +1789,13 @@ fn inspect_process_descriptor_readers_with_fd(
                             link_buf = target.into_bytes();
                             if !link_buf.starts_with(b"/") {
                                 if link_buf.as_slice() == leader_target.as_ref() {
-                                    charge.charge_duplicate_worker_fd()?;
+                                    charge.charge(ReaderEntry::WorkerRecheck)?;
                                 } else {
-                                    charge.charge_primary()?;
+                                    charge.charge(ReaderEntry::Descriptor)?;
                                 }
                                 continue;
                             }
-                            charge.charge_primary()?;
+                            charge.charge(ReaderEntry::Descriptor)?;
                             if link_buf.as_slice() == ctx.canonical_source_bytes {
                                 return Err(active_file_reader_error(process_id));
                             }
@@ -1767,9 +1814,9 @@ fn inspect_process_descriptor_readers_with_fd(
                         Err(error) => {
                             let error = io::Error::from(error);
                             if is_proc_task_gone(&error) {
-                                charge.charge_duplicate_worker_fd()?;
+                                charge.charge(ReaderEntry::WorkerRecheck)?;
                             } else {
-                                charge.charge_primary()?;
+                                charge.charge(ReaderEntry::Descriptor)?;
                                 handle_descriptor_io_error(
                                     &error,
                                     process,
@@ -1787,7 +1834,7 @@ fn inspect_process_descriptor_readers_with_fd(
         }
 
         // Leader scan, single-threaded scan, or novel/divergent worker entry.
-        charge.charge_primary()?;
+        charge.charge(ReaderEntry::Descriptor)?;
         if let Some(excluded) = ctx.excluded_descriptor
             && fd_num.and_then(|num| i32::try_from(num).ok()) == Some(excluded.number())
         {
@@ -1889,7 +1936,7 @@ fn inspect_surviving_thread_readers(
     };
     let mut unobservable = None;
     for task in tasks {
-        charge.charge_primary()?;
+        charge.charge(ReaderEntry::Task)?;
         let task = match task {
             Ok(task) => task,
             Err(error) if is_proc_task_gone(&error) => continue,
@@ -6089,22 +6136,50 @@ elif handle is not None:
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         assert!(error.to_string().contains("active file reader"), "{error}");
         assert!(error.to_string().contains("4246"), "{error}");
+    }
 
-        // Duplicate worker rechecks remain strictly bounded as well.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh425_inventory_reports_distinct_bounds_and_does_not_borrow_capacity() {
         let mut budget = ReaderInventoryBudget {
-            primary_remaining: 1024,
-            duplicate_worker_rechecks_remaining: 3,
+            proc_entries: 1,
+            task_entries: 256,
+            mappings: 50,
+            descriptors: MAX_READER_INVENTORY_ENTRIES - 308,
+            worker_rechecks: MAX_SHARED_WORKER_FD_RECHECKS - 3,
         };
         let mut charge = ReaderInventoryCharge::Budget(&mut budget);
-        for _ in 0..3 {
-            charge.charge_duplicate_worker_fd().unwrap();
+        charge.charge(ReaderEntry::Descriptor).unwrap();
+        for entry in [
+            ReaderEntry::Proc,
+            ReaderEntry::Task,
+            ReaderEntry::Mapping,
+            ReaderEntry::Descriptor,
+        ] {
+            let error = charge.charge(entry).unwrap_err().to_string();
+            assert!(error.contains("primary=131072/131072"), "{error}");
+            assert!(error.contains("proc_entries=1, tasks=256, mappings=50, descriptors=130765"));
         }
-        let exhausted = charge.charge_duplicate_worker_fd().unwrap_err();
+        for _ in 0..3 {
+            charge.charge(ReaderEntry::WorkerRecheck).unwrap();
+        }
+        let exhausted = charge.charge(ReaderEntry::WorkerRecheck).unwrap_err();
         assert!(
             exhausted
                 .to_string()
                 .contains("open-reader inventory exceeded its bounded scan"),
             "{exhausted}"
         );
+        assert!(
+            exhausted
+                .to_string()
+                .contains("worker_rechecks=4194304/4194304")
+        );
+        let mut rechecks_only = ReaderInventoryBudget {
+            worker_rechecks: MAX_SHARED_WORKER_FD_RECHECKS,
+            ..ReaderInventoryBudget::default()
+        };
+        rechecks_only.charge(ReaderEntry::WorkerRecheck).unwrap_err();
+        rechecks_only.charge(ReaderEntry::Task).unwrap();
     }
 }

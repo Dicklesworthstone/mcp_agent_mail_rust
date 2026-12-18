@@ -2316,6 +2316,7 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
+        eprint!("{}", String::from_utf8_lossy(&output.stderr));
         false
     }
 
@@ -5829,44 +5830,306 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
-    #[test]
-    fn gh425_large_shared_table_workload_still_reclaims_and_publishes_automatic_backup() {
-        use mcp_agent_mail_db::snapshot::{record_snapshot_metadata, snapshot_bak_path};
-        use std::io::Write as _;
-        use std::process::{Command, Stdio};
+    fn commit_retention_messages(primary: &Path) {
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(primary.to_str().unwrap()).unwrap();
+        conn.execute_raw(
+            "BEGIN;
+             INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'retention', '/retention-linux-fixture', 1);
+             INSERT INTO agents
+                 (id, project_id, name, program, model, task_description,
+                  inception_ts, last_active_ts, attachments_policy, contact_policy,
+                  reaper_exempt, registration_token)
+                 VALUES (1, 1, 'BlueLake', 'test', 'test', '', 1, 1, 'auto', 'auto', 0, NULL);
+             INSERT INTO messages
+                 (id, project_id, sender_id, subject, body_md, importance,
+                  ack_required, created_ts, recipients_json, attachments)
+                 VALUES (17, 1, 1, 'first', 'alpha', 'normal', 0, 1, '{}', '[]'),
+                        (83, 1, 1, 'last', 'omega', 'normal', 0, 2, '{}', '[]');
+             COMMIT;",
+        )
+        .unwrap();
+        conn.query_sync("PRAGMA wal_checkpoint(TRUNCATE)", &[])
+            .unwrap();
+    }
 
-        if !isolated_default_retention_child() {
-            return;
+    #[cfg(target_os = "linux")]
+    fn assert_retention_restore(backup: &Path) {
+        use sha2::{Digest as _, Sha256};
+
+        // Restore only the published image, without the pool, WAL or sidecars.
+        let restore = backup.with_file_name("restored.sqlite3");
+        std::fs::copy(backup, &restore).unwrap();
+        let age = backup.metadata().unwrap().modified().unwrap().elapsed().unwrap();
+        let digest = Sha256::digest(std::fs::read(&restore).unwrap());
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(restore.to_str().unwrap()).unwrap();
+        let integrity = conn.query_sync("PRAGMA integrity_check", &[]).unwrap();
+        assert_eq!(integrity.len(), 1);
+        assert_eq!(integrity[0].get_as::<String>(0).unwrap(), "ok");
+        assert!(conn.query_sync("PRAGMA foreign_key_check", &[]).unwrap().is_empty());
+        let messages = conn
+            .query_sync("SELECT id, body_md FROM messages ORDER BY id", &[])
+            .unwrap()
+            .iter()
+            .map(|row| (row.get_as::<i64>(0).unwrap(), row.get_as::<String>(1).unwrap()))
+            .collect::<Vec<_>>();
+        assert_eq!(messages, [(17, "alpha".to_owned()), (83, "omega".to_owned())]);
+        eprintln!("gh425 restore sha256={digest:x} age={age:?} integrity=ok ids=[17,83]");
+    }
+
+    #[cfg(target_os = "linux")]
+    struct RetentionWorkload(std::process::Child);
+
+    #[cfg(target_os = "linux")]
+    impl Drop for RetentionWorkload {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-        struct Workload(std::process::Child);
-        impl Drop for Workload {
-            fn drop(&mut self) {
-                let _ = self.0.kill();
-                let _ = self.0.wait();
-            }
-        }
-        const WORKLOAD: &str = r"
-import os, sys, threading
+    }
+
+    #[cfg(target_os = "linux")]
+    impl RetentionWorkload {
+        fn start(root: &Path, readers: &[PathBuf]) -> Self {
+            use std::process::{Command, Stdio};
+
+            const WORKLOAD: &str = r"
+import ctypes, mmap, os, sys, threading
 ready_path = sys.argv[1]
+paths = sys.argv[2:]
 fds = [os.open('/dev/null', os.O_RDONLY | os.O_CLOEXEC) for _ in range(550)]
 stop = threading.Event()
-barrier = threading.Barrier(256)
+count = 2 if paths else 256
+barrier = threading.Barrier(count)
 threads = []
-for _ in range(255):
+if paths:
+    # Only a worker retains the even-indexed images. In the leader, close
+    # each original and reuse its descriptor number for an unrelated inode.
+    private = threading.Event()
+    held = [os.open(path, os.O_RDONLY) for path in paths[::2]]
+    def worker():
+        libc = ctypes.CDLL(None, use_errno=True)
+        if libc.unshare(0x400) != 0:
+            os._exit(1)
+        private.set()
+        barrier.wait()
+        stop.wait()
+        for fd in held:
+            if os.pread(fd, 6, 0) != b'SQLite':
+                os._exit(2)
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    threads.append(t)
+    assert private.wait(10)
+    for fd in held:
+        os.dup2(fds[0], fd)
+    # Map the odd-indexed images after unshare, then close every descriptor,
+    # including any duplicate that Python's mmap implementation created.
+    mappings = []
+    for path in paths[1::2]:
+        with open(path, 'rb') as fh:
+            mappings.append(mmap.mmap(fh.fileno(), 0, access=mmap.ACCESS_READ))
+    for entry in os.listdir('/proc/thread-self/fd'):
+        fd = int(entry)
+        try:
+            target = os.readlink('/proc/thread-self/fd/' + entry)
+        except FileNotFoundError:
+            continue
+        if target in paths[1::2]:
+            os.close(fd)
+for _ in range(count - 1 - len(threads)):
     t = threading.Thread(target=lambda: (barrier.wait(), stop.wait()), daemon=True)
     t.start()
     threads.append(t)
 barrier.wait()
+assert len(os.listdir('/proc/self/task')) == count
+assert len(os.listdir('/proc/self/fd')) >= 550
 with open(ready_path + '.tmp', 'w', encoding='utf-8') as out:
     out.write('ready\n')
 os.replace(ready_path + '.tmp', ready_path)
-sys.stdin.readline()
+assert sys.stdin.readline().strip() == 'release'
+if paths:
+    assert all(mapping[:6] == b'SQLite' for mapping in mappings)
 stop.set()
 for t in threads:
     t.join()
 for fd in fds:
     os.close(fd)
 ";
+            let ready = root.join("gh425-workload-ready");
+            // ubs:ignore -- Fixed test-only Python workload; paths passed via argv.
+            let mut workload = Self(
+                Command::new("python3")
+                    .args(["-u", "-c", WORKLOAD])
+                    .arg(&ready)
+                    .args(readers)
+                    .stdin(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !ready.exists() {
+                assert_eq!(workload.0.try_wait().unwrap(), None, "workload failed");
+                assert!(Instant::now() < deadline, "workload readiness timed out");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            workload
+        }
+
+        fn release(mut self) {
+            use std::io::Write as _;
+            writeln!(self.0.stdin.take().unwrap(), "release").unwrap();
+            let status = self.0.wait().unwrap();
+            assert!(status.success(), "workload exited with {status}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn retry_retention_after_release(
+        pool: &DbPool,
+        policy: PeriodicBackupPolicy<'_>,
+        schedule: &mut AutomaticBackupSchedule,
+        mut now: Instant,
+    ) {
+        let primary = Path::new(pool.sqlite_path());
+        let failures = schedule.consecutive_failures();
+        let delay = match failures {
+            0 => schedule::BACKUP_RETENTION_DEFERRED_RETRY,
+            1 => schedule::BACKUP_RETRY_INITIAL,
+            _ => panic!("unexpected failure debt after one reader refusal"),
+        };
+        for pass in 1..=8 {
+            // Advance only the scheduler and journal clocks. Each pass still
+            // has the production rotation deadline, real scans and real I/O.
+            assert_eq!(schedule.retry_remaining(now), delay);
+            now += delay;
+            assert_eq!(schedule.next_attempt(now - Duration::from_secs(1)), None);
+            assert_eq!(schedule.next_attempt(now), Some(BackupKind::Verified));
+            let due = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+                + delay.as_secs();
+            eprintln!(
+                "gh425 retry pass={pass} wall={due} delay={delay:?} failures={failures} budget={:?}",
+                policy.rotation_budget
+            );
+            let mut published = false;
+            backup_budget::with_admission(primary, |admission| {
+                let lease = backup_journal::AutomaticBackupLease::try_begin_at(
+                    primary,
+                    BackupKind::Verified,
+                    due,
+                )
+                .unwrap()
+                .expect("durable backoff should admit the scheduled retry");
+                assert!(lease.retention_repair_spent());
+                assert!(run_with_backup_lease(
+                    primary,
+                    schedule,
+                    || now,
+                    Some(policy),
+                    admission.unwrap(),
+                    lease,
+                    |kind, before_export, admission| {
+                        assert_eq!(kind, BackupKind::Verified);
+                        let result =
+                            publish_automatic_backup(pool, policy, kind, before_export, admission);
+                        published = matches!(result, Ok(true));
+                        result
+                    },
+                ));
+                Ok(())
+            })
+            .unwrap();
+            if published {
+                assert_eq!(schedule.consecutive_failures(), 0);
+                assert_eq!(schedule.retry_remaining(now), Duration::ZERO);
+                return;
+            }
+            assert_eq!(schedule.consecutive_failures(), failures);
+        }
+        panic!("released readers still blocked publication after eight scheduled retries");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh425_full_retention_waits_for_private_and_mapped_readers_then_resumes() {
+        use mcp_agent_mail_db::snapshot::{snapshot_bak_path, snapshot_meta_path};
+        use sha2::{Digest as _, Sha256};
+
+        if !isolated_default_retention_child() {
+            return;
+        }
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().canonicalize().unwrap();
+        let (primary, pool) = retention_mailbox(&root);
+        let policy = PeriodicBackupPolicy::new(&root, 3);
+        let held = (1..=8)
+            .map(|day| {
+                let path = root.join(format!("mail.sqlite3.bak.200001{day:02}_000000"));
+                std::fs::copy(&primary, &path).unwrap();
+                path
+            })
+            .collect::<Vec<_>>();
+        let hash = |path: &Path| Sha256::digest(std::fs::read(path).unwrap());
+        let seed = hash(&primary);
+        let workload = RetentionWorkload::start(&root, &held);
+        let mut schedule = AutomaticBackupSchedule::default();
+        // A saturated mailbox without a verified pin is allowed one repair.
+        // Spend it through the real exporter before testing refusal.
+        assert!(run_automatic_backup(&pool, &root, &mut schedule));
+        assert_eq!(schedule.consecutive_failures(), 0);
+        let backup = snapshot_bak_path(&primary);
+        let metadata = snapshot_meta_path(&primary);
+        let prior = (hash(&backup), hash(&metadata));
+        commit_retention_messages(&primary);
+        schedule.request_verified();
+
+        // Classify both reader types independently of the background deadline.
+        let report = crate::backup_rotation::rotate_storage_backups(&root, &primary, 3).unwrap();
+        assert_eq!(report.deleted, 0, "{report:?}");
+        for (index, reason) in [(0, "active file reader"), (1, "active memory mapping")] {
+            assert!(
+                report.failures.iter().any(|failure| {
+                    failure.source == held[index] && failure.error.contains(reason)
+                }),
+                "{report:?}"
+            );
+        }
+        let error = crate::backup_rotation::admit_periodic_publication(&root, &primary, 3)
+            .expect_err("reader-held backups still occupy the periodic budget");
+        assert!(crate::backup_rotation::periodic_publication_budget_exhausted(&error));
+        let now = Instant::now();
+        assert!(run_admitted_backup_with(
+            &primary,
+            &mut schedule,
+            || now,
+            Some(policy),
+            |_, _, _| panic!("a second over-budget export must not start"),
+        ));
+        assert_eq!((hash(&backup), hash(&metadata)), prior);
+        for path in &held {
+            assert_eq!(hash(path), seed);
+        }
+        eprintln!(
+            "gh425 held sha256={seed:x} readers=private-fd,mmap refusals={} retry={:?}",
+            report.failures.len(),
+            schedule.retry_remaining(now)
+        );
+        workload.release();
+        retry_retention_after_release(&pool, policy, &mut schedule, now);
+        assert_retention_restore(&backup);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gh425_large_shared_table_workload_still_reclaims_and_publishes_automatic_backup() {
+        use mcp_agent_mail_db::snapshot::{record_snapshot_metadata, snapshot_bak_path};
+
+        if !isolated_default_retention_child() {
+            return;
+        }
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().canonicalize().unwrap();
         let (primary, pool) = retention_mailbox(&root);
@@ -5883,26 +6146,8 @@ for fd in fds:
         let budget_err = crate::backup_rotation::admit_periodic_publication(&root, &primary, 3)
             .expect_err("fixture must start over periodic publication budget");
         assert!(crate::backup_rotation::periodic_publication_budget_exhausted(&budget_err));
-        let ready = root.join("gh425-workload-ready");
-        // ubs:ignore -- Fixed test-only Python workload; ready path passed via argv[1].
-        let mut workload = Workload(
-            Command::new("python3")
-                .args(["-u", "-c", WORKLOAD])
-                .arg(&ready)
-                .stdin(Stdio::piped())
-                .stdout(Stdio::null())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        let wait_deadline = Instant::now() + Duration::from_secs(15);
-        while !ready.exists() {
-            assert!(
-                Instant::now() < wait_deadline,
-                "256-thread workload did not become ready in time"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        commit_retention_messages(&primary);
+        let workload = RetentionWorkload::start(&root, &[]);
 
         let policy = PeriodicBackupPolicy {
             rotation_budget: Duration::from_secs(20),
@@ -5945,6 +6190,10 @@ for fd in fds:
                 Ok(())
             })
             .unwrap();
+            eprintln!(
+                "gh425 shared tasks=256 fds=550 pass={pass} wall={wall_now} budget={:?} published={} retry={:?}",
+                policy.rotation_budget, produced.get(), schedule.retry_remaining(now)
+            );
             assert_eq!(schedule.consecutive_failures(), 0);
             if produced.get() == 1 {
                 break;
@@ -5955,11 +6204,7 @@ for fd in fds:
             );
             now += schedule::BACKUP_RETENTION_DEFERRED_RETRY;
         }
-        if let Some(mut stdin) = workload.0.stdin.take() {
-            let _ = writeln!(stdin, "release");
-        }
-        let status = workload.0.wait().unwrap();
-        assert!(status.success(), "workload exited with {status}");
+        workload.release();
         assert_eq!(
             produced.get(),
             1,
@@ -5972,5 +6217,6 @@ for fd in fds:
                 .artifact_count,
             3
         );
+        assert_retention_restore(&backup);
     }
 }
