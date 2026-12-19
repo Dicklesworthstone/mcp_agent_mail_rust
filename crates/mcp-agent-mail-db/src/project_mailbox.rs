@@ -85,7 +85,8 @@ pub(crate) const SHARED_VIEWER_SQL: &str = "SELECT project_id, inception_ts, ret
 /// that the agent `viewer` may see. See the module docs for the rule. A macro
 /// so `concat!` can embed it in other `const` SQL (the retention predicate).
 macro_rules! visible_to_viewer_sql {
-    () => {
+    // A caller using only membership must separately exclude direct recipients.
+    (membership) => {
         "d.project_id = viewer.project_id \
          AND m.project_id = d.project_id \
          AND m.sender_id <> viewer.id \
@@ -93,9 +94,14 @@ macro_rules! visible_to_viewer_sql {
          AND NOT EXISTS (SELECT 1 FROM agent_deregistrations lifecycle \
                          WHERE lifecycle.agent_id = viewer.id) \
          AND viewer.inception_ts <= m.created_ts \
-         AND LOWER(COALESCE(viewer.contact_policy, 'auto')) <> 'block_all' \
-         AND NOT EXISTS (SELECT 1 FROM message_recipients direct \
-                         WHERE direct.message_id = d.message_id AND direct.agent_id = viewer.id)"
+         AND LOWER(COALESCE(viewer.contact_policy, 'auto')) <> 'block_all'"
+    };
+    () => {
+        concat!(
+            $crate::project_mailbox::visible_to_viewer_sql!(membership),
+            " AND NOT EXISTS (SELECT 1 FROM message_recipients direct \
+                              WHERE direct.message_id = d.message_id AND direct.agent_id = viewer.id)"
+        )
     };
 }
 pub(crate) use visible_to_viewer_sql;
@@ -1540,15 +1546,21 @@ pub fn receipt_write_statements(
 /// `ack_ts` columns.
 #[must_use]
 pub fn visible_receipt_query(agent_id: i64, message_id: i64) -> (String, Vec<Value>) {
+    // Bound the inputs before joining. FrankenSQLite otherwise visits unrelated
+    // deliveries during a single reader's write transaction. Cast the bound
+    // receipt keys to retain the integer affinity of the original joins.
     (
         format!(
             "SELECT pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
-             FROM project_mailbox_deliveries d \
-             JOIN messages m ON m.id = d.message_id \
-             JOIN agents viewer ON viewer.id = ? \
-             LEFT JOIN project_mailbox_receipts pr \
+             FROM (SELECT message_id, project_id FROM project_mailbox_deliveries WHERE message_id = ?2) d \
+             JOIN (SELECT id, project_id, sender_id, created_ts FROM messages WHERE id = ?2) m \
+                    ON m.id = d.message_id \
+             JOIN (SELECT id, project_id, inception_ts, retired_at, contact_policy FROM agents WHERE id = ?1) viewer \
+                    ON viewer.id = ?1 \
+             LEFT JOIN (SELECT message_id, agent_id, read_ts, ack_ts FROM project_mailbox_receipts \
+                        WHERE message_id = CAST(?2 AS INTEGER) AND agent_id = CAST(?1 AS INTEGER)) pr \
                     ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-             WHERE d.message_id = ? AND {VISIBLE_TO_VIEWER_SQL}"
+             WHERE {VISIBLE_TO_VIEWER_SQL}"
         ),
         vec![Value::BigInt(agent_id), Value::BigInt(message_id)],
     )
@@ -1834,15 +1846,23 @@ pub fn project_mailbox_delivery_from_conn(
         .get_named::<i64>("delivered_ts")
         .map_err(|error| DbError::Sqlite(error.to_string()))?;
 
+    // Exclude direct recipients with one lookup for the delivery. A correlated
+    // NOT EXISTS here makes FrankenSQLite revisit direct mail for each viewer.
+    let membership = visible_to_viewer_sql!(membership);
     let sql = format!(
         "SELECT viewer.id AS agent_id, viewer.name AS agent_name, \
                 pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
-         FROM project_mailbox_deliveries d \
-         JOIN messages m ON m.id = d.message_id \
+         FROM (SELECT message_id, project_id FROM project_mailbox_deliveries WHERE message_id = ?1) d \
+         JOIN (SELECT id, project_id, sender_id, created_ts FROM messages WHERE id = ?1) m \
+                ON m.id = d.message_id \
          JOIN agents viewer ON viewer.project_id = d.project_id \
-         LEFT JOIN project_mailbox_receipts pr \
+         LEFT JOIN (SELECT message_id, agent_id, read_ts, ack_ts FROM project_mailbox_receipts \
+                    WHERE message_id = CAST(?1 AS INTEGER)) pr \
                 ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-         WHERE d.message_id = ? AND {VISIBLE_TO_VIEWER_SQL} \
+         LEFT JOIN (SELECT message_id, agent_id FROM message_recipients \
+                    WHERE message_id = CAST(?1 AS INTEGER)) direct \
+                ON direct.message_id = d.message_id AND direct.agent_id = viewer.id \
+         WHERE {membership} AND direct.agent_id IS NULL \
          ORDER BY viewer.name COLLATE NOCASE, viewer.id"
     );
     let rows = conn
@@ -2658,6 +2678,101 @@ mod tests {
     fn assert_receipt_writer_released(conn: &DbConn) {
         conn.execute_raw("BEGIN IMMEDIATE").unwrap();
         conn.execute_raw("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn receipt_lookups_keep_visibility_and_timestamps_scoped_to_one_delivery() {
+        let conn = resource_delivery_fixture();
+        conn.execute_raw(
+            "UPDATE agents SET inception_ts = 100, name = 'peer' WHERE id = 3;
+             INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (101, 3, 500, 600), (101, 8, 700, 800);
+             INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+             VALUES (102, 2, 'to', 300);
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        let lookup = |viewer, message| {
+            let (sql, params) = visible_receipt_query(viewer, message);
+            let rows = conn.query_sync(&sql, &params).unwrap();
+            assert!(rows.len() <= 1);
+            rows.first().map(|row| {
+                (
+                    receipt_timestamp(row, "read_ts").unwrap(),
+                    receipt_timestamp(row, "ack_ts").unwrap(),
+                )
+            })
+        };
+        assert_eq!(lookup(3, 100), Some((None, None))); // visible at inception
+        assert_eq!(lookup(2, 100), Some((Some(400), None)));
+        assert_eq!(lookup(3, 101), Some((Some(500), Some(600))));
+        for viewer in [1, 4, 5, 6, 7, 999] {
+            assert_eq!(lookup(viewer, 100), None);
+        }
+        assert_eq!(lookup(2, 101), None); // direct
+        assert_eq!(lookup(8, 101), None); // BCC takes precedence over a stale shared receipt
+        assert_eq!(lookup(7, 102), None); // delivery disagrees with message project
+        assert_eq!(lookup(3, 999), None);
+
+        let report = |message| {
+            project_mailbox_delivery_from_conn(&conn, message)
+                .unwrap()
+                .map(|delivery| {
+                    delivery
+                        .agents
+                        .into_iter()
+                        .map(|a| (a.agent_id, a.read_ts, a.ack_ts))
+                        .collect::<Vec<_>>()
+                })
+        };
+        assert_eq!(
+            report(100).unwrap(),
+            [(8, None, None), (3, None, None), (2, Some(400), None)]
+        );
+        assert_eq!(report(101).unwrap(), [(3, Some(500), Some(600))]);
+        assert_eq!(report(102), Some(Vec::new()));
+        assert!(report(999).is_none());
+    }
+
+    #[test]
+    fn receipt_lookups_keep_integer_affinity_for_legacy_recipient_keys() {
+        let conn = crate::CanonicalDbConn::open_memory().unwrap();
+        conn.execute_raw(
+            "CREATE TABLE agents(id INTEGER PRIMARY KEY, project_id, name, inception_ts, retired_at, contact_policy);
+             CREATE TABLE agent_deregistrations(agent_id INTEGER PRIMARY KEY);
+             CREATE TABLE messages(id INTEGER PRIMARY KEY, project_id, sender_id, created_ts);
+             CREATE TABLE project_mailbox_deliveries(message_id INTEGER PRIMARY KEY, project_id, kind, delivered_ts);
+             CREATE TABLE project_mailbox_receipts(message_id, agent_id, read_ts, ack_ts);
+             CREATE TABLE message_recipients(message_id, agent_id, kind);
+             INSERT INTO agents VALUES (2, 1, 'Reader', 0, NULL, NULL), (3, 1, 'Hidden', 0, NULL, NULL);
+             INSERT INTO messages VALUES (100, 1, 1, 10);
+             INSERT INTO project_mailbox_deliveries VALUES (100, 1, 'to', 10);
+             INSERT INTO project_mailbox_receipts VALUES ('0100', '02', 20, 30);
+             INSERT INTO message_recipients VALUES ('0100', '03', 'bcc');",
+        )
+        .unwrap();
+        let (sql, params) = visible_receipt_query(2, 100);
+        let rows = conn.query_sync(&sql, &params).unwrap();
+        assert_eq!(receipt_timestamp(&rows[0], "ack_ts").unwrap(), Some(30));
+        let report = project_mailbox_delivery_from_conn(&conn, 100)
+            .unwrap()
+            .unwrap();
+        assert_eq!(report.agents.len(), 1);
+        assert_eq!(report.agents[0].agent_id, 2);
+        assert_eq!(report.agents[0].read_ts, Some(20));
+    }
+
+    #[test]
+    fn receipt_lookups_do_not_treat_a_missing_timestamp_column_as_unread() {
+        let conn = resource_delivery_fixture();
+        conn.execute_raw(
+            "ALTER TABLE project_mailbox_receipts RENAME COLUMN ack_ts TO old_ack_ts;
+             PRAGMA query_only = ON;",
+        )
+        .unwrap();
+        let (sql, params) = visible_receipt_query(3, 100);
+        assert!(conn.query_sync(&sql, &params).is_err());
+        assert!(project_mailbox_delivery_from_conn(&conn, 100).is_err());
     }
 
     #[test]
