@@ -696,6 +696,37 @@ impl HistoricalBackups {
         self.failures.push(RotationFailure::from_error(path, error));
     }
 
+    /// Count one retained file. Only a dated image in an eligible rotation
+    /// directory becomes a candidate; everything else is protected.
+    fn account(&mut self, primary: &Path, path: PathBuf, metadata: fs::Metadata, eligible: bool) {
+        self.bytes = self.bytes.saturating_add(metadata.len());
+        let periodic = path
+            .file_name()
+            .is_some_and(|name| is_periodic_backup(primary, name));
+        if periodic {
+            self.periodic_count = self.periodic_count.saturating_add(1);
+        }
+        let dated = primary
+            .file_name()
+            .zip(path.file_name())
+            .and_then(|(database_name, name)| {
+                mcp_agent_mail_core::disk::classify_sqlite_recovery_candidate_name(
+                    database_name,
+                    name,
+                )
+            })
+            .is_some_and(|candidate| {
+                candidate.kind()
+                    == mcp_agent_mail_core::disk::SqliteRecoveryCandidateKind::TimestampedBak
+            });
+        if eligible && dated {
+            self.eligible.push((path, metadata));
+        } else {
+            self.protected.kept = self.protected.kept.saturating_add(1);
+            self.protected.bytes_kept = self.protected.bytes_kept.saturating_add(metadata.len());
+        }
+    }
+
     fn retained_eligible(&self) -> RotateKindSummary {
         RotateKindSummary {
             kept: self.eligible.len(),
@@ -707,6 +738,13 @@ impl HistoricalBackups {
         }
     }
 }
+
+/// Entries read inside a non-rotation batch (`am doctor reclaim` debris,
+/// quarantined locks, corrupt-database evidence). They never yield candidates
+/// and are read only for their retained bytes, so they get their own, larger
+/// bound instead of exhausting the candidate inventory and refusing every
+/// backup (#437). Still bounded, and an exhausted walk still fails closed.
+const MAX_EVIDENCE_INVENTORY_ENTRIES: usize = 1 << 20;
 
 /// Native rotation directories supply candidates, not deletion authority. The
 /// snapshot guard must prove each candidate's mailbox lineage or exact byte
@@ -735,9 +773,11 @@ fn inspect_historical_backups(
             }
         }
     }
-    let mut pending = vec![(root.clone(), false)];
+    // (directory, inside a native rotation directory, inside an evidence batch)
+    let mut pending = vec![(root.clone(), false, false)];
     let mut visited = 0_usize;
-    while let Some((directory, parent_eligible)) = pending.pop() {
+    let mut visited_evidence = 0_usize;
+    while let Some((directory, parent_eligible, evidence)) = pending.pop() {
         let entries = match fs::read_dir(&directory) {
             Ok(entries) => entries,
             Err(error) => {
@@ -748,13 +788,26 @@ fn inspect_historical_backups(
         let mut files = Vec::new();
         let mut directory_complete = true;
         for entry in entries {
-            visited = visited.saturating_add(1);
-            if visited > inventory_entries {
-                result.fail(
-                    &directory,
-                    &std::io::Error::other("reclaimable inventory entry budget exhausted"),
-                );
-                return result;
+            if evidence {
+                visited_evidence = visited_evidence.saturating_add(1);
+                if visited_evidence > MAX_EVIDENCE_INVENTORY_ENTRIES.max(inventory_entries) {
+                    result.fail(
+                        &directory,
+                        &std::io::Error::other(
+                            "reclaimable evidence inventory entry budget exhausted",
+                        ),
+                    );
+                    return result;
+                }
+            } else {
+                visited = visited.saturating_add(1);
+                if visited > inventory_entries {
+                    result.fail(
+                        &directory,
+                        &std::io::Error::other("reclaimable inventory entry budget exhausted"),
+                    );
+                    return result;
+                }
             }
             let entry = match entry {
                 Ok(entry) => entry,
@@ -765,6 +818,12 @@ fn inspect_historical_backups(
                 }
             };
             match fs::symlink_metadata(entry.path()) {
+                // Evidence can never be a candidate, so it is counted as it
+                // is read instead of holding a huge listing in memory.
+                Ok(metadata) if evidence && metadata.file_type().is_dir() => {
+                    pending.push((entry.path(), false, true));
+                }
+                Ok(metadata) if evidence => result.account(primary, entry.path(), metadata, false),
                 Ok(metadata) => files.push((entry.path(), metadata)),
                 Err(error) => {
                     directory_complete = false;
@@ -786,36 +845,13 @@ fn inspect_historical_backups(
             if metadata.file_type().is_dir() {
                 let native_rotation =
                     directory == root && path.file_name().is_some_and(is_native_rotation_directory);
-                pending.push((path, native_rotation));
+                // A top-level batch that is not a rotation directory, and all
+                // below it, holds evidence only.
+                let child_evidence = directory == root && !native_rotation;
+                pending.push((path, native_rotation, child_evidence));
                 continue;
             }
-            result.bytes = result.bytes.saturating_add(metadata.len());
-            let periodic = path
-                .file_name()
-                .is_some_and(|name| is_periodic_backup(primary, name));
-            if periodic {
-                result.periodic_count = result.periodic_count.saturating_add(1);
-            }
-            let dated = primary
-                .file_name()
-                .zip(path.file_name())
-                .and_then(|(database_name, name)| {
-                    mcp_agent_mail_core::disk::classify_sqlite_recovery_candidate_name(
-                        database_name,
-                        name,
-                    )
-                })
-                .is_some_and(|candidate| {
-                    candidate.kind()
-                        == mcp_agent_mail_core::disk::SqliteRecoveryCandidateKind::TimestampedBak
-                });
-            if directory_eligible && dated {
-                result.eligible.push((path, metadata));
-            } else {
-                result.protected.kept = result.protected.kept.saturating_add(1);
-                result.protected.bytes_kept =
-                    result.protected.bytes_kept.saturating_add(metadata.len());
-            }
+            result.account(primary, path, metadata, directory_eligible);
         }
     }
     // Oldest first gives each bounded pass deterministic forward progress.
@@ -4284,6 +4320,78 @@ mod tests {
             fs::read(&backup).unwrap(),
             b"recoverable transaction payload"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_large_evidence_batch_keeps_its_bytes_but_not_the_candidate_budget_issue_437() {
+        let tmp = TempDir::new().unwrap();
+        let primary = tmp.path().join("storage.sqlite3");
+        fs::write(&primary, b"live mailbox sentinel").unwrap();
+        let reclaimable = tmp.path().join("doctor/reclaimable");
+        // Doctor's quarantine batch: many more files than the candidate budget.
+        let evidence = reclaimable.join("startup-quarantine-locks-20000101");
+        create_fixture_directory(evidence.join("nested"));
+        let budget = 16;
+        let locks = 4 * budget;
+        for index in 0..locks {
+            fs::write(
+                evidence.join(format!("storage.sqlite3.lock.{index}")),
+                b"lock",
+            )
+            .unwrap();
+        }
+        let incident = evidence.join("nested/storage.sqlite3.corrupt-evidence");
+        fs::write(&incident, b"incident evidence").unwrap();
+        let rotation = reclaimable.join("rotation-20000101T000000Z");
+        create_fixture_directory(&rotation);
+        let backup = rotation.join("storage.sqlite3.bak.20000101_000000");
+        fs::write(&backup, b"historical image").unwrap();
+
+        let history = inspect_historical_backups(tmp.path(), &primary, budget);
+        assert!(!history.incomplete, "{:?}", history.failures);
+        assert_eq!(history.eligible.len(), 1, "the rotation candidate is found");
+        assert_eq!(history.eligible[0].0, backup);
+        let evidence_bytes = (locks * b"lock".len() + b"incident evidence".len()) as u64;
+        assert_eq!(history.protected.kept, locks + 1);
+        assert_eq!(history.protected.bytes_kept, evidence_bytes);
+        assert_eq!(
+            history.bytes,
+            evidence_bytes + b"historical image".len() as u64
+        );
+        periodic_publication_budget(tmp.path(), &primary, 3, budget)
+            .unwrap()
+            .admit()
+            .unwrap();
+
+        // Evidence bytes still count against the publication byte budget.
+        fs::File::options()
+            .write(true)
+            .open(&incident)
+            .unwrap()
+            .set_len(PERIODIC_BYTES_FLOOR + 1)
+            .unwrap();
+        let error = periodic_publication_budget(tmp.path(), &primary, 3, budget)
+            .unwrap()
+            .admit()
+            .unwrap_err();
+        assert!(periodic_publication_budget_exhausted(&error), "{error}");
+
+        // Rotation directories still spend the candidate budget.
+        for index in 0..budget {
+            fs::create_dir(reclaimable.join(format!("rotation-20000101T000000Z-{}", index + 10)))
+                .unwrap();
+        }
+        let history = inspect_historical_backups(tmp.path(), &primary, budget);
+        assert!(history.incomplete);
+        assert!(
+            history.failures[0]
+                .error
+                .contains("reclaimable inventory entry budget exhausted"),
+            "{:?}",
+            history.failures
+        );
+        assert_eq!(fs::read(&backup).unwrap(), b"historical image");
     }
 
     #[test]
