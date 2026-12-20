@@ -81,10 +81,9 @@ pub(crate) const SHARED_VIEWER_SQL: &str = "SELECT project_id, inception_ts, ret
      AND NOT EXISTS (SELECT 1 FROM agent_deregistrations lifecycle \
                      WHERE lifecycle.agent_id = agents.id)";
 
-/// SQL predicate selecting the deliveries (`d`, joined to their message `m`)
-/// that the agent `viewer` may see. See the module docs for the rule. A macro
-/// so `concat!` can embed it in other `const` SQL (the retention predicate).
-macro_rules! visible_to_viewer_sql {
+/// Every visibility condition except the direct-recipient exclusion, for a
+/// query that excludes the message's direct recipients with one join instead.
+macro_rules! viewer_membership_sql {
     () => {
         "d.project_id = viewer.project_id \
          AND m.project_id = d.project_id \
@@ -93,14 +92,29 @@ macro_rules! visible_to_viewer_sql {
          AND NOT EXISTS (SELECT 1 FROM agent_deregistrations lifecycle \
                          WHERE lifecycle.agent_id = viewer.id) \
          AND viewer.inception_ts <= m.created_ts \
-         AND LOWER(COALESCE(viewer.contact_policy, 'auto')) <> 'block_all' \
-         AND NOT EXISTS (SELECT 1 FROM message_recipients direct \
-                         WHERE direct.message_id = d.message_id AND direct.agent_id = viewer.id)"
+         AND LOWER(COALESCE(viewer.contact_policy, 'auto')) <> 'block_all'"
+    };
+}
+pub(crate) use viewer_membership_sql;
+
+/// SQL predicate selecting the deliveries (`d`, joined to their message `m`)
+/// that the agent `viewer` may see. See the module docs for the rule. A macro
+/// so `concat!` can embed it in other `const` SQL (the retention predicate).
+/// Its expansion is pinned byte for byte by the frozen v35 trigger predicate
+/// in schema.rs (`shared_cursor_lifecycle_keeps_historical_v34_checksums`).
+macro_rules! visible_to_viewer_sql {
+    () => {
+        concat!(
+            $crate::project_mailbox::viewer_membership_sql!(),
+            " AND NOT EXISTS (SELECT 1 FROM message_recipients direct \
+             WHERE direct.message_id = d.message_id AND direct.agent_id = viewer.id)"
+        )
     };
 }
 pub(crate) use visible_to_viewer_sql;
 
 const VISIBLE_TO_VIEWER_SQL: &str = visible_to_viewer_sql!();
+const VIEWER_MEMBERSHIP_SQL: &str = viewer_membership_sql!();
 
 /// The project identifier named by a shared-mailbox address, or `None` when
 /// `raw` is not one.
@@ -1541,16 +1555,58 @@ pub fn receipt_write_statements(
 #[must_use]
 pub fn visible_receipt_query(agent_id: i64, message_id: i64) -> (String, Vec<Value>) {
     (
-        format!(
-            "SELECT pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
-             FROM project_mailbox_deliveries d \
-             JOIN messages m ON m.id = d.message_id \
-             JOIN agents viewer ON viewer.id = ? \
-             LEFT JOIN project_mailbox_receipts pr \
-                    ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-             WHERE d.message_id = ? AND {VISIBLE_TO_VIEWER_SQL}"
-        ),
+        visible_receipt_sql(),
         vec![Value::BigInt(agent_id), Value::BigInt(message_id)],
+    )
+}
+
+// #436: FrankenSQLite answered these one-delivery queries by scanning far
+// more than the one delivery. Each table is narrowed to its relevant rows in
+// a derived table before the join. Receipt and recipient keys compared with
+// a parameter are cast, keeping the integer comparison the column-to-column
+// joins applied. (Binding each key in its join condition instead was correct
+// but far slower: a receipt lookup took 6.4 s at 127 viewers.)
+
+/// One viewer's receipt for one visible delivery; params `[viewer, message]`.
+fn visible_receipt_sql() -> String {
+    format!(
+        "SELECT pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
+         FROM (SELECT message_id, project_id FROM project_mailbox_deliveries \
+               WHERE message_id = ?2) d \
+         JOIN (SELECT id, project_id, sender_id, created_ts FROM messages \
+               WHERE id = ?2) m ON m.id = d.message_id \
+         JOIN (SELECT id, project_id, inception_ts, retired_at, contact_policy \
+               FROM agents WHERE id = ?1) viewer ON viewer.project_id = d.project_id \
+         LEFT JOIN (SELECT message_id, agent_id, read_ts, ack_ts \
+                    FROM project_mailbox_receipts \
+                    WHERE message_id = CAST(?2 AS INTEGER) \
+                      AND agent_id = CAST(?1 AS INTEGER)) pr \
+                ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+         WHERE {VISIBLE_TO_VIEWER_SQL}"
+    )
+}
+
+/// Every viewer of one delivery with its receipt, by name; params
+/// `[message]`. The message's direct recipients are excluded by one join
+/// rather than a lookup per viewer.
+fn delivery_receipt_report_sql() -> String {
+    format!(
+        "SELECT viewer.id AS agent_id, viewer.name AS agent_name, \
+                pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
+         FROM (SELECT message_id, project_id FROM project_mailbox_deliveries \
+               WHERE message_id = ?1) d \
+         JOIN (SELECT id, project_id, sender_id, created_ts FROM messages \
+               WHERE id = ?1) m ON m.id = d.message_id \
+         JOIN agents viewer ON viewer.project_id = d.project_id \
+         LEFT JOIN (SELECT message_id, agent_id, read_ts, ack_ts \
+                    FROM project_mailbox_receipts \
+                    WHERE message_id = CAST(?1 AS INTEGER)) pr \
+                ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+         LEFT JOIN (SELECT DISTINCT agent_id FROM message_recipients \
+                    WHERE message_id = CAST(?1 AS INTEGER)) direct \
+                ON direct.agent_id = viewer.id \
+         WHERE {VIEWER_MEMBERSHIP_SQL} AND direct.agent_id IS NULL \
+         ORDER BY viewer.name COLLATE NOCASE, viewer.id"
     )
 }
 
@@ -1834,19 +1890,8 @@ pub fn project_mailbox_delivery_from_conn(
         .get_named::<i64>("delivered_ts")
         .map_err(|error| DbError::Sqlite(error.to_string()))?;
 
-    let sql = format!(
-        "SELECT viewer.id AS agent_id, viewer.name AS agent_name, \
-                pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
-         FROM project_mailbox_deliveries d \
-         JOIN messages m ON m.id = d.message_id \
-         JOIN agents viewer ON viewer.project_id = d.project_id \
-         LEFT JOIN project_mailbox_receipts pr \
-                ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-         WHERE d.message_id = ? AND {VISIBLE_TO_VIEWER_SQL} \
-         ORDER BY viewer.name COLLATE NOCASE, viewer.id"
-    );
     let rows = conn
-        .query_sync(&sql, &[Value::BigInt(message_id)])
+        .query_sync(&delivery_receipt_report_sql(), &[Value::BigInt(message_id)])
         .map_err(|error| DbError::Sqlite(error.to_string()))?;
     let mut agents = Vec::with_capacity(rows.len());
     for row in rows {
@@ -4288,5 +4333,201 @@ mod tests {
             project_mailbox_delivery_from_conn(&conn, 1).expect("missing tables"),
             None
         );
+    }
+
+    // ── One-delivery receipt queries: incumbent SQL and candidates (#436) ──
+
+    /// The receipt lookup as it stood before #436; params `[viewer, message]`.
+    fn incumbent_receipt_sql() -> String {
+        format!(
+            "SELECT pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
+             FROM project_mailbox_deliveries d \
+             JOIN messages m ON m.id = d.message_id \
+             JOIN agents viewer ON viewer.id = ? \
+             LEFT JOIN project_mailbox_receipts pr \
+                    ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+             WHERE d.message_id = ? AND {VISIBLE_TO_VIEWER_SQL}"
+        )
+    }
+
+    /// The per-message receipt report before #436; params `[message]`.
+    fn incumbent_report_sql() -> String {
+        format!(
+            "SELECT viewer.id AS agent_id, viewer.name AS agent_name, \
+                    pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
+             FROM project_mailbox_deliveries d \
+             JOIN messages m ON m.id = d.message_id \
+             JOIN agents viewer ON viewer.project_id = d.project_id \
+             LEFT JOIN project_mailbox_receipts pr \
+                    ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+             WHERE d.message_id = ? AND {VISIBLE_TO_VIEWER_SQL} \
+             ORDER BY viewer.name COLLATE NOCASE, viewer.id"
+        )
+    }
+
+    type ReceiptRows = Vec<(Option<i64>, Option<i64>)>;
+    type ReportRows = Vec<(i64, String, Option<i64>, Option<i64>)>;
+
+    fn receipt_rows(conn: &DbConn, sql: &str, viewer: i64, message: i64) -> ReceiptRows {
+        conn.query_sync(sql, &[Value::BigInt(viewer), Value::BigInt(message)])
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    receipt_timestamp(row, "read_ts").unwrap(),
+                    receipt_timestamp(row, "ack_ts").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    fn report_rows(conn: &DbConn, sql: &str, message: i64) -> ReportRows {
+        conn.query_sync(sql, &[Value::BigInt(message)])
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row.get_named::<i64>("agent_id").unwrap(),
+                    row.get_named::<String>("agent_name").unwrap(),
+                    receipt_timestamp(row, "read_ts").unwrap(),
+                    receipt_timestamp(row, "ack_ts").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// `viewers` agents (ids 2..) in project 1, where agent 1 sends
+    /// `deliveries` project deliveries; viewer 2 holds a receipt on each, and
+    /// every seventh message is also a BCC to the last viewer.
+    fn scaled_mailbox(viewers: i64, deliveries: i64) -> DbConn {
+        use std::fmt::Write as _;
+        let conn = test_conn();
+        let mut sql = String::from(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (1, 'p', '/p', 0);
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) VALUES ",
+        );
+        for id in 1..=viewers + 1 {
+            let separator = if id == 1 { "" } else { ", " };
+            let _ = write!(sql, "{separator}({id}, 1, 'Agent{id}', 't', 't', 0, 0)");
+        }
+        let rows = |sql: &mut String, table: &str, row: &dyn Fn(i64) -> Option<String>| {
+            let mut first = true;
+            for id in 1..=deliveries {
+                if let Some(values) = row(id) {
+                    let _ = write!(sql, "{}{values}", if first { table } else { ", " });
+                    first = false;
+                }
+            }
+            if !first {
+                sql.push(';');
+            }
+        };
+        sql.push(';');
+        rows(
+            &mut sql,
+            "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts, importance) VALUES ",
+            &|id| Some(format!("({id}, 1, 1, 's', '', {id}, 'normal')")),
+        );
+        rows(
+            &mut sql,
+            "INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts) VALUES ",
+            &|id| Some(format!("({id}, 1, 'to', {id})")),
+        );
+        rows(
+            &mut sql,
+            "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts) VALUES ",
+            &|id| Some(format!("({id}, 2, {}, NULL)", id + 1)),
+        );
+        let last = viewers + 1;
+        rows(
+            &mut sql,
+            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts) VALUES ",
+            &|id| (id % 7 == 0).then(|| format!("({id}, {last}, 'bcc', NULL)")),
+        );
+        conn.execute_raw(&sql).unwrap();
+        conn
+    }
+
+    #[test]
+    fn one_delivery_receipt_queries_match_the_incumbent() {
+        let rich = resource_delivery_fixture();
+        // A stale project receipt for a direct (BCC) recipient, and a receipt
+        // with both timestamps.
+        rich.execute_raw(
+            "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (101, 8, 700, 800), (101, 3, 500, 600);",
+        )
+        .unwrap();
+        let scaled = scaled_mailbox(6, 30);
+        for (conn, messages, viewers) in [(&rich, 99..=103, 0..=9), (&scaled, 0..=31, 0..=8)] {
+            for message in messages.clone() {
+                assert_eq!(
+                    report_rows(conn, &delivery_receipt_report_sql(), message),
+                    report_rows(conn, &incumbent_report_sql(), message),
+                    "message {message}"
+                );
+                for viewer in viewers.clone() {
+                    let (sql, params) = visible_receipt_query(viewer, message);
+                    assert_eq!(params, [Value::BigInt(viewer), Value::BigInt(message)]);
+                    assert_eq!(
+                        receipt_rows(conn, &sql, viewer, message),
+                        receipt_rows(conn, &incumbent_receipt_sql(), viewer, message),
+                        "viewer {viewer}, message {message}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Measurement for #436; run with `--ignored --nocapture`. The incumbent
+    /// and the production queries run in the same process, alternating order.
+    #[test]
+    #[ignore = "measurement"]
+    fn measure_one_delivery_receipt_queries() {
+        use std::time::{Duration, Instant};
+        fn median(samples: &mut [Duration]) -> f64 {
+            samples.sort();
+            samples[samples.len() / 2].as_secs_f64() * 1e3
+        }
+        for (viewers, deliveries) in [(2, 32), (127, 32), (2, 512), (127, 512), (127, 2048)] {
+            let conn = scaled_mailbox(viewers, deliveries);
+            let message = deliveries / 2;
+            let receipts = [
+                ("receipt incumbent", incumbent_receipt_sql()),
+                ("receipt production", visible_receipt_sql()),
+            ];
+            let reports = [
+                ("report incumbent", incumbent_report_sql()),
+                ("report production", delivery_receipt_report_sql()),
+            ];
+            let mut samples: Vec<(&str, Vec<Duration>)> = receipts
+                .iter()
+                .chain(reports.iter())
+                .map(|(name, _)| (*name, Vec::new()))
+                .collect();
+            for round in 0..15 {
+                let mut order: Vec<usize> = (0..samples.len()).collect();
+                if round % 2 == 1 {
+                    order.reverse();
+                }
+                for index in order {
+                    let start = Instant::now();
+                    if index < receipts.len() {
+                        // Viewer 3 has no receipt; viewer 2 has one.
+                        receipt_rows(&conn, &receipts[index].1, 3, message);
+                        receipt_rows(&conn, &receipts[index].1, 2, message);
+                    } else {
+                        report_rows(&conn, &reports[index - receipts.len()].1, message);
+                    }
+                    samples[index].1.push(start.elapsed());
+                }
+            }
+            for (name, durations) in &mut samples {
+                eprintln!(
+                    "gh436 viewers={viewers} deliveries={deliveries} {name}: median {:.3} ms",
+                    median(durations)
+                );
+            }
+        }
     }
 }
