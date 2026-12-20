@@ -20337,11 +20337,16 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
         let mut stale_activity_cache = HashMap::new();
 
         // Build the eligibility check: active reservation not already released.
-        // ACTIVE_RESERVATION_PREDICATE already includes the release-ledger
-        // exclusion, so no additional NOT IN clause is needed.
+        // The base row is checked here and the release ledger by its primary
+        // key below. ACTIVE_RESERVATION_PREDICATE spells the ledger exclusion
+        // as `id NOT IN (SELECT reservation_id FROM file_reservation_releases)`,
+        // which the engine evaluates afresh for each id: every id read the
+        // whole ledger, and the writer lock was held for seconds (GH#440).
+        // `reservation_id` is the ledger's INTEGER PRIMARY KEY, so it is never
+        // NULL and the probe excludes exactly the ids NOT IN excludes.
         let mut check_sql = format!(
             "SELECT 1 FROM file_reservations \
-             WHERE id = ? AND ({ACTIVE_RESERVATION_PREDICATE})"
+             WHERE id = ? AND ({ACTIVE_RESERVATION_LEGACY_PREDICATE})"
         );
         if require_unexpired {
             check_sql.push_str(" AND expires_ts > ?");
@@ -20376,6 +20381,7 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
         let update_sql = "UPDATE file_reservations SET released_ts = ? WHERE id = ?";
         let insert_sql = "INSERT OR IGNORE INTO file_reservation_releases (reservation_id, released_ts) \
              VALUES (?, ?)";
+        let ledger_sql = "SELECT 1 FROM file_reservation_releases WHERE reservation_id = ? LIMIT 1";
 
         for id in ids {
             let released_ts = release_marker;
@@ -20426,6 +20432,16 @@ async fn release_reservations_by_ids_with_constraints_and_actor(
                 map_sql_outcome(traw_query(cx, &tracked, &check_sql, &check_params).await)
             );
             if eligible_rows.is_empty() {
+                continue;
+            }
+            let ledger_rows = try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(
+                    traw_query(cx, &tracked, ledger_sql, &[Value::BigInt(*id)]).await
+                )
+            );
+            if !ledger_rows.is_empty() {
                 continue;
             }
             if let Some((guard, candidate)) = stale_candidate {
@@ -37312,6 +37328,134 @@ mod tests {
                 )
                 .expect("select ledger");
             assert!(ledger.is_empty(), "pruned reservation's ledger row is removed");
+        });
+    }
+
+    #[test]
+    fn release_by_ids_honors_ledger_and_legacy_states_with_a_populated_ledger() {
+        // GH#440: the per-ID eligibility check probes the release ledger by
+        // its primary key instead of the predicate's NOT IN subquery. The
+        // releasable set must not change: a ledger-only release, a released
+        // base row and an unknown id are skipped; NULL and the legacy
+        // "not released" sentinels are released. The ledger is populated, as
+        // in a long-lived mailbox.
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (cx, pool, _dir) = setup_test_pool("release_by_ids_populated_ledger.db");
+
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/release-populated-ledger")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let project_id = project.id.expect("project id");
+            let agent = register_agent(
+                &cx, &pool, project_id, "BlueFox", "codex-cli", "gpt-5", Some("holder"),
+                Some("auto"), None,
+            )
+            .await
+            .into_result()
+            .expect("register agent");
+            let agent_id = agent.id.expect("agent id");
+
+            let now = now_micros();
+            let future = now + 3600 * 1_000_000;
+            let earlier = now - 1_000_000;
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("acquire connection");
+            // ids 1..=6 are the cases; 1000.. fill the ledger.
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                 VALUES \
+                 (1, {project_id}, {agent_id}, 'a.rs', 1, 'r', {now}, {future}, NULL), \
+                 (2, {project_id}, {agent_id}, 'b.rs', 1, 'r', {now}, {future}, NULL), \
+                 (3, {project_id}, {agent_id}, 'c.rs', 1, 'r', {now}, {future}, {earlier}), \
+                 (4, {project_id}, {agent_id}, 'd.rs', 1, 'r', {now}, {future}, 0), \
+                 (5, {project_id}, {agent_id}, 'e.rs', 1, 'r', {now}, {future}, 'null'), \
+                 (6, {project_id}, {agent_id}, 'f.rs', 1, 'r', {now}, {future}, ' 0 ')"
+            ))
+            .expect("insert case reservations");
+            let filler: Vec<String> = (1000..1500)
+                .map(|id| {
+                    format!(
+                        "({id}, {project_id}, {agent_id}, 'old/{id}.rs', 0, 'r', {earlier}, {earlier}, {earlier})"
+                    )
+                })
+                .collect();
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservations \
+                 (id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) \
+                 VALUES {}",
+                filler.join(", ")
+            ))
+            .expect("insert filler reservations");
+            let ledger: Vec<String> = (1000..1500)
+                .map(|id| format!("({id}, {earlier})"))
+                .collect();
+            conn.execute_raw(&format!(
+                "INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES {}, (2, {earlier})",
+                ledger.join(", ")
+            ))
+            .expect("insert release ledger");
+            drop(conn);
+
+            let released = release_reservations_by_ids_returning_ids(
+                &cx,
+                &pool,
+                &[1, 2, 3, 4, 5, 6, 1000, 999_999],
+            )
+            .await
+            .into_result()
+            .expect("release by ids");
+            assert_eq!(released, vec![1, 4, 5, 6]);
+
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("reacquire connection");
+            let ledger_ids: Vec<i64> = conn
+                .query_sync(
+                    "SELECT reservation_id FROM file_reservation_releases \
+                     WHERE reservation_id < 1000 ORDER BY reservation_id",
+                    &[],
+                )
+                .expect("select ledger")
+                .iter()
+                .filter_map(|row| row.get_named::<i64>("reservation_id").ok())
+                .collect();
+            assert_eq!(ledger_ids, vec![1, 2, 4, 5, 6]);
+            let ledger_only = conn
+                .query_sync(
+                    "SELECT released_ts FROM file_reservation_releases WHERE reservation_id = 2",
+                    &[],
+                )
+                .expect("select ledger-only release");
+            assert_eq!(
+                ledger_only
+                    .first()
+                    .and_then(|row| row.get_named::<i64>("released_ts").ok()),
+                Some(earlier),
+                "the ledger-only release keeps its own timestamp"
+            );
+            let base_2 = conn
+                .query_sync(
+                    "SELECT released_ts IS NULL AS unset FROM file_reservations WHERE id = 2",
+                    &[],
+                )
+                .expect("select ledger-only base row");
+            assert_eq!(
+                base_2
+                    .first()
+                    .and_then(|row| row.get_named::<i64>("unset").ok()),
+                Some(1),
+                "a skipped id's base row is not written"
+            );
         });
     }
 
