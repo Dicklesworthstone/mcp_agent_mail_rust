@@ -892,7 +892,8 @@ fn product_search_budget_many_project_p95_and_diagnostics() {
     for _ in 0..iterations {
         let pool_c = pool.clone();
         let started = Instant::now();
-        let resp = block_on_with_budget(Budget::new().with_cost_quota(0), move |cx| async move {
+        // The last millisecond of budget; a request with none is refused.
+        let resp = block_on_with_budget(Budget::new().with_cost_quota(1), move |cx| async move {
             let query = SearchQuery {
                 limit: Some(requested_limit),
                 explain: true,

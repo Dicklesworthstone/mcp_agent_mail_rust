@@ -139,7 +139,7 @@ fn assert_live_salvage_preserves_committed_message_retry(cross_project: bool) {
         home_project
     };
     let sender = setup_agent(&pool, home_project, "RedFox");
-    let amber = setup_agent(&pool, delivery_project, "AmberField");
+    let amber = setup_agent(&pool, delivery_project, "AmberForest");
     let blue = setup_agent(&pool, delivery_project, "BlueLake");
     let send = |pool: &DbPool,
                 scope_project: i64,
@@ -191,7 +191,7 @@ fn assert_live_salvage_preserves_committed_message_retry(cross_project: bool) {
         serde_json::from_str(&accepted.recipients_json).unwrap();
     assert_eq!(
         original_envelope["to"],
-        serde_json::json!(["BlueLake", "AmberField"])
+        serde_json::json!(["BlueLake", "AmberForest"])
     );
 
     let source = DbConn::open_file(source_path.display().to_string()).unwrap();
@@ -332,7 +332,7 @@ fn assert_live_salvage_preserves_committed_message_retry(cross_project: bool) {
             .unwrap()
     };
     let mapped_sender = agent_id(mapped_home, "RedFox");
-    let mapped_amber = agent_id(mapped_delivery, "AmberField");
+    let mapped_amber = agent_id(mapped_delivery, "AmberForest");
     let mapped_blue = agent_id(mapped_delivery, "BlueLake");
     assert_ne!(mapped_sender, sender);
     assert_ne!(mapped_amber, amber);
@@ -352,7 +352,7 @@ fn assert_live_salvage_preserves_committed_message_retry(cross_project: bool) {
         serde_json::from_str(&messages[0].get_as::<String>(2).unwrap()).unwrap();
     assert_eq!(
         current_envelope["to"],
-        serde_json::json!(["AmberField", "BlueLake"])
+        serde_json::json!(["AmberForest", "BlueLake"])
     );
     expected["id"] = serde_json::json!(mapped_message);
     expected["project_id"] = serde_json::json!(mapped_delivery);
@@ -1687,14 +1687,11 @@ fn assert_live_salvage_preserves_reservation_retry(released: bool, archived: boo
         .unwrap();
     let slug = identity[0].get_as::<String>(0).unwrap();
     let human_key = identity[0].get_as::<String>(1).unwrap();
-    let generation = source
-        .query_sync(
-            "SELECT generation_id FROM db_identity WHERE singleton = 0",
-            &[],
-        )
-        .unwrap()[0]
-        .get_as::<String>(0)
-        .unwrap();
+    // file_reservation_paths creates the identity here, before it archives a lease.
+    let generation = block_on(|cx| async move { queries::db_generation_id(&cx, live_pool).await })
+        .into_result()
+        .unwrap()
+        .expect("a migrated mailbox has an identity");
     let claim = source
         .query_sync(
             "SELECT result_json, created_ts, expires_ts FROM idempotency_keys \

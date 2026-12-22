@@ -8,7 +8,7 @@
 
 use crate::error::{DbError, DbResult};
 use crate::pool::SyncQuery;
-use crate::turn_queue::{Place, Turn};
+use crate::turn_queue::{Place, SharedLine, SharedLines, SharedTurn, Turn};
 use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -34,9 +34,22 @@ const MAX_GIT_PENDING_BYTES: u64 = 64 * 1024 * 1024;
 const SCHEMA_VERSION: u32 = 1;
 const READ_REVISION_VERSION: u32 = 2;
 const BATCH_ROWS: usize = 256;
+/// Most message IDs in one receipt lookup. The native engine's cost for an
+/// `IN` list grows with its square: 32 keys took 1.2 ms and 500 took 168 ms.
+const RECEIPT_LOOKUP_IDS: usize = 32;
 const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_READ_REVISION_BYTES: u64 = 4096;
-pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+/// Longest a publisher waits for the recovery-state lock, its turn included.
+///
+/// Giving up is not cheap: the caller reports an error or queues a retry, and
+/// that joins the back of the same line. With 2 s here, 59 of 1,037 inbox reads
+/// failed under 60 agents (br-kp1in.13). A send may wait here twice while it
+/// introduces two agents, and that has to fit the 30 s dispatch deadline.
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+/// A hold this long uses up much of every waiter's [`LOCK_TIMEOUT`].
+const LONG_LOCK_HOLD: Duration = Duration::from_secs(1);
+/// Most acknowledgements published in one hold of the lock.
+const MAX_SHARED_RECEIPTS: usize = 32;
 const ERROR_PREFIX: &str = "archive recovery state ";
 const MAX_PENDING_STATE_RECORDS: usize = 32;
 const FOREGROUND_RECEIPT_PAGE_RECORDS: usize = 1_000;
@@ -588,30 +601,48 @@ struct LockedState {
     directory: JournalDirectory,
     lock: File,
     /// Declared after `lock`, so the next in line finds the lock released.
-    _turn: Option<Turn>,
+    turn: Option<Turn>,
+    since: Instant,
+    holder: &'static std::panic::Location<'static>,
+}
+
+impl Drop for LockedState {
+    fn drop(&mut self) {
+        let held = self.since.elapsed();
+        if held >= LONG_LOCK_HOLD {
+            tracing::warn!(
+                held_ms = u64::try_from(held.as_millis()).unwrap_or(u64::MAX),
+                holder = %self.holder,
+                queued = self.turn.is_some(),
+                "recovery-state lock was held for a long time; inbox reads and acknowledgements waited"
+            );
+        }
+    }
 }
 
 impl LockedState {
     /// Take the lock in arrival order among this process's publishers.
+    #[track_caller]
     fn open(root: &Path, create: bool) -> DbResult<Self> {
         let deadline = Instant::now() + LOCK_TIMEOUT;
         let turn =
             crate::turn_queue::recovery_state(root)
                 .wait(Place::Back, LOCK_TIMEOUT, &|| Ok::<(), DbError>(()))?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let state = Self::acquire(root, create, remaining)?.ok_or_else(receipt_publication_busy)?;
-        Ok(Self {
-            _turn: turn,
-            ..state
-        })
+        let mut state =
+            Self::acquire(root, create, remaining)?.ok_or_else(receipt_publication_busy)?;
+        state.turn = turn;
+        Ok(state)
     }
 
     /// Take the lock without a turn: either the caller holds one already, or it
     /// does not wait at all.
+    #[track_caller]
     fn acquire(root: &Path, create: bool, wait: Duration) -> DbResult<Option<Self>> {
         Self::acquire_while(root, create, wait, &|| Ok(()))
     }
 
+    #[track_caller]
     fn acquire_while<E: From<DbError>>(
         root: &Path,
         create: bool,
@@ -647,7 +678,9 @@ impl LockedState {
         Ok(Some(Self {
             directory,
             lock,
-            _turn: None,
+            turn: None,
+            since: Instant::now(),
+            holder: std::panic::Location::caller(),
         }))
     }
 
@@ -1086,6 +1119,121 @@ fn receipt(row: &Row, shared: bool) -> DbResult<ReceiptRecord> {
             .get_named("ack_ts")
             .map_err(|e| state_error("receipt", e))?,
     })
+}
+
+/// One agent's committed receipts for `message_ids`, as [`receipt_select`]
+/// would return them. A receipt without its message, agent or project is left
+/// out, as it is by those joins.
+///
+/// Each table is read by its own key. The native engine scans the joined
+/// tables, so reading one receipt back took 37 ms at 8,000 messages, and this
+/// runs while the caller holds the recovery-state lock (br-kp1in.13).
+fn committed_receipts(
+    conn: &impl SyncQuery,
+    shared: bool,
+    agent_id: i64,
+    message_ids: &[i64],
+) -> DbResult<Vec<ReceiptRecord>> {
+    let table = if shared {
+        "project_mailbox_receipts"
+    } else {
+        "message_recipients"
+    };
+    let ids = std::iter::repeat_n("?", message_ids.len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut params = vec![Value::BigInt(agent_id)];
+    params.extend(message_ids.iter().copied().map(Value::BigInt));
+    let receipts = query(
+        conn,
+        &format!(
+            "SELECT message_id, read_ts, ack_ts FROM {table} \
+             WHERE agent_id = ? AND message_id IN ({ids}) \
+             AND (read_ts IS NOT NULL OR ack_ts IS NOT NULL)"
+        ),
+        &params,
+    )?;
+    if receipts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let agents = query(
+        conn,
+        "SELECT name, project_id FROM agents WHERE id = ?",
+        &params[..1],
+    )?;
+    let Some(row) = agents.first() else {
+        return Ok(Vec::new());
+    };
+    let name: String = row
+        .get_named("name")
+        .map_err(|error| state_error("agent identity", error))?;
+    let agent_project: i64 = row
+        .get_named("project_id")
+        .map_err(|error| state_error("agent identity", error))?;
+    let messages = query(
+        conn,
+        &format!("SELECT id, project_id, created_ts, subject FROM messages WHERE id IN ({ids})"),
+        &params[1..],
+    )?;
+    let read = |error: sqlmodel_core::Error| state_error("receipt", error);
+    let mut sources = BTreeMap::new();
+    for row in &messages {
+        let id: i64 = row.get_named("id").map_err(read)?;
+        let project_id: i64 = row.get_named("project_id").map_err(read)?;
+        let created_ts: i64 = row.get_named("created_ts").map_err(read)?;
+        let subject: String = row.get_named("subject").map_err(read)?;
+        sources.insert(id, (project_id, created_ts, subject));
+    }
+    let project_ids = sources.values().map(|source| source.0);
+    let projects = projects_by_id(conn, project_ids.chain([agent_project]).collect())?;
+    let Some(agent_project) = projects.get(&agent_project) else {
+        return Ok(Vec::new());
+    };
+    let agent = AgentIdentity {
+        id: agent_id,
+        name,
+        project: agent_project.clone(),
+    };
+    let mut records = Vec::with_capacity(receipts.len());
+    for row in &receipts {
+        let message_id: i64 = row.get_named("message_id").map_err(read)?;
+        let Some((project_id, created_ts, subject)) = sources.get(&message_id) else {
+            continue;
+        };
+        let Some(message_project) = projects.get(project_id) else {
+            continue;
+        };
+        records.push(ReceiptRecord {
+            message_id,
+            message_project: message_project.clone(),
+            message_created_ts: *created_ts,
+            message_subject: subject.clone(),
+            agent: agent.clone(),
+            shared,
+            read_ts: row.get_named("read_ts").map_err(read)?,
+            ack_ts: row.get_named("ack_ts").map_err(read)?,
+        });
+    }
+    Ok(records)
+}
+
+fn projects_by_id(
+    conn: &impl SyncQuery,
+    ids: BTreeSet<i64>,
+) -> DbResult<BTreeMap<i64, ProjectIdentity>> {
+    let mut projects = BTreeMap::new();
+    for id in ids {
+        let rows = query(
+            conn,
+            "SELECT id AS project_id, slug AS project_slug, human_key AS project_human_key \
+             FROM projects WHERE id = ?",
+            &[Value::BigInt(id)],
+        )?;
+        if let Some(row) = rows.first() {
+            projects.insert(id, project(row, "")?);
+        }
+    }
+    Ok(projects)
 }
 
 const CONTACT_SELECT: &str = "SELECT l.id, l.status, l.reason, l.created_ts, l.updated_ts, l.expires_ts, \
@@ -3596,18 +3744,76 @@ pub fn persist_receipts(
         return Ok(());
     }
     let state = LockedState::open(root, true)?;
+    publish_committed_receipts(&state, conn, root, &[(agent_id, message_ids)])
+}
+
+/// [`persist_receipts`] for the database at `sqlite_path`, together with other
+/// committed receipts that are waiting for the same lock.
+///
+/// They have all been committed, so whoever holds the lock can reread them.
+/// Each used to take the lock on its own; under 60 agents about eleven of them
+/// were in line at any time (br-kp1in.13).
+pub(crate) fn persist_receipts_with_waiting(
+    conn: &impl SyncQuery,
+    sqlite_path: &str,
+    root: &Path,
+    agent_id: i64,
+    message_ids: &[i64],
+) -> DbResult<()> {
+    static WAITING: LazyLock<SharedLines<(i64, Vec<i64>), ()>> = LazyLock::new(Mutex::default);
+
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    let publishers = crate::turn_queue::recovery_state(root);
+    let line = SharedLine::of(&WAITING, sqlite_path, root);
+    let own = (agent_id, message_ids.to_vec());
+    let waited = line.wait(&publishers, own, LOCK_TIMEOUT, &|| Ok::<(), DbError>(()))?;
+    // `place` stays in scope for as long as this call does its own work.
+    let (_place, turn, deadline) = match waited {
+        SharedTurn::Done(()) => return Ok(()),
+        SharedTurn::Own {
+            place,
+            turn,
+            deadline,
+        } => (place, turn, deadline),
+    };
+    let taken = line.take(turn.as_ref(), MAX_SHARED_RECEIPTS - 1);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    // Released before `turn`, so the next in line finds the lock free.
+    let state =
+        LockedState::acquire(root, true, remaining)?.ok_or_else(receipt_publication_busy)?;
+    if !taken.is_empty() {
+        let receipts: Vec<_> = std::iter::once((agent_id, message_ids))
+            .chain(taken.works().map(|(agent_id, ids)| (*agent_id, &**ids)))
+            .collect();
+        match publish_committed_receipts(&state, conn, root, &receipts) {
+            Ok(()) => {
+                taken.settle(std::iter::repeat(()));
+                return Ok(());
+            }
+            // It may concern only one of them, and must not reach the others.
+            Err(error) => tracing::debug!(
+                requests = receipts.len(),
+                %error,
+                "shared receipt publication refused; publishing each request on its own"
+            ),
+        }
+    }
+    drop(taken);
+    publish_committed_receipts(&state, conn, root, &[(agent_id, message_ids)])
+}
+
+fn publish_committed_receipts(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    receipts: &[(i64, &[i64])],
+) -> DbResult<()> {
     let generation = ensure_generation(conn)?;
-    let publication = begin_read_revision(&state, &generation)?;
-    finish_read_revision(&state, conn, root, &generation, publication, |revision| {
-        let change = write_receipts(
-            &state,
-            conn,
-            root,
-            &generation,
-            revision,
-            agent_id,
-            message_ids,
-        )?;
+    let publication = begin_read_revision(state, &generation)?;
+    finish_read_revision(state, conn, root, &generation, publication, |revision| {
+        let change = write_all_receipts(state, conn, root, &generation, revision, receipts)?;
         Ok(((), change))
     })
 }
@@ -3656,8 +3862,8 @@ pub(crate) fn receipt_publication_error(error: DbError) -> DbError {
 pub(crate) struct ReceiptPublication<'a> {
     root: &'a Path,
     generation: String,
-    agent_id: i64,
-    message_ids: &'a [i64],
+    /// Each agent's message IDs, in the order they are published.
+    receipts: Vec<(i64, &'a [i64])>,
 }
 
 impl<'a> ReceiptPublication<'a> {
@@ -3667,11 +3873,19 @@ impl<'a> ReceiptPublication<'a> {
         agent_id: i64,
         message_ids: &'a [i64],
     ) -> DbResult<Self> {
+        Self::prepare_shared(conn, root, vec![(agent_id, message_ids)])
+    }
+
+    /// Publish the receipts of several requests that share one transaction.
+    pub(crate) fn prepare_shared(
+        conn: &impl SyncQuery,
+        root: &'a Path,
+        receipts: Vec<(i64, &'a [i64])>,
+    ) -> DbResult<Self> {
         Ok(Self {
             root,
             generation: ensure_generation(conn)?,
-            agent_id,
-            message_ids,
+            receipts,
         })
     }
 
@@ -3732,20 +3946,46 @@ impl<'a> ReceiptPublication<'a> {
             &self.generation,
             publication,
             |revision| {
-                let change = write_receipts(
+                let change = write_all_receipts(
                     &state,
                     conn,
                     self.root,
                     &self.generation,
                     revision,
-                    self.agent_id,
-                    self.message_ids,
+                    &self.receipts,
                 )?;
                 Ok((value, change))
             },
         )
         .map_err(crate::sync::ReceiptWriteError::from)
     }
+}
+
+/// Write each agent's receipts for the given message IDs, in order.
+fn write_all_receipts(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    generation: &str,
+    revision: &mut ReadRevision,
+    receipts: &[(i64, &[i64])],
+) -> DbResult<PublicationChange> {
+    let mut change = PublicationChange::Unchanged;
+    for &(agent_id, message_ids) in receipts {
+        let written = write_receipts(
+            state,
+            conn,
+            root,
+            generation,
+            revision,
+            agent_id,
+            message_ids,
+        )?;
+        if written == PublicationChange::MayHaveChanged {
+            change = written;
+        }
+    }
+    Ok(change)
 }
 
 fn write_receipts(
@@ -3761,25 +4001,15 @@ fn write_receipts(
     let wrote = crate::sync::with_read_snapshot(conn, || {
         let mut wrote = false;
         for shared in [false, true] {
-            for ids in message_ids.chunks(BATCH_ROWS) {
-                let placeholders = std::iter::repeat_n("?", ids.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let sql = format!(
-                    "{} WHERE r.agent_id = ? AND r.message_id IN ({placeholders}) \
-                     AND (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL)",
-                    receipt_select(shared),
-                );
-                let mut params = vec![Value::BigInt(agent_id)];
-                params.extend(ids.iter().copied().map(Value::BigInt));
-                for row in query(conn, &sql, &params)? {
+            for ids in message_ids.chunks(RECEIPT_LOOKUP_IDS) {
+                for receipt in committed_receipts(conn, shared, agent_id, ids)? {
                     wrote |= write_record(
                         state,
                         root,
                         &directory,
                         generation,
                         revision,
-                        RecoveryRecord::Receipt(receipt(&row, shared)?),
+                        RecoveryRecord::Receipt(receipt),
                     )?;
                 }
             }
@@ -4335,6 +4565,7 @@ mod tests {
             ) || migration.id.starts_with("v38_trg_recovery_")
                 || migration.id.starts_with("v41_trg_recovery_product")
                 || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_LOOKUP_MIGRATION
             {
                 for sql in crate::schema::migration_sql_statements(&migration) {
                     conn.execute_raw(sql).unwrap();
@@ -5589,6 +5820,94 @@ mod tests {
         assert!(witness.matches_manifest(&manifest));
         assert!(witness.matches_inventory(&inventory));
         inventory
+    }
+
+    #[test]
+    fn receipts_read_by_key_are_the_ones_the_join_returns() {
+        fn check(conn: &impl SyncQuery) {
+            populate_database(conn);
+            // Beside the two receipts already there: one unread, one for a
+            // message from another project, one whose message is gone and one
+            // whose message has lost its project, in both tables; then an
+            // agent without a project and one that is gone.
+            conn.execute_raw(
+                "INSERT INTO messages(id, project_id, created_ts, subject) VALUES \
+                 (60, 19, 300, 'unread'), (61, 7, 400, 'from elsewhere'), (62, 99, 500, 'no project'); \
+                 INSERT INTO agents VALUES (31, 99, 'GrayOwl'); \
+                 INSERT INTO message_recipients VALUES (60, 29, NULL, NULL), (61, 29, 5, 6), \
+                 (62, 29, 7, NULL), (63, 29, 8, NULL), (41, 31, 9, NULL), (41, 33, 9, NULL); \
+                 INSERT INTO project_mailbox_receipts VALUES (60, 29, NULL, NULL), (61, 29, NULL, 6), \
+                 (62, 29, 7, NULL), (63, 29, 8, NULL), (52, 31, 9, NULL), (52, 33, 9, NULL)",
+            )
+            .unwrap();
+            let ids = [41, 52, 60, 61, 62, 63, 64];
+            let list = ids.map(|id| id.to_string()).join(",");
+            for shared in [false, true] {
+                for (agent_id, count) in [(29, 2), (31, 0), (33, 0)] {
+                    let mut by_key = committed_receipts(conn, shared, agent_id, &ids).unwrap();
+                    by_key.sort_by_key(|receipt| receipt.message_id);
+                    let joined = query(
+                        conn,
+                        &format!(
+                            "{} WHERE r.agent_id = {agent_id} AND r.message_id IN ({list}) \
+                             AND (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
+                             ORDER BY r.message_id",
+                            receipt_select(shared)
+                        ),
+                        &[],
+                    )
+                    .unwrap()
+                    .iter()
+                    .map(|row| receipt(row, shared).unwrap())
+                    .collect::<Vec<_>>();
+                    assert_eq!(by_key, joined, "shared={shared}, agent {agent_id}");
+                    assert_eq!(by_key.len(), count, "shared={shared}, agent {agent_id}");
+                }
+            }
+        }
+        check(&crate::CanonicalDbConn::open_memory().unwrap());
+        check(&crate::DbConn::open_memory().unwrap());
+    }
+
+    #[test]
+    fn a_publication_longer_than_one_lookup_records_every_receipt() {
+        fn check(conn: &impl SyncQuery) {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            populate_database(conn);
+            install_pending_state_schema(conn);
+            ensure_checkpoint(conn, root).unwrap();
+            let ids = (100_i64..)
+                .take(2 * RECEIPT_LOOKUP_IDS + 1)
+                .collect::<Vec<_>>();
+            for id in &ids {
+                conn.execute_raw(&format!(
+                    "INSERT INTO messages(id, project_id, created_ts, subject) \
+                     VALUES ({id}, 19, {id}, 'one of many'); \
+                     INSERT INTO message_recipients VALUES ({id}, 29, {id}, NULL)"
+                ))
+                .unwrap();
+            }
+
+            persist_receipts(conn, root, 29, &ids).unwrap();
+
+            let mut published = records(root)
+                .1
+                .iter()
+                .filter_map(|record| match record {
+                    RecoveryRecord::Receipt(receipt) if receipt.message_id >= 100 => {
+                        assert_eq!(receipt.read_ts, Some(receipt.message_id));
+                        Some(receipt.message_id)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            published.sort_unstable();
+            assert_eq!(published, ids);
+        }
+
+        check(&crate::CanonicalDbConn::open_memory().unwrap());
+        check(&crate::DbConn::open_memory().unwrap());
     }
 
     #[test]

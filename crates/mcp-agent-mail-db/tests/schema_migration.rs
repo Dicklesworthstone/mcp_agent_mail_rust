@@ -1261,7 +1261,6 @@ fn all_expected_indexes_exist() {
         "idx_messages_thread_id",
         "idx_messages_importance",
         "idx_messages_created_ts",
-        "idx_message_recipients_agent",
         "idx_message_recipients_agent_message",
         "idx_file_reservations_project_released_expires",
         "idx_file_reservations_project_agent_released",
@@ -1277,6 +1276,10 @@ fn all_expected_indexes_exist() {
             "missing v1 index '{idx}' in {index_names:?}"
         );
     }
+
+    // v44 drops it: with this index present, the runtime engine reads every
+    // recipient row of an agent to update one of them (br-kp1in.13).
+    assert!(!index_names.contains(&"idx_message_recipients_agent".to_string()));
 
     // v4 composite indexes
     let v4_indexes = [

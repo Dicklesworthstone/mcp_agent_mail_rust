@@ -1006,6 +1006,7 @@ mod tests {
         for migration in crate::schema::schema_migrations_base() {
             if migration.id.starts_with("v38_trg_recovery_")
                 || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_LOOKUP_MIGRATION
             {
                 for sql in crate::schema::migration_sql_statements(&migration) {
                     source.execute_raw(sql).unwrap();
@@ -1672,6 +1673,70 @@ mod tests {
             };
             assert!(refusal.to_string().contains(expected), "{refusal}");
             assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        }
+    }
+
+    /// One lost profile used to make the whole archive unrecoverable: mail that
+    /// named the agent created it under a new number, which the checkpoint then
+    /// refused, with or without `--allow-state-loss`.
+    #[test]
+    fn a_lost_profile_keeps_its_agents_number_and_needs_explicit_acceptance() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("archive");
+        archive(&root);
+        let source = directory.path().join("original.sqlite3");
+        crate::reconstruct::reconstruct_from_archive(&source, &root).unwrap();
+        let conn = CanonicalDbConn::open_file(source.to_str().unwrap()).unwrap();
+        checkpoint_cursor(&conn, &root).unwrap();
+        crate::recovery_state::ensure_checkpoint(&conn, &root).unwrap();
+        drop(conn);
+
+        let profile = root.join("projects/project/agents/Bob/profile.json");
+        let aside = directory.path().join("lost-profile.json");
+        for (case, contents) in [
+            ("complete", None),
+            ("missing", Some(None)),
+            ("damaged", Some(Some("{\"name\":\"Bo"))),
+        ] {
+            if let Some(replacement) = contents {
+                std::fs::copy(&profile, &aside).unwrap();
+                std::fs::remove_file(&profile).unwrap();
+                if let Some(replacement) = replacement {
+                    std::fs::write(&profile, replacement).unwrap();
+                }
+            }
+            let rebuilt = directory.path().join(format!("{case}.sqlite3"));
+            let stats = crate::reconstruct::reconstruct_from_archive(&rebuilt, &root)
+                .unwrap_or_else(|error| panic!("{case}: the archive must stay readable: {error}"));
+            let conn = CanonicalDbConn::open_file(rebuilt.to_str().unwrap()).unwrap();
+            let bob = conn
+                .query_sync(
+                    "SELECT a.id, a.program FROM agents a \
+                     JOIN message_recipients r ON r.agent_id = a.id \
+                     WHERE a.name = 'Bob' AND r.message_id = 4000",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(bob.len(), 1, "{case}");
+            assert_eq!(bob[0].get_named::<i64>("id").unwrap(), 121, "{case}");
+            let program = bob[0].get_named::<String>("program").unwrap();
+            if contents.is_none() {
+                assert_eq!(program, "test");
+                assert_eq!(stats.recorded_agents_without_profile, 0);
+                stats
+                    .require_recovery_state()
+                    .expect("a complete archive recovers by itself");
+                continue;
+            }
+            assert_eq!(program, "unknown", "{case}");
+            assert_eq!(stats.recorded_agents_without_profile, 1, "{case}");
+            let refusal = stats
+                .require_recovery_state()
+                .expect_err("lost settings need an operator's acceptance")
+                .to_string();
+            assert!(refusal.contains("archived profile is missing"), "{refusal}");
+            assert!(refusal.contains("--allow-state-loss"), "{refusal}");
+            std::fs::copy(&aside, &profile).unwrap();
         }
     }
 

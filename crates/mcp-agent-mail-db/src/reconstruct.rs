@@ -31,7 +31,7 @@ use crate::schema;
 use serde::Serialize;
 use sqlmodel_core::{Error as SqlError, Value};
 use sqlmodel_schema::Migration;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 type DbConn = crate::CanonicalDbConn;
@@ -688,6 +688,10 @@ pub struct ReconstructStats {
     /// the salvage source and was replaced with a placeholder agent so the
     /// message content survives (the #113 "unknown-agent" doctrine).
     pub salvaged_placeholder_senders: usize,
+    /// Number of agents that recovery records and archived mail both name but
+    /// whose profile is missing or unreadable. They keep their number; their
+    /// settings fall back to defaults.
+    pub recorded_agents_without_profile: usize,
     /// Number of archive files that failed to parse (skipped).
     pub parse_errors: usize,
     /// Human-readable warnings collected during reconstruction. Itemization
@@ -837,6 +841,7 @@ impl ReconstructStats {
                 !self.recovery_checkpoint_present
                     || !self.recovery_checkpoint_complete
                     || self.delivery_cursor_reset_floor.is_none()
+                    || self.recorded_agents_without_profile != 0
             }
             ReconstructionSalvage::Incomplete => true,
         }
@@ -880,6 +885,9 @@ impl ReconstructStats {
             {
                 if self.delivery_cursor_reset_floor.is_none() {
                     risks.push("issued inbox delivery cursors and sequence continuity (no archived cursor ceiling)");
+                }
+                if self.recorded_agents_without_profile != 0 {
+                    risks.push("settings of agents whose archived profile is missing (program, model, contact policy, retirement)");
                 }
                 return risks;
             }
@@ -2162,6 +2170,13 @@ fn reconstruct_from_archive_impl(
                 )?;
             }
         }
+        let without_profile = insert_recorded_agents_without_profile(
+            &conn,
+            &identity_ids,
+            &recorded_project_ids,
+            &mut agent_ids,
+            &stats,
+        )?;
 
         for (slug, project_path) in &project_dirs {
             let pid = query_last_insert_or_existing_id(&conn, "projects", "slug", slug)?;
@@ -2229,6 +2244,7 @@ fn reconstruct_from_archive_impl(
         // Validate only after every canonical and deferred identity is settled,
         // before any reconstructed metadata becomes durable authority.
         invalidate_unresolved_archive_reply_parents(&conn, &mut stats)?;
+        settle_recorded_agents_without_profile(&conn, &without_profile, &mut stats)?;
 
         if replay_recovery_state {
             restore_archived_coordination_state(
@@ -7823,6 +7839,8 @@ struct ArchivedIdentityIds {
     checkpoint_manifest: Option<crate::recovery_state::Manifest>,
     projects: HashMap<String, crate::recovery_state::ProjectIdentity>,
     agents: HashMap<(i64, String), i64>,
+    /// `agents` is keyed by lowercase name; this keeps the recorded spelling.
+    agent_names: HashMap<i64, String>,
     project_owners: HashMap<i64, String>,
     agent_owners: HashMap<i64, (i64, String)>,
     products: HashMap<i64, crate::recovery_state::ProductRecord>,
@@ -7901,6 +7919,7 @@ impl ArchivedIdentityIds {
         }
         self.agent_owners.insert(agent.id, key.clone());
         self.agents.insert(key, agent.id);
+        self.agent_names.insert(agent.id, agent.name);
         Ok(())
     }
 
@@ -8047,6 +8066,78 @@ fn reserve_archived_identity_ids(
         .map_err(|error| DbError::Sqlite(format!("reserve archived {table} ids: {error}")))?;
     }
     Ok(project_ids)
+}
+
+/// Insert a placeholder, under its recorded number, for every recorded agent
+/// whose profile did not load. Mail that names the agent would otherwise create
+/// one under a new number, which contradicts the checkpoint and makes the whole
+/// archive unrecoverable.
+fn insert_recorded_agents_without_profile(
+    conn: &DbConn,
+    identities: &ArchivedIdentityIds,
+    project_ids: &HashMap<String, i64>,
+    agent_ids: &mut HashMap<(i64, String), i64>,
+    stats: &ReconstructStats,
+) -> DbResult<BTreeMap<i64, String>> {
+    let mut placeholders = BTreeMap::new();
+    let now = crate::now_micros();
+    for ((project_id, _), id) in &identities.agents {
+        if stats.archived_profile_agent_ids.contains(id)
+            || !project_ids.values().any(|known| known == project_id)
+        {
+            continue;
+        }
+        let Some(name) = identities.agent_names.get(id) else {
+            continue;
+        };
+        conn.execute_sync(
+            "INSERT INTO agents \
+             (id, project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy) \
+             VALUES (?, ?, ?, 'unknown', 'unknown', '', ?, ?, 'auto', 'auto')",
+            &[
+                Value::BigInt(*id),
+                Value::BigInt(*project_id),
+                Value::Text(name.clone()),
+                Value::BigInt(now),
+                Value::BigInt(now),
+            ],
+        )
+        .map_err(|error| DbError::Sqlite(format!("insert recorded agent {name}: {error}")))?;
+        agent_ids.insert((*project_id, name.clone()), *id);
+        placeholders.insert(*id, name.clone());
+    }
+    Ok(placeholders)
+}
+
+/// Count the placeholders that recovered mail or reservations use, and drop the
+/// rest: nothing but the checkpoint vouches for those, and replaying it must
+/// still refuse an identity the archive has lost entirely.
+fn settle_recorded_agents_without_profile(
+    conn: &DbConn,
+    placeholders: &BTreeMap<i64, String>,
+    stats: &mut ReconstructStats,
+) -> DbResult<()> {
+    for (id, name) in placeholders {
+        let used = conn
+            .query_sync(
+                "SELECT 1 WHERE EXISTS (SELECT 1 FROM messages WHERE sender_id = ?) \
+                 OR EXISTS (SELECT 1 FROM message_recipients WHERE agent_id = ?) \
+                 OR EXISTS (SELECT 1 FROM file_reservations WHERE agent_id = ?)",
+                &[Value::BigInt(*id), Value::BigInt(*id), Value::BigInt(*id)],
+            )
+            .map_err(|error| DbError::Sqlite(format!("inspect recorded agent {name}: {error}")))?;
+        if used.is_empty() {
+            conn.execute_sync("DELETE FROM agents WHERE id = ?", &[Value::BigInt(*id)])
+                .map_err(|error| DbError::Sqlite(format!("drop unused agent {name}: {error}")))?;
+            continue;
+        }
+        stats.recorded_agents_without_profile += 1;
+        stats.push_warning(format!(
+            "Agent {name:?} (id {id}) has no readable archived profile; its mail and number are kept, \
+             but its program, model, contact policy and retirement fall back to defaults"
+        ));
+    }
+    Ok(())
 }
 
 /// Load canonical `human_key` from `project.json` when available.
@@ -11445,6 +11536,7 @@ mod tests {
             salvaged_reservation_releases: 0,
             salvaged_rows_skipped_unmapped: 0,
             salvaged_placeholder_senders: 0,
+            recorded_agents_without_profile: 0,
             parse_errors: 3,
             warnings: vec![],
             suppressed_warnings: 0,
@@ -17210,6 +17302,7 @@ archive body
         for migration in crate::schema::schema_migrations_base() {
             if migration.id.starts_with("v38_trg_recovery_")
                 || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_LOOKUP_MIGRATION
             {
                 for sql in crate::schema::migration_sql_statements(&migration) {
                     source.execute_raw(sql).unwrap();

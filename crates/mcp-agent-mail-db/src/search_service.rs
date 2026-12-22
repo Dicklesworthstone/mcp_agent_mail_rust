@@ -11967,6 +11967,7 @@ mod tests {
             let (_root, pool, _) = query_hint_mailbox(&cx).await;
             let options = SearchOptions::default();
             let unscoped = SearchQuery {
+                text: "commonmail".to_string(),
                 ranking: RankingMode::Recency,
                 ..Default::default()
             };
