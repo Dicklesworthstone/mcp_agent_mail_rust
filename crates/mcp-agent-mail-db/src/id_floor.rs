@@ -850,7 +850,8 @@ pub fn advance_messages_id_floor(
     conn: &SqliteConnection,
     archive_max_id: Option<i64>,
 ) -> DbResult<Option<i64>> {
-    advance_messages_id_floor_with(
+    advance_id_floor_with(
+        "messages",
         archive_max_id,
         |sql, params| {
             conn.query_sync(sql, params)
@@ -866,7 +867,8 @@ pub(crate) fn advance_messages_id_floor_franken(
     conn: &crate::DbConn,
     archive_max_id: Option<i64>,
 ) -> DbResult<Option<i64>> {
-    advance_messages_id_floor_with(
+    advance_id_floor_with(
+        "messages",
         archive_max_id,
         |sql, params| {
             conn.query_sync(sql, params)
@@ -876,7 +878,83 @@ pub(crate) fn advance_messages_id_floor_franken(
     )
 }
 
-fn advance_messages_id_floor_with<Q, E>(
+/// Highest reservation id that the archive holds for database `generation`.
+///
+/// A database that lost its newest commits, or an older copy put back under a
+/// newer archive, keeps its generation and would issue these ids again. The
+/// archive then refuses each one, because it holds that id for another
+/// reservation (GH#441). Artifacts of other generations have other names and
+/// cannot collide. The name carries both numbers, so no file is opened.
+///
+/// Only real directories count: publication refuses symlinked ones.
+///
+/// # Errors
+///
+/// Returns an error when an existing directory cannot be listed.
+pub fn max_reservation_id_in_archive(
+    storage_root: &Path,
+    generation: &str,
+) -> DbResult<Option<i64>> {
+    fn failed(path: &Path, error: &std::io::Error) -> DbError {
+        DbError::Internal(format!(
+            "reservation id archive scan: {}: {error}",
+            path.display()
+        ))
+    }
+    fn list(path: &Path) -> DbResult<Option<std::fs::ReadDir>> {
+        match std::fs::symlink_metadata(path) {
+            Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path).map(Some),
+            Ok(_) => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+        .map_err(|error| failed(path, &error))
+    }
+
+    let mut highest: Option<i64> = None;
+    let projects = storage_root.join("projects");
+    for project in list(&projects)?.into_iter().flatten() {
+        let project = project.map_err(|error| failed(&projects, &error))?.path();
+        // A stray file or symlink beside the projects holds no reservations.
+        if !std::fs::symlink_metadata(&project).is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let reservations = project.join("file_reservations");
+        for artifact in list(&reservations)?.into_iter().flatten() {
+            let id = artifact
+                .map_err(|error| failed(&reservations, &error))?
+                .file_name()
+                .to_str()
+                .and_then(
+                    mcp_agent_mail_core::reservation_artifact::parse_reservation_artifact_filename,
+                )
+                .filter(|parsed| parsed.generation.as_deref() == Some(generation))
+                .map(|parsed| parsed.id);
+            highest = highest.max(id);
+        }
+    }
+    Ok(highest)
+}
+
+/// Advance the live `file_reservations` allocator, as
+/// [`advance_messages_id_floor_franken`] does for messages.
+pub(crate) fn advance_reservations_id_floor_franken(
+    conn: &crate::DbConn,
+    archive_max_id: Option<i64>,
+) -> DbResult<Option<i64>> {
+    advance_id_floor_with(
+        "file_reservations",
+        archive_max_id,
+        |sql, params| {
+            conn.query_sync(sql, params)
+                .map_err(|error| error.to_string())
+        },
+        |sql| conn.execute_raw(sql).map_err(|error| error.to_string()),
+    )
+}
+
+fn advance_id_floor_with<Q, E>(
+    table: &'static str,
     archive_max_id: Option<i64>,
     query: Q,
     execute_raw: E,
@@ -901,8 +979,11 @@ where
         .map_err(|e| DbError::Sqlite(format!("id_floor: begin allocator repair: {e}")))?;
 
     let repair_result = (|| -> DbResult<Option<(i64, i64, i64, i64)>> {
-        let db_rows = query("SELECT COALESCE(MAX(id), 0) AS max_id FROM messages", &[])
-            .map_err(|e| DbError::Sqlite(format!("id_floor: read MAX(id): {e}")))?;
+        let db_rows = query(
+            &format!("SELECT COALESCE(MAX(id), 0) AS max_id FROM {table}"),
+            &[],
+        )
+        .map_err(|e| DbError::Sqlite(format!("id_floor: read MAX(id): {e}")))?;
         let db_max_id = db_rows
             .first()
             .ok_or_else(|| DbError::Sqlite("id_floor: MAX(id) returned no row".to_string()))?
@@ -910,8 +991,10 @@ where
             .map_err(|e| DbError::Sqlite(format!("id_floor: decode MAX(id): {e}")))?;
 
         let seq_rows = query(
-            "SELECT COUNT(*) AS row_count, COALESCE(MAX(seq), 0) AS seq \
-             FROM sqlite_sequence WHERE name = 'messages'",
+            &format!(
+                "SELECT COUNT(*) AS row_count, COALESCE(MAX(seq), 0) AS seq \
+                 FROM sqlite_sequence WHERE name = '{table}'"
+            ),
             &[],
         )
         .map_err(|e| DbError::Sqlite(format!("id_floor: read sqlite_sequence: {e}")))?;
@@ -939,28 +1022,30 @@ where
             "UPDATE sqlite_sequence \
                 SET seq = (SELECT MAX(CASE WHEN seq > {desired_floor} \
                                            THEN seq ELSE {desired_floor} END) \
-                             FROM sqlite_sequence WHERE name = 'messages') \
-              WHERE name = 'messages'; \
+                             FROM sqlite_sequence WHERE name = '{table}') \
+              WHERE name = '{table}'; \
              DELETE FROM sqlite_sequence \
-              WHERE name = 'messages' \
+              WHERE name = '{table}' \
                 AND rowid <> (SELECT MIN(rowid) FROM sqlite_sequence \
-                               WHERE name = 'messages'); \
+                               WHERE name = '{table}'); \
              INSERT INTO sqlite_sequence (name, seq) \
-                  SELECT 'messages', {desired_floor} \
+                  SELECT '{table}', {desired_floor} \
                    WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence \
-                                      WHERE name = 'messages'); \
+                                      WHERE name = '{table}'); \
              UPDATE sqlite_sequence \
                 SET seq = CASE WHEN seq < {desired_floor} \
                                THEN {desired_floor} ELSE seq END \
-              WHERE name = 'messages';"
+              WHERE name = '{table}';"
         );
         execute_raw(&repair_sql).map_err(|error| {
             DbError::Sqlite(format!("id_floor: repair/advance sqlite_sequence: {error}"))
         })?;
 
         let persisted_rows = query(
-            "SELECT COUNT(*) AS row_count, COALESCE(MAX(seq), 0) AS seq \
-             FROM sqlite_sequence WHERE name = 'messages'",
+            &format!(
+                "SELECT COUNT(*) AS row_count, COALESCE(MAX(seq), 0) AS seq \
+                 FROM sqlite_sequence WHERE name = '{table}'"
+            ),
             &[],
         )
         .map_err(|e| DbError::Sqlite(format!("id_floor: verify sqlite_sequence repair: {e}")))?;
@@ -1011,12 +1096,13 @@ where
         return Ok(None);
     };
     tracing::warn!(
+        table,
         archive_max,
         db_max_id,
         previous_seq = seq_value,
         previous_sequence_rows = seq_row_count,
         new_seq = persisted_floor,
-        "repaired or advanced the messages id allocator; subsequent INSERTs will remain strictly above the durable database/archive floor (mcp_agent_mail#160)"
+        "repaired or advanced an id allocator; subsequent INSERTs will remain strictly above the durable database/archive floor (mcp_agent_mail#160, GH#441)"
     );
     Ok(Some(persisted_floor))
 }
@@ -2242,7 +2328,8 @@ mod tests {
         let newer = SqliteConnection::open_file(db.to_string_lossy().as_ref()).unwrap();
         let injected = std::cell::Cell::new(false);
 
-        let result = advance_messages_id_floor_with(
+        let result = advance_id_floor_with(
+            "messages",
             Some(25),
             |sql, params| {
                 conn.query_sync(sql, params)
@@ -2291,7 +2378,8 @@ mod tests {
         let newer = SqliteConnection::open_file(db.to_string_lossy().as_ref()).unwrap();
         let injected = std::cell::Cell::new(false);
 
-        let result = advance_messages_id_floor_with(
+        let result = advance_id_floor_with(
+            "messages",
             Some(25),
             |sql, params| {
                 conn.query_sync(sql, params)
@@ -2379,7 +2467,8 @@ mod tests {
         )
         .unwrap();
 
-        let error = advance_messages_id_floor_with(
+        let error = advance_id_floor_with(
+            "messages",
             Some(25),
             |sql, params| {
                 conn.query_sync(sql, params)
