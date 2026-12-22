@@ -171,6 +171,12 @@ Example exchange between two agents coordinating a refactor:
 
 No human relay needed. Agents negotiate file ownership, flag breaking changes in real time, and hand off work through structured, threaded messages stored in Git.
 
+### Companion skill
+
+The [agent-mail skill](https://jeffreys-skills.md/skills/agent-mail?utm_source=github&utm_campaign=mcp_agent_mail_rust) on Jeffrey's Skills.md teaches Claude Code, Codex and other coding
+agents to coordinate through Agent Mail: file reservations, messages, inboxes and threads.
+It needs a paid subscription; Agent Mail works without it.
+
 ---
 
 ## Why This Exists
