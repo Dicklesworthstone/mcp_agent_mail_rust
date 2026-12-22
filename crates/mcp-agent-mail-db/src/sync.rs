@@ -9,6 +9,7 @@ use crate::error::DbError;
 use crate::models::MessageRow;
 use crate::queries::{InboxRow, UNKNOWN_SENDER_DISPLAY};
 use crate::recovery_state::ReceiptPublication;
+use crate::turn_queue::{Place, SQLITE_WRITER_WAIT, Turn};
 use sqlmodel_core::Value;
 
 pub(crate) mod inbox;
@@ -476,6 +477,15 @@ pub(crate) fn retry_receipt_archive_contention<T>(
     mut attempt: impl FnMut() -> Result<T, ReceiptWriteError>,
 ) -> Result<T, ReceiptWriteError> {
     let deadline = std::time::Instant::now() + crate::recovery_state::LOCK_TIMEOUT;
+    // Keep other receipts of this process out from before the transaction until
+    // its publication is sealed. Without this, four in five contended receipts
+    // found the lock taken again at commit and threw their work away.
+    let _turn = match publication {
+        Some(publication) => {
+            publication.wait_for_turn(crate::recovery_state::LOCK_TIMEOUT, checkpoint)?
+        }
+        None => None,
+    };
     loop {
         let result = attempt();
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -2041,7 +2051,7 @@ fn mark_messages_read_batch_sync_conn_with_checkpoint(
     unique_message_ids.dedup();
     let read_ts = crate::now_micros();
 
-    let transaction = SyncWriteTransaction::begin(conn)?;
+    let transaction = SyncWriteTransaction::begin_receipts(conn, "read receipt transaction")?;
 
     let result = (|| -> Result<Vec<i64>, ReceiptWriteError> {
         // BEGIN may have waited behind another writer after the request died.
@@ -2174,7 +2184,7 @@ fn mark_inbox_read_batch_sync_conn(
     shared_ids.sort_unstable();
     shared_ids.dedup();
     let read_ts = crate::now_micros();
-    let transaction = SyncWriteTransaction::begin(conn)?;
+    let transaction = SyncWriteTransaction::begin_receipts(conn, "inbox receipt transaction")?;
     let result = (|| {
         checkpoint()?;
         // Capture both observations before either lane can invoke triggers.
@@ -2322,6 +2332,8 @@ pub(crate) struct SyncWriteTransaction<'a> {
     conn: &'a DbConn,
     active: bool,
     failure_context: &'static str,
+    /// Given up after COMMIT, or after the ROLLBACK in `drop`.
+    writer_turn: Option<Turn>,
 }
 
 impl<'a> SyncWriteTransaction<'a> {
@@ -2333,12 +2345,34 @@ impl<'a> SyncWriteTransaction<'a> {
         conn: &'a DbConn,
         failure_context: &'static str,
     ) -> Result<Self, DbError> {
+        Self::begin_at(conn, failure_context, Place::Back)
+    }
+
+    /// Begin a receipt transaction next in line: its publication turn keeps
+    /// every other receipt waiting until this one has committed.
+    pub(crate) fn begin_receipts(
+        conn: &'a DbConn,
+        failure_context: &'static str,
+    ) -> Result<Self, DbError> {
+        Self::begin_at(conn, failure_context, Place::Front)
+    }
+
+    fn begin_at(
+        conn: &'a DbConn,
+        failure_context: &'static str,
+        place: Place,
+    ) -> Result<Self, DbError> {
+        let writer_turn = match crate::turn_queue::sqlite_writer(conn.path()) {
+            Some(queue) => queue.wait(place, SQLITE_WRITER_WAIT, &|| Ok::<(), DbError>(()))?,
+            None => None,
+        };
         conn.execute_sync("BEGIN IMMEDIATE", &[])
             .map_err(|e| DbError::Sqlite(e.to_string()))?;
         Ok(Self {
             conn,
             active: true,
             failure_context,
+            writer_turn,
         })
     }
 
@@ -2387,6 +2421,8 @@ impl<'a> SyncWriteTransaction<'a> {
             .execute_sync("COMMIT", &[])
             .map_err(|error| DbError::Sqlite(error.to_string()))?;
         self.active = false;
+        // A receipt goes on to its archive publication, which needs no writer.
+        drop(self.writer_turn.take());
         Ok(())
     }
 
@@ -7076,6 +7112,63 @@ mod tests {
             .unwrap();
             recovered.sort_unstable();
             assert_eq!(recovered, ids);
+        });
+    }
+
+    /// A receipt that arrives during another publication waits for its turn
+    /// first, so its transaction runs once instead of being thrown away at
+    /// commit and run again.
+    #[test]
+    fn contended_receipt_runs_its_transaction_once() {
+        write_failure_fixture(|conn, _, recipient, first, second| {
+            let root = tempfile::tempdir().unwrap();
+            crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
+            let queue = crate::turn_queue::recovery_state(root.path());
+            let turn = queue
+                .wait(Place::Back, SQLITE_WRITER_WAIT, &|| Ok::<(), DbError>(()))
+                .unwrap()
+                .expect("nobody else publishes here");
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(root.path().join("recovery-state/.state.lock"))
+                .unwrap();
+            fs2::FileExt::lock_exclusive(&lock).unwrap();
+            let publisher = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                while queue.waiters() == 0 && std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                let receipt_queued = queue.waiters() == 1;
+                drop(lock);
+                drop(turn);
+                receipt_queued
+            });
+
+            let ids = [first, second];
+            let publication =
+                ReceiptPublication::prepare(conn, root.path(), recipient, &ids).unwrap();
+            let attempts = std::cell::Cell::new(0);
+            let publish = || {
+                attempts.set(attempts.get() + 1);
+                mark_messages_read_batch_sync_conn_with_checkpoint(
+                    conn,
+                    recipient,
+                    &ids,
+                    Some(&publication),
+                    &|| Ok(()),
+                )
+            };
+            let committed =
+                retry_receipt_archive_contention(Some(&publication), &|| Ok(()), publish)
+                    .unwrap()
+                    .unwrap();
+            assert!(
+                publisher.join().unwrap(),
+                "the receipt must wait in line, not start its transaction"
+            );
+            assert_eq!(attempts.get(), 1);
+            assert_eq!(committed.message_ids, ids);
         });
     }
 

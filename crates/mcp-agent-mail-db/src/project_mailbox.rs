@@ -1708,7 +1708,7 @@ fn mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
     let read_ts = crate::now_micros();
 
     let transaction =
-        SyncWriteTransaction::begin_with_context(conn, "project mailbox receipt transaction")?;
+        SyncWriteTransaction::begin_receipts(conn, "project mailbox receipt transaction")?;
     let result = (|| -> Result<Vec<i64>, ReceiptWriteError> {
         // Admission may have waited behind a peer after transport cancellation.
         checkpoint()?;

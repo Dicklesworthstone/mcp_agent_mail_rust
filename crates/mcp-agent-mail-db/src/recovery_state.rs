@@ -8,6 +8,7 @@
 
 use crate::error::{DbError, DbResult};
 use crate::pool::SyncQuery;
+use crate::turn_queue::{Place, Turn};
 use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -586,13 +587,27 @@ pub fn ensure_generation(conn: &impl SyncQuery) -> DbResult<String> {
 struct LockedState {
     directory: JournalDirectory,
     lock: File,
+    /// Declared after `lock`, so the next in line finds the lock released.
+    _turn: Option<Turn>,
 }
 
 impl LockedState {
+    /// Take the lock in arrival order among this process's publishers.
     fn open(root: &Path, create: bool) -> DbResult<Self> {
-        Self::acquire(root, create, LOCK_TIMEOUT)?.ok_or_else(receipt_publication_busy)
+        let deadline = Instant::now() + LOCK_TIMEOUT;
+        let turn =
+            crate::turn_queue::recovery_state(root)
+                .wait(Place::Back, LOCK_TIMEOUT, &|| Ok::<(), DbError>(()))?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let state = Self::acquire(root, create, remaining)?.ok_or_else(receipt_publication_busy)?;
+        Ok(Self {
+            _turn: turn,
+            ..state
+        })
     }
 
+    /// Take the lock without a turn: either the caller holds one already, or it
+    /// does not wait at all.
     fn acquire(root: &Path, create: bool, wait: Duration) -> DbResult<Option<Self>> {
         Self::acquire_while(root, create, wait, &|| Ok(()))
     }
@@ -629,7 +644,11 @@ impl LockedState {
         directory
             .validate_file(LOCK_FILE, &lock)
             .map_err(|error| state_error("lock binding", error))?;
-        Ok(Some(Self { directory, lock }))
+        Ok(Some(Self {
+            directory,
+            lock,
+            _turn: None,
+        }))
     }
 
     fn validate(&self) -> DbResult<()> {
@@ -3610,13 +3629,18 @@ pub(crate) fn is_publication_busy(error: &DbError) -> bool {
 }
 
 /// Wait, outside any SQL transaction, up to `wait` for the recovery-state lock
-/// under `root` to be free. Returns whether it was; the lock is not kept.
+/// under `root` to be free. The lock itself is not kept, but the returned turn
+/// keeps this process's other publishers from taking it in the meantime.
 pub(crate) fn wait_for_publication_lock(
     root: &Path,
     wait: Duration,
     checkpoint: &dyn Fn() -> Result<(), crate::sync::ReceiptWriteError>,
-) -> Result<bool, crate::sync::ReceiptWriteError> {
-    Ok(LockedState::acquire_while(root, true, wait, checkpoint)?.is_some())
+) -> Result<Option<Turn>, crate::sync::ReceiptWriteError> {
+    let deadline = Instant::now() + wait;
+    let turn = crate::turn_queue::recovery_state(root).wait(Place::Back, wait, checkpoint)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    let free = LockedState::acquire_while(root, true, remaining, checkpoint)?.is_some();
+    Ok(turn.filter(|_| free))
 }
 
 pub(crate) fn receipt_publication_error(error: DbError) -> DbError {
@@ -3651,6 +3675,18 @@ impl<'a> ReceiptPublication<'a> {
         })
     }
 
+    /// Wait for the turn that orders this process's publications. Hold it from
+    /// before the SQL transaction through [`Self::commit`]. `None` means the
+    /// wait ran out; the lock itself then decides, as it does between processes.
+    pub(crate) fn wait_for_turn(
+        &self,
+        wait: Duration,
+        checkpoint: &dyn Fn() -> Result<(), crate::sync::ReceiptWriteError>,
+    ) -> Result<Option<Turn>, crate::sync::ReceiptWriteError> {
+        crate::turn_queue::recovery_state(self.root).wait(Place::Back, wait, checkpoint)
+    }
+
+    /// Wait for a publisher that holds the lock without a turn to release it.
     pub(crate) fn wait_for_lock(
         &self,
         remaining: Duration,

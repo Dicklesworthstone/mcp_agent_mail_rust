@@ -36,7 +36,7 @@ use sqlmodel_query::{raw_execute, raw_query};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError};
 
 fn cache_scope_for_pool(pool: &DbPool) -> crate::cache::ReadCacheScope {
     pool.read_cache_scope()
@@ -155,8 +155,10 @@ where
     Fut: std::future::Future<Output = Outcome<T, DbError>>,
 {
     let deadline = std::time::Instant::now() + crate::recovery_state::LOCK_TIMEOUT;
+    let mut turn = None;
     loop {
         let outcome = run_with_mvcc_retry(cx, operation, &mut op).await;
+        drop(turn.take());
         let busy = matches!(&outcome, Outcome::Err(error)
             if crate::recovery_state::is_publication_busy(error));
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -168,8 +170,10 @@ where
         };
         let checkpoint = || crate::sync::receipt_write_checkpoint(cx, &|| true);
         match crate::recovery_state::wait_for_publication_lock(root, remaining, &checkpoint) {
-            Ok(true) => {}
-            Ok(false) => return outcome,
+            // Keep the turn across the next attempt, or another publisher of
+            // this process has the lock again by the time it commits.
+            Ok(Some(free)) => turn = Some(free),
+            Ok(None) => return outcome,
             Err(error) => return crate::sync::receipt_write_outcome(Err(error)),
         }
     }
@@ -340,6 +344,8 @@ struct TrackedConnection<'conn> {
     transaction_write_intent: TransactionWriteIntent,
     retire_on_drop: Option<&'conn AtomicBool>,
     database_scope: Arc<crate::id_floor::MessageIdAllocator>,
+    /// Held from before BEGIN until COMMIT or ROLLBACK has finished.
+    writer_turn: Mutex<Option<crate::turn_queue::Turn>>,
 }
 
 impl<'conn> TrackedConnection<'conn> {
@@ -355,6 +361,7 @@ impl<'conn> TrackedConnection<'conn> {
             transaction_write_intent: TransactionWriteIntent::default(),
             retire_on_drop: None,
             database_scope,
+            writer_turn: Mutex::new(None),
         }
     }
 
@@ -368,6 +375,7 @@ impl<'conn> TrackedConnection<'conn> {
             transaction_write_intent: TransactionWriteIntent::default(),
             retire_on_drop: Some(retire_on_drop),
             database_scope,
+            writer_turn: Mutex::new(None),
         }
     }
 
@@ -375,6 +383,36 @@ impl<'conn> TrackedConnection<'conn> {
         if let Some(signal) = self.retire_on_drop {
             signal.store(true, Ordering::Release);
         }
+    }
+
+    fn writer_turn(&self) -> MutexGuard<'_, Option<crate::turn_queue::Turn>> {
+        self.writer_turn
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue behind this process's other writers instead of racing them for
+    /// the `SQLite` writer slot (br-kp1in.13). If the wait runs out, or the
+    /// request is cancelled, the following BEGIN settles it as it always has.
+    ///
+    /// Like the engine's own busy wait and [`mvcc_backoff`], this blocks a
+    /// dispatch worker thread.
+    fn wait_for_writer_turn(&self, cx: &Cx) {
+        use crate::turn_queue::{Place, SQLITE_WRITER_WAIT, sqlite_writer};
+
+        if self.writer_turn().is_some() {
+            return;
+        }
+        let Some(queue) = sqlite_writer(self.inner.path()) else {
+            return;
+        };
+        let turn = queue.wait(Place::Back, SQLITE_WRITER_WAIT, &|| cx.checkpoint());
+        *self.writer_turn() = turn.ok().flatten();
+    }
+
+    fn release_writer_turn(&self) {
+        let turn = self.writer_turn().take();
+        drop(turn);
     }
 }
 
@@ -2046,10 +2084,15 @@ impl Drop for PendingMessageBegin<'_> {
     }
 }
 
+/// How long a send waits inside `SQLite` for a writer that takes no turn, such
+/// as another process or a single-statement update. Those are brief or wedged:
+/// outlast the brief ones and leave the wedged ones to the retry loop.
+const MESSAGE_BEGIN_BUSY_WAIT_MS: i64 = 100;
+
 /// An unrelated writer can keep BEGIN IMMEDIATE waiting for the entire
 /// request busy timeout. Yield both the message serializer and the pool slot
 /// to the existing whole-transaction retry loop instead (br-gb2fj). Only
-/// admission is fail-fast. In particular, COMMIT retains its normal policy.
+/// admission is cut short. In particular, COMMIT retains its normal policy.
 async fn begin_message_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbError> {
     if tracked.inner.path() == ":memory:" || *MVCC_MAX_RETRIES == 0 {
         // An in-memory mailbox has no external writer. With retries disabled
@@ -2069,15 +2112,18 @@ async fn begin_message_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(
         tracked,
         armed: true,
     };
-    if timeout != 0
-        && let Err(error) = tracked.inner.execute_raw("PRAGMA busy_timeout = 0;")
+    let shortened = timeout > MESSAGE_BEGIN_BUSY_WAIT_MS;
+    if shortened
+        && let Err(error) = tracked.inner.execute_raw(&format!(
+            "PRAGMA busy_timeout = {MESSAGE_BEGIN_BUSY_WAIT_MS};"
+        ))
     {
         return Outcome::Err(map_sql_error(&error));
     }
     let outcome = begin_concurrent_tx(cx, tracked).await;
     // The adapter declines all async SQL after cancellation. Restore via the
     // same synchronous handle as rollback_tx, even on cancelled/failed BEGIN.
-    if timeout != 0
+    if shortened
         && let Err(error) = tracked
             .inner
             .execute_raw(&format!("PRAGMA busy_timeout = {timeout};"))
@@ -2291,6 +2337,9 @@ async fn commit_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbEr
                     tracked.retire_on_drop();
                 }
             }
+            // Only now: a checkpoint that overlaps the next writer's
+            // transaction lengthens the latency tail of both (br-qbhs0).
+            tracked.release_writer_turn();
             Outcome::Ok(())
         }
         Outcome::Err(error) => Outcome::Err(error),
@@ -2323,7 +2372,12 @@ async fn rebuild_indexes(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<()
 ///
 /// Used for write paths that are sensitive to `BEGIN CONCURRENT` backend quirks.
 async fn begin_immediate_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbError> {
-    map_sql_outcome(tracked.execute(cx, "BEGIN IMMEDIATE", &[]).await).map(|_| ())
+    tracked.wait_for_writer_turn(cx);
+    let outcome = map_sql_outcome(tracked.execute(cx, "BEGIN IMMEDIATE", &[]).await).map(|_| ());
+    if !matches!(outcome, Outcome::Ok(())) {
+        tracked.release_writer_turn();
+    }
+    outcome
 }
 
 /// Begin a transaction that guarantees a fresh WAL snapshot for a read.
@@ -2379,6 +2433,7 @@ fn rollback_tx(_cx: &Cx, tracked: &TrackedConnection<'_>) -> std::future::Ready<
             );
         }
     }
+    tracked.release_writer_turn();
     std::future::ready(())
 }
 
@@ -47995,6 +48050,81 @@ mod tests {
             Ok((false, 0)),
             "send must yield before writer release"
         );
+    }
+
+    /// A send that arrives during another write of this process starts when
+    /// that write commits. It used to be refused at once and then sleep for up
+    /// to 3 s between further attempts (br-kp1in.13).
+    #[test]
+    fn message_begin_waits_its_turn_behind_a_queued_writer() {
+        use std::time::{Duration, Instant};
+
+        let (cx, pool, _dir) = setup_test_pool("message-writer-turn.db");
+        let queue = crate::turn_queue::sqlite_writer(pool.sqlite_path()).unwrap();
+        let first = crate::guard_db_conn(
+            crate::DbConn::open_file(pool.sqlite_path()).unwrap(),
+            "queued writer fixture",
+        );
+        let second = crate::DbConn::open_file(pool.sqlite_path()).unwrap();
+        let runtime = || {
+            asupersync::runtime::RuntimeBuilder::current_thread()
+                .build()
+                .unwrap()
+        };
+        let writer = TrackedConnection::new(&first, pool.message_id_allocator());
+        let writer_runtime = runtime();
+        writer_runtime
+            .block_on(begin_immediate_tx(&cx, &writer))
+            .into_result()
+            .unwrap();
+        first
+            .execute_raw(
+                "INSERT INTO projects (slug, human_key, created_at) \
+                 VALUES ('writer-turn', '/tmp/writer-turn', 1)",
+            )
+            .unwrap();
+
+        let allocator = pool.message_id_allocator();
+        let started = Arc::clone(&queue);
+        let (begun, observed) = std::sync::mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            let send = TrackedConnection::new(&second, allocator);
+            let sender_cx = Cx::for_testing();
+            let outcome = runtime().block_on(begin_message_tx(&sender_cx, &send));
+            let turn_held = send.writer_turn().is_some();
+            // The committed write is visible: this is a later transaction.
+            let projects = second
+                .query_sync(
+                    "SELECT COUNT(*) FROM projects WHERE slug = 'writer-turn'",
+                    &[],
+                )
+                .unwrap()[0]
+                .get_as::<i64>(0)
+                .unwrap();
+            rollback_tx(&sender_cx, &send).into_inner();
+            begun
+                .send((matches!(outcome, Outcome::Ok(())), turn_held, projects))
+                .unwrap();
+            drop(send);
+            second.close_sync().unwrap();
+        });
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while started.waiters() == 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(started.waiters(), 1, "the send must join the line");
+        assert!(
+            observed.try_recv().is_err(),
+            "the first write is still open"
+        );
+        writer_runtime
+            .block_on(commit_tx(&cx, &writer))
+            .into_result()
+            .unwrap();
+        assert!(writer.writer_turn().is_none(), "COMMIT passes the turn on");
+        sender.join().unwrap();
+        assert_eq!(observed.recv().unwrap(), (true, true, 1));
+        assert_eq!(queue.waiters(), 0);
     }
 
     #[test]
