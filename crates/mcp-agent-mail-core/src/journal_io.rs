@@ -198,47 +198,77 @@ impl JournalDirectory {
         name: &str,
         write: impl FnOnce(&mut File) -> io::Result<()>,
     ) -> io::Result<()> {
+        let (temporary_name, mut file) = self.create_temporary(name)?;
+        write(&mut file)?;
+        file.sync_all()?;
+        self.replace_with(name, &temporary_name, &file)?;
+        self.sync()?;
+        self.validate_file(name, &file)
+    }
+
+    /// [`Self::atomic_write`] for several complete entries with one directory
+    /// sync. Every file is synced before the first rename. A failure or crash
+    /// leaves each entry either old or new, so the caller must already have
+    /// recorded which contents are allowed.
+    pub fn atomic_write_all(&self, entries: &[(&str, &[u8])]) -> io::Result<()> {
+        use std::io::Write as _;
+
+        let mut staged = Vec::with_capacity(entries.len());
+        for (name, bytes) in entries {
+            let (temporary_name, mut file) = self.create_temporary(name)?;
+            file.write_all(bytes)?;
+            staged.push((*name, temporary_name, file));
+        }
+        for (_, _, file) in &staged {
+            file.sync_all()?;
+        }
+        for (name, temporary_name, file) in &staged {
+            self.replace_with(name, temporary_name, file)?;
+        }
+        self.sync()?;
+        for (name, _, file) in &staged {
+            self.validate_file(name, file)?;
+        }
+        Ok(())
+    }
+
+    /// Claim a new private temporary file for a replacement of `name`.
+    fn create_temporary(&self, name: &str) -> io::Result<(String, File)> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
         validate_entry_name(name)?;
         self.validate_binding()?;
-        match self.open_file(name, JournalFileMode::Read) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let mut temporary = None;
+        self.check_replaceable(name)?;
         for _ in 0..128 {
             let nonce = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let temporary_name = format!(".{name}.{}.{nonce}.pending", std::process::id());
             match self.open_file(&temporary_name, JournalFileMode::CreateNew) {
-                Ok(file) => {
-                    temporary = Some((temporary_name, file));
-                    break;
-                }
+                Ok(file) => return Ok((temporary_name, file)),
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(error),
             }
         }
-        let (temporary_name, mut file) = temporary.ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "could not claim a new recovery checkpoint temporary file",
-            )
-        })?;
-        write(&mut file)?;
-        file.sync_all()?;
-        self.validate_file(&temporary_name, &file)?;
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not claim a new recovery checkpoint temporary file",
+        ))
+    }
+
+    /// Rename a synced temporary file over `name`. The caller syncs the directory.
+    fn replace_with(&self, name: &str, temporary_name: &str, file: &File) -> io::Result<()> {
+        self.validate_file(temporary_name, file)?;
         // Recheck a previously absent destination too. A rename replaces a
         // symlink rather than following it, but authority loss is still an
         // error, not permission to discard another actor's replacement.
+        self.check_replaceable(name)?;
+        rename_file_at(&self.directory, temporary_name, name)
+    }
+
+    fn check_replaceable(&self, name: &str) -> io::Result<()> {
         match self.open_file(name, JournalFileMode::Read) {
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
         }
-        rename_file_at(&self.directory, &temporary_name, name)?;
-        self.sync()?;
-        self.validate_file(name, &file)
     }
 
     /// The absolute spelling frozen when this directory was opened.
@@ -577,6 +607,37 @@ mod tests {
         assert_eq!(
             std::fs::read(journal.directory_path().join("checkpoint.jsonl")).unwrap(),
             b"replacement\n"
+        );
+    }
+
+    #[test]
+    fn entries_written_together_are_all_replaced_or_all_left_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let journal = JournalDirectory::open(root.path(), DIRECTORY, true).unwrap();
+        let read = |name: &str| std::fs::read(journal.directory_path().join(name)).unwrap();
+        journal
+            .atomic_write("a.json", |file| file.write_all(b"old a"))
+            .unwrap();
+        journal
+            .atomic_write_all(&[("a.json", b"new a"), ("b.json", b"new b")])
+            .unwrap();
+        assert_eq!(
+            (read("a.json"), read("b.json")),
+            (b"new a".to_vec(), b"new b".to_vec())
+        );
+
+        // A second link makes b.json somebody else's file too.
+        std::fs::hard_link(
+            journal.directory_path().join("b.json"),
+            root.path().join("other-link"),
+        )
+        .unwrap();
+        journal
+            .atomic_write_all(&[("a.json", b"newer a"), ("b.json", b"newer b")])
+            .unwrap_err();
+        assert_eq!(
+            (read("a.json"), read("b.json")),
+            (b"new a".to_vec(), b"new b".to_vec())
         );
     }
 

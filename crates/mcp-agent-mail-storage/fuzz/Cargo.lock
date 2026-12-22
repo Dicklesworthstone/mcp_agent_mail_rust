@@ -1638,7 +1638,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-core"
 version = "0.4.14"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f#e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=d8dd2890d5f4227be77b67074e743691e628f849#d8dd2890d5f4227be77b67074e743691e628f849"
 dependencies = [
  "asupersync",
  "blake3",

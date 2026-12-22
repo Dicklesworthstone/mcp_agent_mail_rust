@@ -4696,8 +4696,8 @@ async fn cleanup_committed_message_after_consistency_failure(
 ///     max-delay ceiling below give a ~30s cumulative sleep budget, so the
 ///     last-in-queue writer still makes it through rather than surfacing
 ///     RESOURCE_BUSY to every multi-agent swarm entry-tool caller.
-///   - br-ovy6e: the runtime SQLite `busy_timeout` dropped 60s → 20s so any
-///     single in-SQLite lock wait ends before the 30s dispatch deadline
+///   - br-ovy6e: the runtime SQLite `busy_timeout` dropped from 60s so that
+///     any single in-SQLite lock wait ends before the 30s dispatch deadline
 ///     abandons the blocking thread. The retry count is unchanged; see
 ///     [`mvcc_backoff`] for the full budget arithmetic.
 static MVCC_MAX_RETRIES: std::sync::LazyLock<u32> = std::sync::LazyLock::new(|| {
@@ -5006,7 +5006,7 @@ fn another_attempt_fits(elapsed: std::time::Duration, last_attempt: std::time::D
 ///
 /// Interplay with the dispatch deadline (br-ovy6e): each attempt may also
 /// block up to the runtime `busy_timeout`
-/// ([`mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS`], 20s) inside
+/// ([`mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS`]) inside
 /// SQLite. [`another_attempt_fits`] ends the retries when the next such wait
 /// would outlast [`mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS`]
 /// (30s); short attempts keep the whole #98 contention budget. Cancellation
@@ -5040,7 +5040,7 @@ fn mvcc_backoff(cx: &Cx, attempt: u32) -> std::result::Result<(), CancelReason> 
         // This path deliberately runs on a blocking worker, but cancellation
         // still needs a bounded observation latency. Sleeping in short slices
         // prevents an abandoned request from waiting out the full 3-second
-        // backoff and entering another potentially 20-second SQLite call.
+        // backoff and entering another full `busy_timeout` in SQLite.
         std::thread::sleep(remaining.min(std::time::Duration::from_millis(25)));
     }
 }
@@ -8201,6 +8201,17 @@ const AGENT_TOUCH_MVCC_RETRIES: u32 = 1;
 /// How long an activity write waits for another writer. It runs before the
 /// tool's own work, whose request it must not use up (br-x6ufn).
 const AGENT_TOUCH_BUSY_WAIT_MS: i64 = 1_000;
+
+// A tool that finds the database locked has to answer, or queue its work,
+// while its client still listens. These are all its lock waits (br-x6ufn).
+const _: () = assert!(
+    AGENT_TOUCH_BUSY_WAIT_MS.unsigned_abs() * (AGENT_TOUCH_MVCC_RETRIES as u64 + 1)
+        + crate::turn_queue::SQLITE_WRITER_WAIT.as_secs() * 1_000
+        + mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
+        < mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS,
+    "a write's activity update, its turn in the writer line and its lock wait \
+     must together end before the client gives up"
+);
 
 /// Bound on remembered (database, agent) touch claims before stale ones are pruned.
 const AGENT_TOUCH_THROTTLE_PRUNE_AT: usize = 4096;
@@ -16640,6 +16651,25 @@ pub async fn mark_messages_read_bulk_if_live(
             .filter(|receipt| !receipt.shared)
             .map(|receipt| receipt.message_id)
             .collect();
+        for shared in [false, true] {
+            let unacknowledged: Vec<_> = receipts
+                .iter()
+                .filter(|receipt| receipt.shared == shared && receipt.ack_ts.is_none())
+                .map(|receipt| receipt.message_id)
+                .collect();
+            let recorded = crate::recovery_state::record_reads_ahead(
+                tracked.inner,
+                shared,
+                agent_id,
+                now,
+                &unacknowledged,
+            );
+            if let Err(error) = recorded {
+                let error = map_sql_error(&error);
+                rollback_tx(cx, &tracked).await;
+                return Outcome::Err(error);
+            }
+        }
         for chunk in direct_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
             let ph = placeholders(chunk.len());
             let sql = format!(
@@ -54964,6 +54994,62 @@ mod tests {
                 touch_agent(&cx, &pool, agent_id).await,
                 Outcome::Ok(true)
             ));
+        });
+    }
+
+    /// br-x6ufn: with the database locked by another process, COMMIT used to
+    /// wait twice its `busy_timeout`, so a request ended before its caller
+    /// could queue the work.
+    #[test]
+    fn a_refused_commit_waits_one_busy_timeout() {
+        let (cx, pool, dir) = setup_test_pool("refused_commit.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            ensure_project(&cx, &pool, "/tmp/refused-commit")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("checkout");
+            conn.execute_raw("PRAGMA busy_timeout = 2000;")
+                .expect("shorten the wait");
+            let holder = crate::CanonicalDbConn::open_file(
+                dir.path().join("refused_commit.db").display().to_string(),
+            )
+            .expect("second process's connection");
+            holder
+                .execute_raw("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+
+            conn.execute_raw("BEGIN CONCURRENT").expect("begin");
+            conn.execute_raw("UPDATE projects SET human_key = '/tmp/never-written'")
+                .expect("buffered write");
+            let started = std::time::Instant::now();
+            let refused = conn
+                .execute_raw("COMMIT")
+                .expect_err("the database is locked");
+            let waited = started.elapsed();
+            assert!(
+                crate::error::is_lock_error(&refused.to_string()),
+                "{refused}"
+            );
+            assert!(
+                (1_900..3_500).contains(&waited.as_millis()),
+                "one 2 s busy_timeout, not two: {waited:?}"
+            );
+            conn.execute_raw("ROLLBACK").expect("roll back");
+
+            holder
+                .execute_raw("ROLLBACK")
+                .expect("release the write lock");
+            let kept = conn
+                .query_sync("SELECT human_key FROM projects", &[])
+                .expect("read back");
+            assert_eq!(kept[0].get_as::<String>(0).unwrap(), "/tmp/refused-commit");
         });
     }
 

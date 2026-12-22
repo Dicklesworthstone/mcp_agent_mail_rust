@@ -2109,12 +2109,18 @@ fn apply_direct_read_receipts(
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
 ) -> Result<Vec<i64>, ReceiptWriteError> {
     let mut updated = Vec::new();
-    for (&id, (existing_read, _)) in expected {
+    let mut unacknowledged = Vec::new();
+    for (&id, (existing_read, existing_ack)) in expected {
         if existing_read.is_none() {
             *existing_read = Some(read_ts);
             updated.push(id);
+            if existing_ack.is_none() {
+                unacknowledged.push(id);
+            }
         }
     }
+    crate::recovery_state::record_reads_ahead(conn, false, agent_id, read_ts, &unacknowledged)
+        .map_err(|error| DbError::Sqlite(error.to_string()))?;
     for chunk in updated.chunks(MAX_SYNC_IN_CLAUSE_ITEMS) {
         checkpoint()?;
         let sql = format!(

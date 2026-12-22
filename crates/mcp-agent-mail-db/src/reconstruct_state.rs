@@ -1007,6 +1007,7 @@ mod tests {
             if migration.id.starts_with("v38_trg_recovery_")
                 || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
                 || migration.id == crate::schema::RECOVERY_RECEIPT_LOOKUP_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_SKIP_MIGRATION
             {
                 for sql in crate::schema::migration_sql_statements(&migration) {
                     source.execute_raw(sql).unwrap();

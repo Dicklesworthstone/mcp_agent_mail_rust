@@ -145,7 +145,7 @@ pub fn is_missing_project_mailbox_table_error(message: &str) -> bool {
     missing_table_name(&lowered) == Some("project_mailbox_deliveries")
 }
 
-fn missing_table_name(message: &str) -> Option<&str> {
+pub(crate) fn missing_table_name(message: &str) -> Option<&str> {
     let (_, suffix) = message.split_once("no such table:")?;
     let name = suffix.split_whitespace().next()?;
     let name = name.strip_prefix("main.").unwrap_or(name);
@@ -1736,6 +1736,13 @@ pub(crate) fn apply_read_receipts(
     expected: &mut [VisibleReceipt],
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
 ) -> Result<Vec<i64>, ReceiptWriteError> {
+    let unread = expected
+        .iter()
+        .filter(|(_, read_ts, ack_ts)| read_ts.is_none() && ack_ts.is_none())
+        .map(|(message_id, ..)| *message_id)
+        .collect::<Vec<_>>();
+    crate::recovery_state::record_reads_ahead(conn, true, agent_id, read_ts, &unread)
+        .map_err(|error| DbError::Sqlite(error.to_string()))?;
     let mut updated = Vec::new();
     for (message_id, existing_read, _) in expected {
         if existing_read.is_some() {

@@ -367,7 +367,7 @@ END;
 ///
 /// - `journal_mode=WAL`: readers never block writers; writers never block readers
 /// - `synchronous=NORMAL`: fsync on commit (not per-statement); safe with WAL
-/// - `busy_timeout=20s`: bounded wait for locks; must stay below the 30s
+/// - `busy_timeout=15s`: bounded wait for locks; must stay below the 30s
 ///   ecosystem client deadline so a lock-contended query gives up before its
 ///   dispatch thread is abandoned (br-ovy6e). Keep the literal equal to
 ///   `mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS` (asserted by
@@ -390,7 +390,7 @@ END;
 ///   DML.
 pub const PRAGMA_SETTINGS_SQL: &str = r"
 PRAGMA foreign_keys = OFF;
-PRAGMA busy_timeout = 20000;
+PRAGMA busy_timeout = 15000;
 PRAGMA autocommit_retain = OFF;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = NORMAL;
@@ -409,7 +409,7 @@ PRAGMA journal_size_limit = 268435456;
 /// runtime init connections so every phase agrees on lock and journal mode.
 pub const PRAGMA_DB_INIT_SQL: &str = r"
 PRAGMA foreign_keys = OFF;
-PRAGMA busy_timeout = 20000;
+PRAGMA busy_timeout = 15000;
 PRAGMA autocommit_retain = OFF;
 PRAGMA journal_mode = WAL;
 ";
@@ -423,7 +423,7 @@ PRAGMA journal_mode = WAL;
 /// `busy_timeout` deliberately stays at the generous 60s here: these one-shot
 /// recovery/export paths run outside any dispatch deadline, so waiting out a
 /// long lock is preferable to failing a recovery (br-ovy6e keeps only the
-/// runtime bundles at 20s).
+/// runtime bundles below that deadline).
 pub const PRAGMA_DB_INIT_BASE_SQL: &str = r"
 PRAGMA foreign_keys = OFF;
 PRAGMA busy_timeout = 60000;
@@ -442,7 +442,7 @@ PRAGMA journal_mode = 'DELETE';
 /// contention.
 pub const PRAGMA_CONN_SETTINGS_SQL: &str = r"
 PRAGMA foreign_keys = OFF;
-PRAGMA busy_timeout = 20000;
+PRAGMA busy_timeout = 15000;
 PRAGMA autocommit_retain = OFF;
 PRAGMA synchronous = NORMAL;
 PRAGMA wal_autocheckpoint = 1000;
@@ -480,7 +480,7 @@ pub fn build_conn_pragmas(max_connections: usize, cache_budget_kb: usize) -> Str
     format!(
         "\
 PRAGMA foreign_keys = OFF;
-PRAGMA busy_timeout = 20000;
+PRAGMA busy_timeout = 15000;
 PRAGMA autocommit_retain = OFF;
 PRAGMA synchronous = NORMAL;
 PRAGMA wal_autocheckpoint = 1000;
@@ -1052,7 +1052,7 @@ fn owned_lexical_identity_triggers(
     Ok(owned)
 }
 
-/// The v38 and v43 receipt-recovery triggers live on `message_recipients` and
+/// The v38, v43 and v45 receipt-recovery triggers live on `message_recipients` and
 /// `project_mailbox_receipts` but read `messages`. On a legacy mailbox the
 /// base pass installs them before the deferred canonical v15 rebuild, and
 /// SQLite revalidates them during that rebuild's DROP/RENAME gap. Capture only
@@ -1073,7 +1073,8 @@ fn owned_recovery_receipt_triggers(
             let name = format!("trg_recovery_{lane}_receipt_{suffix}");
             let authored = [
                 recovery_receipt_outbox_trigger(shared, update),
-                recovery_receipt_lookup_trigger(shared, update),
+                recovery_receipt_lookup_trigger(shared, update, false),
+                recovery_receipt_lookup_trigger(shared, update, true),
             ];
             let mut found = false;
             for row in rows {
@@ -1315,6 +1316,7 @@ fn recovery_receipt_outbox_trigger(shared: bool, update: bool) -> String {
     receipt_snapshot_trigger(
         shared,
         update,
+        "",
         &format!("NOT EXISTS (SELECT 1 {source})"),
         &format!(
             "m.created_ts, m.subject, p.id, p.slug, p.human_key, \
@@ -1327,7 +1329,12 @@ fn recovery_receipt_outbox_trigger(shared: bool, update: bool) -> String {
 // v38's joins, so recording one receipt took 17 ms among 3,100 agents and 44 ms
 // for a project delivery. Reach every source row by its primary key instead. As
 // in v42, the projection has no FROM clause and always emits exactly one row.
-fn recovery_receipt_lookup_trigger(shared: bool, update: bool) -> String {
+//
+// That still takes 6 ms, so a batch records its receipts beforehand
+// (`recovery_state::record_reads_ahead`), and v45 (`skip_recorded`) skips what
+// is already there. Keep the exact text of both for installed ledgers: a
+// mailbox does not open if a migration it has applied reads differently.
+fn recovery_receipt_lookup_trigger(shared: bool, update: bool, skip_recorded: bool) -> String {
     const MESSAGE_PROJECT: &str = "(SELECT project_id FROM messages WHERE id = NEW.message_id)";
     const AGENT_PROJECT: &str = "(SELECT project_id FROM agents WHERE id = NEW.agent_id)";
     let no_shared_delivery = if shared {
@@ -1339,10 +1346,21 @@ fn recovery_receipt_lookup_trigger(shared: bool, update: bool) -> String {
     } else {
         String::new()
     };
+    let not_recorded = if skip_recorded {
+        format!(
+            " AND NOT EXISTS (SELECT 1 FROM recovery_receipt_outbox \
+             WHERE message_id = NEW.message_id AND agent_id = NEW.agent_id AND shared = {} \
+             AND read_ts IS NEW.read_ts AND ack_ts IS NEW.ack_ts)",
+            i32::from(shared)
+        )
+    } else {
+        String::new()
+    };
     // A missing message or agent has no project either.
     receipt_snapshot_trigger(
         shared,
         update,
+        &not_recorded,
         &format!(
             "NOT EXISTS (SELECT 1 FROM projects WHERE id = {MESSAGE_PROJECT}) \
              OR NOT EXISTS (SELECT 1 FROM projects WHERE id = {AGENT_PROJECT}){no_shared_delivery}"
@@ -1362,6 +1380,7 @@ fn recovery_receipt_lookup_trigger(shared: bool, update: bool) -> String {
 fn receipt_snapshot_trigger(
     shared: bool,
     update: bool,
+    not_recorded: &str,
     missing_source: &str,
     identities: &str,
 ) -> String {
@@ -1386,7 +1405,7 @@ fn receipt_snapshot_trigger(
     format!(
         "CREATE TRIGGER IF NOT EXISTS trg_recovery_{lane}_receipt_{suffix} \
          AFTER {event} ON {table} \
-         WHEN (NEW.read_ts IS NOT NULL OR NEW.ack_ts IS NOT NULL){changed} BEGIN \
+         WHEN (NEW.read_ts IS NOT NULL OR NEW.ack_ts IS NOT NULL){changed}{not_recorded} BEGIN \
              SELECT RAISE(ABORT, 'recovery receipt source identity is missing') \
              WHERE {missing_source}; \
              DELETE FROM recovery_receipt_outbox \
@@ -1414,6 +1433,7 @@ const RECOVERY_CONTACT_SOURCE_V39_SQL: &str = "FROM agents a JOIN projects ap ON
 pub(crate) const RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION: &str = "v39_recovery_contact_source_join";
 pub(crate) const RECOVERY_CONTACT_LOOKUP_MIGRATION: &str = "v42_recovery_contact_endpoint_lookups";
 pub(crate) const RECOVERY_RECEIPT_LOOKUP_MIGRATION: &str = "v43_recovery_receipt_source_lookups";
+pub(crate) const RECOVERY_RECEIPT_SKIP_MIGRATION: &str = "v45_recovery_receipt_skip_recorded";
 
 static RECOVERY_CONTACT_SOURCE_JOIN_STATEMENTS: std::sync::LazyLock<[String; 4]> =
     std::sync::LazyLock::new(|| {
@@ -1436,18 +1456,27 @@ static RECOVERY_CONTACT_LOOKUP_STATEMENTS: std::sync::LazyLock<[String; 4]> =
     });
 
 static RECOVERY_RECEIPT_LOOKUP_STATEMENTS: std::sync::LazyLock<Vec<String>> =
-    std::sync::LazyLock::new(|| {
-        let mut statements = Vec::new();
-        for (update, suffix) in [(false, "insert"), (true, "update")] {
-            for (shared, lane) in [(false, "direct"), (true, "shared")] {
-                statements.push(format!(
-                    "DROP TRIGGER IF EXISTS trg_recovery_{lane}_receipt_{suffix}"
-                ));
-                statements.push(recovery_receipt_lookup_trigger(shared, update));
-            }
+    std::sync::LazyLock::new(|| recovery_receipt_lookup_statements(false));
+
+static RECOVERY_RECEIPT_SKIP_STATEMENTS: std::sync::LazyLock<Vec<String>> =
+    std::sync::LazyLock::new(|| recovery_receipt_lookup_statements(true));
+
+fn recovery_receipt_lookup_statements(skip_recorded: bool) -> Vec<String> {
+    let mut statements = Vec::new();
+    for (update, suffix) in [(false, "insert"), (true, "update")] {
+        for (shared, lane) in [(false, "direct"), (true, "shared")] {
+            statements.push(format!(
+                "DROP TRIGGER IF EXISTS trg_recovery_{lane}_receipt_{suffix}"
+            ));
+            statements.push(recovery_receipt_lookup_trigger(
+                shared,
+                update,
+                skip_recorded,
+            ));
         }
-        statements
-    });
+    }
+    statements
+}
 
 /// The statements of a migration that replaces recovery triggers as a unit.
 fn recovery_trigger_replacement(id: &str) -> Option<&'static [String]> {
@@ -1457,6 +1486,7 @@ fn recovery_trigger_replacement(id: &str) -> Option<&'static [String]> {
         }
         RECOVERY_CONTACT_LOOKUP_MIGRATION => Some(RECOVERY_CONTACT_LOOKUP_STATEMENTS.as_slice()),
         RECOVERY_RECEIPT_LOOKUP_MIGRATION => Some(RECOVERY_RECEIPT_LOOKUP_STATEMENTS.as_slice()),
+        RECOVERY_RECEIPT_SKIP_MIGRATION => Some(RECOVERY_RECEIPT_SKIP_STATEMENTS.as_slice()),
         _ => None,
     }
 }
@@ -3678,6 +3708,13 @@ pub fn schema_migrations() -> Vec<Migration> {
         String::new(),
     ));
 
+    migrations.push(Migration::new(
+        RECOVERY_RECEIPT_SKIP_MIGRATION.to_string(),
+        "skip receipt recovery snapshots that a batch has already recorded".to_string(),
+        RECOVERY_RECEIPT_SKIP_STATEMENTS.join(";\n"),
+        String::new(),
+    ));
+
     // These indexes are also present in the latest static DDL, which gives
     // them generated v1 migration IDs. On an existing pre-v27/v28 database,
     // however, their columns do not exist until the explicit evolution
@@ -5598,6 +5635,7 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
                 | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
                 | RECOVERY_CONTACT_LOOKUP_MIGRATION
                 | RECOVERY_RECEIPT_LOOKUP_MIGRATION
+                | RECOVERY_RECEIPT_SKIP_MIGRATION
                 | INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
         ) {
             match migration_set_is_complete(cx, conn, std::slice::from_ref(migration)).await {
@@ -5668,6 +5706,7 @@ async fn run_single_migration_with_lock_retry<C: Connection>(
                         | RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
                         | RECOVERY_CONTACT_LOOKUP_MIGRATION
                         | RECOVERY_RECEIPT_LOOKUP_MIGRATION
+                        | RECOVERY_RECEIPT_SKIP_MIGRATION
                         | INBOX_DELIVERY_CURSOR_SEEK_MIGRATION
                 ) {
                     execute_checked_multi_statement_migration(cx, conn, migration).await
@@ -6321,7 +6360,7 @@ mod tests {
     #[test]
     fn recovery_source_upgrades_preserve_historical_checksums() {
         let migrations = schema_migrations_base();
-        // Recorded before the v39 contact and v43 receipt corrections.
+        // As mailboxes have recorded them. A later correction is a new migration.
         for (id, checksum) in [
             ("v38_trg_recovery_direct_receipt_insert", "5ddc382dd4ba5be3"),
             ("v38_trg_recovery_shared_receipt_insert", "4e5a0e2744ccbea7"),
@@ -6330,6 +6369,8 @@ mod tests {
             ("v38_trg_recovery_contact_insert", "086d42fcaba0c21e"),
             ("v38_trg_recovery_contact_update", "91193e94dbd1c543"),
             (RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION, "ea7ead43982e7523"),
+            (RECOVERY_CONTACT_LOOKUP_MIGRATION, "fca1c0300a6d950f"),
+            (RECOVERY_RECEIPT_LOOKUP_MIGRATION, "3085df431899756e"),
         ] {
             let migration = migrations.iter().find(|item| item.id == id).unwrap();
             assert_eq!(migration.checksum(), checksum, "{id}");
@@ -6338,6 +6379,7 @@ mod tests {
             (RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION, 4),
             (RECOVERY_CONTACT_LOOKUP_MIGRATION, 4),
             (RECOVERY_RECEIPT_LOOKUP_MIGRATION, 8),
+            (RECOVERY_RECEIPT_SKIP_MIGRATION, 8),
         ] {
             let replacement = migrations.iter().find(|item| item.id == id).unwrap();
             let statements = migration_sql_statements(replacement);
@@ -7056,6 +7098,10 @@ mod tests {
             (202, 7),
             (203, 19),
             (204, 19),
+            (301, 19),
+            (302, 7),
+            (303, 19),
+            (304, 19),
         ] {
             conn.execute_raw(&format!(
                 "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
@@ -7065,9 +7111,10 @@ mod tests {
         }
         conn.execute_raw(
             "INSERT INTO message_recipients(message_id,agent_id) \
-             VALUES(102,29),(202,29),(900,29),(105,29),(106,900),(106,37); \
+             VALUES(102,29),(202,29),(302,29),(900,29),(105,29),(106,900),(106,37); \
              INSERT INTO project_mailbox_deliveries(message_id,project_id,delivered_ts) \
-             VALUES(103,19,1),(104,19,1),(107,7,1),(203,19,1),(204,19,1); \
+             VALUES(103,19,1),(104,19,1),(107,7,1),(203,19,1),(204,19,1), \
+                   (303,19,1),(304,19,1); \
              INSERT INTO project_mailbox_receipts(message_id,agent_id) \
              VALUES(900,29),(106,29),(107,29),(103,17)",
         )
@@ -7076,6 +7123,27 @@ mod tests {
         assert_eq!(receipt_outbox(conn), expected);
         assert_receipts_without_a_source_are_refused(conn);
 
+        for (id, first_message) in [
+            (RECOVERY_RECEIPT_LOOKUP_MIGRATION, 200),
+            (RECOVERY_RECEIPT_SKIP_MIGRATION, 300),
+        ] {
+            let upgrade = migrations
+                .iter()
+                .find(|migration| migration.id == id)
+                .unwrap();
+            assert_receipt_triggers_replaced(cx, conn, upgrade, first_message, &mut expected).await;
+        }
+    }
+
+    /// `upgrade` replaces the four receipt triggers in one piece or not at all,
+    /// and the new ones record what the old ones did.
+    async fn assert_receipt_triggers_replaced<C: Connection + crate::pool::SyncQuery>(
+        cx: &Cx,
+        conn: &C,
+        upgrade: &Migration,
+        first_message: i64,
+        expected: &mut Vec<Vec<Value>>,
+    ) {
         let ledger_sql =
             format!("SELECT id, checksum, applied_at FROM {MIGRATIONS_TABLE_NAME} ORDER BY id");
         let installed = || {
@@ -7092,15 +7160,12 @@ mod tests {
                     .collect::<Vec<_>>()
             })
         };
-        let upgrade = migrations
-            .into_iter()
-            .find(|migration| migration.id == RECOVERY_RECEIPT_LOOKUP_MIGRATION)
-            .unwrap();
         // Fail only the ledger write, after every trigger has been replaced.
         conn.execute_raw(&format!(
             "CREATE TRIGGER refuse_receipt_upgrade BEFORE INSERT ON {MIGRATIONS_TABLE_NAME} \
-             WHEN NEW.id = '{RECOVERY_RECEIPT_LOOKUP_MIGRATION}' \
-             BEGIN SELECT RAISE(ABORT,'fixture receipt upgrade ledger failure'); END"
+             WHEN NEW.id = '{}' \
+             BEGIN SELECT RAISE(ABORT,'fixture receipt upgrade ledger failure'); END",
+            upgrade.id
         ))
         .unwrap();
         let before = installed();
@@ -7124,7 +7189,7 @@ mod tests {
                 .await
                 .into_result()
                 .unwrap(),
-            [RECOVERY_RECEIPT_LOOKUP_MIGRATION]
+            [upgrade.id.as_str()]
         );
         let after = installed();
         assert_eq!(after[0].len(), 4);
@@ -7140,13 +7205,13 @@ mod tests {
         // A legacy v15 rebuild must still recognize them as its own.
         let schema = conn.query_sync(PROJECT_EVENT_SCHEMA_SQL, &[]).unwrap();
         assert_eq!(owned_recovery_receipt_triggers(&schema).unwrap().len(), 4);
-        assert_eq!(receipt_outbox(conn), expected);
+        assert_eq!(receipt_outbox(conn), *expected);
 
-        expected.extend(record_receipts(conn, 200));
-        assert_eq!(receipt_outbox(conn), expected);
+        expected.extend(record_receipts(conn, first_message));
+        assert_eq!(receipt_outbox(conn), *expected);
         assert_receipts_without_a_source_are_refused(conn);
         assert_eq!(
-            run_specific_migrations(cx, conn, vec![upgrade])
+            run_specific_migrations(cx, conn, vec![upgrade.clone()])
                 .await
                 .into_result()
                 .unwrap(),

@@ -30825,9 +30825,10 @@ fn doctor_is_preserved_missing_agent_fk_violation(
 
 /// Does `am doctor repair` clear this violation?
 ///
-/// Repair prunes recipients whose message is gone and rebuilds `inbox_stats`.
-/// It leaves every other row that refers to a deleted agent, project or message
-/// in place: a reservation lapses on its own, and a contact link is history.
+/// Repair prunes recipients and shared-mailbox receipts whose message is gone,
+/// and rebuilds `inbox_stats`. It leaves every other row that refers to a
+/// deleted agent, project or message in place: a reservation lapses on its own,
+/// and a contact link is history.
 /// Calling such a row repairable stops every startup over something no repair
 /// removes (br-d75xt, br-gihfx).
 fn doctor_repairs_foreign_key_violation(
@@ -30839,6 +30840,7 @@ fn doctor_repairs_foreign_key_violation(
             violation,
             preserved_missing_agent_recipient_rowids,
         ),
+        "project_mailbox_receipts" => violation.parent == "messages",
         "inbox_stats" => true,
         _ => false,
     }
@@ -30860,11 +30862,11 @@ fn doctor_preserved_orphan_details(
     // One row can miss several parents; it is still one row.
     let mut rows_by_table =
         std::collections::BTreeMap::<&str, std::collections::BTreeSet<i64>>::new();
+    let recipients_counted_above = std::collections::BTreeSet::new();
     for violation in &diagnostics.foreign_key_violations {
-        if !matches!(
-            violation.table.as_str(),
-            "message_recipients" | "inbox_stats"
-        ) {
+        if violation.table != "message_recipients"
+            && !doctor_repairs_foreign_key_violation(violation, &recipients_counted_above)
+        {
             rows_by_table
                 .entry(&violation.table)
                 .or_default()
@@ -31975,6 +31977,53 @@ fn doctor_cleanup_orphaned_message_recipients_canonical(
         preserved_missing_agent_rows,
         affected_agents: affected_agents.len(),
     })
+}
+
+/// Delete shared-mailbox receipts whose message is gone, and return how many
+/// there are.
+///
+/// The database deletes a message's shared receipts along with it, so such a
+/// row is left over from damage. It marks nothing as read, and no recovery
+/// checkpoint accepts it, which keeps the mailbox from opening (br-gihfx).
+fn doctor_prune_dangling_shared_receipts_canonical(
+    conn: &mcp_agent_mail_db::CanonicalDbConn,
+    dry_run: bool,
+) -> CliResult<usize> {
+    const DANGLING: &str = "FROM project_mailbox_receipts \
+         WHERE NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = project_mailbox_receipts.message_id)";
+    let count = || -> CliResult<usize> {
+        let rows = conn
+            .query_sync(&format!("SELECT COUNT(*) AS n {DANGLING}"), &[])
+            .map_err(|e| CliError::Other(format!("failed to count shared receipts: {e}")))?;
+        let dangling: i64 = rows
+            .first()
+            .ok_or_else(|| CliError::Other("shared receipt count returned no row".to_string()))?
+            .get_named("n")
+            .map_err(|e| CliError::Other(format!("failed to read shared receipt count: {e}")))?;
+        Ok(usize::try_from(dangling).unwrap_or_default())
+    };
+    let table = conn
+        .query_sync(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'project_mailbox_receipts'",
+            &[],
+        )
+        .map_err(|e| CliError::Other(format!("failed to look for shared receipts: {e}")))?;
+    if table.is_empty() {
+        return Ok(0);
+    }
+    let dangling = count()?;
+    if dangling == 0 || dry_run {
+        return Ok(dangling);
+    }
+    conn.execute_raw(&format!("DELETE {DANGLING}"))
+        .map_err(|e| CliError::Other(format!("failed to delete dangling shared receipts: {e}")))?;
+    let remaining = count()?;
+    if remaining > 0 {
+        return Err(CliError::Other(format!(
+            "shared receipt cleanup reported success but {remaining} dangling row(s) remain"
+        )));
+    }
+    Ok(dangling)
 }
 
 fn beads_issue_awareness_counts_from(
@@ -72943,6 +72992,7 @@ startup_timeout_sec = 42
                 violation("file_reservations", 2, "projects"),
                 violation("agent_links", 7, "agents"),
                 violation("messages", 3, "projects"),
+                violation("project_mailbox_receipts", 8, "agents"),
             ],
             orphaned_recipients: Vec::new(),
             evidence: Vec::new(),
@@ -72951,6 +73001,7 @@ startup_timeout_sec = 42
             "2 orphaned file-reservation row(s)",
             "1 agent_links row(s)",
             "1 messages row(s)",
+            "1 project_mailbox_receipts row(s)",
         ];
         match doctor_relational_fix_strategy("/db", &diagnostics) {
             DoctorDatabaseFixStrategy::None(detail) => {
@@ -72965,15 +73016,20 @@ startup_timeout_sec = 42
         diagnostics
             .foreign_key_violations
             .push(violation("inbox_stats", 5, "agents"));
+        diagnostics.foreign_key_violations.push(violation(
+            "project_mailbox_receipts",
+            4,
+            "messages",
+        ));
         match doctor_relational_fix_strategy("/db", &diagnostics) {
             DoctorDatabaseFixStrategy::Repair(detail) => {
                 assert!(
-                    detail.contains("2 repairable foreign-key violation(s)"),
+                    detail.contains("3 repairable foreign-key violation(s)"),
                     "{detail}"
                 );
                 assert!(kept.iter().all(|row| detail.contains(row)), "{detail}");
             }
-            other => panic!("two of these are repaired: {other:?}"),
+            other => panic!("three of these are repaired: {other:?}"),
         }
     }
 
@@ -93198,6 +93254,11 @@ startup_timeout_sec = 42
                 (999, 2, 'to', NULL, NULL)",
         )
         .expect("insert valid + orphaned recipients");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (1, 2, 50, NULL), (998, 2, 60, NULL)",
+        )
+        .expect("insert valid + dangling shared receipts");
         conn.execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
             .expect("checkpoint fixture rows");
         drop(conn);
@@ -93225,6 +93286,17 @@ startup_timeout_sec = 42
             recipient_rows[0].get_named::<i64>("count").unwrap_or(-1),
             1,
             "repair should keep only the valid recipient row"
+        );
+        let shared = verify
+            .query_sync("SELECT message_id FROM project_mailbox_receipts", &[])
+            .expect("shared receipts");
+        assert_eq!(
+            shared
+                .iter()
+                .map(|row| row.get_named::<i64>("message_id").unwrap_or(-1))
+                .collect::<Vec<_>>(),
+            [1],
+            "repair should keep only the shared receipt that has a message"
         );
 
         let stats_rows = verify
@@ -93395,6 +93467,11 @@ startup_timeout_sec = 42
                 (999, 2, 'to', NULL, NULL)",
         )
         .expect("insert valid + orphaned recipients");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             VALUES (1, 2, 50, NULL), (998, 2, 60, NULL)",
+        )
+        .expect("insert valid + dangling shared receipts");
         drop(conn);
 
         let capture = ftui_runtime::StdioCapture::install().unwrap();
@@ -93424,6 +93501,17 @@ startup_timeout_sec = 42
             1,
             "dry-run repair should leave orphaned recipients untouched"
         );
+        assert!(
+            output.contains("Would delete shared receipts without a message: 1"),
+            "{output}"
+        );
+        let shared = verify
+            .query_sync(
+                "SELECT COUNT(*) AS count FROM project_mailbox_receipts",
+                &[],
+            )
+            .expect("shared receipts");
+        assert_eq!(shared[0].get_named::<i64>("count").unwrap_or(-1), 2);
         assert!(
             matches!(
                 doctor_database_fix_strategy(&db_url, dir.path()).expect("strategy after dry-run"),
@@ -100384,6 +100472,13 @@ fn handle_doctor_repair_with_options(
                 recipient_cleanup.preserved_missing_agent_rows
             );
         }
+    }
+    let shared_receipts = doctor_prune_dangling_shared_receipts_canonical(&cleanup_conn, dry_run)?;
+    if shared_receipts > 0 {
+        let action = if dry_run { "Would delete" } else { "Deleted" };
+        ftui_runtime::ftui_println!(
+            "  {action} shared receipts without a message: {shared_receipts}"
+        );
     }
 
     // 4. Rebuild FTS if tables exist

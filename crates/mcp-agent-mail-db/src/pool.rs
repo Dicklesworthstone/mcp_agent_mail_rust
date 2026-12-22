@@ -11130,7 +11130,7 @@ fn execute_sql_with_lock_retry(
 /// connection under test carries the same pragma bundle every runtime
 /// connection uses, so this must track
 /// [`mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS`] (br-ovy6e).
-const REQUIRED_STARTUP_BUSY_TIMEOUT_MS: i64 = 20_000;
+const REQUIRED_STARTUP_BUSY_TIMEOUT_MS: i64 = 15_000;
 
 // Compile-time guard: the startup invariant must verify the runtime value.
 const _: () = assert!(
@@ -13699,7 +13699,7 @@ pub fn atc_sidecar_sqlite_path(primary: &str) -> String {
 /// connection. The connection is read/write — most callers only `SELECT`, but
 /// the reprocess path also writes — so the name deliberately drops the misleading
 /// `_read_` it carried before br-fv0s1. The standard per-connection PRAGMAs
-/// (notably `busy_timeout = 20000`) are applied best-effort so reads and the
+/// (notably `busy_timeout`) are applied best-effort so reads and the
 /// reprocess writer back off under lock contention instead of erroring
 /// immediately, matching the pool-backed `open_canonical_atc_conn`. The pragma is
 /// best-effort: a failure to apply it leaves the connection usable for plain
@@ -14001,7 +14001,7 @@ pub fn inspect_atc_sidecar_health(primary_sqlite_path: &str) -> AtcSidecarHealth
             "ATC sidecar health diagnostic",
         ) {
             Ok(conn) => {
-                let _ = conn.execute_raw("PRAGMA busy_timeout = 20000;");
+                let _ = conn.execute_raw("PRAGMA busy_timeout = 15000;");
                 match crate::integrity::probe_check_rows(
                     |sql| conn.query_sync(sql, &[]).map_err(|error| error.to_string()),
                     crate::integrity::CheckKind::Quick,
@@ -16232,7 +16232,7 @@ pub fn wal_checkpoint_truncate_path(db_path: &Path) -> DbResult<u64> {
 
     // Maintenance path with no dispatch deadline: a generous 60s lock wait is
     // intentional here. Request-path connections use the bounded
-    // `DB_RUNTIME_BUSY_TIMEOUT_MS` (20s) instead (br-ovy6e).
+    // `DB_RUNTIME_BUSY_TIMEOUT_MS` instead (br-ovy6e).
     conn.execute_raw("PRAGMA busy_timeout = 60000;")
         .map_err(|e| DbError::Sqlite(format!("checkpoint: busy_timeout: {e}")))?;
 

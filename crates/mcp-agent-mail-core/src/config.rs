@@ -23,7 +23,7 @@ pub const ECOSYSTEM_CLIENT_DEADLINE_MS: u64 = 30_000;
 /// Ordering invariant (br-ovy6e):
 ///
 /// ```text
-/// DB_RUNTIME_BUSY_TIMEOUT_MS (20s)
+/// DB_RUNTIME_BUSY_TIMEOUT_MS (15s)
 ///     < ECOSYSTEM_CLIENT_DEADLINE_MS (30s)
 ///     < dispatch deadline + busy-work hard grace
 ///       (server AM_DISPATCH_HARD_GRACE_SECS, default +30s)
@@ -32,13 +32,14 @@ pub const ECOSYSTEM_CLIENT_DEADLINE_MS: u64 = 30_000;
 /// A lock-contended query must give up while its dispatch is still attached,
 /// so the blocking thread surfaces an attributed error and exits instead of
 /// sleeping inside SQLite past the point where the dispatch layer zombifies
-/// it. The 10s gap below the client deadline leaves headroom for the DB
-/// layer's own MVCC retry backoff before the caller times out.
+/// it. The gap below the client deadline has to hold everything else a write
+/// waits for in the same request: its place in this process's writer line and
+/// the activity update before it (checked in the DB crate, br-x6ufn).
 ///
 /// Maintenance paths (WAL checkpoint, vacuum, one-shot archive
 /// reconstruction) run off the request path and deliberately keep their own,
 /// longer timeouts.
-pub const DB_RUNTIME_BUSY_TIMEOUT_MS: u64 = 20_000;
+pub const DB_RUNTIME_BUSY_TIMEOUT_MS: u64 = 15_000;
 
 // Compile-time guard for the ordering invariant documented above.
 const _: () = assert!(

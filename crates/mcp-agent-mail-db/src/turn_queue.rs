@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 const CANCELLATION_POLL: Duration = Duration::from_millis(25);
 
 /// Longest a write waits for its turn at the `SQLite` writer slot. A caller may
-/// still spend the runtime busy timeout (20 s) inside `SQLite` afterwards, and
+/// still spend the runtime busy timeout inside `SQLite` afterwards, and
 /// both have to fit the 30 s dispatch deadline.
 ///
 /// Leaving the line early is a loss, not a retry: turns pass directly from one

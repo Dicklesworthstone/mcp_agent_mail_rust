@@ -38,7 +38,10 @@ const BATCH_ROWS: usize = 256;
 /// `IN` list grows with its square: 32 keys took 1.2 ms and 500 took 168 ms.
 const RECEIPT_LOOKUP_IDS: usize = 32;
 const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_READ_REVISION_BYTES: u64 = 4096;
+/// Most records published together, and so named by one write-ahead marker.
+const MAX_RECORD_BATCH: usize = 32;
+/// Room for a marker that names [`MAX_RECORD_BATCH`] records.
+const MAX_READ_REVISION_BYTES: u64 = 16 * 1024;
 /// Longest a publisher waits for the recovery-state lock, its turn included.
 ///
 /// Giving up is not cheap: the caller reports an error or queues a retry, and
@@ -523,10 +526,11 @@ struct ReadRevision {
     /// During a generation switch this may still belong to the prior manifest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     inventory: Option<IncrementalInventory>,
-    /// A single write-ahead transition: on interruption the file must match its
-    /// exact before or after checksum before any later writer may complete.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pending_record: Option<PendingRecord>,
+    /// The write-ahead transitions of one batch: on interruption each named
+    /// file must match its exact before or after checksum before any later
+    /// writer may complete.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending_records: Vec<PendingRecord>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -774,7 +778,7 @@ fn read_revision(directory: &JournalDirectory) -> DbResult<Option<ReadRevision>>
         generation_directory(&revision.generation)?;
         generation_directory(&revision.revision)?;
         match revision.schema_version {
-            1 if revision.inventory.is_none() && revision.pending_record.is_none() => {}
+            1 if revision.inventory.is_none() && revision.pending_records.is_empty() => {}
             READ_REVISION_VERSION => {
                 let inventory = revision.inventory.as_ref().ok_or_else(|| {
                     state_error("read revision", "incremental inventory is missing")
@@ -786,10 +790,14 @@ fn read_revision(directory: &JournalDirectory) -> DbResult<Option<ReadRevision>>
                         "empty incremental inventory has a nonempty checksum",
                     ));
                 }
-                if let Some(pending) = &revision.pending_record {
+                let mut names = BTreeSet::new();
+                let mut replaced = 0u64;
+                for pending in &revision.pending_records {
                     validate_incremental_name(&pending.name)?;
+                    replaced += u64::from(pending.before.is_some());
                     if pending.before.as_ref() == Some(&pending.after)
-                        || (pending.before.is_some() && inventory.count == 0)
+                        || replaced > inventory.count
+                        || !names.insert(&pending.name)
                     {
                         return Err(state_error(
                             "read revision",
@@ -799,7 +807,7 @@ fn read_revision(directory: &JournalDirectory) -> DbResult<Option<ReadRevision>>
                 }
                 if revision.manifest.is_some()
                     && (inventory.generation != revision.generation
-                        || revision.pending_record.is_some())
+                        || !revision.pending_records.is_empty())
                 {
                     return Err(state_error(
                         "read revision",
@@ -950,7 +958,7 @@ fn begin_read_revision(state: &LockedState, generation: &str) -> DbResult<Pendin
             .map_err(|error| state_error("read revision token", error))?,
         manifest: None,
         inventory: Some(inventory),
-        pending_record: None,
+        pending_records: Vec::new(),
     };
     ensure_git_pending_journal(state)?;
     write_revision(state, &revision)?;
@@ -1024,7 +1032,7 @@ fn finish_read_revision<T>(
             .inventory
             .as_ref()
             .is_none_or(|inventory| inventory.generation != generation)
-        || revision.pending_record.is_some()
+        || !revision.pending_records.is_empty()
     {
         return Err(state_error(
             "read revision",
@@ -1215,6 +1223,101 @@ fn committed_receipts(
         });
     }
     Ok(records)
+}
+
+/// Record the receipts that `agent_id` is about to get for `message_ids`: read
+/// at `read_ts`, not acknowledged. The caller owns the write transaction.
+///
+/// The receipt triggers would do this row by row, at about 6 ms each. They skip
+/// a receipt that is already recorded as it will be, so this only saves time:
+/// one left out here, such as for another project's message, is still recorded
+/// by its trigger.
+#[allow(clippy::result_large_err)]
+pub(crate) fn record_reads_ahead(
+    conn: &crate::DbConn,
+    shared: bool,
+    agent_id: i64,
+    read_ts: i64,
+    message_ids: &[i64],
+) -> Result<(), sqlmodel_core::Error> {
+    if message_ids.is_empty() {
+        return Ok(());
+    }
+    let agents = conn.query_sync(
+        "SELECT name, project_id FROM agents WHERE id = ?",
+        &[Value::BigInt(agent_id)],
+    )?;
+    let Some(agent) = agents.first() else {
+        return Ok(());
+    };
+    let project_id: i64 = agent.get_named("project_id")?;
+    let projects = conn.query_sync(
+        "SELECT slug, human_key FROM projects WHERE id = ?",
+        &[Value::BigInt(project_id)],
+    )?;
+    let Some(project) = projects.first() else {
+        return Ok(());
+    };
+    let agent_name = Value::Text(agent.get_named("name")?);
+    let project = [
+        Value::BigInt(project_id),
+        Value::Text(project.get_named("slug")?),
+        Value::Text(project.get_named("human_key")?),
+    ];
+    for ids in message_ids.chunks(RECEIPT_LOOKUP_IDS) {
+        let marks = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let messages = conn.query_sync(
+            &format!(
+                "SELECT id, project_id, created_ts, subject FROM messages WHERE id IN ({marks})"
+            ),
+            &ids.iter().copied().map(Value::BigInt).collect::<Vec<_>>(),
+        )?;
+        let mut rows = Vec::with_capacity(messages.len());
+        let mut params = Vec::with_capacity(messages.len() * 13);
+        for message in &messages {
+            if message.get_named::<i64>("project_id")? != project_id {
+                continue;
+            }
+            rows.push("(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+            params.extend([
+                Value::BigInt(message.get_named("id")?),
+                Value::BigInt(agent_id),
+                Value::BigInt(i64::from(shared)),
+                Value::BigInt(read_ts),
+                Value::BigInt(message.get_named("created_ts")?),
+                Value::Text(message.get_named("subject")?),
+            ]);
+            params.extend(project.iter().cloned());
+            params.push(agent_name.clone());
+            params.extend(project.iter().cloned());
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        let recorded = conn.execute_sync(
+            &format!(
+                "INSERT INTO recovery_receipt_outbox \
+                 (message_id, agent_id, shared, read_ts, message_created_ts, message_subject, \
+                  message_project_id, message_project_slug, message_project_human_key, \
+                  agent_name, project_id, project_slug, project_human_key) \
+                 VALUES {} ON CONFLICT DO NOTHING",
+                rows.join(", ")
+            ),
+            &params,
+        );
+        if let Err(error) = recorded {
+            // A mailbox that still awaits migration has no triggers either.
+            if crate::project_mailbox::missing_table_name(&error.to_string())
+                == Some("recovery_receipt_outbox")
+            {
+                return Ok(());
+            }
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 fn projects_by_id(
@@ -1727,8 +1830,8 @@ fn verify_incremental_inventory(
 }
 
 /// Preserve the last expected set when resuming an interrupted writer. Only its
-/// last write-ahead record can be in either state; all other keys must still
-/// match the previous seal. Reconciliation must never bless a partial copy.
+/// last write-ahead records can each be in either state; all other keys must
+/// still match the previous seal. Reconciliation must never bless a partial copy.
 fn publication_inventory(
     state: &LockedState,
     active: Option<&Manifest>,
@@ -1737,7 +1840,7 @@ fn publication_inventory(
 ) -> DbResult<IncrementalInventory> {
     let Some(active) = active else {
         if previous.is_some_and(|revision| {
-            revision.pending_record.is_some()
+            !revision.pending_records.is_empty()
                 || revision
                     .inventory
                     .as_ref()
@@ -1764,7 +1867,7 @@ fn publication_inventory(
         // A switch can publish its new baseline before the pending revision is
         // advanced. No incremental write is admitted until that advancement.
         if previous.manifest.is_some()
-            || previous.pending_record.is_some()
+            || !previous.pending_records.is_empty()
             || previous.generation != active.generation
         {
             return Err(state_error(
@@ -1776,7 +1879,7 @@ fn publication_inventory(
         verify_incremental_inventory(&directory, &inventory)?;
         return Ok(inventory);
     }
-    if let Some(pending) = &previous.pending_record {
+    for pending in &previous.pending_records {
         let current = read_incremental_record(&directory, &pending.name, &inventory.generation)?
             .map(|(_, digest)| digest);
         if current.as_ref() == Some(&pending.after) {
@@ -1856,24 +1959,33 @@ fn git_artifact_parts(path: &str) -> DbResult<(&str, Option<&str>)> {
     Ok((name, Some(generation)))
 }
 
-/// The path debt must reach durable storage before its artifact can change.
+fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
+    append_git_pending_paths(state, &[path.to_string()])
+}
+
+/// The path debt must reach durable storage before its artifacts can change.
 /// A later publisher in any process can then include every changed key with
 /// the current completed revision, even if the producer exits before enqueue.
-fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
-    git_artifact_parts(path)?;
+fn append_git_pending_paths(state: &LockedState, paths: &[String]) -> DbResult<()> {
     ensure_git_pending_journal(state)?;
-    let mut bytes = serde_json::to_vec(&GitPendingEntry {
-        schema_version: SCHEMA_VERSION,
-        path: Some(path.to_string()),
-    })
-    .map_err(|error| state_error("Git pending encode", error))?;
-    bytes.push(b'\n');
-    if bytes.len() as u64 > MAX_GIT_PENDING_RECORD_BYTES {
-        return Err(state_error(
-            "Git pending append",
-            "path exceeds bounded record size",
-        ));
+    let mut lines = Vec::with_capacity(paths.len());
+    for path in paths {
+        git_artifact_parts(path)?;
+        let mut line = serde_json::to_vec(&GitPendingEntry {
+            schema_version: SCHEMA_VERSION,
+            path: Some(path.clone()),
+        })
+        .map_err(|error| state_error("Git pending encode", error))?;
+        line.push(b'\n');
+        if line.len() as u64 > MAX_GIT_PENDING_RECORD_BYTES {
+            return Err(state_error(
+                "Git pending append",
+                "path exceeds bounded record size",
+            ));
+        }
+        lines.push(line);
     }
+    let added = lines.iter().map(|line| line.len() as u64).sum::<u64>();
     let mut file = state
         .directory
         .open_file(GIT_PENDING_FILE, JournalFileMode::Append)
@@ -1882,7 +1994,7 @@ fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
         .metadata()
         .map_err(|error| state_error("Git pending metadata", error))?
         .len();
-    if length > MAX_GIT_PENDING_BYTES.saturating_sub(bytes.len() as u64) {
+    if length > MAX_GIT_PENDING_BYTES.saturating_sub(added) {
         return Err(state_error(
             "Git pending append",
             "publication debt exceeds bounded size",
@@ -1901,7 +2013,11 @@ fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
             ));
         }
     }
-    file.write_all(&bytes)
+    // One write per line: a process killed between two of them leaves whole
+    // lines, and a torn last line would refuse every later publication.
+    lines
+        .iter()
+        .try_for_each(|line| file.write_all(line))
         .and_then(|()| file.sync_all())
         .map_err(|error| state_error("Git pending append", error))?;
     state
@@ -2074,86 +2190,182 @@ fn collect_git_generation_inventory(
     Ok(())
 }
 
+/// Changed records waiting to be published together.
+///
+/// Publishing a record on its own costs about nine syncs under the recovery
+/// lock, all but one for the path journal, the marker and the directories.
+/// The records of a batch share those (br-kp1in.13).
+struct RecordBatch<'a> {
+    state: &'a LockedState,
+    root: &'a Path,
+    directory: &'a JournalDirectory,
+    generation: &'a str,
+    revision: &'a mut ReadRevision,
+    pending: Vec<PendingRecord>,
+    /// The new contents of each pending record, in the same order.
+    contents: Vec<Vec<u8>>,
+    bytes: u64,
+    wrote: bool,
+}
+
+impl RecordBatch<'_> {
+    /// Add `record` unless the archive already holds it.
+    fn push(&mut self, mut record: RecoveryRecord) -> DbResult<()> {
+        let name = record_name(&record)?;
+        if self.pending.iter().any(|pending| pending.name == name) {
+            // This record replaces one of the batch, so that one goes first.
+            self.publish()?;
+        }
+        let previous = read_incremental_record(self.directory, &name, self.generation)?;
+        if let Some((previous, _)) = &previous {
+            if let (
+                RecoveryRecord::ThreadAssignment(current),
+                RecoveryRecord::ThreadAssignment(old),
+            ) = (&record, &previous.record)
+                && (current.revision < old.revision
+                    || (current.revision == old.revision && current != old))
+            {
+                return Err(state_error(
+                    "thread assignment publication",
+                    "database assignment is older than or conflicts with the archived revision",
+                ));
+            }
+            if let (RecoveryRecord::Receipt(current), RecoveryRecord::Receipt(old)) =
+                (&mut record, &previous.record)
+            {
+                current.read_ts = current.read_ts.into_iter().chain(old.read_ts).min();
+                current.ack_ts = current.ack_ts.into_iter().chain(old.ack_ts).min();
+            }
+            if record == previous.record {
+                return Ok(());
+            }
+        }
+        let bytes = encode_record(self.generation, record)?;
+        let length = bytes.len() as u64;
+        if self.pending.len() == MAX_RECORD_BATCH
+            || self.bytes.saturating_add(length) > MAX_RECORD_BYTES
+        {
+            self.publish()?;
+        }
+        self.pending.push(PendingRecord {
+            after: incremental_digest(&name, &bytes),
+            before: previous.map(|(_, digest)| digest),
+            name,
+        });
+        self.contents.push(bytes);
+        self.bytes += length;
+        Ok(())
+    }
+
+    fn publish(&mut self) -> DbResult<()> {
+        if self.pending.is_empty() {
+            return Ok(());
+        }
+        let pending = std::mem::take(&mut self.pending);
+        let contents = std::mem::take(&mut self.contents);
+        self.bytes = 0;
+        let mut inventory =
+            self.revision.inventory.clone().ok_or_else(|| {
+                state_error("record publication", "incremental inventory is missing")
+            })?;
+        if inventory.generation != self.generation
+            || self.revision.manifest.is_some()
+            || !self.revision.pending_records.is_empty()
+        {
+            return Err(state_error(
+                "record publication",
+                "records do not belong to an admitted pending publication",
+            ));
+        }
+        for record in &pending {
+            inventory.replace(record.before.as_ref(), &record.after)?;
+        }
+        let generation = generation_directory(self.generation)?;
+        let paths = pending
+            .iter()
+            .map(|record| format!("{DIRECTORY}/{generation}/{}", record.name))
+            .collect::<Vec<_>>();
+        append_git_pending_paths(self.state, &paths)?;
+        // Preserve the old seal plus the exact before/after transition of each
+        // record before replacing any file. A crash can leave either version
+        // of each, but never permits silently recomputing a seal from whatever
+        // subset happened to survive.
+        self.revision.pending_records = pending;
+        write_revision(self.state, self.revision)?;
+        #[cfg(test)]
+        {
+            let hook = AFTER_RECORD_INTENT_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        let entries = self
+            .revision
+            .pending_records
+            .iter()
+            .zip(&contents)
+            .map(|(record, bytes)| (record.name.as_str(), bytes.as_slice()))
+            .collect::<Vec<_>>();
+        self.directory
+            .atomic_write_all(&entries)
+            .map_err(|error| state_error("record publication", error))?;
+        #[cfg(test)]
+        {
+            let hook = AFTER_RECORD_REPLACE_TEST_HOOK.with(|hook| hook.borrow_mut().take());
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        self.revision.inventory = Some(inventory);
+        self.revision.pending_records.clear();
+        note_pending_archive_paths(self.root, paths);
+        self.wrote = true;
+        Ok(())
+    }
+}
+
+/// Publish every record that `fill` pushes, and tell whether any changed.
+///
+/// If `fill` fails, the records it had pushed are still published: they are
+/// committed state, and the error leaves the revision unsealed either way.
+fn with_record_batch<T>(
+    state: &LockedState,
+    root: &Path,
+    directory: &JournalDirectory,
+    generation: &str,
+    revision: &mut ReadRevision,
+    fill: impl FnOnce(&mut RecordBatch<'_>) -> DbResult<T>,
+) -> DbResult<(T, bool)> {
+    let mut batch = RecordBatch {
+        state,
+        root,
+        directory,
+        generation,
+        revision,
+        pending: Vec::new(),
+        contents: Vec::new(),
+        bytes: 0,
+        wrote: false,
+    };
+    let filled = fill(&mut batch);
+    let published = batch.publish();
+    let value = filled?;
+    published?;
+    Ok((value, batch.wrote))
+}
+
 fn write_record(
     state: &LockedState,
     root: &Path,
     directory: &JournalDirectory,
     generation: &str,
     revision: &mut ReadRevision,
-    mut record: RecoveryRecord,
+    record: RecoveryRecord,
 ) -> DbResult<bool> {
-    let name = record_name(&record)?;
-    let previous = read_incremental_record(directory, &name, generation)?;
-    if let Some((previous, _)) = &previous {
-        if let (RecoveryRecord::ThreadAssignment(current), RecoveryRecord::ThreadAssignment(old)) =
-            (&record, &previous.record)
-            && (current.revision < old.revision
-                || (current.revision == old.revision && current != old))
-        {
-            return Err(state_error(
-                "thread assignment publication",
-                "database assignment is older than or conflicts with the archived revision",
-            ));
-        }
-        if let (RecoveryRecord::Receipt(current), RecoveryRecord::Receipt(old)) =
-            (&mut record, &previous.record)
-        {
-            current.read_ts = current.read_ts.into_iter().chain(old.read_ts).min();
-            current.ack_ts = current.ack_ts.into_iter().chain(old.ack_ts).min();
-        }
-        if record == previous.record {
-            return Ok(false);
-        }
-    }
-    let bytes = encode_record(generation, record)?;
-    let before = previous.as_ref().map(|(_, digest)| *digest);
-    let after = incremental_digest(&name, &bytes);
-    let mut inventory = revision
-        .inventory
-        .clone()
-        .ok_or_else(|| state_error("record publication", "incremental inventory is missing"))?;
-    if inventory.generation != generation
-        || revision.manifest.is_some()
-        || revision.pending_record.is_some()
-    {
-        return Err(state_error(
-            "record publication",
-            "record does not belong to an admitted pending publication",
-        ));
-    }
-    inventory.replace(before.as_ref(), &after)?;
-    let relative = format!("{DIRECTORY}/{}/{name}", generation_directory(generation)?);
-    append_git_pending_path(state, &relative)?;
-    // Preserve the old seal plus one exact before/after transition before
-    // replacing the file. A crash can leave either version, but never permits
-    // silently recomputing a seal from whatever subset happened to survive.
-    revision.pending_record = Some(PendingRecord {
-        name: name.clone(),
-        before,
-        after,
-    });
-    write_revision(state, revision)?;
-    #[cfg(test)]
-    {
-        let hook = AFTER_RECORD_INTENT_TEST_HOOK.with(|hook| hook.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-    directory
-        .atomic_write(&name, |file| file.write_all(&bytes))
-        .map_err(|error| state_error("record publication", error))?;
-    #[cfg(test)]
-    {
-        let hook = AFTER_RECORD_REPLACE_TEST_HOOK.with(|hook| hook.borrow_mut().take());
-        if let Some(hook) = hook {
-            hook();
-        }
-    }
-    revision.inventory = Some(inventory);
-    revision.pending_record = None;
-    note_pending_archive_paths(root, [relative]);
-    Ok(true)
+    with_record_batch(state, root, directory, generation, revision, |batch| {
+        batch.push(record)
+    })
+    .map(|((), wrote)| wrote)
 }
 
 struct BaselineWriter<'a> {
@@ -2797,63 +3009,63 @@ fn reconcile_checkpoint_state(
 ) -> DbResult<()> {
     checkpoint_locked(state, conn, root, generation)?;
     let directory = state.generation(generation, false)?;
-    crate::sync::with_read_snapshot(conn, || {
-        // A failed publication can outlive the live rows that supplied it.
-        // Retention must not let an unrelated writer seal an older receipt or
-        // contact decision while its committed replacement remains in the
-        // outbox. Publish retained snapshots first, then let current live
-        // state win within this same source snapshot. Only the bounded outbox
-        // worker acknowledges versions; repairing a seal does not retire debt.
-        let pending = inspect_pending_state_source(conn)?;
-        if !incomplete_publication && !pending.has_pending {
-            // The newly activated baseline already captured every live row.
-            // Without retained debt, do not scan and duplicate that history
-            // into incremental files on ordinary initialization or upgrades.
-            return Ok(());
-        }
-        visit_pending_state(conn, &pending, |record| {
-            write_record(state, root, &directory, generation, revision, record).map(|_| ())
-        })?;
-        let mut receipts = 0u64;
-        visit_current_receipts(conn, &mut |record| {
-            write_record(state, root, &directory, generation, revision, record)?;
-            receipts += 1;
-            Ok(())
-        })?;
-        let mut contacts = 0u64;
-        visit_current_contacts(conn, &mut |record| {
-            write_record(state, root, &directory, generation, revision, record)?;
-            contacts += 1;
-            Ok(())
-        })?;
-        let mut thread_assignments = 0u64;
-        visit_current_thread_assignments(conn, &mut |record| {
-            write_record(state, root, &directory, generation, revision, record)?;
-            thread_assignments += 1;
-            Ok(())
-        })?;
-        let (mut products, mut product_links) = (0u64, 0u64);
-        visit_current_products(conn, &mut |record| {
-            match &record {
-                RecoveryRecord::Product(_) => products += 1,
-                RecoveryRecord::ProductLink(_) => product_links += 1,
-                _ => unreachable!("product visitor only emits products and links"),
+    with_record_batch(state, root, &directory, generation, revision, |batch| {
+        crate::sync::with_read_snapshot(conn, || {
+            // A failed publication can outlive the live rows that supplied it.
+            // Retention must not let an unrelated writer seal an older receipt or
+            // contact decision while its committed replacement remains in the
+            // outbox. Publish retained snapshots first, then let current live
+            // state win within this same source snapshot. Only the bounded outbox
+            // worker acknowledges versions; repairing a seal does not retire debt.
+            let pending = inspect_pending_state_source(conn)?;
+            if !incomplete_publication && !pending.has_pending {
+                // The newly activated baseline already captured every live row.
+                // Without retained debt, do not scan and duplicate that history
+                // into incremental files on ordinary initialization or upgrades.
+                return Ok(());
             }
-            write_record(state, root, &directory, generation, revision, record).map(|_| ())
-        })?;
-        // The baseline may predate new projects/agents. Check the two mutable
-        // state lanes against their raw table counts so missing identity joins
-        // cannot turn a partial refresh into completed publication authority.
-        verify_recovery_counts(
-            conn,
-            &[
-                ("receipts", receipts),
-                ("contacts", contacts),
-                ("thread_assignments", thread_assignments),
-                ("products", products),
-                ("product_links", product_links),
-            ],
-        )
+            visit_pending_state(conn, &pending, |record| batch.push(record))?;
+            let mut receipts = 0u64;
+            visit_current_receipts(conn, &mut |record| {
+                batch.push(record)?;
+                receipts += 1;
+                Ok(())
+            })?;
+            let mut contacts = 0u64;
+            visit_current_contacts(conn, &mut |record| {
+                batch.push(record)?;
+                contacts += 1;
+                Ok(())
+            })?;
+            let mut thread_assignments = 0u64;
+            visit_current_thread_assignments(conn, &mut |record| {
+                batch.push(record)?;
+                thread_assignments += 1;
+                Ok(())
+            })?;
+            let (mut products, mut product_links) = (0u64, 0u64);
+            visit_current_products(conn, &mut |record| {
+                match &record {
+                    RecoveryRecord::Product(_) => products += 1,
+                    RecoveryRecord::ProductLink(_) => product_links += 1,
+                    _ => unreachable!("product visitor only emits products and links"),
+                }
+                batch.push(record)
+            })?;
+            // The baseline may predate new projects/agents. Check the two mutable
+            // state lanes against their raw table counts so missing identity joins
+            // cannot turn a partial refresh into completed publication authority.
+            verify_recovery_counts(
+                conn,
+                &[
+                    ("receipts", receipts),
+                    ("contacts", contacts),
+                    ("thread_assignments", thread_assignments),
+                    ("products", products),
+                    ("product_links", product_links),
+                ],
+            )
+        })
     })
     .map_err(|error| state_error("incomplete publication reconciliation", error))?;
     state.validate()
@@ -2872,41 +3084,37 @@ fn upgrade_product_checkpoint(
     revision: &mut ReadRevision,
 ) -> DbResult<()> {
     let directory = state.generation(&manifest.generation, false)?;
-    crate::sync::with_read_snapshot(conn, || {
-        let pending = inspect_pending_state_source(conn)?;
-        if pending.tables[PendingStateKind::Product.index()] {
-            let mut after = 0;
-            while let Some(pending) = next_pending_state(conn, PendingStateKind::Product, after)? {
-                write_record(
-                    state,
-                    root,
-                    &directory,
-                    &manifest.generation,
-                    revision,
-                    pending.record?,
-                )?;
-                after = pending.version;
-            }
-        }
-        let (mut products, mut links) = (0u64, 0u64);
-        visit_current_products(conn, &mut |record| {
-            match &record {
-                RecoveryRecord::Product(_) => products += 1,
-                RecoveryRecord::ProductLink(_) => links += 1,
-                _ => unreachable!("product visitor only emits products and links"),
-            }
-            write_record(
-                state,
-                root,
-                &directory,
-                &manifest.generation,
-                revision,
-                record,
-            )
-            .map(|_| ())
-        })?;
-        verify_recovery_counts(conn, &[("products", products), ("product_links", links)])
-    })?;
+    with_record_batch(
+        state,
+        root,
+        &directory,
+        &manifest.generation,
+        revision,
+        |batch| {
+            crate::sync::with_read_snapshot(conn, || {
+                let pending = inspect_pending_state_source(conn)?;
+                if pending.tables[PendingStateKind::Product.index()] {
+                    let mut after = 0;
+                    while let Some(pending) =
+                        next_pending_state(conn, PendingStateKind::Product, after)?
+                    {
+                        batch.push(pending.record?)?;
+                        after = pending.version;
+                    }
+                }
+                let (mut products, mut links) = (0u64, 0u64);
+                visit_current_products(conn, &mut |record| {
+                    match &record {
+                        RecoveryRecord::Product(_) => products += 1,
+                        RecoveryRecord::ProductLink(_) => links += 1,
+                        _ => unreachable!("product visitor only emits products and links"),
+                    }
+                    batch.push(record)
+                })?;
+                verify_recovery_counts(conn, &[("products", products), ("product_links", links)])
+            })
+        },
+    )?;
     let mut upgraded = manifest.clone();
     upgraded.product_state_complete = true;
     let bytes = serde_json::to_vec(&upgraded)
@@ -2947,9 +3155,9 @@ pub fn ensure_checkpoint(conn: &impl SyncQuery, root: &Path) -> DbResult<Manifes
         // A process may stop after the SQL move commits but before the first
         // journal write. Startup republishes the small assignment ledger from
         // one current snapshot, including retained archive-only messages.
-        crate::sync::with_read_snapshot(conn, || {
-            visit_current_thread_assignments(conn, &mut |record| {
-                write_record(&state, root, &directory, &generation, revision, record).map(|_| ())
+        with_record_batch(&state, root, &directory, &generation, revision, |batch| {
+            crate::sync::with_read_snapshot(conn, || {
+                visit_current_thread_assignments(conn, &mut |record| batch.push(record))
             })
         })?;
         note_pending_archive_paths(
@@ -3626,7 +3834,8 @@ pub fn try_reconcile_pending_state_for_pool(
 /// `root`. Publication never waits for the state lock. The checkpoint callback
 /// is tested between records; once files have changed, their revision seal and
 /// exact-version acknowledgement finish even if the turn subsequently expires.
-/// At most 32 records are examined, with one payload resident at a time.
+/// At most 32 records are examined, and payloads are published before 8 MiB of
+/// them are resident.
 ///
 /// Invalid records abort without sealing: an older approval or stale receipt
 /// must never regain authority after its latest state failed publication.
@@ -3703,83 +3912,86 @@ fn try_reconcile_pending_state_in_scope(
         // Select payloads AFTER checkpoint/reconciliation, under the state
         // lock. Loading an old approval before a newer baseline could otherwise
         // overwrite the latest blocked decision when the old debt is drained.
-        crate::sync::with_read_snapshot(conn, || {
-            // Deliberate full-scope callers may request usize::MAX. Elect a
-            // finite high-water mark in this pinned snapshot so concurrent
-            // receipt arrivals cannot extend the current drain indefinitely.
-            let through = match scope {
-                PendingStateScope::All => None,
-                PendingStateScope::ProjectReceipts {
-                    project_id,
-                    agent_id,
-                } => {
-                    let rows = query(
-                        conn,
-                        "SELECT version FROM recovery_receipt_outbox \
+        let ((), wrote_record) =
+            with_record_batch(&state, root, &directory, &generation, revision, |batch| {
+                crate::sync::with_read_snapshot(conn, || {
+                    // Deliberate full-scope callers may request usize::MAX. Elect a
+                    // finite high-water mark in this pinned snapshot so concurrent
+                    // receipt arrivals cannot extend the current drain indefinitely.
+                    let through = match scope {
+                        PendingStateScope::All => None,
+                        PendingStateScope::ProjectReceipts {
+                            project_id,
+                            agent_id,
+                        } => {
+                            let rows = query(
+                                conn,
+                                "SELECT version FROM recovery_receipt_outbox \
                          WHERE agent_id = ? AND message_project_id = ? \
                          ORDER BY version DESC LIMIT 1",
-                        &[Value::BigInt(agent_id), Value::BigInt(project_id)],
-                    )?;
-                    Some(rows.first().map_or(Ok(0), |row| {
-                        row.get_named("version")
-                            .map_err(|error| state_error("receipt outbox high-water mark", error))
-                    })?)
-                }
-            };
-            let mut wrote_record = false;
-            let mut finished = match scope {
-                PendingStateScope::All => [false; 3],
-                PendingStateScope::ProjectReceipts { .. } => [false, true, true],
-            };
-            while report.attempted < limit && !finished.iter().all(|done| *done) {
-                if !should_continue() {
-                    report.interrupted = true;
-                    break;
-                }
-                let kind = match scope {
-                    PendingStateScope::All => next_cursor.next_kind(),
-                    PendingStateScope::ProjectReceipts { .. } => PendingStateKind::Receipt,
-                };
-                if finished[kind.index()] {
-                    continue;
-                }
-                let Some(pending) = next_pending_state_in_scope(
-                    conn,
-                    kind,
-                    *next_cursor.after_mut(kind),
-                    scope,
-                    through,
-                )?
-                else {
-                    *next_cursor.after_mut(kind) = 0;
-                    finished[kind.index()] = true;
-                    continue;
-                };
-                report.attempted += 1;
-                let record = pending.record?;
-                // Validate before touching this record's inventory entry.
-                // Any refusal leaves the publication incomplete and every
-                // version owed, including already-written records in this batch.
-                encode_record(&generation, record.clone())?;
-                if !should_continue() {
-                    report.interrupted = true;
-                    break;
-                }
-                wrote_record |=
-                    write_record(&state, root, &directory, &generation, revision, record)?;
-                *next_cursor.after_mut(kind) = pending.version;
-                completed.push((kind, pending.version));
-            }
-            let change = if wrote_record
-                || report.interrupted
-                || (completed.is_empty() && matches!(scope, PendingStateScope::All))
-            {
-                PublicationChange::MayHaveChanged
-            } else {
-                PublicationChange::Unchanged
-            };
-            Ok(((), change))
-        })
+                                &[Value::BigInt(agent_id), Value::BigInt(project_id)],
+                            )?;
+                            Some(rows.first().map_or(Ok(0), |row| {
+                                row.get_named("version").map_err(|error| {
+                                    state_error("receipt outbox high-water mark", error)
+                                })
+                            })?)
+                        }
+                    };
+                    let mut finished = match scope {
+                        PendingStateScope::All => [false; 3],
+                        PendingStateScope::ProjectReceipts { .. } => [false, true, true],
+                    };
+                    while report.attempted < limit && !finished.iter().all(|done| *done) {
+                        if !should_continue() {
+                            report.interrupted = true;
+                            break;
+                        }
+                        let kind = match scope {
+                            PendingStateScope::All => next_cursor.next_kind(),
+                            PendingStateScope::ProjectReceipts { .. } => PendingStateKind::Receipt,
+                        };
+                        if finished[kind.index()] {
+                            continue;
+                        }
+                        let Some(pending) = next_pending_state_in_scope(
+                            conn,
+                            kind,
+                            *next_cursor.after_mut(kind),
+                            scope,
+                            through,
+                        )?
+                        else {
+                            *next_cursor.after_mut(kind) = 0;
+                            finished[kind.index()] = true;
+                            continue;
+                        };
+                        report.attempted += 1;
+                        let record = pending.record?;
+                        // Validate before touching this record's inventory entry.
+                        // Any refusal leaves the publication incomplete and every
+                        // version owed, including already-written records in this batch.
+                        encode_record(&generation, record.clone())?;
+                        if !should_continue() {
+                            report.interrupted = true;
+                            break;
+                        }
+                        batch.push(record)?;
+                        *next_cursor.after_mut(kind) = pending.version;
+                        completed.push((kind, pending.version));
+                    }
+                    Ok(())
+                })
+            })?;
+        let change = if wrote_record
+            || report.interrupted
+            || (completed.is_empty() && matches!(scope, PendingStateScope::All))
+        {
+            PublicationChange::MayHaveChanged
+        } else {
+            PublicationChange::Unchanged
+        };
+        Ok(((), change))
     })?;
     // The read snapshot has ended and the completed revision is durably sealed.
     // A crash before this acknowledgement only causes idempotent publication.
@@ -4039,53 +4251,23 @@ fn write_all_receipts(
     revision: &mut ReadRevision,
     receipts: &[(i64, &[i64])],
 ) -> DbResult<PublicationChange> {
-    let mut change = PublicationChange::Unchanged;
-    for &(agent_id, message_ids) in receipts {
-        let written = write_receipts(
-            state,
-            conn,
-            root,
-            generation,
-            revision,
-            agent_id,
-            message_ids,
-        )?;
-        if written == PublicationChange::MayHaveChanged {
-            change = written;
-        }
-    }
-    Ok(change)
-}
-
-fn write_receipts(
-    state: &LockedState,
-    conn: &impl SyncQuery,
-    root: &Path,
-    generation: &str,
-    revision: &mut ReadRevision,
-    agent_id: i64,
-    message_ids: &[i64],
-) -> DbResult<PublicationChange> {
     let directory = state.generation(generation, true)?;
-    let wrote = crate::sync::with_read_snapshot(conn, || {
-        let mut wrote = false;
-        for shared in [false, true] {
-            for ids in message_ids.chunks(RECEIPT_LOOKUP_IDS) {
-                for receipt in committed_receipts(conn, shared, agent_id, ids)? {
-                    wrote |= write_record(
-                        state,
-                        root,
-                        &directory,
-                        generation,
-                        revision,
-                        RecoveryRecord::Receipt(receipt),
-                    )?;
+    let ((), wrote) = with_record_batch(state, root, &directory, generation, revision, |batch| {
+        for &(agent_id, message_ids) in receipts {
+            crate::sync::with_read_snapshot(conn, || {
+                for shared in [false, true] {
+                    for ids in message_ids.chunks(RECEIPT_LOOKUP_IDS) {
+                        for receipt in committed_receipts(conn, shared, agent_id, ids)? {
+                            batch.push(RecoveryRecord::Receipt(receipt))?;
+                        }
+                    }
                 }
-            }
+                Ok(())
+            })
+            .map_err(|error| state_error("receipt snapshot", error))?;
         }
-        Ok(wrote)
-    })
-    .map_err(|error| state_error("receipt snapshot", error))?;
+        Ok(())
+    })?;
     state.validate()?;
     Ok(PublicationChange::from_record_writes(wrote))
 }
@@ -4287,71 +4469,59 @@ fn write_product(
     product_id: i64,
 ) -> DbResult<()> {
     let directory = state.generation(generation, true)?;
-    crate::sync::with_read_snapshot(conn, || {
-        let products = query(
-            conn,
-            &format!("{PRODUCT_SELECT} WHERE id = ?"),
-            &[Value::BigInt(product_id)],
-        )?;
-        if products.len() != 1 {
-            return Err(state_error(
-                "product publication",
-                "committed product row is absent or ambiguous",
-            ));
-        }
-        write_record(
-            state,
-            root,
-            &directory,
-            generation,
-            revision,
-            RecoveryRecord::Product(product(&products[0])?),
-        )?;
-        let mut after = i64::MIN;
-        let mut written = 0u64;
-        loop {
-            let rows = query(
+    with_record_batch(state, root, &directory, generation, revision, |batch| {
+        crate::sync::with_read_snapshot(conn, || {
+            let products = query(
                 conn,
-                &format!(
-                    "{PRODUCT_LINK_SELECT} WHERE l.product_id = ? AND l.project_id > ? \
-                              ORDER BY l.project_id LIMIT {BATCH_ROWS}"
-                ),
-                &[Value::BigInt(product_id), Value::BigInt(after)],
+                &format!("{PRODUCT_SELECT} WHERE id = ?"),
+                &[Value::BigInt(product_id)],
             )?;
-            if rows.is_empty() {
-                break;
+            if products.len() != 1 {
+                return Err(state_error(
+                    "product publication",
+                    "committed product row is absent or ambiguous",
+                ));
             }
-            for row in &rows {
-                let record = product_link(row)?;
-                after = record.project.id;
-                write_record(
-                    state,
-                    root,
-                    &directory,
-                    generation,
-                    revision,
-                    RecoveryRecord::ProductLink(record),
+            batch.push(RecoveryRecord::Product(product(&products[0])?))?;
+            let mut after = i64::MIN;
+            let mut written = 0u64;
+            loop {
+                let rows = query(
+                    conn,
+                    &format!(
+                        "{PRODUCT_LINK_SELECT} WHERE l.product_id = ? AND l.project_id > ? \
+                              ORDER BY l.project_id LIMIT {BATCH_ROWS}"
+                    ),
+                    &[Value::BigInt(product_id), Value::BigInt(after)],
                 )?;
-                written += 1;
+                if rows.is_empty() {
+                    break;
+                }
+                for row in &rows {
+                    let record = product_link(row)?;
+                    after = record.project.id;
+                    batch.push(RecoveryRecord::ProductLink(record))?;
+                    written += 1;
+                }
             }
-        }
-        let counts = query(
-            conn,
-            "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = ?",
-            &[Value::BigInt(product_id)],
-        )?;
-        let actual: i64 = counts
-            .first()
-            .ok_or_else(|| state_error("product publication", "missing link count"))?
-            .get_named("n")
-            .map_err(|error| state_error("product publication", error))?;
-        if u64::try_from(actual).ok() != Some(written) {
-            return Err(state_error(
-                "product publication",
-                "incomplete association identity joins",
-            ));
-        }
-        Ok(())
+            let counts = query(
+                conn,
+                "SELECT COUNT(*) AS n FROM product_project_links WHERE product_id = ?",
+                &[Value::BigInt(product_id)],
+            )?;
+            let actual: i64 = counts
+                .first()
+                .ok_or_else(|| state_error("product publication", "missing link count"))?
+                .get_named("n")
+                .map_err(|error| state_error("product publication", error))?;
+            if u64::try_from(actual).ok() != Some(written) {
+                return Err(state_error(
+                    "product publication",
+                    "incomplete association identity joins",
+                ));
+            }
+            Ok(())
+        })
     })?;
     state.validate()
 }
@@ -4635,6 +4805,7 @@ mod tests {
                 || migration.id.starts_with("v41_trg_recovery_product")
                 || migration.id == crate::schema::RECOVERY_CONTACT_SOURCE_JOIN_MIGRATION
                 || migration.id == crate::schema::RECOVERY_RECEIPT_LOOKUP_MIGRATION
+                || migration.id == crate::schema::RECOVERY_RECEIPT_SKIP_MIGRATION
             {
                 for sql in crate::schema::migration_sql_statements(&migration) {
                     conn.execute_raw(sql).unwrap();
@@ -6204,6 +6375,73 @@ mod tests {
     }
 
     #[test]
+    fn reads_recorded_ahead_leave_what_the_triggers_alone_would() {
+        const COLUMNS: &str = "message_id, agent_id, shared, read_ts, ack_ts, \
+            message_created_ts, message_subject, message_project_id, message_project_slug, \
+            message_project_human_key, agent_name, project_id, project_slug, project_human_key";
+        let outbox = |conn: &crate::DbConn, columns: &str| {
+            query(
+                conn,
+                &format!(
+                    "SELECT {columns} FROM recovery_receipt_outbox ORDER BY message_id, shared"
+                ),
+                &[],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| format!("{:?}", row.values().collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+        };
+        for (shared, table) in [
+            (false, "message_recipients"),
+            (true, "project_mailbox_receipts"),
+        ] {
+            let recorded = [false, true].map(|ahead| {
+                let conn = crate::DbConn::open_memory().unwrap();
+                populate_database(&conn);
+                install_pending_state_schema(&conn);
+                // Two ordinary messages, one that is acknowledged but not
+                // read, one with an older receipt still to publish and, for
+                // direct mail, one from another project.
+                let foreign = if shared { 19 } else { 7 };
+                conn.execute_raw(&format!(
+                    "INSERT INTO messages(id, project_id, created_ts, subject) VALUES \
+                     (60, 19, 300, 'it''s one'), (61, 19, 301, 'two'), (62, 19, 302, 'acknowledged'), \
+                     (63, 19, 303, 'recorded before'), (64, {foreign}, 304, 'from elsewhere'); \
+                     INSERT INTO project_mailbox_deliveries VALUES (60, 19, 'to', 1), (61, 19, 'to', 1), \
+                     (62, 19, 'to', 1), (63, 19, 'to', 1), (64, 19, 'to', 1); \
+                     INSERT INTO {table} VALUES (60, 29, NULL, NULL), (61, 29, NULL, NULL), \
+                     (62, 29, NULL, 6), (63, 29, 5, NULL), (64, 29, NULL, NULL); \
+                     DELETE FROM recovery_receipt_outbox WHERE message_id = 62; \
+                     UPDATE {table} SET read_ts = NULL WHERE message_id = 63"
+                ))
+                .unwrap();
+                let ids = [60, 61, 62, 63, 64, 999];
+                if ahead {
+                    record_reads_ahead(&conn, shared, 29, 77, &ids).unwrap();
+                }
+                let before = outbox(&conn, "version, message_id");
+                conn.execute_raw(&format!(
+                    "UPDATE {table} SET read_ts = 77 WHERE agent_id = 29 AND message_id >= 60"
+                ))
+                .unwrap();
+                let after = outbox(&conn, "version, message_id");
+                let kept = before.iter().filter(|row| after.contains(row)).count();
+                // The triggers skipped the two ordinary messages, plus shared
+                // message 64, and recorded the others themselves.
+                assert_eq!(kept, if ahead { 2 + usize::from(shared) } else { 0 }, "{table}");
+                outbox(&conn, COLUMNS)
+            });
+            assert_eq!(recorded[0].len(), 5, "{table}");
+            assert_eq!(recorded[0], recorded[1], "{table}");
+        }
+        // Before its migration a mailbox has no outbox to record anything in.
+        let conn = crate::DbConn::open_memory().unwrap();
+        populate_database(&conn);
+        record_reads_ahead(&conn, false, 29, 77, &[41]).unwrap();
+    }
+
+    #[test]
     fn foreground_full_receipt_drain_has_a_finite_snapshot_under_concurrent_arrivals() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("scoped-arrivals.sqlite3");
@@ -7041,6 +7279,167 @@ mod tests {
     }
 
     #[test]
+    fn an_interrupted_batch_resumes_from_any_mix_of_old_and_new_files() {
+        const NEW: std::ops::Range<i64> = 100..120;
+        let conn = database();
+        let (whole, cut) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for root in [&whole, &cut] {
+            ensure_checkpoint(&conn, root.path()).unwrap();
+            persist_receipts(&conn, root.path(), 29, &[41]).unwrap();
+        }
+        let generation = ensure_generation(&conn).unwrap();
+        let files = |root: &Path| {
+            root.join(DIRECTORY)
+                .join(generation_directory(&generation).unwrap())
+        };
+        // One batch: receipt 41 changes and twenty others are new.
+        conn.execute_raw("UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41")
+            .unwrap();
+        for id in NEW {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages(id, project_id, created_ts, subject) \
+                 VALUES ({id}, 19, {id}, 'one of many'); \
+                 INSERT INTO message_recipients VALUES ({id}, 29, {id}, NULL)"
+            ))
+            .unwrap();
+        }
+        let ids = std::iter::once(41).chain(NEW).collect::<Vec<_>>();
+        persist_receipts(&conn, whole.path(), 29, &ids).unwrap();
+        AFTER_RECORD_INTENT_TEST_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(|| panic!("stop after the batch's marker")));
+        });
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            persist_receipts(&conn, cut.path(), 29, &ids)
+        }))
+        .unwrap_err();
+        let directory = JournalDirectory::open(cut.path(), DIRECTORY, false).unwrap();
+        let pending = read_revision(&directory).unwrap().unwrap().pending_records;
+        assert_eq!(pending.len(), ids.len(), "one marker names the whole batch");
+        assert_eq!(pending.iter().filter(|one| one.before.is_some()).count(), 1);
+
+        // The crash let every other rename through. The contents are those
+        // that the same batch published under the other root.
+        for one in pending.iter().step_by(2) {
+            std::fs::copy(
+                files(whole.path()).join(&one.name),
+                files(cut.path()).join(&one.name),
+            )
+            .unwrap();
+        }
+        // A file in neither state stops any later writer, and stays as it is.
+        let damaged = files(cut.path()).join(&pending[2].name);
+        let complete = std::fs::read(&damaged).unwrap();
+        let mut document: RecordDocument = serde_json::from_slice(&complete).unwrap();
+        let RecoveryRecord::Receipt(receipt) = &mut document.record else {
+            panic!("the batch holds receipts only");
+        };
+        receipt.ack_ts = Some(999);
+        std::fs::write(
+            &damaged,
+            encode_record(&generation, document.record).unwrap(),
+        )
+        .unwrap();
+        let failure = persist_contact(&conn, cut.path(), 17, 29).unwrap_err();
+        assert!(
+            failure
+                .to_string()
+                .contains("neither its before nor after contents"),
+            "{failure}"
+        );
+        assert!(read_revision_witness(cut.path()).unwrap().is_none());
+        std::fs::write(&damaged, complete).unwrap();
+
+        // An unrelated writer finishes the batch before it may seal anything.
+        persist_contact(&conn, cut.path(), 17, 29).unwrap();
+        assert_sealed_inventory(cut.path());
+        for one in &pending {
+            assert_eq!(
+                std::fs::read(files(cut.path()).join(&one.name)).unwrap(),
+                std::fs::read(files(whole.path()).join(&one.name)).unwrap(),
+                "{}",
+                one.name
+            );
+        }
+    }
+
+    #[test]
+    fn records_pushed_before_a_failure_or_twice_are_each_published() {
+        let root = tempfile::tempdir().unwrap();
+        let conn = database();
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        let generation = ensure_generation(&conn).unwrap();
+        let state = LockedState::open(root.path(), false).unwrap();
+        let directory = state.generation(&generation, false).unwrap();
+        let contact = |status: &str| {
+            let rows = query(&conn, CONTACT_SELECT, &[]).unwrap();
+            let mut contact = contact(&rows[0]).unwrap();
+            contact.status = status.to_string();
+            RecoveryRecord::Contact(contact)
+        };
+        let name = record_name(&contact("blocked")).unwrap();
+        let mut revision = begin_read_revision(&state, &generation).unwrap().revision;
+
+        let mut publish = |fill: &dyn Fn(&mut RecordBatch<'_>) -> DbResult<()>| {
+            with_record_batch(
+                &state,
+                root.path(),
+                &directory,
+                &generation,
+                &mut revision,
+                fill,
+            )
+            .map(|((), wrote)| wrote)
+        };
+        assert!(
+            publish(&|batch| {
+                batch.push(contact("pending"))?;
+                batch.push(contact("blocked"))
+            })
+            .unwrap()
+        );
+        assert!(!publish(&|batch| batch.push(contact("blocked"))).unwrap());
+        let stored = || {
+            read_incremental_record(&directory, &name, &generation)
+                .unwrap()
+                .unwrap()
+                .0
+                .record
+        };
+        assert_eq!(stored(), contact("blocked"), "the later record wins");
+
+        let failure = publish(&|batch| {
+            batch.push(contact("approved"))?;
+            Err(state_error("test", "the next query failed"))
+        })
+        .unwrap_err();
+        assert!(failure.to_string().contains("the next query failed"));
+        assert_eq!(stored(), contact("approved"));
+    }
+
+    #[test]
+    fn a_marker_has_room_for_the_largest_batch() {
+        let revision = ReadRevision {
+            schema_version: READ_REVISION_VERSION,
+            generation: "g".repeat(256),
+            revision: "r".repeat(256),
+            manifest: None,
+            inventory: Some(IncrementalInventory {
+                generation: "g".repeat(256),
+                count: u64::MAX,
+                xor_sha256: [255; 32],
+            }),
+            pending_records: (0..MAX_RECORD_BATCH)
+                .map(|index| PendingRecord {
+                    name: format!("product-link-{index:064x}.json"),
+                    before: Some([255; 32]),
+                    after: [254; 32],
+                })
+                .collect(),
+        };
+        assert!(serde_json::to_vec(&revision).unwrap().len() as u64 <= MAX_READ_REVISION_BYTES);
+    }
+
+    #[test]
     fn interrupted_seal_refuses_changed_current_or_missing_untouched_records() {
         for missing_untouched in [false, true] {
             let root = tempfile::tempdir().unwrap();
@@ -7187,7 +7586,7 @@ mod tests {
         let mut legacy = read_revision(&directory).unwrap().unwrap();
         legacy.schema_version = 1;
         legacy.inventory = None;
-        legacy.pending_record = None;
+        legacy.pending_records.clear();
         write_revision(&LockedState::open(root.path(), false).unwrap(), &legacy).unwrap();
         assert!(read_revision_witness(root.path()).unwrap().is_none());
         assert_eq!(
@@ -7204,7 +7603,7 @@ mod tests {
         persist_receipts(&conn, root.path(), 29, &[41]).unwrap();
         let complete = read_revision(&directory).unwrap().unwrap();
         assert_eq!(complete.schema_version, READ_REVISION_VERSION);
-        assert!(complete.pending_record.is_none());
+        assert_eq!(complete.pending_records, [] as [PendingRecord; 0]);
         assert_sealed_inventory(root.path());
         let recovered = records(root.path()).1;
         assert!(recovered.iter().any(|record| matches!(record,
