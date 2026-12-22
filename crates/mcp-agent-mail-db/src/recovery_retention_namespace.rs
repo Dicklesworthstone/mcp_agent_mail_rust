@@ -6195,7 +6195,9 @@ elif handle is not None:
             worker_rechecks: MAX_SHARED_WORKER_FD_RECHECKS,
             ..ReaderInventoryBudget::default()
         };
-        rechecks_only.charge(ReaderEntry::WorkerRecheck).unwrap_err();
+        rechecks_only
+            .charge(ReaderEntry::WorkerRecheck)
+            .unwrap_err();
         rechecks_only.charge(ReaderEntry::Task).unwrap();
     }
 }

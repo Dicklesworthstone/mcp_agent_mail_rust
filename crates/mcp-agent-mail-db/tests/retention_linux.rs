@@ -590,7 +590,10 @@ fn nondumpable_readers_keep_exact_bytes_after_admitted_unlink() {
                         &fs::metadata(&generation).unwrap(),
                     )
                     .unwrap_err();
-                assert!(error.to_string().contains("unobservable readers"), "{error}");
+                assert!(
+                    error.to_string().contains("unobservable readers"),
+                    "{error}"
+                );
                 assert_eq!(fs::read(&generation).unwrap(), mailbox.bytes);
                 fs::set_permissions(&generation, fs::Permissions::from_mode(0o600)).unwrap();
             }
