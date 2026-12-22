@@ -38,7 +38,9 @@ Recent releases; the earlier version history continues below.
 - The server reports ready about 8 seconds sooner after every start. `/health` and `READY=1` wait for the search index to be verified, and that check used to sleep for 8 seconds first (br-kkyxx). `AM_STARTUP_SEARCH_BACKFILL_DELAY_SECS` still sets a delay.
 - A server start copies and checks the whole database one time fewer. The ordinary health check and the stricter one that forbids sidecar cleanup kept separate 30-second verdicts, so the second always repeated the first. One check now answers both, unless it needed cleanup (br-eru3j).
 - Backup cleanup removes empty rotation directories on hosts where the mailbox owner is logged in. One process whose descriptors the kernel hides (`sshd-session`, `ssh-agent`, `systemd --user`) used to refuse every one of them, so they accumulated (br-5nr0m).
-- The browser dashboard crate builds from published FrankenTUI 0.7.0, the version the server uses, instead of a sibling checkout that had moved on (br-s351e).
+- Automatic backups continue after a mailbox database is rebuilt. Backups of the earlier database can't be deleted safely, but they filled the image limit, so after a rebuild backups could stop for good. They now count towards the byte limit only. Cleanup also stops reporting unfinished work once it has tried and refused every remaining backup, which used to postpone the next backup on every pass (br-zrvju).
+- When cleanup refuses because the mailbox directory or a backup is writable by group or others, the message names the path, its mode and the `chmod` that corrects it (br-zrvju).
+- The browser dashboard crate builds from published FrankenTUI 0.7.0, the version the server uses, instead of a sibling checkout that had moved on (br-s351e). On the Dashboard screen `/` opens that screen's own filter, as it does in the terminal.
 
 ---
 
