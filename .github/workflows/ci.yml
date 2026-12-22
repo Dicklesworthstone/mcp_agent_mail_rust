@@ -9,7 +9,6 @@ on:
 env:
   CARGO_TERM_COLOR: always
   RUSTFLAGS: "-D warnings"
-  DASHBOARD_FRANKENTUI_REVISION: 8aeb72216c3a5e8b03029c9634e607adcc297402
   AGE_VERSION: "1.3.2"
   AGE_LINUX_AMD64_SHA256: cbe24006683f8eb669266162894b9a522a1af52f2665fbc63a4bb032ed26ac10
 
@@ -22,14 +21,6 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-
-      - name: Clone FrankenTUI sibling dependency
-        run: |
-          git init ../frankentui
-          git -C ../frankentui remote add origin https://github.com/Dicklesworthstone/frankentui
-          git -C ../frankentui fetch --depth 1 origin "$DASHBOARD_FRANKENTUI_REVISION"
-          git -C ../frankentui checkout --detach FETCH_HEAD
-          test "$(git -C ../frankentui rev-parse HEAD)" = "$DASHBOARD_FRANKENTUI_REVISION"
 
       - uses: dtolnay/rust-toolchain@stable
         with:

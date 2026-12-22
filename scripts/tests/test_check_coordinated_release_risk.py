@@ -20,12 +20,6 @@ SPEC.loader.exec_module(monitor)
 
 ROOT = SCRIPT.parents[1]
 DASHBOARD = "crates/mcp-agent-mail-dashboard-wasm/Cargo.toml"
-# The independently built browser dashboard uses the six 0.5 crates from
-# DASHBOARD_FRANKENTUI_REVISION in ci.yml. The server uses registry 0.7.
-DASHBOARD_PATHS = {
-    name: f"../../../frankentui/crates/{name}"
-    for name in ("ftui", "ftui-runtime", "ftui-render", "ftui-web", "ftui-widgets", "ftui-extras")
-}
 FORBIDDEN = ("tokio", "hyper", "reqwest", "axum", "tower", "async-std", "smol")
 
 
@@ -44,9 +38,6 @@ def cargo_violations(filename, data):
         elif isinstance(table, dict):
             for key, value in table.items():
                 if key == "path" and isinstance(value, str):
-                    if (filename == DASHBOARD and len(keys) == 2 and keys[0] == "dependencies"
-                            and DASHBOARD_PATHS.get(keys[1]) == value):
-                        continue
                     path = (ROOT / filename).parent / value
                     if pathlib.Path(value).is_absolute() or not path.resolve().is_relative_to(ROOT):
                         yield f"{filename} {'.'.join(keys)} points outside the checkout at {value}"
@@ -85,8 +76,10 @@ class CargoGraphTests(unittest.TestCase):
                 data = tomllib.loads(f'[{table}]\nlocal = {{ path = "../sibling" }}')
                 self.assertTrue(list(cargo_violations("Cargo.toml", data)))
                 self.assertFalse(list(cargo_violations("crates/example/Cargo.toml", data)))
-        other = tomllib.loads('[dependencies]\nftui = { path = "../../../other" }')
-        self.assertTrue(list(cargo_violations(DASHBOARD, other)))
+        for path in ("../../../other", "../../../frankentui/crates/ftui"):
+            with self.subTest(path=path):
+                data = tomllib.loads(f'[dependencies]\nftui = {{ path = "{path}" }}')
+                self.assertTrue(list(cargo_violations(DASHBOARD, data)))
 
 
 class RequirementTests(unittest.TestCase):

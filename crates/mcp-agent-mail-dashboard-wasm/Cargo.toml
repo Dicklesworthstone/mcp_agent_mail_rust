@@ -29,12 +29,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 hex = "0.4"
-ftui = { path = "../../../frankentui/crates/ftui" }
-ftui-runtime = { path = "../../../frankentui/crates/ftui-runtime" }
-ftui-render = { path = "../../../frankentui/crates/ftui-render" }
-ftui-web = { path = "../../../frankentui/crates/ftui-web", features = ["input-parser"] }
-ftui-widgets = { path = "../../../frankentui/crates/ftui-widgets", features = ["debug-overlay", "regex-search"] }
-ftui-extras = { path = "../../../frankentui/crates/ftui-extras", features = [
+ftui = "0.7.0"
+ftui-runtime = "0.7.0"
+ftui-render = "0.7.0"
+ftui-web = { version = "0.7.0", features = ["input-parser"] }
+ftui-widgets = { version = "0.7.0", features = ["debug-overlay", "regex-search"] }
+ftui-extras = { version = "0.7.0", features = [
   "canvas",
   "charts",
   "markdown",
