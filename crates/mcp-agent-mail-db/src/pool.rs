@@ -14969,13 +14969,18 @@ fn sqlite_ack_pending_probe_is_ok(conn: &DbConn) -> Result<bool, SqlError> {
 
 #[allow(clippy::result_large_err)]
 fn sqlite_primary_read_path_is_healthy_direct(path: &Path) -> Result<bool, SqlError> {
-    sqlite_primary_read_path_is_healthy_direct_with_cleanup(path, true)
+    sqlite_primary_read_path_is_healthy_direct_with_cleanup(
+        path,
+        Some(&std::cell::Cell::new(false)),
+    )
 }
 
+/// `cleanup_applied` is `None` when family cleanup is forbidden. Otherwise
+/// cleanup is allowed, and the cell is set if the probe had to use it.
 #[allow(clippy::result_large_err)]
 fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
     path: &Path,
-    allow_family_cleanup: bool,
+    cleanup_applied: Option<&std::cell::Cell<bool>>,
 ) -> Result<bool, SqlError> {
     if !path.exists() {
         note_conclusive_unhealthy_reason(path, "the database file is missing");
@@ -15019,7 +15024,7 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
                 return Ok(false);
             }
             if is_sqlite_recovery_error_message(&msg) {
-                if !allow_family_cleanup {
+                let Some(cleanup_applied) = cleanup_applied else {
                     note_inconclusive_unhealthy_reason(
                         path,
                         format!(
@@ -15027,7 +15032,8 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
                         ),
                     );
                     return Ok(false);
-                }
+                };
+                cleanup_applied.set(true);
                 let _ = apply_classified_sqlite_family_cleanup(path)?;
                 match open_sqlite_file_with_lock_retry(path_str) {
                     Ok(conn) => conn,
@@ -15214,9 +15220,9 @@ fn sqlite_live_read_path_is_healthy(
 #[allow(clippy::result_large_err)]
 fn sqlite_file_is_healthy_staged(
     path: &Path,
-    allow_family_cleanup: bool,
+    cleanup_applied: Option<&std::cell::Cell<bool>>,
 ) -> Result<bool, SqlError> {
-    if !sqlite_primary_read_path_is_healthy_direct_with_cleanup(path, allow_family_cleanup)? {
+    if !sqlite_primary_read_path_is_healthy_direct_with_cleanup(path, cleanup_applied)? {
         return Ok(false);
     }
     normalize_compatibility_probe_result(path, sqlite_file_is_healthy_canonical(path))
@@ -15715,8 +15721,21 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
         }
         Err(error) => return Err(error),
     };
-    let healthy = sqlite_file_is_healthy_staged(&staged.path, true)?;
+    // Classify before the probe opens the copy, which can rewrite its sidecars.
+    let needs_no_cleanup = matches!(staged_family_needs_no_cleanup(&staged.path), Ok(true));
+    let cleanup_applied = std::cell::Cell::new(false);
+    let healthy = sqlite_file_is_healthy_staged(&staged.path, Some(&cleanup_applied))?;
     if healthy {
+        // Without a cleanup, this probe did exactly what the stricter contract
+        // does. A server start asks for this one first and the stricter one
+        // next, so keeping both saves a second full copy and check.
+        if needs_no_cleanup && !cleanup_applied.get() {
+            remember_healthy_verdict(
+                path,
+                HealthVerdictVariant::WithoutFamilyCleanup,
+                fingerprint.clone(),
+            );
+        }
         remember_healthy_verdict(path, HealthVerdictVariant::WithFamilyCleanup, fingerprint);
     } else {
         transfer_unhealthy_reason(&staged.path, path);
@@ -15758,6 +15777,12 @@ pub fn sqlite_file_is_healthy_without_family_cleanup(path: &Path) -> Result<bool
     };
     let healthy = sqlite_file_is_healthy_without_family_cleanup_staged(&staged.path)?;
     if healthy {
+        // Healthy without cleanup is also healthy where cleanup is allowed.
+        remember_healthy_verdict(
+            path,
+            HealthVerdictVariant::WithFamilyCleanup,
+            fingerprint.clone(),
+        );
         remember_healthy_verdict(
             path,
             HealthVerdictVariant::WithoutFamilyCleanup,
@@ -15771,6 +15796,15 @@ pub fn sqlite_file_is_healthy_without_family_cleanup(path: &Path) -> Result<bool
 
 #[allow(clippy::result_large_err)]
 fn sqlite_file_is_healthy_without_family_cleanup_staged(path: &Path) -> Result<bool, SqlError> {
+    if !staged_family_needs_no_cleanup(path)? {
+        return Ok(false);
+    }
+    sqlite_file_is_healthy_staged(path, None)
+}
+
+/// Whether a staged family can be opened with no recovery and no cleanup.
+#[allow(clippy::result_large_err)]
+fn staged_family_needs_no_cleanup(path: &Path) -> Result<bool, SqlError> {
     let staged_wal = crate::wal_classify::classify_wal_sidecar(path);
     let staged_sidecars = inspect_mailbox_sidecar_state(path);
     // A rollback journal may require recovery merely to observe the database.
@@ -15783,10 +15817,7 @@ fn sqlite_file_is_healthy_without_family_cleanup_staged(path: &Path) -> Result<b
     {
         return Ok(false);
     }
-    if damaged_wal_for_cleanup(path)?.is_some() {
-        return Ok(false);
-    }
-    sqlite_file_is_healthy_staged(path, false)
+    Ok(damaged_wal_for_cleanup(path)?.is_none())
 }
 
 #[allow(clippy::result_large_err)]
@@ -36982,11 +37013,45 @@ mod tests {
             "an unchanged healthy family must not be staged again inside the reuse window"
         );
 
-        // The no-cleanup contract is a stricter verdict and keeps its own entry.
+        // No cleanup was needed, so the same check also settles the stricter
+        // contract. A server start asks both questions seconds apart.
         assert!(sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup probe"));
-        assert_eq!(health_probe_stagings_for_test(&path), before + 2);
-        assert!(sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup reuse"));
-        assert_eq!(health_probe_stagings_for_test(&path), before + 2);
+        assert_eq!(
+            health_probe_stagings_for_test(&path),
+            before + 1,
+            "a check that needed no cleanup must not be repeated for the no-cleanup contract"
+        );
+
+        // The stricter verdict settles the ordinary one too.
+        let path = seed_healthy_probe_db(dir.path(), "strict-first.db");
+        let before = health_probe_stagings_for_test(&path);
+        assert!(sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup probe"));
+        assert!(sqlite_file_is_healthy(&path).expect("ordinary probe"));
+        assert_eq!(health_probe_stagings_for_test(&path), before + 1);
+    }
+
+    /// A family that is healthy only after cleanup must never satisfy the
+    /// no-cleanup contract, however recent the ordinary healthy verdict is.
+    #[test]
+    fn healthy_verdict_that_needed_cleanup_never_satisfies_the_no_cleanup_contract() {
+        let dir = tempfile::tempdir().unwrap();
+        // GH#119: a full-length WAL header without the WAL magic is garbage
+        // that cleanup moves aside; the main file under it is intact.
+        let path = seed_healthy_probe_db(dir.path(), "needs-cleanup.db");
+        std::fs::write(sqlite_sidecar_path(&path, "-wal"), [0_u8; 32]).unwrap();
+        let before = health_probe_stagings_for_test(&path);
+
+        assert!(sqlite_file_is_healthy(&path).expect("ordinary probe"));
+        assert_eq!(health_probe_stagings_for_test(&path), before + 1);
+        for asked in 1..=2 {
+            assert!(
+                !sqlite_file_is_healthy_without_family_cleanup(&path).expect("no-cleanup probe"),
+                "an ordinary verdict must not answer for the no-cleanup contract"
+            );
+            assert_eq!(health_probe_stagings_for_test(&path), before + 1 + asked);
+        }
+        assert!(sqlite_file_is_healthy(&path).expect("ordinary verdict is still reusable"));
+        assert_eq!(health_probe_stagings_for_test(&path), before + 3);
     }
 
     #[cfg(unix)]
