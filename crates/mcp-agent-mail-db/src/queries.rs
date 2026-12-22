@@ -48101,7 +48101,7 @@ mod tests {
                 .unwrap()[0]
                 .get_as::<i64>(0)
                 .unwrap();
-            rollback_tx(&sender_cx, &send).into_inner();
+            runtime().block_on(rollback_tx(&sender_cx, &send));
             begun
                 .send((matches!(outcome, Outcome::Ok(())), turn_held, projects))
                 .unwrap();
