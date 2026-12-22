@@ -2382,27 +2382,20 @@ fn verify_checkpoint_counts(conn: &impl SyncQuery, manifest: &Manifest) -> DbRes
     )
 }
 
-/// Source counts each checkpoint stream must match.
+/// Source rows each checkpoint stream must account for.
 ///
-/// Two kinds of orphan are left out, because no checkpoint can restore them
-/// (every restore names both identities) and the product deliberately keeps
-/// them: read or acknowledged receipts whose agent row is gone (message history
-/// since v24) and product links whose product or project is gone (shown as
-/// placeholders by `am products status`). [`recovery_orphan_rows`] lists them
-/// for `am doctor`. Any other row a stream cannot represent still refuses
-/// publication. Joins, not correlated `EXISTS`: `FrankenSQLite` runs those row
-/// by row (see `ACTIVE_RESERVATION_PREDICATE`).
+/// [`verify_recovery_counts`] accepts a stream that is short by exactly the
+/// orphans of [`recovery_orphan_lanes`], and looks for those only when a count
+/// differs: the joins that find them cost far more than these counts.
 const RECOVERY_SOURCE_COUNTS_SQL: &str = "SELECT (SELECT COUNT(*) FROM projects) AS projects, \
      (SELECT COUNT(*) FROM agents) AS agents, \
-     (SELECT COUNT(*) FROM message_recipients r JOIN agents a ON a.id = r.agent_id \
-        WHERE r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
-       + (SELECT COUNT(*) FROM project_mailbox_receipts r JOIN agents a ON a.id = r.agent_id \
-        WHERE r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) AS receipts, \
+     (SELECT COUNT(*) FROM message_recipients WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL) \
+       + (SELECT COUNT(*) FROM project_mailbox_receipts \
+        WHERE read_ts IS NOT NULL OR ack_ts IS NOT NULL) AS receipts, \
      (SELECT COUNT(*) FROM agent_links) AS contacts, \
      (SELECT COUNT(*) FROM message_thread_assignments) AS thread_assignments, \
      (SELECT COUNT(*) FROM products) AS products, \
-     (SELECT COUNT(*) FROM product_project_links l JOIN products p ON p.id = l.product_id \
-        JOIN projects j ON j.id = l.project_id) AS product_links";
+     (SELECT COUNT(*) FROM product_project_links) AS product_links";
 
 /// A live row the recovery checkpoint leaves out, because an identity it
 /// names is gone.
@@ -2436,74 +2429,140 @@ impl RecoveryOrphans {
     }
 }
 
-/// Table, the tables its query reads, its two key columns, and a query
-/// yielding `k1`, `k2` and `missing` (without `ORDER BY`).
-type OrphanLane = (&'static str, [&'static str; 3], [&'static str; 2], String);
+/// One table's rows that no checkpoint can restore.
+struct OrphanLane {
+    /// The [`RECOVERY_SOURCE_COUNTS_SQL`] column that counts the table.
+    count: &'static str,
+    table: &'static str,
+    /// Every table `sql` reads.
+    reads: &'static [&'static str],
+    /// What `k1` and `k2` are called.
+    keys: [&'static str; 2],
+    /// Yields `k1`, `k2` and `missing`, without `ORDER BY`.
+    sql: String,
+}
 
-fn recovery_orphan_lanes() -> [OrphanLane; 3] {
-    let receipts = |table: &'static str| -> OrphanLane {
-        (
-            table,
-            [table, "agents", table],
-            ["message_id", "agent_id"],
-            format!(
-                "SELECT r.message_id AS k1, r.agent_id AS k2, 'agent' AS missing FROM {table} r \
-                 LEFT JOIN agents a ON a.id = r.agent_id \
-                 WHERE (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) AND a.id IS NULL"
-            ),
-        )
+impl OrphanLane {
+    /// How many rows it finds; none when the database lacks a table it reads.
+    fn total(&self, conn: &impl SyncQuery) -> DbResult<u64> {
+        for table in self.reads {
+            let found = query(
+                conn,
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                &[Value::Text((*table).to_string())],
+            )?;
+            if found.is_empty() {
+                return Ok(0);
+            }
+        }
+        let total: i64 = query(
+            conn,
+            &format!("SELECT COUNT(*) AS n FROM ({})", self.sql),
+            &[],
+        )?
+        .first()
+        .ok_or_else(|| state_error("recovery orphans", "missing count row"))?
+        .get_named("n")
+        .map_err(|error| state_error("recovery orphans", error))?;
+        Ok(u64::try_from(total).unwrap_or_default())
+    }
+}
+
+/// The rows a checkpoint leaves out: each names an agent, project or product
+/// that is gone, and every restore needs both identities. The product keeps
+/// them as history, so they must not stop a mailbox from opening (GH#404,
+/// br-gihfx). [`recovery_orphan_rows`] lists them for `am doctor`.
+///
+/// Any other row a stream cannot represent still refuses publication, among
+/// them a receipt whose message is gone. Joins, not correlated `EXISTS`:
+/// `FrankenSQLite` runs those row by row (see `ACTIVE_RESERVATION_PREDICATE`).
+fn recovery_orphan_lanes() -> [OrphanLane; 5] {
+    let receipts = |table: &'static str, reads: &'static [&'static str]| OrphanLane {
+        count: "receipts",
+        table,
+        reads,
+        keys: ["message_id", "agent_id"],
+        sql: format!(
+            "SELECT r.message_id AS k1, r.agent_id AS k2, \
+             CASE WHEN a.id IS NULL THEN 'agent' WHEN ap.id IS NULL THEN 'agent project' \
+                  ELSE 'message project' END AS missing \
+             FROM {table} r LEFT JOIN agents a ON a.id = r.agent_id \
+             LEFT JOIN projects ap ON ap.id = a.project_id \
+             LEFT JOIN messages m ON m.id = r.message_id \
+             LEFT JOIN projects mp ON mp.id = m.project_id \
+             WHERE (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
+               AND (a.id IS NULL OR ap.id IS NULL OR (m.id IS NOT NULL AND mp.id IS NULL))"
+        ),
     };
     [
-        receipts("message_recipients"),
-        receipts("project_mailbox_receipts"),
-        (
-            "product_project_links",
-            ["product_project_links", "products", "projects"],
-            ["product_id", "project_id"],
-            "SELECT l.product_id AS k1, l.project_id AS k2, \
+        OrphanLane {
+            count: "agents",
+            table: "agents",
+            reads: &["agents", "projects"],
+            keys: ["id", "project_id"],
+            sql: "SELECT a.id AS k1, a.project_id AS k2, 'project' AS missing \
+                  FROM agents a LEFT JOIN projects p ON p.id = a.project_id WHERE p.id IS NULL"
+                .to_string(),
+        },
+        receipts(
+            "message_recipients",
+            &["message_recipients", "agents", "messages", "projects"],
+        ),
+        receipts(
+            "project_mailbox_receipts",
+            &["project_mailbox_receipts", "agents", "messages", "projects"],
+        ),
+        OrphanLane {
+            count: "contacts",
+            table: "agent_links",
+            reads: &["agent_links", "agents", "projects"],
+            keys: ["a_agent_id", "b_agent_id"],
+            sql: "SELECT l.a_agent_id AS k1, l.b_agent_id AS k2, \
+                  rtrim(CASE WHEN a.id IS NULL THEN 'from agent, ' ELSE '' END \
+                     || CASE WHEN ap.id IS NULL THEN 'from project, ' ELSE '' END \
+                     || CASE WHEN b.id IS NULL THEN 'to agent, ' ELSE '' END \
+                     || CASE WHEN bp.id IS NULL THEN 'to project, ' ELSE '' END, ', ') AS missing \
+                  FROM agent_links l LEFT JOIN agents a ON a.id = l.a_agent_id \
+                  LEFT JOIN projects ap ON ap.id = l.a_project_id \
+                  LEFT JOIN agents b ON b.id = l.b_agent_id \
+                  LEFT JOIN projects bp ON bp.id = l.b_project_id \
+                  WHERE a.id IS NULL OR ap.id IS NULL OR b.id IS NULL OR bp.id IS NULL"
+                .to_string(),
+        },
+        OrphanLane {
+            count: "product_links",
+            table: "product_project_links",
+            reads: &["product_project_links", "products", "projects"],
+            keys: ["product_id", "project_id"],
+            sql: "SELECT l.product_id AS k1, l.project_id AS k2, \
              CASE WHEN p.id IS NULL AND j.id IS NULL THEN 'product, project' \
                   WHEN p.id IS NULL THEN 'product' ELSE 'project' END AS missing \
              FROM product_project_links l LEFT JOIN products p ON p.id = l.product_id \
              LEFT JOIN projects j ON j.id = l.project_id WHERE p.id IS NULL OR j.id IS NULL"
                 .to_string(),
-        ),
+        },
     ]
 }
 
-/// List the orphan rows the checkpoint source counts leave out.
+/// List the orphan rows a checkpoint leaves out.
 ///
 /// Returns up to `rows_per_table` exact rows per table plus each table's
-/// total (see `RECOVERY_SOURCE_COUNTS_SQL`). Read-only: nothing is changed or
-/// deleted. A table the database does not have contributes nothing.
+/// total. Read-only: nothing is changed or deleted. A table the database does
+/// not have contributes nothing.
 pub fn recovery_orphan_rows(
     conn: &impl SyncQuery,
     rows_per_table: usize,
 ) -> DbResult<RecoveryOrphans> {
     let mut report = RecoveryOrphans::default();
-    for (table, reads, keys, sql) in recovery_orphan_lanes() {
-        let mut present = true;
-        for name in reads {
-            present &= !query(
-                conn,
-                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
-                &[Value::Text(name.to_string())],
-            )?
-            .is_empty();
-        }
-        if !present {
-            continue;
-        }
-        let total: i64 = query(conn, &format!("SELECT COUNT(*) AS n FROM ({sql})"), &[])?
-            .first()
-            .ok_or_else(|| state_error("recovery orphans", "missing count row"))?
-            .get_named("n")
-            .map_err(|error| state_error("recovery orphans", error))?;
+    for lane in recovery_orphan_lanes() {
+        let total = lane.total(conn)?;
         if total == 0 {
             continue;
         }
-        report
-            .totals
-            .push((table, u64::try_from(total).unwrap_or_default()));
+        let OrphanLane {
+            table, keys, sql, ..
+        } = lane;
+        report.totals.push((table, total));
         let listed = query(
             conn,
             &format!("{sql} ORDER BY k1, k2 LIMIT {rows_per_table}"),
@@ -2535,7 +2594,17 @@ fn verify_recovery_counts(conn: &impl SyncQuery, written_counts: &[(&str, u64)])
         let actual: i64 = counts
             .get_named(column)
             .map_err(|error| state_error("baseline counts", error))?;
-        if u64::try_from(actual).ok() != Some(written) {
+        let actual = u64::try_from(actual).unwrap_or_default();
+        if actual == written {
+            continue;
+        }
+        let mut orphans = 0;
+        for lane in recovery_orphan_lanes() {
+            if lane.count == column {
+                orphans += lane.total(conn)?;
+            }
+        }
+        if written.checked_add(orphans) != Some(actual) {
             return Err(state_error(
                 "baseline counts",
                 format!(
@@ -7743,6 +7812,95 @@ mod tests {
             failure.to_string().contains("receipts: wrote 2 of 3"),
             "{failure}"
         );
+    }
+
+    #[test]
+    fn checkpoint_covers_what_a_deleted_agent_or_project_leaves_intact() {
+        // What to delete, then the agents, receipts and contacts still
+        // recorded, then the rows left out.
+        type Case<'a> = (&'a str, (u64, u64, u64), &'a [(&'a str, &'a str, &'a str)]);
+
+        fn check(conn: &impl SyncQuery, (change, recorded, left_out): Case<'_>) {
+            let root = tempfile::tempdir().unwrap();
+            conn.execute_raw(change).unwrap();
+            let manifest = ensure_checkpoint(conn, root.path())
+                .unwrap_or_else(|error| panic!("{change}: {error}"));
+            assert_eq!(
+                (manifest.agents, manifest.receipts, manifest.contacts),
+                recorded,
+                "{change}"
+            );
+            let orphans = recovery_orphan_rows(conn, 10).unwrap();
+            let rows = orphans
+                .rows
+                .iter()
+                .map(|row| (row.table, row.key.as_str(), row.missing.as_str()))
+                .collect::<Vec<_>>();
+            assert_eq!(rows, left_out, "{change}");
+        }
+
+        let cases: [Case<'_>; 4] = [
+            (
+                "DELETE FROM agents WHERE id = 17",
+                (1, 2, 0),
+                &[("agent_links", "a_agent_id=17 b_agent_id=29", "from agent")],
+            ),
+            (
+                "DELETE FROM projects WHERE id = 7",
+                (1, 2, 0),
+                &[
+                    ("agents", "id=17 project_id=7", "project"),
+                    ("agent_links", "a_agent_id=17 b_agent_id=29", "from project"),
+                ],
+            ),
+            (
+                "DELETE FROM agents WHERE id = 29; DELETE FROM projects WHERE id = 19",
+                (1, 0, 0),
+                &[
+                    ("message_recipients", "message_id=41 agent_id=29", "agent"),
+                    (
+                        "project_mailbox_receipts",
+                        "message_id=52 agent_id=29",
+                        "agent",
+                    ),
+                    (
+                        "agent_links",
+                        "a_agent_id=17 b_agent_id=29",
+                        "to agent, to project",
+                    ),
+                ],
+            ),
+            (
+                "UPDATE messages SET project_id = 998 WHERE id = 41",
+                (2, 1, 1),
+                &[(
+                    "message_recipients",
+                    "message_id=41 agent_id=29",
+                    "message project",
+                )],
+            ),
+        ];
+        for case in cases {
+            check(&database(), case);
+            let runtime = crate::DbConn::open_memory().unwrap();
+            populate_database(&runtime);
+            check(&runtime, case);
+        }
+
+        // Both agents and both projects exist, but the link pairs them wrongly.
+        // Nothing is gone, so leaving the link out would hide damage, also
+        // beside a link that may be left out.
+        let conn = database();
+        conn.execute_raw(
+            "UPDATE agent_links SET b_project_id = 7 WHERE id = 93; \
+             INSERT INTO agent_links VALUES (94, 7, 17, 19, 999, 'pending', '', 30, 40, NULL);",
+        )
+        .unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let failure = ensure_checkpoint(&conn, root.path())
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("contacts: wrote 0 of 2"), "{failure}");
     }
 
     #[test]
