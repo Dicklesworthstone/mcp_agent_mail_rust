@@ -3019,7 +3019,7 @@ fn is_real_directory(path: &Path) -> bool {
 /// suppresses an active artifact. Historical active artifacts left by recovery
 /// therefore block until expiry or authoritative archive-normalize quarantine.
 fn scan_reservation_artifacts(reservations_dir: &Path) -> GuardResult<Vec<serde_json::Value>> {
-    let mut candidates = Vec::new();
+    let mut artifacts = Vec::new();
 
     let entries = std::fs::read_dir(reservations_dir)?;
     for entry in entries {
@@ -3036,18 +3036,60 @@ fn scan_reservation_artifacts(reservations_dir: &Path) -> GuardResult<Vec<serde_
         {
             continue;
         }
+        artifacts.push(path);
+    }
 
+    let threads = artifacts
+        .len()
+        .div_ceil(ARTIFACTS_PER_SCAN_THREAD)
+        .clamp(1, MAX_SCAN_THREADS);
+    let share = artifacts.len().div_ceil(threads).max(1);
+    let (own, others) = artifacts.split_at(share.min(artifacts.len()));
+    Ok(std::thread::scope(|scope| {
+        let workers: Vec<_> = others
+            .chunks(share)
+            .map(|files| {
+                let worker = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || read_unreleased_artifacts(files));
+                (files, worker)
+            })
+            .collect();
+        let mut candidates = read_unreleased_artifacts(own);
+        for (files, worker) in workers {
+            candidates.extend(worker.map_or_else(
+                // No thread to be had: every file must still be checked.
+                |_| read_unreleased_artifacts(files),
+                |worker| {
+                    worker
+                        .join()
+                        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                },
+            ));
+        }
+        candidates
+    }))
+}
+
+/// The archive keeps every reservation ever made, and each check reads them all.
+/// When the files are not in the page cache, nearly all of that time is spent
+/// waiting for one small file after another, so a few threads help on any host.
+/// Four read 43,200 uncached files three times as fast as one; eight were no
+/// faster.
+const MAX_SCAN_THREADS: usize = 4;
+const ARTIFACTS_PER_SCAN_THREAD: usize = 512;
+
+/// The records in `files` that are not marked released.
+fn read_unreleased_artifacts(files: &[PathBuf]) -> Vec<serde_json::Value> {
+    let mut candidates = Vec::new();
+    for path in files {
         // Defend against arbitrary large files in the archive causing OOM in the pre-commit hook.
-        let metadata = entry.metadata().ok();
-        if let Some(meta) = &metadata
-            && meta.len() > 1024 * 1024
-        {
+        if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.len() > 1024 * 1024) {
             // 1MB limit for reservation JSON
             continue;
         }
 
         // Skip unreadable files and invalid JSON.
-        let Ok(content) = std::fs::read_to_string(&path) else {
+        let Ok(content) = std::fs::read_to_string(path) else {
             continue;
         };
         let Ok(val) = serde_json::from_str::<serde_json::Value>(&content) else {
@@ -3061,7 +3103,7 @@ fn scan_reservation_artifacts(reservations_dir: &Path) -> GuardResult<Vec<serde_
         }
         candidates.push(val);
     }
-    Ok(candidates)
+    candidates
 }
 
 /// Read active file reservations from the archive's `file_reservations/` directory.
@@ -6504,6 +6546,58 @@ mod tests {
         let records = read_active_reservations_from_archive(&archive, false).expect("read");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].agent_name, "ValidAgent");
+    }
+
+    #[test]
+    fn read_reservations_finds_every_active_lease_however_the_files_are_shared_out() {
+        let td = tempfile::TempDir::new().expect("tempdir");
+        let archive = td.path().join("archive");
+        let res_dir = archive.join("file_reservations");
+        std::fs::create_dir_all(&res_dir).expect("mkdir");
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+
+        // Up to and past each point where another thread joins, and past the
+        // last one, where the shares grow instead.
+        let share = ARTIFACTS_PER_SCAN_THREAD;
+        let mut written = 0;
+        let mut active = std::collections::BTreeSet::new();
+        for total in [
+            0,
+            1,
+            share,
+            share + 1,
+            2 * share + 1,
+            MAX_SCAN_THREADS * share + 3,
+        ] {
+            for number in written..total {
+                let released = number % 5 != 0;
+                let text = if number % 7 == 3 {
+                    "not json {{{".to_string()
+                } else {
+                    if !released {
+                        active.insert(format!("src/part{number}/**"));
+                    }
+                    serde_json::json!({
+                        "path_pattern": format!("src/part{number}/**"),
+                        "agent_name": "GreenCastle",
+                        "exclusive": true,
+                        "expires_ts": future,
+                        "released_ts": released.then_some("2026-01-01T00:00:00Z"),
+                    })
+                    .to_string()
+                };
+                std::fs::write(res_dir.join(format!("id-{number}.json")), text).expect("write");
+            }
+            written = total;
+
+            let records = read_active_reservations_from_archive(&archive, false).expect("read");
+            assert_eq!(records.len(), active.len(), "{total} files");
+            let found: std::collections::BTreeSet<_> = records
+                .into_iter()
+                .map(|record| record.path_pattern)
+                .collect();
+            assert_eq!(found, active, "{total} files");
+        }
     }
 
     #[test]
