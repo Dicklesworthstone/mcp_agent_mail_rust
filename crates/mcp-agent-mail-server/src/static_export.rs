@@ -4,8 +4,12 @@
 //! a self-contained static directory deployable on GitHub Pages or
 //! Cloudflare Pages without any runtime server.
 //!
+//! The site is meant to be published, so it is rendered only from a private
+//! snapshot that the share pipeline has already scoped and scrubbed. Nothing
+//! here opens the operator's mailbox or its Git archive.
+//!
 //! The pipeline:
-//! 1. Enumerate all projects, agents, threads, messages from the DB
+//! 1. Enumerate the snapshot's projects, agents, threads and messages
 //! 2. For each entity, render the corresponding web template to HTML
 //! 3. Write to a directory structure that mirrors URL paths
 //! 4. Generate a client-side search index (JSON)
@@ -21,9 +25,8 @@ use std::path::{Path, PathBuf};
 
 use asupersync::Cx;
 use fastmcp_core::block_on;
-use mcp_agent_mail_core::config::Config;
 use mcp_agent_mail_db::pool::DbPool;
-use mcp_agent_mail_db::{DbPoolConfig, get_or_create_pool, queries};
+use mcp_agent_mail_db::{DbPoolConfig, queries};
 use mcp_agent_mail_share::scan_for_secrets;
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -36,10 +39,13 @@ const EXPORT_INBOX_SCAN_LIMIT: usize = 10_000;
 
 /// Configuration for a static export run.
 pub struct ExportConfig {
+    /// The scoped and scrubbed mailbox copy to publish, as written by
+    /// [`mcp_agent_mail_share::create_snapshot_context`]. Every project in it
+    /// is exported. The caller must own the file: opening it adds the runtime
+    /// indexes the pages query.
+    pub snapshot: PathBuf,
     /// Output directory for generated files.
     pub output_dir: PathBuf,
-    /// Project slugs to export (empty = all).
-    pub projects: Vec<String>,
     /// Include archive visualization routes.
     pub include_archive: bool,
     /// Generate client-side search index artifact.
@@ -74,32 +80,25 @@ pub struct ExportManifest {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// Check what an export needs besides its snapshot, so that a caller can fail
+/// before it spends time building one.
+pub fn preflight(config: &ExportConfig) -> Result<(), String> {
+    ensure_export_features_supported(config)?;
+    ensure_output_dir_empty(&config.output_dir)
+}
+
 /// Run the full static export pipeline.
 ///
 /// Returns the export manifest on success.
 pub fn export_static_site(config: &ExportConfig) -> Result<ExportManifest, String> {
-    ensure_export_features_supported(config)?;
-    ensure_output_dir_empty(&config.output_dir)?;
+    preflight(config)?;
     ensure_real_directory(&config.output_dir)
         .map_err(|e| format!("create output dir {}: {e}", config.output_dir.display()))?;
     let staged_output = create_export_stage(&config.output_dir)
         .map_err(|e| format!("create staged output {}: {e}", config.output_dir.display()))?;
     let staged_output_dir = staged_output.path();
 
-    let read_pool_owner = open_static_export_read_pool()?;
-    let live_pool_owner = if read_pool_owner.is_some() {
-        None
-    } else {
-        Some(get_pool()?)
-    };
-    let pool = read_pool_owner.as_ref().map_or_else(
-        || {
-            live_pool_owner
-                .as_ref()
-                .expect("static export live pool fallback should exist when no read pool exists")
-        },
-        crate::ObservabilityDbPool::pool,
-    );
+    let (_empty_archive, pool) = open_snapshot_pool(&config.snapshot)?;
     // Use infinite budget — static export is a batch CLI operation, not a
     // request-scoped handler. Individual DB queries have their own timeouts
     // via pool acquire. A runtime-minted context (not for_testing) gives proper
@@ -108,36 +107,44 @@ pub fn export_static_site(config: &ExportConfig) -> Result<ExportManifest, Strin
     let mut files = BTreeMap::new();
 
     // ── 1. Enumerate projects ───────────────────────────────────────
-    let all_projects = bo(&cx, queries::list_projects(&cx, &pool))?;
-    let existing_slugs: Vec<String> = all_projects.iter().map(|p| p.slug.clone()).collect();
-    let project_slugs = resolve_requested_project_slugs(&existing_slugs, &config.projects)?;
+    let project_slugs: Vec<String> = bo(&cx, queries::list_projects(&cx, &pool))
+        .map_err(|error| {
+            format!(
+                "static export snapshot {} unreadable: {error}",
+                config.snapshot.display()
+            )
+        })?
+        .into_iter()
+        .map(|project| project.slug)
+        .collect();
 
     // ── 2. Top-level routes ─────────────────────────────────────────
-    emit_html_route("/mail", "__static_export=1", staged_output_dir, &mut files)?;
-    emit_html_route("/mail/projects", "", staged_output_dir, &mut files)?;
+    emit_html_route(
+        "/mail",
+        "__static_export=1",
+        &pool,
+        staged_output_dir,
+        &mut files,
+    )?;
+    emit_html_route("/mail/projects", "", &pool, staged_output_dir, &mut files)?;
 
     // ── 3. Per-project routes ───────────────────────────────────────
     for slug in &project_slugs {
         emit_project_routes(slug, &cx, &pool, staged_output_dir, &mut files)?;
     }
 
-    // ── 4. Archive routes ───────────────────────────────────────────
-    if config.include_archive {
-        emit_archive_routes(staged_output_dir, &mut files)?;
-    }
-
-    // ── 5. Search index ─────────────────────────────────────────────
+    // ── 4. Search index ─────────────────────────────────────────────
     if config.include_search_index {
         emit_search_index(&project_slugs, &cx, &pool, staged_output_dir, &mut files)?;
     }
 
-    // ── 6. Navigation manifest ──────────────────────────────────────
+    // ── 5. Navigation manifest ──────────────────────────────────────
     emit_navigation(&project_slugs, &cx, &pool, staged_output_dir, &mut files)?;
 
-    // ── 7. Hosting files ────────────────────────────────────────────
+    // ── 6. Hosting files ────────────────────────────────────────────
     emit_hosting_files(staged_output_dir, &mut files)?;
 
-    // ── 8. Compute manifest ─────────────────────────────────────────
+    // ── 7. Compute manifest ─────────────────────────────────────────
     let total_bytes = files.values().map(|e| e.size).sum();
     let content_hash = compute_content_hash(&files);
 
@@ -277,40 +284,6 @@ fn create_export_stage(output_dir: &Path) -> std::io::Result<StaticExportStage> 
     ))
 }
 
-fn resolve_requested_project_slugs(
-    existing: &[String],
-    requested: &[String],
-) -> Result<Vec<String>, String> {
-    if requested.is_empty() {
-        return Ok(existing.to_vec());
-    }
-
-    let existing_set: std::collections::BTreeSet<&str> =
-        existing.iter().map(String::as_str).collect();
-    let mut missing = Vec::new();
-    let mut resolved = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-
-    for slug in requested {
-        if !existing_set.contains(slug.as_str()) {
-            missing.push(slug.clone());
-            continue;
-        }
-        if seen.insert(slug.clone()) {
-            resolved.push(slug.clone());
-        }
-    }
-
-    if !missing.is_empty() {
-        return Err(format!(
-            "unknown project slug(s) requested for static export: {}",
-            missing.join(", ")
-        ));
-    }
-
-    Ok(resolved)
-}
-
 fn publish_staged_export_output(
     staged_output_dir: &Path,
     output_dir: &Path,
@@ -408,23 +381,30 @@ fn rollback_published_export_entries(
 // DB helpers
 // ---------------------------------------------------------------------------
 
-fn get_pool() -> Result<DbPool, String> {
-    let cfg = DbPoolConfig::from_env();
-    get_or_create_pool(&cfg).map_err(|e| format!("Database error: {e}"))
-}
-
-fn open_static_export_read_pool() -> Result<Option<crate::ObservabilityDbPool>, String> {
-    let config = Config::from_env();
-    if mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&config.database_url) {
-        return Ok(None);
+/// Open the snapshot, returning the empty archive it is bound to and the pool.
+///
+/// Opening a pool restores messages the database lacks from its Git archive.
+/// Bound to the operator's archive, that would put back exactly the mail the
+/// snapshot left out, so the pool gets an empty one beside the snapshot.
+fn open_snapshot_pool(snapshot: &Path) -> Result<(StaticExportStage, DbPool), String> {
+    let unavailable = |error: &dyn std::fmt::Display| {
+        format!(
+            "static export snapshot {} unavailable: {error}",
+            snapshot.display()
+        )
+    };
+    let metadata = fs::symlink_metadata(snapshot).map_err(|error| unavailable(&error))?;
+    if !metadata.file_type().is_file() {
+        return Err(unavailable(&"not a regular file"));
     }
-    crate::open_observability_db_pool(
-        &config.database_url,
-        &config.storage_root,
-        "static export read route",
-    )
-    .map(Some)
-    .map_err(|err| format!("static export read pool unavailable: {err}"))
+    let empty_archive = create_export_stage(snapshot).map_err(|error| unavailable(&error))?;
+    let pool = DbPool::new(&DbPoolConfig {
+        database_url: format!("sqlite:///{}", snapshot.display()),
+        storage_root: Some(empty_archive.path().to_path_buf()),
+        ..DbPoolConfig::default()
+    })
+    .map_err(|error| unavailable(&error))?;
+    Ok((empty_archive, pool))
 }
 
 /// Block on an async outcome, converting errors to String.
@@ -484,6 +464,7 @@ pub(crate) fn export_thread_route(project_slug: &str, thread_id: &str) -> String
 fn emit_thread_route(
     project_slug: &str,
     thread_id: &str,
+    pool: &DbPool,
     output_dir: &Path,
     files: &mut BTreeMap<String, ManifestEntry>,
 ) -> Result<(), String> {
@@ -496,7 +477,7 @@ fn emit_thread_route(
     };
     let static_url = export_thread_route(project_slug, thread_id);
     let file_path = route_html_output_path(&static_url);
-    emit_route(path, &query, &file_path, output_dir, files)?;
+    emit_route(path, &query, &file_path, pool, output_dir, files)?;
     if let Some(entry) = files.get_mut(&file_path) {
         entry.route = static_url;
     }
@@ -542,11 +523,12 @@ fn fetch_export_inbox_rows(
 fn emit_html_route(
     path: &str,
     query: &str,
+    pool: &DbPool,
     output_dir: &Path,
     files: &mut BTreeMap<String, ManifestEntry>,
 ) -> Result<(), String> {
     let file_path = route_html_output_path(path);
-    emit_route(path, query, &file_path, output_dir, files)
+    emit_route(path, query, &file_path, pool, output_dir, files)
 }
 
 /// Render a single route via the web UI dispatcher and write to a file.
@@ -554,10 +536,11 @@ fn emit_route(
     path: &str,
     query: &str,
     file_path: &str,
+    pool: &DbPool,
     output_dir: &Path,
     files: &mut BTreeMap<String, ManifestEntry>,
 ) -> Result<(), String> {
-    match crate::mail_ui::dispatch(path, query, "GET", "") {
+    match crate::mail_ui::render_export_page(path, query, pool) {
         Ok(Some(html)) => {
             let dest = output_dir.join(file_path);
             write_html(&dest, &html).map_err(|err| {
@@ -603,12 +586,13 @@ fn emit_project_routes(
     let prefix = format!("/mail/{slug}");
 
     // Project overview
-    emit_html_route(&prefix, "__static_export=1", output_dir, files)?;
+    emit_html_route(&prefix, "__static_export=1", pool, output_dir, files)?;
 
     // Search (empty query → shows interface)
     emit_html_route(
         &format!("{prefix}/search"),
         "__static_export=1",
+        pool,
         output_dir,
         files,
     )?;
@@ -617,12 +601,19 @@ fn emit_project_routes(
     emit_html_route(
         &format!("{prefix}/file_reservations"),
         "",
+        pool,
         output_dir,
         files,
     )?;
 
     // Attachments
-    emit_html_route(&format!("{prefix}/attachments"), "", output_dir, files)?;
+    emit_html_route(
+        &format!("{prefix}/attachments"),
+        "",
+        pool,
+        output_dir,
+        files,
+    )?;
 
     // Get project ID for agent/message queries.
     let project = bo(cx, queries::get_project_by_slug(cx, pool, slug))?;
@@ -635,6 +626,7 @@ fn emit_project_routes(
         emit_html_route(
             &format!("{prefix}/inbox/{name}"),
             "__static_export=1",
+            pool,
             output_dir,
             files,
         )?;
@@ -691,7 +683,7 @@ fn emit_project_routes(
 
     // Render thread pages.
     for tid in &seen_threads {
-        emit_thread_route(slug, tid, output_dir, files)?;
+        emit_thread_route(slug, tid, pool, output_dir, files)?;
     }
 
     // Render message detail pages.
@@ -699,30 +691,12 @@ fn emit_project_routes(
         emit_html_route(
             &format!("{prefix}/message/{mid}"),
             "__static_export=1",
+            pool,
             output_dir,
             files,
         )?;
     }
 
-    Ok(())
-}
-
-/// Emit archive visualization routes.
-fn emit_archive_routes(
-    output_dir: &Path,
-    files: &mut BTreeMap<String, ManifestEntry>,
-) -> Result<(), String> {
-    let routes = [
-        "guide",
-        "timeline",
-        "activity",
-        "browser",
-        "network",
-        "time-travel",
-    ];
-    for route in &routes {
-        emit_html_route(&format!("/mail/archive/{route}"), "", output_dir, files)?;
-    }
     Ok(())
 }
 
@@ -754,43 +728,51 @@ fn emit_search_index(
     files: &mut BTreeMap<String, ManifestEntry>,
 ) -> Result<(), String> {
     let mut entries: Vec<SearchIndexEntry> = Vec::new();
-    let mut seen_message_ids = std::collections::BTreeSet::new();
 
     for slug in project_slugs {
         let project = bo(cx, queries::get_project_by_slug(cx, pool, slug))?;
         let pid = project.id.unwrap_or(0);
-        let agents = bo(cx, queries::list_agents(cx, pool, pid))?;
 
-        for agent in &agents {
-            let aid = agent.id.unwrap_or(0);
-            let inbox = fetch_export_inbox_rows(slug, &agent.name, cx, pool, pid, aid)?;
-            for row in inbox {
-                let msg = row.message;
-                let mid = msg.id.unwrap_or(0);
-                // Deduplicate by message ID.
-                if !seen_message_ids.insert(mid) {
-                    continue;
-                }
-                // Defense-in-depth: scan subject and body text for leaked secrets
-                let (safe_subject, _) = scan_for_secrets(&msg.subject);
-                let (safe_body_text, _) = scan_for_secrets(&msg.body_md);
-                let excerpt = truncate(&msg.body_md, 300);
-                let (safe_excerpt, _) = scan_for_secrets(&excerpt);
-                let thread_id =
-                    export_thread_ref(mid, msg.thread_id.as_deref()).unwrap_or_default();
-                entries.push(SearchIndexEntry {
-                    id: mid,
-                    project: slug.clone(),
-                    subject: safe_subject,
-                    body_excerpt: safe_excerpt,
-                    body_text: safe_body_text,
-                    from_agent: row.sender_name.clone(),
-                    thread_url: export_thread_route(slug, &thread_id),
-                    thread_id,
-                    importance: msg.importance.clone(),
-                    created_ts: mcp_agent_mail_db::timestamps::micros_to_iso(msg.created_ts),
-                });
-            }
+        // Every message has an exported page, so index them all, not only
+        // those in an inbox: the strict preset removes every recipient.
+        let conn = bo(cx, pool.acquire(cx))?;
+        let rows = conn
+            .query_sync(
+                "SELECT m.id, m.subject, m.body_md, m.thread_id, m.importance, m.created_ts, \
+                 s.name FROM messages m LEFT JOIN agents s ON s.id = m.sender_id \
+                 WHERE m.project_id = ? ORDER BY m.id",
+                &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(pid)],
+            )
+            .map_err(|error| format!("enumerate searchable messages: {error}"))?;
+        for row in rows {
+            let text = |column: usize| {
+                row.get_as::<Option<String>>(column)
+                    .map_err(|error| format!("decode searchable message: {error}"))
+            };
+            let number = |column: usize| {
+                row.get_as::<i64>(column)
+                    .map_err(|error| format!("decode searchable message: {error}"))
+            };
+            let id = number(0)?;
+            let subject = text(1)?.unwrap_or_default();
+            let body = text(2)?.unwrap_or_default();
+            // Defense-in-depth: scan subject and body text for leaked secrets
+            let (safe_subject, _) = scan_for_secrets(&subject);
+            let (safe_body_text, _) = scan_for_secrets(&body);
+            let (safe_excerpt, _) = scan_for_secrets(&truncate(&body, 300));
+            let thread_id = export_thread_ref(id, text(3)?.as_deref()).unwrap_or_default();
+            entries.push(SearchIndexEntry {
+                id,
+                project: slug.clone(),
+                subject: safe_subject,
+                body_excerpt: safe_excerpt,
+                body_text: safe_body_text,
+                from_agent: text(6)?.unwrap_or_else(|| queries::UNKNOWN_SENDER_DISPLAY.to_string()),
+                thread_url: export_thread_route(slug, &thread_id),
+                thread_id,
+                importance: text(4)?.unwrap_or_default(),
+                created_ts: mcp_agent_mail_db::timestamps::micros_to_iso(number(5)?),
+            });
         }
     }
 
@@ -1118,67 +1100,119 @@ mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
 
-    fn write_archive_ahead_fixture(base: &Path) -> (PathBuf, PathBuf) {
-        let storage_root = base.join("storage");
-        let db_path = base.join("static-export-stale.sqlite3");
-        let project_dir = storage_root.join("projects").join("ahead-project");
-        let agent_dir = project_dir.join("agents").join("Alice");
+    /// Text only the configured mailbox holds, so no exported file may show it.
+    const CONFIGURED_MAILBOX_MARKER: &str = "CONFIGURED_MAILBOX_MARKER";
+
+    /// Export `projects` of the canonical mailbox file `source` the way
+    /// `am share static-export` does, while the environment points at another
+    /// mailbox whose archive and saved searches must stay out of the site.
+    fn export_scrubbed_site(
+        source: &Path,
+        projects: &[&str],
+        preset: mcp_agent_mail_share::ScrubPreset,
+    ) -> (ExportManifest, PathBuf) {
+        let work = source
+            .parent()
+            .expect("fixture directory")
+            .join(format!("site-{preset}"));
+        let storage_root = work.join("configured-archive");
+        let project_dir = storage_root.join("projects").join("export-demo");
         let messages_dir = project_dir.join("messages").join("2026").join("03");
-        std::fs::create_dir_all(&agent_dir).expect("create agent dir");
-        std::fs::create_dir_all(&messages_dir).expect("create messages dir");
-        std::fs::write(
+        fs::create_dir_all(&messages_dir).expect("configured archive directory");
+        fs::write(
             project_dir.join("project.json"),
-            r#"{"slug":"ahead-project","human_key":"/ahead-project","created_at":0}"#,
+            r#"{"slug":"export-demo","human_key":"/export-demo","created_at":0}"#,
         )
-        .expect("write project metadata");
-        std::fs::write(
-            agent_dir.join("profile.json"),
-            r#"{"agent_name":"Alice","program":"coder","model":"test","registered_ts":"2026-03-22T00:00:00Z"}"#,
+        .expect("configured archive project");
+        fs::write(
+            messages_dir.join("2026-03-22T12-00-00Z__marker__900.md"),
+            format!(
+                "---json\n{{\"id\":900,\"from\":\"RedFox\",\"to\":[\"BlueLake\"],\
+                 \"subject\":\"{CONFIGURED_MAILBOX_MARKER}\",\"importance\":\"normal\",\
+                 \"created_ts\":\"2026-03-22T12:00:00Z\"}}\n---\n\n{CONFIGURED_MAILBOX_MARKER}\n"
+            ),
         )
-        .expect("write agent profile");
-        std::fs::write(
-            messages_dir.join("2026-03-22T12-00-00Z__first__1.md"),
-            r#"---json
-{
-  "id": 1,
-  "from": "Alice",
-  "to": ["Bob"],
-  "subject": "First copy",
-  "importance": "normal",
-  "created_ts": "2026-03-22T12:00:00Z"
-}
----
-
-first body
-"#,
-        )
-        .expect("write canonical message");
-
-        let conn = mcp_agent_mail_db::DbConn::open_file(db_path.to_string_lossy().as_ref())
-            .expect("open db");
+        .expect("configured archive message");
+        let configured = work.join("configured.sqlite3");
+        let conn = mcp_agent_mail_db::DbConn::open_file(configured.display().to_string())
+            .expect("configured mailbox");
         conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
-            .expect("init schema");
-        drop(conn);
-        (storage_root, db_path)
+            .expect("configured mailbox schema");
+        mcp_agent_mail_db::search_recipes::insert_recipe(
+            &conn,
+            &mcp_agent_mail_db::search_recipes::SearchRecipe {
+                name: CONFIGURED_MAILBOX_MARKER.to_string(),
+                query_text: CONFIGURED_MAILBOX_MARKER.to_string(),
+                ..Default::default()
+            },
+        )
+        .expect("configured saved search");
+        conn.close_sync().expect("close configured mailbox");
+
+        let snapshot = work.join("snapshot.sqlite3");
+        let projects: Vec<String> = projects.iter().map(ToString::to_string).collect();
+        mcp_agent_mail_share::create_private_canonical_snapshot_context(
+            source,
+            &snapshot,
+            &projects,
+            preset,
+            mcp_agent_mail_share::SnapshotPurpose::Publish,
+        )
+        .expect("scrubbed snapshot");
+        let output_dir = work.join("export");
+        let database_url = format!("sqlite:///{}", configured.display());
+        let storage_root = storage_root.display().to_string();
+        let manifest = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", database_url.as_str()),
+                ("STORAGE_ROOT", storage_root.as_str()),
+            ],
+            || {
+                export_static_site(&ExportConfig {
+                    snapshot,
+                    output_dir: output_dir.clone(),
+                    include_archive: false,
+                    include_search_index: true,
+                })
+                .expect("export the scrubbed snapshot")
+            },
+        );
+        assert_eq!(
+            exported_paths_showing(&output_dir, CONFIGURED_MAILBOX_MARKER),
+            Vec::<String>::new()
+        );
+        (manifest, output_dir)
     }
 
-    fn with_static_export_env<T>(
-        storage_root: &Path,
-        database_path: &Path,
-        extra_env: &[(&str, &str)],
-        f: impl FnOnce() -> T,
-    ) -> T {
-        let database_url = format!("sqlite:///{}", database_path.display());
-        let storage_root_str = storage_root
-            .to_str()
-            .expect("static export storage root utf-8")
-            .to_string();
-        let mut env = vec![
-            ("DATABASE_URL", database_url.as_str()),
-            ("STORAGE_ROOT", storage_root_str.as_str()),
-        ];
-        env.extend_from_slice(extra_env);
-        mcp_agent_mail_core::config::with_process_env_overrides_for_test(&env, f)
+    /// Exported paths whose name or content includes `needle`, also where a
+    /// page or URL encodes its slashes.
+    fn exported_paths_showing(output_dir: &Path, needle: &str) -> Vec<String> {
+        let spellings = ["/", "&#x2f;", "%2F", "\\/"].map(|slash| needle.replace('/', slash));
+        let shows = |text: &str| spellings.iter().any(|spelling| text.contains(spelling));
+        let mut pending = vec![output_dir.to_path_buf()];
+        let mut showing = Vec::new();
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(&directory).expect("list exported directory") {
+                let path = entry.expect("exported entry").path();
+                let relative = path
+                    .strip_prefix(output_dir)
+                    .expect("exported path")
+                    .display()
+                    .to_string();
+                let in_content = if path.is_dir() {
+                    pending.push(path);
+                    false
+                } else {
+                    let content = fs::read(&path).expect("read exported file");
+                    shows(&String::from_utf8_lossy(&content))
+                };
+                if in_content || shows(&relative) {
+                    showing.push(relative);
+                }
+            }
+        }
+        showing.sort();
+        showing
     }
 
     #[test]
@@ -1240,25 +1274,19 @@ first body
 
     #[test]
     fn emit_route_reports_missing_dispatch() {
-        let dir = tempfile::tempdir().expect("private export fixture").keep();
-        let storage_root = dir.join("archive");
-        let storage_root_text = storage_root.to_string_lossy().into_owned();
-        // Dispatch opens a read pool before resolving project routes. This
-        // fixture owns that dependency and must not inspect an operator DB.
-        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-            &[
-                ("DATABASE_URL", "sqlite:///:memory:"),
-                ("STORAGE_ROOT", storage_root_text.as_str()),
-            ],
-            || {
-                let mut files = BTreeMap::new();
-                let err = emit_route("/nonexistent/route", "", "test.html", &dir, &mut files)
-                    .expect_err("missing dispatch route should fail export");
-                assert!(err.contains("not handled by mail UI dispatcher"), "{err}");
-                assert!(files.is_empty());
-                assert!(!dir.join("test.html").exists());
-            },
-        );
+        let dir = tempfile::tempdir().expect("private export fixture");
+        let snapshot = dir.path().join("snapshot.sqlite3");
+        seed_export_conversation_fixture(&snapshot);
+        let (_empty_archive, pool) = open_snapshot_pool(&snapshot).expect("open snapshot");
+        // Archive pages read the operator's Git history, not the snapshot.
+        for path in ["/nonexistent/route", "/mail/archive/activity"] {
+            let mut files = BTreeMap::new();
+            let err = emit_route(path, "", "test.html", &pool, dir.path(), &mut files)
+                .expect_err("missing dispatch route should fail export");
+            assert!(err.contains("not handled by mail UI dispatcher"), "{err}");
+            assert!(files.is_empty());
+            assert!(!dir.path().join("test.html").exists());
+        }
     }
 
     #[test]
@@ -1330,34 +1358,10 @@ first body
     }
 
     #[test]
-    fn resolve_requested_project_slugs_rejects_unknown_slugs() {
-        let err = resolve_requested_project_slugs(
-            &["alpha".to_string(), "beta".to_string()],
-            &["beta".to_string(), "missing".to_string()],
-        )
-        .expect_err("unknown requested slug should fail");
-        assert!(err.contains("missing"));
-    }
-
-    #[test]
-    fn resolve_requested_project_slugs_preserves_requested_order_without_duplicates() {
-        let resolved = resolve_requested_project_slugs(
-            &["alpha".to_string(), "beta".to_string(), "gamma".to_string()],
-            &[
-                "gamma".to_string(),
-                "alpha".to_string(),
-                "gamma".to_string(),
-            ],
-        )
-        .expect("requested slugs should resolve");
-        assert_eq!(resolved, vec!["gamma".to_string(), "alpha".to_string()]);
-    }
-
-    #[test]
     fn ensure_export_features_supported_rejects_archive_routes() {
         let config = ExportConfig {
+            snapshot: PathBuf::from("/tmp/static-export-features.sqlite3"),
             output_dir: PathBuf::from("/tmp/static-export-features"),
-            projects: Vec::new(),
             include_archive: true,
             include_search_index: true,
         };
@@ -1369,8 +1373,8 @@ first body
     #[test]
     fn ensure_export_features_supported_requires_search_index() {
         let config = ExportConfig {
+            snapshot: PathBuf::from("/tmp/static-export-features.sqlite3"),
             output_dir: PathBuf::from("/tmp/static-export-features"),
-            projects: Vec::new(),
             include_archive: false,
             include_search_index: false,
         };
@@ -1421,8 +1425,8 @@ first body
         symlink(&outside, &linked_parent).unwrap();
 
         let config = ExportConfig {
+            snapshot: dir.path().join("missing.sqlite3"),
             output_dir: linked_parent.join("export"),
-            projects: Vec::new(),
             include_archive: false,
             include_search_index: true,
         };
@@ -1455,41 +1459,102 @@ first body
     }
 
     #[test]
-    fn export_static_site_uses_archive_snapshot_when_live_db_is_stale() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
-        let output_dir = dir.path().join("export");
-        let config = ExportConfig {
-            output_dir: output_dir.clone(),
-            projects: Vec::new(),
-            include_archive: false,
-            include_search_index: true,
+    fn export_static_site_publishes_only_what_the_scrub_preset_allows() {
+        use mcp_agent_mail_db::sqlmodel_core::Value;
+        use mcp_agent_mail_share::ScrubPreset;
+
+        let token = |label: &str| format!("ghp_{label}{}", "Z".repeat(36));
+        let dir = tempfile::tempdir().expect("private export fixture");
+        let source = dir.path().join("mailbox.sqlite3");
+        {
+            let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(source.display().to_string())
+                .expect("mailbox file");
+            conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .expect("mailbox schema");
+            for sql in [
+                "INSERT INTO projects(id, slug, human_key, created_at) VALUES \
+                 (1, 'alpha', '/srv/private/alpha', 1), (2, 'beta', '/srv/private/beta', 1)",
+                "INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts) VALUES \
+                 (1, 1, 'RedFox', 'test', 'test', 1, 1), (2, 1, 'OliveHeron', 'test', 'test', 1, 1), \
+                 (3, 1, 'PurpleBear', 'test', 'test', 1, 1), (4, 2, 'GreenLake', 'test', 'test', 1, 1)",
+                "INSERT INTO messages(id, project_id, sender_id, thread_id, subject, body_md, created_ts) \
+                 VALUES (2, 2, 4, 'beta-thread', 'BETA_SUBJECT', 'BETA_BODY', 2)",
+            ] {
+                conn.execute_raw(sql).expect("mailbox rows");
+            }
+            conn.execute_sync(
+                "INSERT INTO messages(id, project_id, sender_id, thread_id, subject, body_md, \
+                 created_ts, recipients_json) VALUES (1, 1, 1, ?, ?, ?, 1, ?)",
+                &[
+                    Value::Text(token("THREAD")),
+                    Value::Text(format!("ALPHA_SUBJECT {}", token("SUBJECT"))),
+                    Value::Text(format!(
+                        "ALPHA_BODY {} in /srv/private/alpha/src and /srv/private/beta/src",
+                        token("BODY")
+                    )),
+                    Value::Text(
+                        r#"{"to":["OliveHeron"],"cc":[],"bcc":["PurpleBear"]}"#.to_string(),
+                    ),
+                ],
+            )
+            .expect("private message");
+            conn.execute_raw(
+                "INSERT INTO message_recipients(message_id, agent_id, kind) VALUES \
+                 (1, 2, 'to'), (1, 3, 'bcc'), (2, 4, 'to')",
+            )
+            .expect("deliveries");
+        }
+        let page = |output_dir: &Path, route: &str| {
+            fs::read_to_string(output_dir.join(format!("mail/alpha/{route}/index.html")))
+                .expect("exported page")
         };
+        let index_ids = |output_dir: &Path| {
+            let index = fs::read(output_dir.join("search-index.json")).expect("search index");
+            serde_json::from_slice::<Vec<serde_json::Value>>(&index)
+                .expect("search index JSON")
+                .iter()
+                .map(|entry| entry["id"].as_i64().expect("message id"))
+                .collect::<Vec<_>>()
+        };
+        let other_project = ["BETA_SUBJECT", "BETA_BODY", "GreenLake", "beta-thread"];
 
-        let manifest = with_static_export_env(&storage_root, &db_path, &[], || {
-            export_static_site(&config).expect("static export should succeed")
-        });
+        for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
+            let (_, output_dir) = export_scrubbed_site(&source, &["alpha"], preset);
+            for private in ["ghp_", "/srv/private"].iter().chain(&other_project) {
+                assert_eq!(
+                    exported_paths_showing(&output_dir, private),
+                    Vec::<String>::new(),
+                    "{preset} published {private}"
+                );
+            }
+            let message = page(&output_dir, "message/1");
+            assert!(message.contains("ALPHA_SUBJECT"), "{preset}");
+            assert!(!message.contains("PurpleBear"), "{preset} names the BCC");
+            assert!(
+                !page(&output_dir, "inbox/PurpleBear").contains("ALPHA_SUBJECT"),
+                "{preset} shows whose inbox a blind copy reached"
+            );
+            // Strict drops bodies and recipients, but the message stays findable.
+            let keeps_text = preset == ScrubPreset::Standard;
+            assert_eq!(message.contains("OliveHeron"), keeps_text, "{preset}");
+            assert_eq!(
+                exported_paths_showing(&output_dir, "ALPHA_BODY").is_empty(),
+                !keeps_text,
+                "{preset}"
+            );
+            assert_eq!(index_ids(&output_dir), [1], "{preset}");
+        }
 
-        assert!(
-            manifest.files.contains_key("mail/ahead-project/index.html"),
-            "{manifest:?}"
-        );
-        let project_html =
-            std::fs::read_to_string(output_dir.join("mail/ahead-project/index.html"))
-                .expect("read exported project page");
-        assert!(project_html.contains("ahead-project"), "{project_html}");
-        assert!(project_html.contains("Alice"), "{project_html}");
-
-        let search_index = std::fs::read_to_string(output_dir.join("search-index.json"))
-            .expect("read search index");
-        assert!(
-            search_index.contains("\"project\": \"ahead-project\""),
-            "{search_index}"
-        );
-        assert!(
-            search_index.contains("\"from_agent\": \"Alice\""),
-            "{search_index}"
-        );
+        let (_, output_dir) = export_scrubbed_site(&source, &["alpha"], ScrubPreset::Archive);
+        let message = page(&output_dir, "message/1");
+        assert!(message.contains("PurpleBear") && message.contains(&token("BODY")));
+        for private in other_project {
+            assert_eq!(
+                exported_paths_showing(&output_dir, private),
+                Vec::<String>::new(),
+                "archive published {private}"
+            );
+        }
     }
 
     fn seed_export_conversation_fixture(database_path: &Path) {
@@ -1552,25 +1617,19 @@ first body
     #[test]
     fn export_static_site_preserves_canonical_thread_identity_and_offline_navigation() {
         let dir = tempfile::tempdir().expect("private export fixture");
-        let storage_root = dir.path().join("archive");
-        fs::create_dir(&storage_root).expect("archive directory");
         let database_path = dir.path().join("mailbox.sqlite3");
         seed_export_conversation_fixture(&database_path);
-        let output_dir = dir.path().join("export");
-        let manifest = with_static_export_env(&storage_root, &database_path, &[], || {
-            export_static_site(&ExportConfig {
-                output_dir: output_dir.clone(),
-                projects: vec!["export-demo".to_string()],
-                include_archive: false,
-                include_search_index: true,
-            })
-            .expect("export canonical conversations")
-        });
+        let (manifest, output_dir) = export_scrubbed_site(
+            &database_path,
+            &["export-demo"],
+            mcp_agent_mail_share::ScrubPreset::Standard,
+        );
         let entries: Vec<serde_json::Value> = serde_json::from_slice(
             &fs::read(output_dir.join("search-index.json")).expect("search index file"),
         )
         .expect("search index JSON");
-        assert_eq!(entries.len(), 12);
+        // Message 13 reached no inbox, but it has a page and must be findable.
+        assert_eq!(entries.len(), 13);
         for entry in &entries {
             let id = entry["id"].as_i64().expect("message id");
             let key = entry["thread_id"].as_str().expect("canonical key");
@@ -1627,32 +1686,25 @@ first body
     }
 
     #[test]
-    fn export_static_site_fails_closed_when_archive_snapshot_setup_fails() {
+    fn export_static_site_publishes_nothing_without_a_usable_snapshot() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
-        let output_dir = dir.path().join("export");
-        let config = ExportConfig {
-            output_dir,
-            projects: Vec::new(),
-            include_archive: false,
-            include_search_index: true,
-        };
-        let tmpdir_file = dir.path().join("tmpdir-file");
-        std::fs::write(&tmpdir_file, "not a directory").expect("write tmpdir file");
-        let tmpdir = tmpdir_file
-            .to_str()
-            .expect("tmpdir override utf-8")
-            .to_string();
-
-        let err = with_static_export_env(
-            &storage_root,
-            &db_path,
-            &[("TMPDIR", tmpdir.as_str())],
-            || export_static_site(&config),
-        )
-        .expect_err("static export should fail closed when snapshot setup fails");
-
-        assert!(err.contains("static export read pool unavailable"), "{err}");
+        let not_a_database = dir.path().join("not-a-database.sqlite3");
+        fs::write(&not_a_database, "not a database".repeat(1000)).expect("invalid snapshot");
+        for snapshot in [dir.path().join("missing.sqlite3"), not_a_database] {
+            let output_dir = dir.path().join("export");
+            let err = export_static_site(&ExportConfig {
+                snapshot,
+                output_dir: output_dir.clone(),
+                include_archive: false,
+                include_search_index: true,
+            })
+            .expect_err("an unusable snapshot must fail the export");
+            assert!(err.contains("static export snapshot"), "{err}");
+            assert_eq!(
+                fs::read_dir(&output_dir).expect("output directory").count(),
+                0
+            );
+        }
     }
 
     #[test]

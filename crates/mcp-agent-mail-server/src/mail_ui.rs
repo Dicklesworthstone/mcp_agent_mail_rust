@@ -21,11 +21,13 @@ use asupersync::time::wall_now;
 #[cfg(test)]
 use fastmcp_core::block_on;
 use mcp_agent_mail_core::config::Config;
+#[cfg(test)]
+use mcp_agent_mail_db::get_or_create_pool;
 use mcp_agent_mail_db::models::{AgentRow, ProjectRow};
 use mcp_agent_mail_db::pool::DbPool;
 use mcp_agent_mail_db::search_planner::TextFieldScope;
 use mcp_agent_mail_db::timestamps::{micros_to_iso, micros_to_naive, now_micros};
-use mcp_agent_mail_db::{DbPoolConfig, get_or_create_pool, queries};
+use mcp_agent_mail_db::{DbPoolConfig, queries};
 use mcp_agent_mail_storage::{self as storage, ensure_archive_root};
 use serde::{Deserialize, Serialize};
 
@@ -54,79 +56,20 @@ impl Budget {
     }
 }
 
-/// Dispatch a mail UI request to the correct handler.
+/// Render one page of a static export from `snapshot` alone.
 ///
-/// Returns `Some(html_or_json_string)` if the route was handled, `None` for unrecognized paths.
-/// Returns `Err(status, message)` for errors.
-///
-/// `method` should be `"GET"` or `"POST"`.
-/// `body` is the raw request body (only relevant for POST requests).
-pub fn dispatch(
+/// Returns `None` for a path no page handles and `Err((status, message))` on
+/// failure. Neither the configured mailbox nor its Git archive is opened, so a
+/// page cannot show anything the snapshot left out. Archive pages read Git and
+/// are therefore not available here.
+pub fn render_export_page(
     path: &str,
     query: &str,
-    method: &str,
-    body: &str,
+    snapshot: &DbPool,
 ) -> Result<Option<String>, (u16, String)> {
-    // Standalone callers (including static export) retain a real 30-second
-    // budget. The live HTTP server calls `dispatch_live_with_cx` with its own
-    // timeout-linked context so cancellation crosses the blocking boundary.
     let cx = crate::runtime_request_cx(Budget::with_deadline_secs(30));
-    dispatch_with_cx(path, query, method, body, &cx)
-}
-
-/// Dispatch a standalone mail UI request with the caller's cancellation context.
-///
-/// Offline/static-export callers may construct a read pool or an archive
-/// snapshot. Live HTTP requests use [`dispatch_live_with_cx`] so initialization
-/// remains owned by server startup.
-pub fn dispatch_with_cx(
-    path: &str,
-    query: &str,
-    method: &str,
-    body: &str,
-    cx: &Cx,
-) -> Result<Option<String>, (u16, String)> {
-    // Archive routes read Git directly and must remain available when the
-    // SQLite index cannot be opened. Their method/input checks run here too.
     let sub = path.strip_prefix("/mail").unwrap_or(path);
-    if sub.starts_with("/archive/") {
-        return render_archive_route(sub, query, method);
-    }
-
-    // GH#184: standalone consumers may share a process with an existing
-    // server pool — reuse it for BOTH reads and writes instead of
-    // bootstrapping a fresh observability pool per GET request. A second
-    // in-process `DbPool::new` on the live file
-    // re-runs the entire startup init (integrity probes, WAL checkpoint,
-    // recovery) and can block outright against the live pool's engine-level
-    // coordination — exactly the wedge that took the whole HTTP surface
-    // down. The observability read pool (with its archive-snapshot fallback)
-    // remains the GET path when no live pool exists in this process
-    // (CLI/static-export contexts and tests).
-    let cached_live_owner = mcp_agent_mail_db::get_cached_pool(&DbPoolConfig::from_env());
-    let read_pool_owner = if method == "GET" && cached_live_owner.is_none() {
-        open_mail_ui_read_pool()?
-    } else {
-        None
-    };
-    let live_pool_owner = if cached_live_owner.is_some() {
-        cached_live_owner
-    } else if method == "GET" && read_pool_owner.is_some() {
-        None
-    } else {
-        Some(get_pool()?)
-    };
-    let live_pool = live_pool_owner.as_ref().unwrap_or_else(|| {
-        read_pool_owner
-            .as_ref()
-            .map(crate::ObservabilityDbPool::pool)
-            .expect("GET requests with no live pool fallback must already have a read pool")
-    });
-    let read_pool = read_pool_owner
-        .as_ref()
-        .map_or(live_pool, crate::ObservabilityDbPool::pool);
-
-    dispatch_database_route(sub, query, method, body, cx, read_pool, live_pool)
+    dispatch_database_route(sub, query, "GET", "", &cx, snapshot, snapshot)
 }
 
 /// Dispatch against the initialized pool already owned by the live server.
@@ -190,18 +133,11 @@ fn dispatch_database_route(
     }
 }
 
-fn open_mail_ui_read_pool() -> Result<Option<crate::ObservabilityDbPool>, (u16, String)> {
+/// The configured mailbox, or a copy rebuilt from its archive when it lags.
+#[cfg(test)]
+fn open_observed_mailbox() -> Result<crate::ObservabilityDbPool, String> {
     let config = Config::from_env();
-    if mcp_agent_mail_core::disk::is_sqlite_memory_database_url(&config.database_url) {
-        return Ok(None);
-    }
-    crate::open_observability_db_pool(
-        &config.database_url,
-        &config.storage_root,
-        "mail ui read route",
-    )
-    .map(Some)
-    .map_err(|err| (500, format!("Mail UI read pool unavailable: {err}")))
+    crate::open_observability_db_pool(&config.database_url, &config.storage_root, "mail ui test")
 }
 
 #[cfg(test)]
@@ -561,29 +497,17 @@ first body
                 std::fs::write(archive.root.join("notes.txt"), "uncommitted working copy")
                     .expect("change working copy after commit");
 
-                let (status, _) = dispatch("/mail/projects", "", "GET", "")
+                let dispatch = |path: &str, query: &str, method: &str| {
+                    dispatch_live_with_cx(path, query, method, "", &Cx::for_testing())
+                };
+                let (status, _) = dispatch("/mail/projects", "", "GET")
                     .expect_err("database-backed route must still reject the unavailable index");
-                assert_eq!(status, 500);
+                assert_eq!(status, 503);
 
-                let payload = dispatch(
-                    "/mail/archive/browser/demo/file",
-                    "path=notes.txt",
-                    "GET",
-                    "",
-                )
-                .expect("archive file must not require a database")
-                .expect("archive file route must be handled");
+                let payload = dispatch("/mail/archive/browser/demo/file", "path=notes.txt", "GET")
+                    .expect("archive file must not require an initialized pool")
+                    .expect("archive file route must be handled");
                 assert_eq!(serde_json::from_str::<String>(&payload).unwrap(), content);
-                let live_payload = dispatch_live_with_cx(
-                    "/mail/archive/browser/demo/file",
-                    "path=notes.txt",
-                    "GET",
-                    "",
-                    &Cx::for_testing(),
-                )
-                .expect("live archive browsing must not require an initialized pool")
-                .expect("live archive file route must be handled");
-                assert_eq!(live_payload, payload);
 
                 for (path, query) in [
                     ("/mail/archive/guide", ""),
@@ -593,17 +517,14 @@ first body
                     ("/mail/archive/network", "project=demo"),
                     ("/mail/archive/time-travel", ""),
                 ] {
-                    let html = dispatch(path, query, "GET", "")
+                    let html = dispatch(path, query, "GET")
                         .unwrap_or_else(|error| panic!("{path} failed without SQLite: {error:?}"))
                         .expect("archive route must be handled");
                     assert!(!html.is_empty(), "{path} must render an archive page");
                 }
+                assert_eq!(dispatch("/mail/archive/unknown", "", "GET").unwrap(), None);
                 assert_eq!(
-                    dispatch("/mail/archive/unknown", "", "GET", "").unwrap(),
-                    None
-                );
-                assert_eq!(
-                    dispatch("/mail/archive/guide", "", "POST", "")
+                    dispatch("/mail/archive/guide", "", "POST")
                         .expect_err("archive writes remain forbidden")
                         .0,
                     405
@@ -727,13 +648,14 @@ first body
     }
 
     #[test]
-    fn dispatch_project_get_uses_archive_snapshot_when_live_db_is_stale() {
+    fn project_page_renders_from_archive_snapshot_when_live_db_is_stale() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
 
         with_mail_ui_env(&storage_root, &db_path, || {
-            let html = dispatch("/mail/ahead-project", "", "GET", "")
-                .expect("dispatch should succeed")
+            let observed = open_observed_mailbox().expect("archive snapshot should open");
+            let html = render_export_page("/mail/ahead-project", "", observed.pool())
+                .expect("page should render")
                 .expect("route should return html");
             assert!(html.contains("ahead-project"), "{html}");
             assert!(html.contains("Alice"), "{html}");
@@ -779,9 +701,8 @@ first body
         let cx = Cx::for_request_with_budget(Budget::with_deadline_secs(30));
 
         with_mail_ui_env(&storage_root, &db_path, || {
-            let read_pool = open_mail_ui_read_pool()
-                .expect("archive snapshot read pool should open")
-                .expect("archive snapshot read pool should exist");
+            let read_pool =
+                open_observed_mailbox().expect("archive snapshot read pool should open");
             let project = block_on_outcome(
                 &cx,
                 queries::get_project_by_slug(&cx, read_pool.pool(), "ahead-project"),
@@ -808,36 +729,36 @@ first body
     }
 
     #[test]
-    fn dispatch_file_reservations_get_uses_archive_snapshot_when_live_db_is_stale() {
+    fn file_reservations_page_renders_from_archive_snapshot_when_live_db_is_stale() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
 
         with_mail_ui_env(&storage_root, &db_path, || {
-            let html = dispatch(
+            let observed = open_observed_mailbox().expect("archive snapshot should open");
+            let html = render_export_page(
                 "/mail/ahead-project/file_reservations",
                 "__static_export=1",
-                "GET",
-                "",
+                observed.pool(),
             )
-            .expect("dispatch should succeed")
+            .expect("page should render")
             .expect("file reservations route should return html");
             assert!(html.contains("ahead-project"), "{html}");
         });
     }
 
     #[test]
-    fn dispatch_file_reservations_get_accepts_presence_only_static_export_flag() {
+    fn file_reservations_page_accepts_presence_only_static_export_flag() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
 
         with_mail_ui_env(&storage_root, &db_path, || {
-            let html = dispatch(
+            let observed = open_observed_mailbox().expect("archive snapshot should open");
+            let html = render_export_page(
                 "/mail/ahead-project/file_reservations",
                 "__static_export",
-                "GET",
-                "",
+                observed.pool(),
             )
-            .expect("dispatch should succeed")
+            .expect("page should render")
             .expect("file reservations route should return html");
             assert!(html.contains("ahead-project"), "{html}");
         });
@@ -952,7 +873,7 @@ first body
     }
 
     #[test]
-    fn dispatch_project_get_fails_closed_when_archive_snapshot_setup_fails() {
+    fn observed_mailbox_fails_closed_when_archive_snapshot_setup_fails() {
         let dir = tempdir().expect("tempdir");
         let (storage_root, db_path) = write_archive_ahead_fixture(dir.path());
         let tmpdir_file = dir.path().join("tmpdir-file");
@@ -974,10 +895,10 @@ first body
                 ("TMPDIR", tmpdir.as_str()),
             ],
             || {
-                let err = dispatch("/mail/ahead-project", "", "GET", "")
-                    .expect_err("dispatch should fail closed when archive snapshot setup fails");
-                assert_eq!(err.0, 500);
-                assert!(err.1.contains("Mail UI read pool unavailable"), "{}", err.1);
+                let Err(err) = open_observed_mailbox() else {
+                    panic!("a failed archive snapshot must not fall back to the stale mailbox");
+                };
+                assert!(err.contains("observability snapshot dir"), "{err}");
             },
         );
     }
@@ -1834,11 +1755,6 @@ first body
             assert!(html.contains(hook), "base.html must install {hook}: {html}");
         }
     }
-}
-
-fn get_pool() -> Result<DbPool, (u16, String)> {
-    let cfg = DbPoolConfig::from_env();
-    get_or_create_pool(&cfg).map_err(|e| (500, format!("Database error: {e}")))
 }
 
 enum DbPollError {
@@ -5280,7 +5196,13 @@ fn render_search(
 
     // ── Load saved recipes ──────────────────────────────────────────
     let opened_recipe = extract_query_str(query_str, "recipe").and_then(|id| id.parse().ok());
-    let recipes = load_recipes(&p.slug, opened_recipe);
+    // Saved searches live in the operator's own mailbox and may name other
+    // projects, so a published page never lists them.
+    let recipes = if static_export {
+        Vec::new()
+    } else {
+        load_recipes(&p.slug, opened_recipe)
+    };
 
     let result_count = results.len();
     let deep_link = build_search_deep_link(project_slug, query_str);

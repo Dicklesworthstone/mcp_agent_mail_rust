@@ -110,6 +110,8 @@ struct ScrubConfig {
     clear_ack_state: bool,
     clear_recipient_state: bool,
     drop_recipient_metadata: bool,
+    /// Remove BCC recipients, whom only the sender and they themselves may know.
+    drop_blind_copies: bool,
     clear_file_reservations: bool,
     clear_agent_links: bool,
     /// Drop the global `tool_metrics_snapshots` telemetry. This table is not
@@ -131,6 +133,7 @@ const fn preset_config(preset: ScrubPreset) -> ScrubConfig {
             clear_ack_state: true,
             clear_recipient_state: true,
             drop_recipient_metadata: false,
+            drop_blind_copies: true,
             clear_file_reservations: true,
             clear_agent_links: true,
             clear_tool_metrics: true,
@@ -144,6 +147,7 @@ const fn preset_config(preset: ScrubPreset) -> ScrubConfig {
             clear_ack_state: true,
             clear_recipient_state: false,
             drop_recipient_metadata: true,
+            drop_blind_copies: true,
             clear_file_reservations: true,
             clear_agent_links: true,
             clear_tool_metrics: true,
@@ -157,6 +161,7 @@ const fn preset_config(preset: ScrubPreset) -> ScrubConfig {
             clear_ack_state: false,
             clear_recipient_state: false,
             drop_recipient_metadata: false,
+            drop_blind_copies: false,
             clear_file_reservations: false,
             clear_agent_links: false,
             clear_tool_metrics: false,
@@ -346,10 +351,15 @@ pub fn scrub_snapshot_redacting(
             0
         };
 
-        // Standard exports preserve recipient identities but clear per-recipient
+        // Standard exports preserve the visible recipients but clear per-recipient
         // read/ack state. Strict exports must remove recipient metadata entirely
         // from the bundled database, not merely hide it in rendered HTML.
-        let recipients_cleared = if cfg.drop_recipient_metadata {
+        let blind_copies_removed = if cfg.drop_blind_copies {
+            drop_blind_copies(&conn)?
+        } else {
+            0
+        };
+        let other_recipients_cleared = if cfg.drop_recipient_metadata {
             let removed = exec_count(&conn, "DELETE FROM message_recipients", &[])?;
             if column_exists(&conn, "messages", "recipients_json")? {
                 exec_count(
@@ -380,6 +390,7 @@ pub fn scrub_snapshot_redacting(
         } else {
             0
         };
+        let recipients_cleared = blind_copies_removed + other_recipients_cleared;
 
         // Delete file reservations (child table first to satisfy FK constraint)
         let file_reservations_removed = if cfg.clear_file_reservations {
@@ -661,6 +672,11 @@ pub fn scrub_snapshot_redacting(
                 scrub_secrets_in_text_column(&conn, RedactTextColumn::AgentTaskDescription)?;
             secrets_replaced +=
                 scrub_secrets_in_text_column(&conn, RedactTextColumn::SiblingSuggestionRationale)?;
+            // The viewer also uses the thread ID as a page name and in links.
+            secrets_replaced +=
+                scrub_secrets_in_text_column(&conn, RedactTextColumn::MessageThreadId)?;
+            secrets_replaced +=
+                scrub_secrets_in_text_column(&conn, RedactTextColumn::MessageTopic)?;
             // Sharing presets clear credentials regardless of their spelling or
             // encoding. Verify within this transaction so a refused cleanup also
             // rolls back bodies, recipients, paths, and other scrub mutations.
@@ -1069,6 +1085,85 @@ pub(crate) fn refresh_derived_export_artifacts(
     Ok(())
 }
 
+/// Remove BCC recipients from an export meant for other readers.
+///
+/// The viewer lists every row of `message_recipients` as an ordinary recipient,
+/// so the deliveries go together with the names in the message itself. Returns
+/// the number of deliveries removed.
+fn drop_blind_copies(conn: &Conn) -> Result<i64, ShareError> {
+    let mut removed = 0;
+    if column_exists(conn, "message_recipients", "kind")? {
+        removed = exec_count(
+            conn,
+            "DELETE FROM message_recipients WHERE LOWER(TRIM(kind)) = 'bcc'",
+            &[],
+        )?;
+        let remaining = conn
+            .query_sync(
+                "SELECT 1 FROM message_recipients WHERE LOWER(TRIM(kind)) = 'bcc' LIMIT 1",
+                &[],
+            )
+            .map_err(|error| ShareError::Sqlite {
+                message: format!("verify blind-copy removal: {error}"),
+            })?;
+        if !remaining.is_empty() {
+            return Err(ShareError::Validation {
+                message: "blind-copy recipients were not removed; export refused".to_string(),
+            });
+        }
+    }
+    if !column_exists(conn, "messages", "recipients_json")? {
+        return Ok(removed);
+    }
+
+    let rows = conn
+        .query_sync(
+            "SELECT id, recipients_json FROM messages ORDER BY id ASC",
+            &[],
+        )
+        .map_err(|error| ShareError::Sqlite {
+            message: format!("read message recipient lists for export: {error}"),
+        })?;
+    let mut lists = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id = row
+            .get_named::<i64>("id")
+            .map_err(|_| ShareError::Validation {
+                message: "message export requires an integer identity".to_string(),
+            })?;
+        let list = row
+            .get_named::<Option<String>>("recipients_json")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        lists.push((id, list));
+    }
+    for (id, original) in lists {
+        // Store what was inspected, as for attachments: the decoded object has
+        // no shadowed duplicate `bcc` key, while the original text might.
+        let visible = match serde_json::from_str::<Value>(&original) {
+            Ok(Value::Object(mut list)) => {
+                for (key, names) in &mut list {
+                    if normalize_redact_key(key) == "bcc" {
+                        *names = Value::Array(Vec::new());
+                    }
+                }
+                Value::Object(list).to_string()
+            }
+            // No reader can use such a list, and it may still hold a name.
+            _ => empty_recipients_json(),
+        };
+        if visible != original {
+            exec_count(
+                conn,
+                "UPDATE messages SET recipients_json = ? WHERE id = ?",
+                &[SqlValue::Text(visible), SqlValue::BigInt(id)],
+            )?;
+        }
+    }
+    Ok(removed)
+}
+
 fn empty_recipients_json() -> String {
     serde_json::json!({
         "to": Vec::<String>::new(),
@@ -1164,6 +1259,8 @@ fn redact_project_paths_in_value(
 enum RedactTextColumn {
     AgentTaskDescription,
     SiblingSuggestionRationale,
+    MessageThreadId,
+    MessageTopic,
 }
 
 impl RedactTextColumn {
@@ -1171,6 +1268,7 @@ impl RedactTextColumn {
         match self {
             Self::AgentTaskDescription => "agents",
             Self::SiblingSuggestionRationale => "project_sibling_suggestions",
+            Self::MessageThreadId | Self::MessageTopic => "messages",
         }
     }
 
@@ -1178,6 +1276,8 @@ impl RedactTextColumn {
         match self {
             Self::AgentTaskDescription => "task_description",
             Self::SiblingSuggestionRationale => "rationale",
+            Self::MessageThreadId => "thread_id",
+            Self::MessageTopic => "topic",
         }
     }
 
@@ -1187,6 +1287,8 @@ impl RedactTextColumn {
             Self::SiblingSuggestionRationale => {
                 "SELECT id, rationale FROM project_sibling_suggestions ORDER BY id ASC"
             }
+            Self::MessageThreadId => "SELECT id, thread_id FROM messages ORDER BY id ASC",
+            Self::MessageTopic => "SELECT id, topic FROM messages ORDER BY id ASC",
         }
     }
 
@@ -1196,6 +1298,8 @@ impl RedactTextColumn {
             Self::SiblingSuggestionRationale => {
                 "UPDATE project_sibling_suggestions SET rationale = ? WHERE id = ?"
             }
+            Self::MessageThreadId => "UPDATE messages SET thread_id = ? WHERE id = ?",
+            Self::MessageTopic => "UPDATE messages SET topic = ? WHERE id = ?",
         }
     }
 }
@@ -1956,6 +2060,148 @@ mod tests {
             assert_eq!(
                 count_scalar(&conn, "SELECT COUNT(*) AS cnt FROM message_recipients").unwrap(),
                 1
+            );
+        }
+    }
+
+    #[test]
+    fn sharing_presets_never_name_a_blind_copied_agent() {
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            for sql in [
+                "INSERT INTO agents (id, project_id, name) VALUES (2, 1, 'BlindReader'), (3, 1, 'OpenReader')",
+                "INSERT INTO message_recipients VALUES (1, 2, 'bcc', NULL, NULL), (1, 3, 'cc', NULL, NULL)",
+                "UPDATE messages SET recipients_json = '{\"to\":[\"TestAgent\"],\"cc\":[\"OpenReader\"],\"bcc\":[\"BlindReader\"]}' WHERE id = 1",
+                // The second key hides the first from every JSON reader.
+                "INSERT INTO messages (id, project_id, sender_id, recipients_json) VALUES (2, 1, 1, '{\"to\":[\"TestAgent\"],\"cc\":[],\"bcc\":[\"BlindReader\"],\"bcc\":[]}')",
+                "INSERT INTO messages (id, project_id, sender_id, recipients_json) VALUES (3, 1, 1, '{\"bcc\":[\"BlindReader\"')",
+            ] {
+                conn.execute_raw(sql).unwrap();
+            }
+            drop(conn);
+            scrub_snapshot(&db, preset).unwrap();
+
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            let kinds: Vec<String> = conn
+                .query_sync("SELECT kind FROM message_recipients ORDER BY agent_id", &[])
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("kind").unwrap())
+                .collect();
+            let lists: Vec<String> = conn
+                .query_sync("SELECT recipients_json FROM messages ORDER BY id", &[])
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("recipients_json").unwrap())
+                .collect();
+            let first: Value = serde_json::from_str(&lists[0]).unwrap();
+            match preset {
+                ScrubPreset::Standard => {
+                    assert_eq!(kinds, ["to", "cc"]);
+                    assert_eq!(
+                        first,
+                        serde_json::json!({"to": ["TestAgent"], "cc": ["OpenReader"], "bcc": []})
+                    );
+                }
+                ScrubPreset::Strict => {
+                    assert!(kinds.is_empty());
+                    assert_eq!(first, serde_json::json!({"to": [], "cc": [], "bcc": []}));
+                }
+                // A private archive restores the mailbox, so it keeps them.
+                ScrubPreset::Archive => {
+                    assert_eq!(kinds, ["to", "bcc", "cc"]);
+                    assert!(lists.iter().all(|list| list.contains("BlindReader")));
+                    continue;
+                }
+            }
+            assert!(
+                !lists.iter().any(|list| list.contains("BlindReader")),
+                "{preset:?}: {lists:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_blind_copy_that_cannot_be_removed_refuses_the_export() {
+        for preset in [ScrubPreset::Standard, ScrubPreset::Strict] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw(
+                "UPDATE message_recipients SET kind = 'bcc'; \
+                 CREATE TRIGGER keep_blind_copy BEFORE DELETE ON message_recipients \
+                 BEGIN SELECT RAISE(IGNORE); END",
+            )
+            .unwrap();
+            drop(conn);
+            let error = scrub_snapshot(&db, preset).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("blind-copy recipients were not removed"),
+                "{error}"
+            );
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            assert_eq!(message_text(&conn, "body_md"), "Hello world");
+        }
+    }
+
+    #[test]
+    fn sharing_presets_scrub_secrets_in_thread_ids_and_topics() {
+        let secret = format!("ghp_{}", "a1B2".repeat(9));
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw("ALTER TABLE messages ADD COLUMN topic TEXT")
+                .unwrap();
+            conn.execute_raw(
+                "INSERT INTO messages (id, project_id, sender_id, thread_id, topic) \
+                 VALUES (2, 1, 1, 'br-123', 'release')",
+            )
+            .unwrap();
+            conn.execute_sync(
+                "UPDATE messages SET thread_id = ?, topic = ? WHERE id = 1",
+                &[
+                    SqlValue::Text(secret.clone()),
+                    SqlValue::Text(format!("deploy-{secret}")),
+                ],
+            )
+            .unwrap();
+            drop(conn);
+            let summary = scrub_snapshot(&db, preset).unwrap();
+
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            let labels: Vec<(String, String)> = conn
+                .query_sync("SELECT thread_id, topic FROM messages ORDER BY id", &[])
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row.get_named("thread_id").unwrap(),
+                        row.get_named("topic").unwrap(),
+                    )
+                })
+                .collect();
+            let expected = if preset == ScrubPreset::Archive {
+                (secret.clone(), format!("deploy-{secret}"))
+            } else {
+                assert_eq!(summary.secrets_replaced, 2);
+                ("[REDACTED]".to_string(), "deploy-[REDACTED]".to_string())
+            };
+            assert_eq!(
+                labels,
+                [expected, ("br-123".to_string(), "release".to_string())]
             );
         }
     }
@@ -3210,7 +3456,7 @@ mod tests {
         // A GitHub PAT (ghp_ + 36 chars) tucked into an agent's task_description
         // and a sibling-suggestion rationale — neither is a message field, so
         // before the fix these shipped verbatim in a shared bundle's DB.
-        let secret_token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        let secret_token = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123456789");
         conn.execute_raw(&format!(
             "UPDATE agents SET task_description = 'Deploy with {secret_token} to prod' WHERE id = 1"
         ))
