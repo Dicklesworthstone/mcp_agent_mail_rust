@@ -34,6 +34,8 @@ Recent releases; the earlier version history continues below.
 - The archive commit coalescer isolates bad batch members, gives healthy work a turn, and renders NUL bytes in Git messages as `␀` (GH#418). After eight chargeable failures it writes a private repair record in the Git directory and releases the request. Repository outages retain their work. Inconclusive errors count only when Git's tip has advanced since that request's preceding observation. `health_check` reports parked requests separately from successful drains.
 - Archive-only recovery preserves read/ack receipts, contact decisions and recorded project/agent IDs through generation-bound recovery checkpoints and incremental archive records (GH#404). Cross-project messages resolve real archived identities before creating placeholders. Issued delivery cursors have a durable ceiling: a rebuilt ledger advances beyond it and explicitly expires old cursors; readable salvage retains its original ledger. Legacy archives without coordination records report their missing state, and malformed recovery metadata refuses promotion.
 - Reservation paths containing a NUL byte are rejected before any mailbox write. This landed after the v0.3.41 tag (`dab8ab6b`).
+- The server no longer dies with SIGBUS on the next request after its live `-shm` file shrinks. `fsqlite-vfs` is pinned to 0.4.13 plus that upstream fix (br-kp1in.33).
+- The server reports ready about 8 seconds sooner after every start. `/health` and `READY=1` wait for the search index to be verified, and that check used to sleep for 8 seconds first (br-kkyxx). `AM_STARTUP_SEARCH_BACKFILL_DELAY_SECS` still sets a delay.
 
 ---
 
