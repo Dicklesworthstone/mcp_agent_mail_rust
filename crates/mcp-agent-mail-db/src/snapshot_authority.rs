@@ -988,6 +988,52 @@ fn immutable_generation_id(path: &Path) -> Option<String> {
     .then_some(generation)
 }
 
+/// The database generation inside one backup image, for telling apart images
+/// that a rebuild of the database left behind.
+///
+/// Retention can never prove it may delete an image from another generation,
+/// and the automatic producer never adds one, so such an image must not hold
+/// one of the producer's publication slots (br-zrvju).
+#[derive(Debug, Clone)]
+pub struct SnapshotGeneration(Option<String>);
+
+impl SnapshotGeneration {
+    #[must_use]
+    pub fn read(image: &Path) -> Self {
+        Self(readable_generation_id(image))
+    }
+
+    /// True only when both identities can be read and they differ. A missing,
+    /// malformed or unreadable identity is unknown, never a difference.
+    #[must_use]
+    pub fn differs_from(&self, image: &Path) -> bool {
+        self.0
+            .as_ref()
+            .zip(readable_generation_id(image))
+            .is_some_and(|(own, other)| *own != other)
+    }
+}
+
+/// Opening and closing an image can release this process's POSIX locks on it,
+/// so an image that might hold one has no readable identity here.
+fn readable_generation_id(image: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let inventoried = std::fs::symlink_metadata(image).ok()?;
+        if !inventoried.is_file() || !crate::pool::sqlite_recovery_candidate_is_standalone(image) {
+            return None;
+        }
+        #[cfg(target_os = "linux")]
+        crate::recovery_retention::preflight_current_thread_file_locks(image, &inventoried).ok()?;
+        immutable_generation_id(image)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = image;
+        None
+    }
+}
+
 #[cfg(any(unix, windows))]
 fn invalid(message: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)

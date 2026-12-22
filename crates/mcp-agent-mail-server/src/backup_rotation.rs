@@ -626,18 +626,20 @@ struct PeriodicPublicationBudget {
 }
 
 impl PeriodicPublicationBudget {
-    fn new(primary: &Path, keep: usize, count: usize, bytes: u64) -> std::io::Result<Self> {
+    fn new(primary: &Path, keep: usize, images: &[PathBuf], bytes: u64) -> std::io::Result<Self> {
         let (projected, byte_limit) = periodic_byte_budget(primary, keep)?;
         bytes
             .checked_add(projected)
             .ok_or_else(|| std::io::Error::other("projected backup size overflow"))?;
+        // Window + exact publication slot + an older verified pin + one
+        // spare publication. Admission needs one unoccupied count slot.
+        let count_limit = keep.max(MIN_KEEP_PER_KIND).saturating_add(3);
+        let left_behind = other_generation_images(primary, images, count_limit);
         Ok(Self {
-            count,
+            count: images.len().saturating_sub(left_behind),
             bytes,
             projected,
-            // Window + exact publication slot + an older verified pin + one
-            // spare publication. Admission needs one unoccupied count slot.
-            count_limit: keep.max(MIN_KEEP_PER_KIND).saturating_add(3),
+            count_limit,
             byte_limit,
         })
     }
@@ -680,11 +682,40 @@ impl PeriodicPublicationBudget {
     }
 }
 
+/// How many images a rebuild of the database left behind. Retention can't prove
+/// it may delete them and the producer never adds to them, so they count
+/// towards the byte limit only; otherwise a few of them end automatic backups
+/// for good (br-zrvju).
+///
+/// Identities are read only when the images would reach the limit, and only
+/// until enough of this database's own images have been seen to reach it anyway.
+fn other_generation_images(primary: &Path, images: &[PathBuf], count_limit: usize) -> usize {
+    if images.len() < count_limit {
+        return 0;
+    }
+    let published = mcp_agent_mail_db::snapshot::SnapshotGeneration::read(
+        &mcp_agent_mail_db::snapshot::snapshot_bak_path(primary),
+    );
+    let (mut own, mut other) = (0_usize, 0_usize);
+    for image in images {
+        if published.differs_from(image) {
+            other = other.saturating_add(1);
+        } else {
+            own = own.saturating_add(1);
+            if own >= count_limit {
+                break;
+            }
+        }
+    }
+    other
+}
+
 #[derive(Default)]
 struct HistoricalBackups {
     eligible: Vec<(PathBuf, fs::Metadata)>,
     protected: RotateKindSummary,
-    periodic_count: usize,
+    /// Every periodic image found, whether or not it may be reclaimed.
+    periodic: Vec<PathBuf>,
     bytes: u64,
     failures: Vec<RotationFailure>,
     incomplete: bool,
@@ -704,7 +735,7 @@ impl HistoricalBackups {
             .file_name()
             .is_some_and(|name| is_periodic_backup(primary, name));
         if periodic {
-            self.periodic_count = self.periodic_count.saturating_add(1);
+            self.periodic.push(path.clone());
         }
         let dated = primary
             .file_name()
@@ -958,9 +989,10 @@ pub(crate) fn admit_periodic_publication(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeriodicBackupFootprint {
     /// Strict periodic images (`.bak` and `.bak.<timestamp>`), both beside
-    /// the database and under `doctor/reclaimable/`.
+    /// the database and under `doctor/reclaimable/`. At the limit, images that
+    /// a rebuild of the database left behind are not counted.
     pub images: usize,
-    /// Those resident images plus every byte under `doctor/reclaimable/`.
+    /// Every resident image plus every byte under `doctor/reclaimable/`.
     pub retained_bytes: u64,
     /// Size of the next publication (database plus WAL).
     pub projected_bytes: u64,
@@ -1007,7 +1039,7 @@ fn periodic_publication_budget(
     keep: usize,
     inventory_entries: usize,
 ) -> std::io::Result<PeriodicPublicationBudget> {
-    let mut count = 0_usize;
+    let mut images = Vec::new();
     let mut bytes = 0_u64;
     // Admission is fail-closed, unlike the best-effort health inventory:
     // never discard an unreadable directory entry and call it spare capacity.
@@ -1031,7 +1063,7 @@ fn periodic_publication_budget(
                             "periodic backup entry is not a regular file",
                         ));
                     }
-                    count = count.saturating_add(1);
+                    images.push(entry.path());
                     bytes = bytes
                         .checked_add(metadata.len())
                         .ok_or_else(|| std::io::Error::other("retained backup size overflow"))?;
@@ -1052,11 +1084,11 @@ fn periodic_publication_budget(
                 .map_or("incomplete inventory", |failure| failure.error.as_str()),
         )));
     }
-    count = count.saturating_add(history.periodic_count);
+    images.extend(history.periodic);
     bytes = bytes
         .checked_add(history.bytes)
         .ok_or_else(|| std::io::Error::other("retained backup size overflow"))?;
-    PeriodicPublicationBudget::new(primary, keep, count, bytes)
+    PeriodicPublicationBudget::new(primary, keep, &images, bytes)
 }
 
 #[cfg(unix)]
@@ -1116,7 +1148,6 @@ fn reclaim_periodic_file(
         .saturating_mul(2)
         .saturating_add(guard.verified_source_size_bytes().unwrap_or(0));
     if !budget.admit(verification_bytes) {
-        report.defer_work();
         summary.kept = summary.kept.saturating_add(1);
         summary.bytes_kept = summary.bytes_kept.saturating_add(metadata.len());
         return false;
@@ -1160,8 +1191,61 @@ struct PendingReclaim {
     within_window: bool,
 }
 
+/// Device, inode, length, and modification and change times of one file.
 #[cfg(unix)]
-type ReclaimCursor = (SystemTime, PathBuf);
+type FileStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(unix)]
+fn file_stamp(metadata: &fs::Metadata) -> FileStamp {
+    use std::os::unix::fs::MetadataExt as _;
+    (
+        metadata.dev(),
+        metadata.ino(),
+        metadata.len(),
+        metadata.mtime(),
+        metadata.mtime_nsec(),
+        metadata.ctime(),
+        metadata.ctime_nsec(),
+    )
+}
+
+/// Process-local progress through one mailbox's reclaim candidates.
+///
+/// Verifying a large pin can leave a pass time for one candidate. The pass then
+/// defers the rest, so when every candidate is refused no single pass can tell
+/// that nothing is left to try, and publication waits forever (br-zrvju). A
+/// cycle ends once each candidate has been refused against the same pin, which
+/// is what one unhurried pass would have found.
+#[cfg(unix)]
+#[derive(Default)]
+struct ReclaimProgress {
+    last_attempted: Option<(SystemTime, PathBuf)>,
+    /// The verified replacement that these refusals were decided against.
+    pin: Option<FileStamp>,
+    /// Unchanged candidates refused so far in the current cycle.
+    refused: BTreeMap<PathBuf, FileStamp>,
+    /// Unchanged candidates refused in the last complete cycle. They are still
+    /// retried in turn, but waiting for them is no longer unfinished work.
+    settled: BTreeMap<PathBuf, FileStamp>,
+}
+
+#[cfg(unix)]
+impl ReclaimProgress {
+    /// A new pin, or a completed deletion, can change what a refusal meant.
+    fn restart(&mut self) {
+        self.refused.clear();
+        self.settled.clear();
+    }
+
+    fn lists(refusals: &BTreeMap<PathBuf, FileStamp>, entry: &PendingReclaim) -> bool {
+        refusals.get(&entry.path) == Some(&file_stamp(&entry.metadata))
+    }
+
+    fn refuse(&mut self, entry: &PendingReclaim) {
+        self.refused
+            .insert(entry.path.clone(), file_stamp(&entry.metadata));
+    }
+}
 
 #[cfg(unix)]
 fn reclaim_pending(
@@ -1174,9 +1258,23 @@ fn reclaim_pending(
     // A bounded process-local cursor gives refused candidates and historical
     // files a fair turn. Restarting begins oldest-first again; the durable
     // publication quota/reservation still prevents extra copies after a crash.
-    static CURSORS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, ReclaimCursor>>> =
+    static PROGRESS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<PathBuf, ReclaimProgress>>> =
         std::sync::OnceLock::new();
-    let cursors = CURSORS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    let saved = PROGRESS.get_or_init(|| std::sync::Mutex::new(BTreeMap::new()));
+    // The caller's guard excludes another pass over this mailbox.
+    let mut progress = saved
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(primary)
+        .unwrap_or_default();
+    let pin = guard
+        .verified_source_path()
+        .and_then(|path| fs::symlink_metadata(path).ok())
+        .map(|metadata| file_stamp(&metadata));
+    if progress.pin != pin {
+        progress.restart();
+        progress.pin = pin;
+    }
     let modified =
         |entry: &PendingReclaim| entry.metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
     let oldest_first = |left: &PendingReclaim, right: &PendingReclaim| {
@@ -1187,12 +1285,7 @@ fn reclaim_pending(
         )
     };
     pending.sort_by(oldest_first);
-    let cursor = cursors
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(primary)
-        .cloned();
-    if let Some(cursor) = cursor {
+    if let Some(cursor) = &progress.last_attempted {
         let start = pending.partition_point(|entry| {
             !backup_order_newest_first(
                 primary,
@@ -1204,13 +1297,22 @@ fn reclaim_pending(
         pending.rotate_left(start);
     }
     // Stable, so older entries keep the cursor's fair turn, and each has had its
-    // try before the first window image is considered. The window needs no fair
-    // turn: a refusal doesn't stop this loop, so its oldest image always goes
-    // first and the next still gets its try in the same pass.
-    pending.sort_by_key(|entry| entry.within_window);
-    let window_start = pending.partition_point(|entry| !entry.within_window);
-    pending[window_start..].sort_by(oldest_first);
-    let (mut window_images, mut window_bytes) = pending
+    // try in this cycle before the first window image is considered. The window
+    // needs no fair turn: its oldest untried image always goes first.
+    let turn = |entry: &PendingReclaim| {
+        (
+            ReclaimProgress::lists(&progress.refused, entry),
+            entry.within_window,
+        )
+    };
+    pending.sort_by_key(turn);
+    for group in pending.chunk_by_mut(|left, right| turn(left) == turn(right)) {
+        if group.first().is_some_and(|entry| entry.within_window) {
+            group.sort_by(oldest_first);
+        }
+    }
+    let untried = pending.partition_point(|entry| !turn(entry).0);
+    let (mut window_images, mut window_bytes) = pending[..untried]
         .iter()
         .filter(|entry| entry.within_window)
         .fold((0_usize, 0_u64), |(images, bytes), entry| {
@@ -1219,22 +1321,44 @@ fn reclaim_pending(
                 bytes.saturating_add(entry.metadata.len()),
             )
         });
+    let pinned_generation = guard
+        .verified_source_path()
+        .filter(|_| !pending.is_empty())
+        .map(mcp_agent_mail_db::snapshot::SnapshotGeneration::read);
     let mut summary = RotateKindSummary::default();
-    let mut last_attempted = None;
     let mut stopped = report.admission_refused;
-    for entry in pending {
-        // The budget has only this pass's confirmed deletions in it, so what a
-        // refusal left behind still counts against the rest of the window.
+    let mut out_of_budget = false;
+    let mut left_untried = false;
+    let mut left_unsettled = false;
+    for (index, entry) in pending.into_iter().enumerate() {
+        // The budget has only confirmed deletions in it, so what a refusal left
+        // behind, in this pass or earlier in this cycle, still counts against
+        // the rest of the window.
         let keep_window = entry.within_window
             && budget.publication.as_ref().is_none_or(|publication| {
                 !publication.exhausted()
                     || publication.exhausted_without(window_images, window_bytes)
             });
-        if entry.within_window {
+        if entry.within_window && index < untried {
             window_images = window_images.saturating_sub(1);
             window_bytes = window_bytes.saturating_sub(entry.metadata.len());
         }
         if stopped || keep_window {
+            if !keep_window && !ReclaimProgress::lists(&progress.refused, &entry) {
+                left_untried = true;
+                left_unsettled |= !ReclaimProgress::lists(&progress.settled, &entry);
+            }
+            summary.kept = summary.kept.saturating_add(1);
+            summary.bytes_kept = summary.bytes_kept.saturating_add(entry.metadata.len());
+            continue;
+        }
+        // Lineage is refused for good, after a full verification. Reading the
+        // identity first keeps these images from spending the pass's budget.
+        if pinned_generation
+            .as_ref()
+            .is_some_and(|generation| generation.differs_from(&entry.path))
+        {
+            progress.refuse(&entry);
             summary.kept = summary.kept.saturating_add(1);
             summary.bytes_kept = summary.bytes_kept.saturating_add(entry.metadata.len());
             continue;
@@ -1251,33 +1375,46 @@ fn reclaim_pending(
             report,
             entry.historical,
         ) {
-            last_attempted = Some((modified(&entry), entry.path.clone()));
+            progress.last_attempted = Some((modified(&entry), entry.path.clone()));
+            let removed = summary
+                .deleted
+                .saturating_add(summary.unconfirmed_deletions)
+                > removed_before;
+            if removed {
+                progress.restart();
+                report.window_images_deleted = report
+                    .window_images_deleted
+                    .saturating_add(usize::from(entry.within_window));
+            } else {
+                progress.refuse(&entry);
+            }
         } else {
             // Do not skip an oversized candidate and keep advancing the
             // cursor through smaller files behind it. It needs to be first
             // on the next pass to use the oversized-file allowance.
             stopped = true;
-        }
-        if entry.within_window
-            && summary
-                .deleted
-                .saturating_add(summary.unconfirmed_deletions)
-                > removed_before
-        {
-            report.window_images_deleted = report.window_images_deleted.saturating_add(1);
+            out_of_budget = true;
+            if !ReclaimProgress::lists(&progress.refused, &entry) {
+                left_untried = true;
+                left_unsettled |= !ReclaimProgress::lists(&progress.settled, &entry);
+            }
         }
         stopped |= report.admission_refused;
     }
     report.add_kind(BackupKind::ManualBackup.label(), &summary);
-    if let Some(cursor) = last_attempted {
-        let mut cursors = cursors
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if cursors.len() >= 128 && !cursors.contains_key(primary) {
-            cursors.pop_first();
-        }
-        cursors.insert(primary.to_path_buf(), cursor);
+    if out_of_budget && left_unsettled {
+        report.defer_work();
     }
+    if !left_untried && !report.admission_refused {
+        progress.settled = std::mem::take(&mut progress.refused);
+    }
+    let mut saved = saved
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if saved.len() >= 128 {
+        saved.pop_first();
+    }
+    saved.insert(primary.to_path_buf(), progress);
 }
 
 #[cfg(unix)]
@@ -1860,16 +1997,17 @@ where
                     .is_some_and(|name| is_periodic_backup(snapshot_primary, name))
             })
             .try_fold(
-                (history.periodic_count, history.bytes),
-                |(count, bytes), (_, _, metadata)| {
-                    bytes
+                (std::mem::take(&mut history.periodic), history.bytes),
+                |(mut images, bytes), (path, _, metadata)| {
+                    let bytes = bytes
                         .checked_add(metadata.len())
-                        .map(|bytes| (count.saturating_add(1), bytes))
-                        .ok_or_else(|| std::io::Error::other("retained backup size overflow"))
+                        .ok_or_else(|| std::io::Error::other("retained backup size overflow"))?;
+                    images.push(path.clone());
+                    Ok::<_, std::io::Error>((images, bytes))
                 },
             )
-            .and_then(|(count, bytes)| {
-                PeriodicPublicationBudget::new(snapshot_primary, keep, count, bytes)
+            .and_then(|(images, bytes)| {
+                PeriodicPublicationBudget::new(snapshot_primary, keep, &images, bytes)
             });
         match footprint {
             Ok(budget) => Some(budget),
@@ -3695,7 +3833,7 @@ mod tests {
                     assert!(!history.incomplete);
                     // The window spans both locations, including initial
                     // cycles before the parked generation is superseded.
-                    assert!(inventory.artifact_count + history.periodic_count <= 4);
+                    assert!(inventory.artifact_count + history.periodic.len() <= 4);
                     let blocks: u64 = inventory
                         .artifacts
                         .iter()
@@ -4215,6 +4353,176 @@ mod tests {
         assert_eq!(report.window_images_deleted, 1);
         assert!(!older.exists(), "the older image goes first");
         assert!(newest.exists(), "and that was enough to keep the newest");
+    }
+
+    /// br-zrvju: with time for one candidate per pass, a set of images that is
+    /// always refused was reported as deferred work on every pass, and never
+    /// got as far as the window behind it.
+    #[cfg(unix)]
+    #[test]
+    fn refused_images_end_a_cycle_instead_of_deferring_every_pass() {
+        let tmp = TempDir::new().unwrap();
+        let primary = verified_mailbox(tmp.path());
+        let dated = |day| {
+            tmp.path()
+                .join(format!("storage.sqlite3.bak.2000010{day}_000000"))
+        };
+        let refused = [1, 2, 3].map(dated);
+        for path in &refused {
+            fs::write(path, b"incomplete export evidence").unwrap();
+        }
+        let window = [4, 5].map(dated);
+        for path in &window {
+            fs::copy(&primary, path).unwrap();
+        }
+        let guard = mcp_agent_mail_db::snapshot::SnapshotRetentionGuard::acquire(&primary).unwrap();
+        // The deadline has already passed, as after verifying a large pin.
+        let pass = |images| {
+            let pending = refused
+                .iter()
+                .map(|path| (path, false))
+                .chain(window.iter().map(|path| (path, true)))
+                .filter(|(path, _)| path.exists())
+                .map(|(path, within_window)| PendingReclaim {
+                    path: path.clone(),
+                    metadata: fs::metadata(path).unwrap(),
+                    historical: false,
+                    within_window,
+                })
+                .collect();
+            let mut budget = ReclaimBudget {
+                attempted: 0,
+                bytes: 0,
+                byte_limit: u64::MAX,
+                publication: Some(PeriodicPublicationBudget {
+                    count: images,
+                    bytes: 0,
+                    projected: 0,
+                    count_limit: 6,
+                    byte_limit: u64::MAX,
+                }),
+                deadline: Some(Instant::now()),
+                deadline_reached: false,
+            };
+            let mut report = RotateReport::default();
+            reclaim_pending(&primary, pending, &guard, &mut budget, &mut report);
+            assert_eq!(budget.attempted, 1, "{report:?}");
+            report
+        };
+        let refused_source = |report: &RotateReport| {
+            assert_eq!(report.failures.len(), 1, "{report:?}");
+            assert_eq!(report.deleted, 0, "{report:?}");
+            report.failures[0].source.clone()
+        };
+
+        // Every older image has its try, then the window gives up its oldest.
+        for expected in &refused {
+            let report = pass(6);
+            assert_eq!(&refused_source(&report), expected);
+            assert!(report.work_deferred(), "{report:?}");
+        }
+        let report = pass(6);
+        assert_eq!((report.deleted, report.window_images_deleted), (1, 1));
+        assert!(!window[0].exists() && window[1].exists());
+
+        // Only refused images are left. The cycle that proves it ends.
+        for (index, expected) in refused.iter().enumerate() {
+            let report = pass(5);
+            assert_eq!(&refused_source(&report), expected);
+            assert_eq!(report.work_deferred(), index < 2, "{report:?}");
+        }
+        // They keep getting a turn, which is no longer unfinished work.
+        for expected in &refused {
+            let report = pass(5);
+            assert_eq!(&refused_source(&report), expected);
+            assert!(!report.work_deferred(), "{report:?}");
+        }
+
+        // An image that changed is unfinished work again, and is reclaimed.
+        fs::copy(&primary, &refused[1]).unwrap();
+        let report = pass(5);
+        assert_eq!(refused_source(&report), refused[0]);
+        assert!(report.work_deferred(), "{report:?}");
+        assert_eq!(pass(5).deleted, 1);
+        assert!(refused[0].exists() && !refused[1].exists() && refused[2].exists());
+        assert!(window[1].exists());
+    }
+
+    /// br-zrvju: five images from before a rebuild filled the image limit. They
+    /// can't be deleted, so automatic backups stopped for good.
+    #[cfg(unix)]
+    #[test]
+    fn images_from_before_a_rebuild_do_not_hold_publication_slots() {
+        let tmp = TempDir::new().unwrap();
+        let primary = verified_mailbox(tmp.path());
+        let rewrite = |path: &Path, sql: &str| {
+            let conn =
+                mcp_agent_mail_db::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+            conn.execute_raw(sql).unwrap();
+            conn.query_sync("PRAGMA wal_checkpoint(TRUNCATE)", &[])
+                .unwrap();
+        };
+        let earlier = (1..=5)
+            .map(|day| {
+                let path = tmp
+                    .path()
+                    .join(format!("storage.sqlite3.bak.2000010{day}_000000"));
+                fs::copy(&primary, &path).unwrap();
+                rewrite(
+                    &path,
+                    "INSERT INTO db_identity VALUES (0, 'before-the-rebuild')",
+                );
+                let bytes = fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect::<Vec<_>>();
+        rewrite(
+            &primary,
+            "INSERT INTO db_identity VALUES (0, 'after-the-rebuild')",
+        );
+        fs::copy(
+            &primary,
+            mcp_agent_mail_db::snapshot::snapshot_bak_path(&primary),
+        )
+        .unwrap();
+        mcp_agent_mail_db::snapshot::record_snapshot_metadata(&primary, 2_000_000_000_000_000)
+            .unwrap();
+
+        let footprint = periodic_backup_footprint(tmp.path(), &primary, 3).unwrap();
+        assert_eq!(footprint.images, 1);
+        let earlier_bytes: u64 = earlier.iter().map(|(_, bytes)| bytes.len() as u64).sum();
+        assert_eq!(
+            footprint.retained_bytes,
+            earlier_bytes + fs::metadata(&primary).unwrap().len(),
+            "they still count towards the byte limit"
+        );
+        admit_periodic_publication(tmp.path(), &primary, 3).unwrap();
+
+        // This database's own images still fill the limit and are reclaimed.
+        for day in 1..=5 {
+            fs::copy(
+                &primary,
+                tmp.path()
+                    .join(format!("storage.sqlite3.bak.2001010{day}_000000")),
+            )
+            .unwrap();
+        }
+        assert!(
+            periodic_backup_footprint(tmp.path(), &primary, 3)
+                .unwrap()
+                .publication_refused()
+        );
+        let report = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("AM_BACKUP_ROTATION_DELETE", "true")],
+            || rotate_storage_backups(tmp.path(), &primary, 3).unwrap(),
+        );
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        assert!(!report.work_deferred());
+        assert_eq!((report.deleted, report.window_images_deleted), (3, 0));
+        admit_periodic_publication(tmp.path(), &primary, 3).unwrap();
+        for (path, bytes) in earlier {
+            assert_eq!(fs::read(path).unwrap(), bytes);
+        }
     }
 
     #[cfg(unix)]

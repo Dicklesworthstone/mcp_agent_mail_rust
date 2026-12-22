@@ -18,6 +18,7 @@
 #[path = "snapshot_authority.rs"]
 mod authority;
 use authority::SnapshotAuthority;
+pub use authority::SnapshotGeneration;
 #[cfg(unix)]
 pub use authority::SnapshotRetentionDeferred;
 #[cfg(any(unix, windows))]
@@ -2119,6 +2120,12 @@ mod tests {
             for path in [&old, &resident] {
                 let inventoried = std::fs::metadata(path).unwrap();
                 let before = std::fs::read(path).unwrap();
+                // An identity that can't be read is not a different one.
+                assert_eq!(
+                    SnapshotGeneration::read(&backup).differs_from(path),
+                    scenario == "foreign_lineage",
+                    "{scenario}"
+                );
                 let result = if path == &old {
                     guard.delete_superseded_historical_generation(&primary, path, &inventoried)
                 } else {
