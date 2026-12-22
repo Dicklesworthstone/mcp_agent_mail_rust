@@ -59,6 +59,7 @@ pub struct ReservationReconcileCursor {
     priority: ScanPosition,
     history: ScanPosition,
     retries: retry::RetryQueue,
+    pace: retry::HistoryPace,
 }
 
 impl ReservationReconcileCursor {

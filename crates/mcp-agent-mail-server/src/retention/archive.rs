@@ -39,6 +39,8 @@
 //! Terminal reservation releases also converge without another client read.
 //! Set `AM_RESERVATION_ARCHIVE_RECONCILE_ENABLED=false` to disable this separate
 //! default-on pass. It preserves foreign-generation and conflicting artifacts.
+//! Unexpired leases are checked every minute. A finished whole-history round
+//! rests twelve times its own duration (at most six hours) before the next.
 //! Runnable scans request a short follow-up; cooling retry debt uses its
 //! earliest deadline, bounded by the normal discovery interval. Repeated
 //! no-progress contention backs off. Round-robin lane admission prevents a

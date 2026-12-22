@@ -18,6 +18,73 @@ const RETRY_REPAIRS_PER_BATCH: usize = 2;
 const RETRY_ADMISSIONS_PER_BATCH: usize = 2;
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 const PRIORITY_ROWS_PER_PAGE: usize = 128;
+/// Rest earned per unit of history round, about 1.5% of a core at the
+/// worker's 20% duty target.
+const HISTORY_REST_FACTOR: u32 = 12;
+/// Rests shorter than the worker's idle minute would change nothing.
+const MIN_HISTORY_REST: Duration = Duration::from_secs(60);
+const MAX_HISTORY_REST: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Pause between whole-history rounds, proportional to how long one takes.
+///
+/// A round re-verifies every terminal release ever recorded. Restarting it a
+/// minute after it ends keeps a large, idle mailbox at the full duty cap
+/// forever (br-bzzj0). Only this lane rests: retained retries and unexpired
+/// leases, which still block other agents, keep their own cadence. The state
+/// is process-local, so a restart always begins with a fresh round.
+#[derive(Debug, Default)]
+pub(super) struct HistoryPace {
+    /// Absent between rounds, and for a round resumed from a checkpoint whose
+    /// real duration this process did not observe.
+    round: Option<HistoryRound>,
+    unresolved: usize,
+    rest_until: Option<Instant>,
+}
+
+#[derive(Debug)]
+struct HistoryRound {
+    started: Instant,
+    deferred: usize,
+}
+
+impl HistoryPace {
+    fn resting(&self, now: Instant) -> bool {
+        self.rest_until.is_some_and(|until| now < until)
+    }
+
+    const fn begin(&mut self, now: Instant) {
+        self.rest_until = None;
+        self.round = Some(HistoryRound {
+            started: now,
+            deferred: 0,
+        });
+    }
+
+    const fn record_deferred(&mut self, deferred: usize) {
+        if let Some(round) = &mut self.round {
+            round.deferred += deferred;
+        }
+    }
+
+    /// Newly unresolved evidence earns one prompt second look. The same
+    /// conflicts found again wait for an operator and must not hot-scan.
+    fn finish(&mut self, now: Instant) {
+        let Some(round) = self.round.take() else {
+            return;
+        };
+        let previous = std::mem::replace(&mut self.unresolved, round.deferred);
+        if round.deferred != previous {
+            return;
+        }
+        let rest = now
+            .saturating_duration_since(round.started)
+            .saturating_mul(HISTORY_REST_FACTOR)
+            .min(MAX_HISTORY_REST);
+        if rest >= MIN_HISTORY_REST {
+            self.rest_until = Some(now + rest);
+        }
+    }
+}
 
 #[derive(Debug)]
 struct DeferredRelease {
@@ -178,9 +245,10 @@ struct PassControl<'a> {
     retry_admissions: usize,
 }
 
-// History already walks a bounded primary-key page. Priority must bound the
-// metadata walk BEFORE filtering, too: LIMIT on matching releases alone can
-// examine every reservation in a healthy mailbox on every maintenance pass.
+// History already walks a bounded primary-key page. Priority must bound its
+// metadata walk, too: a primary-key scan for live leases can examine every
+// expired reservation in a healthy mailbox. Name the expiry index so the cost
+// follows unexpired leases, not mailbox age, and one page normally suffices.
 fn select_ids(
     cx: &Cx,
     pool: &DbPool,
@@ -216,15 +284,15 @@ fn select_ids(
             selected.after = 0;
         }
         let ceiling = selected.ceiling.unwrap_or(0);
-        // Eligibility is a projection, not a WHERE predicate. One SQL snapshot
-        // supplies the bounded IDs and both hot-row/ledger release evidence.
+        // Release evidence is a projection, not a WHERE predicate. One SQL
+        // snapshot supplies the bounded IDs and both hot-row/ledger evidence.
         // No unbounded path/reason strings are materialized during discovery.
         let sql = format!(
-            "SELECT fr.id, CASE WHEN fr.expires_ts > ?3 AND \
-         (fr.released_ts IS NOT NULL OR EXISTS \
-          (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id)) \
+            "SELECT fr.id, CASE WHEN fr.released_ts IS NOT NULL OR EXISTS \
+          (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id) \
          THEN 1 ELSE 0 END AS eligible \
-         FROM file_reservations fr WHERE fr.id > ?1 AND fr.id <= ?2 \
+         FROM file_reservations fr INDEXED BY idx_file_reservations_expires_ts \
+         WHERE fr.expires_ts > ?3 AND fr.id > ?1 AND fr.id <= ?2 \
          ORDER BY fr.id LIMIT {PRIORITY_ROWS_PER_PAGE}"
         );
         let rows = discovery_query(
@@ -563,6 +631,7 @@ fn run_batch(
     let mut selected_count = i64::try_from(due.len()).expect("bounded retry selection");
     let mut seen = HashSet::new();
     let mut discovery_progress = false;
+    let mut history_rested = false;
     for id in due {
         if stop.load(Ordering::Acquire) || cx.checkpoint().is_err() {
             report.interrupted = true;
@@ -621,6 +690,15 @@ fn run_batch(
         if id_limit == 0 {
             break;
         }
+        if !unexpired_only && position.ceiling.is_none() {
+            let now = Instant::now();
+            if cursor.pace.resting(now) {
+                history_rested = true;
+                break;
+            }
+            cursor.pace.begin(now);
+        }
+        let deferred_before = report.deferred;
         let repair_limit = if unexpired_only {
             priority_limit
         } else {
@@ -682,6 +760,14 @@ fn run_batch(
                 return Ok(finish(report, &cursor.retries));
             }
         }
+        if !unexpired_only {
+            cursor
+                .pace
+                .record_deferred(report.deferred - deferred_before);
+            if position.ceiling.is_none() {
+                cursor.pace.finish(Instant::now());
+            }
+        }
     }
     // Consuming a healthy page is discovery progress, not proof that the
     // mailbox is settled. A lost release can lie behind thousands of already
@@ -692,10 +778,14 @@ fn run_batch(
     // one round while the other ends, hot-scanning a fully healthy mailbox.
     // Conflicts do not accelerate discovery, and history completion returns
     // to idle unless actual publication limits or retry debt require more work.
-    if report.deferred == 0
-        && (report.scanned > 0 || report.scan_advanced)
-        && cursor.history.ceiling.is_some()
-    {
+    // While history rests, an unfinished priority round must drive itself: it
+    // cannot restart history, so this ends with that round.
+    let unfinished = if history_rested {
+        cursor.priority.ceiling.is_some()
+    } else {
+        cursor.history.ceiling.is_some()
+    };
+    if report.deferred == 0 && (report.scanned > 0 || report.scan_advanced) && unfinished {
         report.budget_exhausted = true;
     }
     Ok(finish(report, &cursor.retries))
@@ -2007,6 +2097,171 @@ mod tests {
             );
             assert!(!config.storage_root.join("projects").exists());
         });
+    }
+
+    fn seed_reservations(
+        cx: &Cx,
+        pool: &DbPool,
+        ids: std::ops::RangeInclusive<i64>,
+        expires_us: i64,
+        released_us: Option<i64>,
+    ) {
+        let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+        let released = released_us.map_or_else(|| "NULL".to_owned(), |ts| ts.to_string());
+        let rows = ids
+            .map(|id| {
+                format!(
+                    "({id}, 71, 81, 'seeded/{id}.rs', 1, 'seeded', 1000000, {expires_us}, {released})"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute_raw(&format!(
+            "INSERT INTO file_reservations(id, project_id, agent_id, path_pattern, \"exclusive\", reason, created_ts, expires_ts, released_ts) VALUES {rows}"
+        ))
+        .unwrap();
+    }
+
+    fn release_is_archived(config: &Config, id: i64) -> bool {
+        let path = config
+            .storage_root
+            .join("projects/project/file_reservations")
+            .join(reservation_artifact_filename(Some("aabb"), id));
+        read_artifact(&path)
+            .unwrap()
+            .is_some_and(|artifact| artifact.value["released_ts"].is_string())
+    }
+
+    // br-bzzj0: 260 expired rows used to take three passes to walk past.
+    #[test]
+    fn priority_discovery_skips_expired_history() {
+        super::super::tests::fixture(|cx, pool, _config| {
+            let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+            seed_reservations(cx, pool, 1..=260, 9_000_000, Some(5_000_000));
+            seed_reservations(cx, pool, 500..=500, future, Some(5_000_000));
+            seed_reservations(cx, pool, 501..=501, future, None);
+            let mut position = ScanPosition::default();
+            assert_eq!(
+                select_ids(cx, pool, &mut position, 16, true).unwrap(),
+                [500]
+            );
+            advance(&mut position, 500);
+            // The live, unreleased lease ends the round in one more page.
+            assert!(
+                select_ids(cx, pool, &mut position, 16, true)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert_eq!(position.ceiling, None);
+        });
+    }
+
+    #[test]
+    fn long_history_round_rests_without_delaying_urgent_releases() {
+        super::super::tests::fixture(|cx, pool, config| {
+            let stop = AtomicBool::new(false);
+            let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+            let started = Instant::now()
+                .checked_sub(Duration::from_secs(100))
+                .expect("the host has been up for 100 seconds");
+            // The last page of a round that began 100 seconds ago.
+            let mut cursor = ReservationReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                history: ScanPosition {
+                    after: 400,
+                    ceiling: Some(401),
+                },
+                ..Default::default()
+            };
+            cursor.pace.begin(started);
+            let last = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((last.scanned, last.repaired), (1, 1), "{last:?}");
+            assert!(!last.budget_exhausted);
+            assert_eq!(cursor.history.ceiling, None);
+            assert!(cursor.pace.resting(Instant::now()));
+
+            // Lost while history rests: one expired release, one that still
+            // blocks other agents.
+            seed_reservations(cx, pool, 402..=402, 9_000_000, Some(5_000_000));
+            seed_reservations(cx, pool, 403..=403, future, Some(5_000_000));
+            let resting = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((resting.scanned, resting.repaired), (1, 1), "{resting:?}");
+            assert!(!resting.budget_exhausted, "{resting:?}");
+            assert!(release_is_archived(config, 403));
+            assert!(!release_is_archived(config, 402));
+
+            // Once the rest lapses, history reaches the expired one too.
+            cursor.pace.rest_until = Some(Instant::now());
+            let resumed = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(resumed.repaired, 1, "{resumed:?}");
+            assert!(release_is_archived(config, 402));
+        });
+    }
+
+    #[test]
+    fn resting_history_leaves_an_unfinished_priority_round_at_catch_up_cadence() {
+        super::super::tests::fixture(|cx, pool, config| {
+            let stop = AtomicBool::new(false);
+            let future = mcp_agent_mail_db::now_micros() + 86_400_000_000;
+            seed_reservations(cx, pool, 402..=601, future, None);
+            seed_reservations(cx, pool, 602..=602, future, Some(5_000_000));
+            let mut cursor = ReservationReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                pace: HistoryPace {
+                    rest_until: Some(Instant::now() + Duration::from_secs(3600)),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let first = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((first.scanned, cursor.priority.after), (0, 529));
+            assert!(first.budget_exhausted, "128 live leases do not end a round");
+            let second = run(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((second.scanned, second.repaired), (1, 1), "{second:?}");
+            assert!(!second.budget_exhausted, "a finished round returns to idle");
+            assert_eq!(cursor.priority.ceiling, None);
+            assert_eq!((cursor.history.after, cursor.history.ceiling), (0, None));
+            assert!(release_is_archived(config, 602));
+            assert!(!release_is_archived(config, 401), "history kept resting");
+        });
+    }
+
+    #[test]
+    fn history_rest_is_proportional_bounded_and_waits_for_a_stable_result() {
+        let start = Instant::now();
+        let rest_after = |pace: &mut HistoryPace, round: Duration, deferred: usize| {
+            pace.begin(start);
+            pace.record_deferred(deferred);
+            pace.finish(start + round);
+            pace.rest_until
+                .map(|until| until.saturating_duration_since(start + round))
+        };
+        let mut pace = HistoryPace::default();
+        let round = Duration::from_secs(100);
+        assert_eq!(
+            rest_after(&mut pace, round, 0),
+            Some(Duration::from_secs(1200))
+        );
+        assert!(pace.resting(start + Duration::from_secs(1299)));
+        assert!(!pace.resting(start + Duration::from_secs(1300)));
+        // Small mailboxes keep the worker's ordinary minute.
+        assert_eq!(rest_after(&mut pace, Duration::from_secs(4), 0), None);
+        assert_eq!(
+            rest_after(&mut pace, Duration::from_secs(86_400), 0),
+            Some(MAX_HISTORY_REST)
+        );
+        // New trouble gets one prompt second look, then waits like the rest.
+        assert_eq!(rest_after(&mut pace, round, 3), None);
+        assert_eq!(
+            rest_after(&mut pace, round, 3),
+            Some(Duration::from_secs(1200))
+        );
+        assert_eq!(rest_after(&mut pace, round, 0), None);
+        // A round resumed from a checkpoint has no observed duration.
+        let mut resumed = HistoryPace::default();
+        resumed.record_deferred(1);
+        resumed.finish(start + round);
+        assert!(!resumed.resting(start + round));
     }
 
     #[test]

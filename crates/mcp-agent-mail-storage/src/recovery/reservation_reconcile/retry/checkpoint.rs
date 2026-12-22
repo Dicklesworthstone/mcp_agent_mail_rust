@@ -560,6 +560,7 @@ fn run_with_state(
         // Never carry an old generation's retained IDs into a new identity.
         cursor.priority = ScanPosition::default();
         cursor.history = ScanPosition::default();
+        cursor.pace = super::HistoryPace::default();
         cursor.retries.pending.clear();
         cursor.retries.fence_blocked = false;
         state.store = None;
