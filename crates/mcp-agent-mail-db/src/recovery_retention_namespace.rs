@@ -408,9 +408,12 @@ fn validate_delete_inventory(file: &File, expected: &Metadata) -> io::Result<()>
 /// Remove an inventoried, empty native rotation directory.
 ///
 /// The caller owns naming/policy admission; this boundary refuses live
-/// leases, open readers, replaced inodes and symlinked ancestors. `rmdir`
+/// leases, known open readers, replaced inodes and symlinked ancestors. `rmdir`
 /// atomically refuses any child added after inventory, so this can never
-/// remove recovery evidence.
+/// remove recovery evidence. A process whose descriptors the kernel hides
+/// (`systemd --user`, `sshd-session`, `ssh-agent`) therefore does not refuse:
+/// one is present on nearly every login host, and it could hold at most a
+/// handle to a directory without bytes.
 pub fn delete_empty_reclaim_directory(source: &Path, inventoried: &Metadata) -> io::Result<()> {
     delete_empty_reclaim_directory_with(
         source,
@@ -457,7 +460,7 @@ where
         return Err(invalid("empty rotation directory changed after inventory"));
     }
     fs2::FileExt::try_lock_exclusive(&directory)?;
-    ensure_no_other_file_readers(&source, &directory)?;
+    ensure_no_known_directory_readers(&source, &directory)?;
     let expected = rustix::fs::fstat(&directory)?;
     sync(&parent)?;
     validate_directory(parent_path, &parent)?;
@@ -693,7 +696,13 @@ fn inspect_snapshot_file_readers(
     inventoried: &Metadata,
     excluded_descriptor: Option<&File>,
 ) -> io::Result<SnapshotReaderEvidence> {
-    inspect_file_readers(source, inventoried, excluded_descriptor, true, false)
+    inspect_file_readers(
+        source,
+        inventoried,
+        excluded_descriptor,
+        OpaqueReaderPolicy::AllowSupersededSnapshot,
+        false,
+    )
 }
 
 /// Inspect private worker tables before opening a verifier so closing it cannot
@@ -702,7 +711,7 @@ fn inspect_snapshot_file_readers(
 /// alone, when inspecting workers with unshared tables.
 #[cfg(target_os = "linux")]
 fn preflight_own_file_readers(source: &Path, inventoried: &Metadata) -> io::Result<()> {
-    inspect_file_readers(source, inventoried, None, false, true).map(|_| ())
+    inspect_file_readers(source, inventoried, None, OpaqueReaderPolicy::Refuse, true).map(|_| ())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -719,11 +728,29 @@ fn ensure_no_other_file_readers(source: &Path, retained: &File) -> io::Result<()
     ensure_no_file_readers(source, &retained.metadata()?, Some(retained))
 }
 
+#[cfg(target_os = "linux")]
+fn ensure_no_known_directory_readers(source: &Path, retained: &File) -> io::Result<()> {
+    inspect_file_readers(
+        source,
+        &retained.metadata()?,
+        Some(retained),
+        OpaqueReaderPolicy::AllowEmptyDirectory,
+        false,
+    )
+    .map(|_| ())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn ensure_no_known_directory_readers(source: &Path, retained: &File) -> io::Result<()> {
+    ensure_no_other_file_readers(source, retained)
+}
+
 /// External readers do not necessarily participate in snapshot admission.
 /// A strict scan requires same-owner processes to be observable. Snapshot
 /// authority has a separate, explicit unlink-only policy for verified,
-/// superseded regular files, recording denied inventories as uncertainty.
-/// Neither policy atomically excludes arbitrary external opens.
+/// superseded regular files, recording denied inventories as uncertainty,
+/// and removing an empty directory cannot lose bytes to a hidden reader.
+/// No policy atomically excludes arbitrary external opens.
 #[cfg(target_os = "linux")]
 fn is_proc_task_gone(error: &io::Error) -> bool {
     // Linux procfs returns ENOENT when `/proc/<pid>` vanishes before open and
@@ -745,7 +772,27 @@ fn ensure_no_file_readers(
     retained_identity: &Metadata,
     excluded_descriptor: Option<&File>,
 ) -> io::Result<()> {
-    inspect_file_readers(source, retained_identity, excluded_descriptor, false, false).map(|_| ())
+    inspect_file_readers(
+        source,
+        retained_identity,
+        excluded_descriptor,
+        OpaqueReaderPolicy::Refuse,
+        false,
+    )
+    .map(|_| ())
+}
+
+/// What another process with a typed, kernel-denied inventory means for this
+/// removal. A known reader, an exhausted bound and every other IO failure
+/// refuse under each policy, as does our own unobservable process.
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpaqueReaderPolicy {
+    Refuse,
+    /// Verified, superseded regular files in an owned, non-shared directory.
+    AllowSupersededSnapshot,
+    /// `rmdir` proves emptiness atomically, so no reader can lose any bytes.
+    AllowEmptyDirectory,
 }
 
 /// An actual, persistent procfs denial with readable kernel identity evidence
@@ -1022,7 +1069,7 @@ fn inspect_file_readers(
     source: &Path,
     retained_identity: &Metadata,
     excluded_descriptor: Option<&File>,
-    superseded_snapshot: bool,
+    opaque_readers: OpaqueReaderPolicy,
     own_process_only: bool,
 ) -> io::Result<SnapshotReaderEvidence> {
     let mut budget = ReaderInventoryBudget::default();
@@ -1030,7 +1077,7 @@ fn inspect_file_readers(
         source,
         retained_identity,
         excluded_descriptor,
-        superseded_snapshot,
+        opaque_readers,
         own_process_only,
         &mut budget,
     );
@@ -1039,7 +1086,7 @@ fn inspect_file_readers(
         primary_limit = MAX_READER_INVENTORY_ENTRIES,
         recheck_limit = MAX_SHARED_WORKER_FD_RECHECKS,
         own_process_only,
-        superseded_snapshot,
+        ?opaque_readers,
         outcome = ?result.as_ref().map_err(io::Error::kind),
         "Linux backup reader inventory"
     );
@@ -1051,7 +1098,7 @@ fn inspect_file_readers_with_budget(
     source: &Path,
     retained_identity: &Metadata,
     excluded_descriptor: Option<&File>,
-    superseded_snapshot: bool,
+    opaque_readers: OpaqueReaderPolicy,
     own_process_only: bool,
     budget: &mut ReaderInventoryBudget,
 ) -> io::Result<SnapshotReaderEvidence> {
@@ -1148,7 +1195,7 @@ fn inspect_file_readers_with_budget(
         );
         match result {
             Err(error)
-                if superseded_snapshot
+                if opaque_readers != OpaqueReaderPolicy::Refuse
                     && pid != own_pid
                     && is_unobservable_reader_inventory(&error) =>
             {
@@ -1161,7 +1208,10 @@ fn inspect_file_readers_with_budget(
         }
     }
     if evidence.incomplete {
-        validate_opaque_snapshot_scope(source, retained_identity, self_status.uids[3])?;
+        match opaque_readers {
+            OpaqueReaderPolicy::AllowEmptyDirectory if retained_identity.is_dir() => {}
+            _ => validate_opaque_snapshot_scope(source, retained_identity, self_status.uids[3])?,
+        }
     }
     Ok(evidence)
 }
@@ -2968,6 +3018,89 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
         drop(reader);
         delete_empty_reclaim_directory(&path, &inventoried).unwrap();
+        assert!(!path.exists());
+    }
+
+    /// Every login host runs same-owner processes whose descriptors the kernel
+    /// hides. They stopped each empty batch from being removed, so batches
+    /// accumulated until they exhausted the inventory (br-5nr0m).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn empty_directory_reclamation_proceeds_past_an_opaque_process() {
+        use std::io::{BufRead as _, Write as _};
+        use std::process::Stdio;
+
+        const CHILD: &str = "MCP_AGENT_MAIL_RECLAIM_OPAQUE_BYSTANDER";
+        const READY: &str = "opaque bystander ready";
+        if std::env::var_os(CHILD).is_some() {
+            nix::sys::prctl::set_dumpable(false).unwrap();
+            println!("{READY}");
+            std::io::stdout().flush().unwrap();
+            let mut release = String::new();
+            std::io::stdin().read_line(&mut release).unwrap();
+            return;
+        }
+        let _scan_guard = reader_scan_test_guard();
+        let root = fixture();
+        let path = root.join("rotation");
+        std::fs::create_dir(&path).unwrap();
+        let inventoried = std::fs::metadata(&path).unwrap();
+        let evidence_file = root.join("generation");
+        std::fs::write(&evidence_file, b"strict recovery evidence").unwrap();
+        let evidence = std::fs::metadata(&evidence_file).unwrap();
+        let full_name = concat!(
+            module_path!(),
+            "::empty_directory_reclamation_proceeds_past_an_opaque_process"
+        );
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                full_name.split_once("::").unwrap().1,
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut output = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        while !line.contains(READY) {
+            line.clear();
+            assert_ne!(
+                output.read_line(&mut line).unwrap(),
+                0,
+                "bystander exited before readiness"
+            );
+        }
+        let opaque = std::fs::read_dir(format!("/proc/{}/fd", child.id()))
+            .is_err_and(|error| error.kind() == io::ErrorKind::PermissionDenied);
+
+        // Uncertainty never hides a reader the scan can see.
+        let reader = File::open(&path).unwrap();
+        let known = delete_empty_reclaim_directory(&path, &inventoried);
+        let kept = path.is_dir();
+        drop(reader);
+        // The same bystander still refuses a file that holds evidence.
+        let strict = delete_inventoried_file(&evidence_file, &evidence);
+        let removed = delete_empty_reclaim_directory(&path, &inventoried);
+        writeln!(child.stdin.take().unwrap(), "release").unwrap();
+        assert!(child.wait().unwrap().success());
+
+        assert_eq!(known.unwrap_err().kind(), io::ErrorKind::WouldBlock);
+        assert!(kept);
+        if opaque {
+            assert_eq!(
+                strict.unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied,
+                "an opaque process must still protect a file"
+            );
+            assert_eq!(
+                std::fs::read(&evidence_file).unwrap(),
+                b"strict recovery evidence"
+            );
+        }
+        removed.unwrap();
         assert!(!path.exists());
     }
 
