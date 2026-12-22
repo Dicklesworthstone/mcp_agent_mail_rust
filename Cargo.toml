@@ -206,8 +206,12 @@ asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2
 # GH#387 / FrankenSQLite#537: recover bounded zero-filled WAL certificate tails.
 # Validate enclosing records before rejecting false EOF boundaries in those tails.
 # This core-only backport preserves the existing 0.4.14 package and dependencies;
-# the other 19 engine packages stay on their locked registry versions.
+# the other engine packages, except fsqlite-vfs, stay on their registry versions.
 fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "e7ffeff4eb1eda0a4d62d00bbe778d6103058e7f" }
+# br-kp1in.33: the registry 0.4.13 VFS reuses a cached -shm mapping after the
+# file shrinks, and the server dies with SIGBUS. This is that exact package plus
+# the upstream fix (bd-7do1d). Drop it with the move to fsqlite 0.5.
+fsqlite-vfs = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "b3f0e53fe8af5d8d84f79d41f4c140159d013d49" }
 # br-kp1in.87 / br-oiok2: retain cancellation-safe waiter accounting and
 # acquisition/retirement deadlines. Pin core, pool and the FrankenSQLite
 # driver together for one Connection trait and consuming synchronous driver
