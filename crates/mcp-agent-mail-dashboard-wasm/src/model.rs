@@ -539,6 +539,11 @@ impl DashboardModel {
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
+            // As in the native shell, the Dashboard's own binding outranks the
+            // global one: `/` opens its quick query, not the global search.
+            if self.active_screen == MailScreenId::Dashboard && self.screen.claims_key(key) {
+                return false;
+            }
             let is_ctrl_p = key.modifiers.contains(Modifiers::CTRL)
                 && matches!(key.code, KeyCode::Char('p' | 'P'));
             if (is_ctrl_p || matches!(key.code, KeyCode::Char(':'))) && !text_mode {
@@ -1073,19 +1078,23 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_slash_matches_native_global_search() {
+    fn dashboard_slash_matches_native_quick_query() {
         let mut model = DashboardModel::new(curated_public_demo());
         let _ = model.update(DashboardMessage(Event::Key(KeyEvent::new(KeyCode::Char(
             '/',
         )))));
+        assert!(model.screen.consumes_text_input());
         let _ = model.update(DashboardMessage(Event::Key(KeyEvent::new(KeyCode::Char(
             'r',
         )))));
 
-        assert_eq!(model.active_screen(), MailScreenId::Search);
-        assert_eq!(model.public_screen.search_query(), "r");
+        // The Dashboard documents `/` as its own live query, so the global
+        // search neither opens nor receives the typed text.
+        assert_eq!(model.active_screen(), MailScreenId::Dashboard);
+        assert_eq!(model.screen.interaction_snapshot().query(), "r");
+        assert_eq!(model.public_screen.search_query(), "");
         assert!(
-            model
+            !model
                 .public_screen
                 .consumes_text_input(MailScreenId::Search)
         );

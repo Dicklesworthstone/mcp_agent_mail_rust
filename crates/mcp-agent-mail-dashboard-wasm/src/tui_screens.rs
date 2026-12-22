@@ -101,6 +101,11 @@ pub trait MailScreen {
     fn consumes_text_input(&self) -> bool {
         false
     }
+    /// Whether this screen binds `key` itself, outranking the shell's global
+    /// shortcut for it. Same contract as the native `MailScreen::claims_key`.
+    fn claims_key(&self, _key: &ftui::KeyEvent) -> bool {
+        false
+    }
     fn title(&self) -> &'static str {
         "Dashboard"
     }
@@ -1277,7 +1282,7 @@ pub mod dashboard;
 #[cfg(test)]
 mod tests {
     use super::{
-        MailScreenId, PublicReplayScreen, public_derived_event_visit_count,
+        MAX_SEARCH_QUERY_CHARS, MailScreenId, PublicReplayScreen, public_derived_event_visit_count,
         public_event_format_count, public_rows, public_rows_generation,
         reset_public_derived_event_visit_count, reset_public_event_format_count,
         search_input_hit_area,

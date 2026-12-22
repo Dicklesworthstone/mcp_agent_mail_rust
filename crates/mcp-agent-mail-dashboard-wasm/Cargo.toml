@@ -29,7 +29,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
 hex = "0.4"
-ftui = "0.7.0"
+# The default features include the terminal backend, which has no wasm32 build.
+ftui = { version = "0.7.0", default-features = false, features = ["runtime", "extras"] }
 ftui-runtime = "0.7.0"
 ftui-render = "0.7.0"
 ftui-web = { version = "0.7.0", features = ["input-parser"] }
