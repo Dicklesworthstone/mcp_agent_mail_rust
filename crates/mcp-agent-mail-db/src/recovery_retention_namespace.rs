@@ -1177,13 +1177,22 @@ fn validate_opaque_snapshot_scope(
 ) -> io::Result<()> {
     let source = absolute_spelling(source)?;
     let current = std::fs::symlink_metadata(&source)?;
-    let parent = open_directory(
-        source
-            .parent()
-            .ok_or_else(|| invalid("backup has no parent"))?,
-        false,
-    )?;
-    let parent = parent.metadata()?;
+    let parent_path = source
+        .parent()
+        .ok_or_else(|| invalid("backup has no parent"))?;
+    let parent = open_directory(parent_path, false)?.metadata()?;
+    // An ordinary umask of 002 creates this state, and it stops every automatic
+    // backup. Name the path and the command that corrects it (br-zrvju).
+    for (path, metadata) in [(parent_path, &parent), (source.as_path(), &current)] {
+        let mode = metadata.mode() & 0o7777;
+        if mode & 0o022 != 0 && !metadata.file_type().is_symlink() {
+            return Err(invalid(format!(
+                "unobservable readers require a non-shared snapshot namespace, but {} has mode {mode:04o} (writable by group or others); to resume backups run: chmod go-w '{}'",
+                path.display(),
+                path.display(),
+            )));
+        }
+    }
     if !current.is_file()
         || !inventoried.is_file()
         || current.nlink() != 1
@@ -1192,12 +1201,10 @@ fn validate_opaque_snapshot_scope(
         || current.ino() != inventoried.ino()
         || current.uid() != filesystem_uid
         || inventoried.uid() != filesystem_uid
-        || current.mode() & 0o022 != 0
         || parent.uid() != filesystem_uid
-        || parent.mode() & 0o022 != 0
     {
         return Err(invalid(
-            "unobservable readers require an owned, non-shared, single-link snapshot namespace",
+            "unobservable readers require an owned, unchanged, single-link snapshot namespace",
         ));
     }
     Ok(())
@@ -5384,10 +5391,19 @@ mapping.close()
         assert!(validate_opaque_snapshot_scope(&source, &identity, identity.uid()).is_err());
         std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
         validate_opaque_snapshot_scope(&source, &identity, identity.uid()).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let shared_parent = validate_opaque_snapshot_scope(&source, &identity, identity.uid());
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        assert!(shared_parent.is_err());
+        // 0775 is what umask 002 gives; the refusal must say how to clear it.
+        for mode in [0o777, 0o775] {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+            let shared_parent = validate_opaque_snapshot_scope(&source, &identity, identity.uid());
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let refusal = shared_parent.unwrap_err().to_string();
+            assert!(refusal.contains(&format!("{mode:04o}")), "{refusal}");
+            assert!(
+                refusal.contains(&format!("chmod go-w '{}'", root.display())),
+                "{refusal}"
+            );
+            validate_opaque_snapshot_scope(&source, &identity, identity.uid()).unwrap();
+        }
         let symbolic = root.join("symbolic");
         std::os::unix::fs::symlink(&source, &symbolic).unwrap();
         assert!(validate_opaque_snapshot_scope(&symbolic, &identity, identity.uid()).is_err());
