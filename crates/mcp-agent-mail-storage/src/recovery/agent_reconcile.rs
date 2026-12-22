@@ -26,6 +26,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use self::retry::{Candidate, ConflictCache, Failure, RetryQueue};
+use super::reservation_reconcile::HistoryPace;
 use crate::{ProjectArchive, StorageError};
 
 const IDS_PER_BATCH: i64 = 32;
@@ -80,12 +81,14 @@ const SOURCE_SQL: &str = "SELECT a.id, a.name, a.program, a.model, a.task_descri
 /// round; cursors never authorize a write or a deletion. Transient failures
 /// retain only IDs in a bounded retry lane instead of waiting for a full round.
 /// Proven conflicts retain bounded fingerprints; every roster visit checks
-/// their current authority before suppressing a repeated refusal.
+/// their current authority before suppressing a repeated refusal. A finished
+/// round rests in proportion to its own length; retries keep their deadlines.
 #[derive(Debug, Default)]
 pub struct AgentReconcileCursor {
     source_identity: String,
     after: i64,
     ceiling: Option<i64>,
+    pace: HistoryPace,
     retries: RetryQueue,
     conflicts: ConflictCache,
     next_lane_is_retry: bool,
@@ -244,7 +247,9 @@ fn select_ids_from_connection(
     }
     let mut after = cursor.after;
     let mut ceiling = cursor.ceiling;
-    if ceiling.is_none() {
+    let now = Instant::now();
+    // Without a ceiling the roster page below is empty and only retries run.
+    if ceiling.is_none() && !cursor.pace.resting(now) {
         let rows = query("SELECT COALESCE(MAX(id), 0) AS max_id FROM agents", &[])?;
         ceiling = Some(
             rows.first()
@@ -256,7 +261,7 @@ fn select_ids_from_connection(
     }
     // Snapshot the ready lane once. A first deferral in this batch cannot be
     // attempted again until the next call, and selection never removes debt.
-    let retries = cursor.retries.ready_ids(Instant::now());
+    let retries = cursor.retries.ready_ids(now);
     let scan_limit = IDS_PER_BATCH - i64::try_from(retries.len()).expect("bounded retry count");
     let rows = query(
         "SELECT id FROM agents WHERE id > ? AND id <= ? ORDER BY id ASC LIMIT ?",
@@ -801,12 +806,16 @@ pub fn reconcile_agent_batch(
     if corruption_circuit_breaker().is_tripped() {
         return Err("agent reconciliation refused: source corruption breaker is open".into());
     }
+    let round_was_open = cursor.ceiling.is_some();
     let candidates = {
         let _selection = mcp_agent_mail_db::write_barrier::try_begin_write_activity()
             .ok_or("agent reconciliation deferred: recovery promotion or admission contention")?;
         validate_source(pool, config)?;
         select_ids(cx, pool, config, cursor)?
     };
+    if !round_was_open && cursor.ceiling.is_some() {
+        cursor.pace.begin(Instant::now());
+    }
     let selected_identity = cursor.source_identity.clone();
     let scan_started_after = cursor.after;
     let mut attempted = HashSet::new();
@@ -905,6 +914,9 @@ pub fn reconcile_agent_batch(
                     report.suppressed_conflicts += 1;
                 } else {
                     report.deferred += 1;
+                    if !candidate.retry {
+                        cursor.pace.record_deferred(1);
+                    }
                     tracing::warn!(
                         target: "maintenance", event = "agent_archive_reconcile_deferred",
                         agent_id = id, reason = %reason.detail, transient = reason.transient,
@@ -917,6 +929,9 @@ pub fn reconcile_agent_batch(
         if !candidate.retry {
             cursor.advance(id);
         }
+    }
+    if cursor.ceiling.is_none() {
+        cursor.pace.finish(Instant::now());
     }
     report.retry_len = cursor.retries.len();
     report.scan_advanced = cursor.after != scan_started_after;
@@ -2962,6 +2977,68 @@ mod tests {
             let tree = repo.head().unwrap().peel_to_tree().unwrap();
             let entry = tree.get_path(Path::new(relative)).unwrap();
             assert_eq!(repo.find_blob(entry.id()).unwrap().content(), bytes);
+        });
+    }
+
+    #[test]
+    fn gh383_long_roster_round_rests_without_delaying_retries() {
+        with_mailbox(|cx, pool, config, _| {
+            let add_agent = |id: i64| {
+                let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+                conn.execute_sync(
+                    "INSERT INTO agents(id, project_id, name, program, model, task_description, inception_ts, last_active_ts) VALUES(?, 101, ?, 'test', 'test', 'coordination', 1000000, 2000000)",
+                    &[id.into(), format!("Agent{id}").into()],
+                )
+                .unwrap();
+            };
+            let is_archived = |id: i64| {
+                config
+                    .storage_root
+                    .join(format!("projects/project/agents/Agent{id}/profile.json"))
+                    .exists()
+            };
+            let stop = AtomicBool::new(false);
+            let started = Instant::now()
+                .checked_sub(std::time::Duration::from_secs(100))
+                .expect("the host has been up for 100 seconds");
+            // The last page of a round that began 100 seconds ago.
+            let mut cursor = AgentReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                ceiling: Some(101),
+                ..Default::default()
+            };
+            cursor.pace.begin(started);
+            let last = reconcile_agent_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((last.scanned, last.repaired), (1, 1), "{last:?}");
+            assert_eq!(cursor.ceiling, None);
+            assert!(cursor.pace.resting(Instant::now()));
+
+            // While the roster rests, a known failure is still repaired.
+            add_agent(102);
+            add_agent(103);
+            cursor.retries.defer(103, Instant::now());
+            let resting = reconcile_agent_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!((resting.scanned, resting.repaired), (1, 1), "{resting:?}");
+            assert!(!resting.budget_exhausted, "{resting:?}");
+            assert_eq!((cursor.after, cursor.ceiling), (101, None));
+            assert!(is_archived(103) && !is_archived(102));
+
+            // A six-second round earns 72 seconds of rest, which are over.
+            cursor.pace.begin(started);
+            cursor
+                .pace
+                .finish(started + std::time::Duration::from_secs(6));
+            let resumed = reconcile_agent_batch(cx, pool, config, &mut cursor, &stop).unwrap();
+            assert_eq!(
+                (resumed.scanned, resumed.repaired),
+                (3, 1),
+                "the next round starts at the first agent: {resumed:?}"
+            );
+            assert!(is_archived(102));
+            assert!(
+                !cursor.pace.resting(Instant::now()),
+                "a short round keeps the ordinary minute"
+            );
         });
     }
 

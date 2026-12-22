@@ -32,8 +32,10 @@ const MAX_HISTORY_REST: Duration = Duration::from_secs(6 * 60 * 60);
 /// forever (br-bzzj0). Only this lane rests: retained retries and unexpired
 /// leases, which still block other agents, keep their own cadence. The state
 /// is process-local, so a restart always begins with a fresh round.
+///
+/// Rounds over the agent roster rest in the same way.
 #[derive(Debug, Default)]
-pub(super) struct HistoryPace {
+pub(in crate::recovery) struct HistoryPace {
     /// Absent between rounds, and for a round resumed from a checkpoint whose
     /// real duration this process did not observe.
     round: Option<HistoryRound>,
@@ -48,11 +50,11 @@ struct HistoryRound {
 }
 
 impl HistoryPace {
-    fn resting(&self, now: Instant) -> bool {
+    pub(in crate::recovery) fn resting(&self, now: Instant) -> bool {
         self.rest_until.is_some_and(|until| now < until)
     }
 
-    const fn begin(&mut self, now: Instant) {
+    pub(in crate::recovery) const fn begin(&mut self, now: Instant) {
         self.rest_until = None;
         self.round = Some(HistoryRound {
             started: now,
@@ -60,7 +62,7 @@ impl HistoryPace {
         });
     }
 
-    const fn record_deferred(&mut self, deferred: usize) {
+    pub(in crate::recovery) const fn record_deferred(&mut self, deferred: usize) {
         if let Some(round) = &mut self.round {
             round.deferred += deferred;
         }
@@ -68,7 +70,7 @@ impl HistoryPace {
 
     /// Newly unresolved evidence earns one prompt second look. The same
     /// conflicts found again wait for an operator and must not hot-scan.
-    fn finish(&mut self, now: Instant) {
+    pub(in crate::recovery) fn finish(&mut self, now: Instant) {
         let Some(round) = self.round.take() else {
             return;
         };

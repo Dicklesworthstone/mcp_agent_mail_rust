@@ -28,6 +28,8 @@ mod durability;
 mod repair_lock;
 mod retry;
 
+pub(in crate::recovery) use self::retry::HistoryPace;
+
 const IDS_PER_BATCH: i64 = 32;
 const MAX_REPAIRS_PER_BATCH: usize = 4;
 const PRIORITY_IDS_PER_BATCH: i64 = 16;
@@ -59,7 +61,7 @@ pub struct ReservationReconcileCursor {
     priority: ScanPosition,
     history: ScanPosition,
     retries: retry::RetryQueue,
-    pace: retry::HistoryPace,
+    pace: HistoryPace,
 }
 
 impl ReservationReconcileCursor {
