@@ -1329,7 +1329,9 @@ impl Drop for StartupSearchRefreshGuard {
         STARTUP_SEARCH_REFRESH_ACTIVE.store(false, Ordering::Release);
     }
 }
-const DEFAULT_STARTUP_SEARCH_BACKFILL_DELAY_SECS: u64 = 8;
+/// Mail readiness waits for this worker to certify the lexical index, so any
+/// delay here is added to every boot before `/health` and `READY=1`.
+const DEFAULT_STARTUP_SEARCH_BACKFILL_DELAY_SECS: u64 = 0;
 const SEARCH_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(5);
 const SEARCH_MAINTENANCE_MAX_RETRY: Duration = Duration::from_secs(60);
 
@@ -25552,7 +25554,8 @@ first body
         );
 
         let retry = StartupWorkerScope::default();
-        spawn_startup_search_backfill_after(&config, &retry.workers, Duration::ZERO);
+        let booted = Instant::now();
+        spawn_startup_search_backfill(&config, &retry.workers);
         let wait_for_verified = || {
             let deadline = Instant::now() + Duration::from_secs(30);
             while !mcp_agent_mail_db::search_service::lexical_readiness(&pool).verified {
@@ -25564,6 +25567,12 @@ first body
             }
         };
         wait_for_verified();
+        // Readiness waits for this proof. The former default slept for 8 s
+        // first, and two messages index in well under that.
+        assert!(
+            booted.elapsed() < Duration::from_secs(8),
+            "a default boot delayed the proof that readiness waits for"
+        );
         assert!(STARTUP_SEARCH_MAINTENANCE_RUNNING.load(Ordering::Acquire));
         let first = bridge.search(&query);
         let second = bridge.search(&mcp_agent_mail_db::search_planner::SearchQuery::messages(
