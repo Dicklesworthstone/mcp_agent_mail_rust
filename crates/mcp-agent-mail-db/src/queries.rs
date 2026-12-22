@@ -352,6 +352,12 @@ struct TrackedConnection<'conn> {
     database_scope: Arc<crate::id_floor::MessageIdAllocator>,
     /// Held from before BEGIN until COMMIT or ROLLBACK has finished.
     writer_turn: Mutex<Option<crate::turn_queue::Turn>>,
+    /// The longest this connection's writes wait for that turn.
+    writer_wait: std::time::Duration,
+    /// How long the latest write waited for it.
+    writer_waited: Mutex<std::time::Duration>,
+    /// Put back by ROLLBACK, see [`crate::sync::shorten_busy_timeout`].
+    full_busy_timeout: Mutex<Option<i64>>,
 }
 
 impl<'conn> TrackedConnection<'conn> {
@@ -368,6 +374,9 @@ impl<'conn> TrackedConnection<'conn> {
             retire_on_drop: None,
             database_scope,
             writer_turn: Mutex::new(None),
+            writer_wait: crate::turn_queue::SQLITE_WRITER_WAIT,
+            writer_waited: Mutex::default(),
+            full_busy_timeout: Mutex::default(),
         }
     }
 
@@ -382,6 +391,9 @@ impl<'conn> TrackedConnection<'conn> {
             retire_on_drop: Some(retire_on_drop),
             database_scope,
             writer_turn: Mutex::new(None),
+            writer_wait: crate::turn_queue::SQLITE_WRITER_WAIT,
+            writer_waited: Mutex::default(),
+            full_busy_timeout: Mutex::default(),
         }
     }
 
@@ -404,7 +416,7 @@ impl<'conn> TrackedConnection<'conn> {
     /// Like the engine's own busy wait and [`mvcc_backoff`], this blocks a
     /// dispatch worker thread.
     fn wait_for_writer_turn(&self, cx: &Cx) {
-        use crate::turn_queue::{Place, SQLITE_WRITER_WAIT, sqlite_writer};
+        use crate::turn_queue::{Place, sqlite_writer};
 
         if self.writer_turn().is_some() {
             return;
@@ -412,8 +424,48 @@ impl<'conn> TrackedConnection<'conn> {
         let Some(queue) = sqlite_writer(self.inner.path()) else {
             return;
         };
-        let turn = queue.wait(Place::Back, SQLITE_WRITER_WAIT, &|| cx.checkpoint());
+        let started = std::time::Instant::now();
+        let turn = queue.wait(Place::Back, self.writer_wait, &|| cx.checkpoint());
         *self.writer_turn() = turn.ok().flatten();
+        *self
+            .writer_waited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = started.elapsed();
+    }
+
+    /// Count the wait for the turn against the wait inside `SQLite`.
+    fn shorten_busy_timeout(&self) -> std::result::Result<(), SqlError> {
+        let waited = *self
+            .writer_waited
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(timeout) = crate::sync::shorten_busy_timeout(self.inner, waited)? {
+            *self.full_busy_timeout() = Some(timeout);
+        }
+        Ok(())
+    }
+
+    fn full_busy_timeout(&self) -> MutexGuard<'_, Option<i64>> {
+        self.full_busy_timeout
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Undo [`Self::shorten_busy_timeout`], or discard this checkout.
+    fn restore_busy_timeout(&self) {
+        let timeout = self.full_busy_timeout().take();
+        if let Some(timeout) = timeout
+            && let Err(error) = self
+                .inner
+                .execute_raw(&format!("PRAGMA busy_timeout = {timeout};"))
+        {
+            self.retire_on_drop();
+            tracing::warn!(
+                db_path = %self.inner.path(),
+                error = %error,
+                "busy_timeout_restore_failed"
+            );
+        }
     }
 
     fn release_writer_turn(&self) {
@@ -2147,6 +2199,12 @@ async fn begin_message_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(
         };
     }
     pending.armed = matches!(outcome, Outcome::Panicked(_));
+    // The time in line counts against COMMIT's wait too.
+    if matches!(outcome, Outcome::Ok(()))
+        && let Err(error) = tracked.shorten_busy_timeout()
+    {
+        return Outcome::Err(map_sql_error(&error));
+    }
     outcome
 }
 
@@ -2328,6 +2386,7 @@ async fn commit_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbEr
                         );
                     }
                 }
+                *tracked.full_busy_timeout() = None;
                 if let Err(error) = tracked.inner.execute_raw(&format!(
                     "PRAGMA busy_timeout = {};",
                     mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
@@ -2379,9 +2438,13 @@ async fn rebuild_indexes(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<()
 /// Used for write paths that are sensitive to `BEGIN CONCURRENT` backend quirks.
 async fn begin_immediate_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbError> {
     tracked.wait_for_writer_turn(cx);
-    let outcome = map_sql_outcome(tracked.execute(cx, "BEGIN IMMEDIATE", &[]).await).map(|_| ());
+    let outcome = match tracked.shorten_busy_timeout() {
+        Ok(()) => map_sql_outcome(tracked.execute(cx, "BEGIN IMMEDIATE", &[]).await).map(|_| ()),
+        Err(error) => Outcome::Err(map_sql_error(&error)),
+    };
     if !matches!(outcome, Outcome::Ok(())) {
         tracked.release_writer_turn();
+        tracked.restore_busy_timeout();
     }
     outcome
 }
@@ -2440,6 +2503,7 @@ fn rollback_tx(_cx: &Cx, tracked: &TrackedConnection<'_>) -> std::future::Ready<
         }
     }
     tracked.release_writer_turn();
+    tracked.restore_busy_timeout();
     std::future::ready(())
 }
 
@@ -4982,11 +5046,12 @@ where
 ///
 /// An attempt can spend the whole `busy_timeout` inside `SQLite`. A second one
 /// then only outlives its request, so the caller never gets the error on which
-/// it queues the work for later (br-x6ufn).
+/// it queues the work for later (br-x6ufn). The caller's activity write may
+/// already have used [`AGENT_TOUCH_WAIT_MS`] of the request.
 fn another_attempt_fits(elapsed: std::time::Duration, last_attempt: std::time::Duration) -> bool {
     elapsed + last_attempt
         < std::time::Duration::from_millis(
-            mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS,
+            mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS - AGENT_TOUCH_WAIT_MS,
         )
 }
 
@@ -8202,15 +8267,23 @@ const AGENT_TOUCH_MVCC_RETRIES: u32 = 1;
 /// tool's own work, whose request it must not use up (br-x6ufn).
 const AGENT_TOUCH_BUSY_WAIT_MS: i64 = 1_000;
 
+/// How long it waits for its turn at the writer slot before that. With the
+/// ordinary 8 s, two attempts behind a locked database took 18 s.
+const AGENT_TOUCH_TURN_WAIT_MS: u64 = 2_000;
+
+/// The longest an activity write delays the tool that makes it.
+const AGENT_TOUCH_WAIT_MS: u64 = (AGENT_TOUCH_TURN_WAIT_MS
+    + AGENT_TOUCH_BUSY_WAIT_MS.unsigned_abs())
+    * (AGENT_TOUCH_MVCC_RETRIES as u64 + 1);
+
 // A tool that finds the database locked has to answer, or queue its work,
-// while its client still listens. These are all its lock waits (br-x6ufn).
+// while its client still listens. These are all its lock waits: a write's time
+// in the writer line is part of its busy timeout (br-x6ufn).
 const _: () = assert!(
-    AGENT_TOUCH_BUSY_WAIT_MS.unsigned_abs() * (AGENT_TOUCH_MVCC_RETRIES as u64 + 1)
-        + crate::turn_queue::SQLITE_WRITER_WAIT.as_secs() * 1_000
-        + mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
+    AGENT_TOUCH_WAIT_MS + mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
         < mcp_agent_mail_core::config::ECOSYSTEM_CLIENT_DEADLINE_MS,
-    "a write's activity update, its turn in the writer line and its lock wait \
-     must together end before the client gives up"
+    "a write's activity update and its lock wait must together end before the \
+     client gives up"
 );
 
 /// Bound on remembered (database, agent) touch claims before stale ones are pruned.
@@ -8304,7 +8377,8 @@ pub async fn touch_agent(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<bool,
                 Outcome::Cancelled(r) => return Outcome::Cancelled(r),
                 Outcome::Panicked(p) => return Outcome::Panicked(p),
             };
-            let tracked = tracked(&*conn);
+            let mut tracked = tracked(&*conn);
+            tracked.writer_wait = std::time::Duration::from_millis(AGENT_TOUCH_TURN_WAIT_MS);
             // Unless the ordinary wait is put back, this checkout is discarded.
             let mut pending = PendingMessageBegin {
                 tracked: &tracked,
@@ -16504,7 +16578,7 @@ async fn verify_bulk_read_receipts_in_tx(
             .iter()
             .filter(|receipt| receipt.shared == shared)
             .collect();
-        for chunk in expected.chunks(MAX_IN_CLAUSE_ITEMS) {
+        for chunk in expected.chunks(crate::recovery_state::RECEIPT_LOOKUP_IDS) {
             let ph = placeholders(chunk.len());
             let sql = format!(
                 "SELECT message_id, read_ts, ack_ts FROM {table} \
@@ -29540,9 +29614,10 @@ mod tests {
             another_attempt_fits(seconds(elapsed), seconds(last))
         };
         assert!(!fits(20.0, 20.0), "a second full busy_timeout");
-        assert!(fits(0.1, 0.1) && fits(9.0, 8.0) && fits(29.0, 0.1));
-        assert!(!fits(24.0, 8.0));
-        assert!(!fits(31.0, 0.1));
+        assert!(fits(0.1, 0.1) && fits(9.0, 8.0) && fits(23.0, 0.1));
+        assert!(!fits(17.0, 8.0));
+        // The activity write before it may have taken the other 6 s.
+        assert!(!fits(24.0, 0.1));
     }
 
     #[test]
@@ -54971,11 +55046,18 @@ mod tests {
             )
             .expect("second process's connection");
             holder.execute_raw("BEGIN IMMEDIATE").expect("take the write lock");
+            // Another write of this process is already waiting for that lock.
+            let first_in_line = crate::turn_queue::sqlite_writer(pool.sqlite_path())
+                .expect("writer line")
+                .wait(crate::turn_queue::Place::Back, std::time::Duration::ZERO, &|| Ok::<(), ()>(()))
+                .expect("no cancellation");
+            assert!(first_in_line.is_some());
 
             due();
             let started = std::time::Instant::now();
             let refused = touch_agent(&cx, &pool, agent_id).await;
             let waited = started.elapsed();
+            drop(first_in_line);
             assert!(
                 matches!(&refused, Outcome::Err(error) if crate::error::is_lock_error(&error.to_string())),
                 "{refused:?}"
@@ -54994,6 +55076,66 @@ mod tests {
                 touch_agent(&cx, &pool, agent_id).await,
                 Outcome::Ok(true)
             ));
+        });
+    }
+
+    /// br-x6ufn: a write behind another one in a locked database waited in
+    /// line and then a full `busy_timeout` on top, which outlasted its request.
+    #[test]
+    fn waiting_in_line_counts_against_the_busy_timeout() {
+        let (cx, pool, dir) = setup_test_pool("one_wait.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            ensure_project(&cx, &pool, "/tmp/one-wait")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let conn = acquire_conn(&cx, &pool)
+                .await
+                .into_result()
+                .expect("checkout");
+            conn.execute_raw("PRAGMA busy_timeout = 4000;")
+                .expect("shorten the wait");
+            let holder = crate::CanonicalDbConn::open_file(
+                dir.path().join("one_wait.db").display().to_string(),
+            )
+            .expect("second process's connection");
+            holder
+                .execute_raw("BEGIN IMMEDIATE")
+                .expect("take the write lock");
+            let queue = crate::turn_queue::sqlite_writer(pool.sqlite_path()).expect("line");
+            let place = crate::turn_queue::Place::Back;
+            let ahead = queue
+                .wait(place, std::time::Duration::ZERO, &|| Ok::<(), ()>(()))
+                .expect("no cancellation");
+            assert!(ahead.is_some());
+            let leaving = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                drop(ahead);
+            });
+
+            let tracked = tracked(&*conn);
+            let started = std::time::Instant::now();
+            let mut outcome = begin_immediate_tx(&cx, &tracked).await;
+            if matches!(outcome, Outcome::Ok(())) {
+                let update = "UPDATE projects SET human_key = '/tmp/never-written'";
+                conn.execute_raw(update).expect("buffered write");
+                outcome = commit_tx(&cx, &tracked).await;
+            }
+            let waited = started.elapsed();
+            assert!(
+                matches!(&outcome, Outcome::Err(error) if crate::error::is_lock_error(&error.to_string())),
+                "{outcome:?}"
+            );
+            assert!(
+                (3_800..5_500).contains(&waited.as_millis()),
+                "one 4 s busy_timeout, not 2 s in line and then 4 s: {waited:?}"
+            );
+            rollback_tx(&cx, &tracked).await;
+            assert_eq!(message_busy_timeout(&conn), 4_000, "ROLLBACK puts it back");
+            leaving.join().expect("the write ahead");
         });
     }
 

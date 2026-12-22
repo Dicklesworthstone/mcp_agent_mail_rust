@@ -2008,7 +2008,7 @@ fn direct_read_receipts(
     sorted_ids: &[i64],
 ) -> Result<SyncReadReceipts, DbError> {
     let mut receipts = SyncReadReceipts::new();
-    for chunk in sorted_ids.chunks(MAX_SYNC_IN_CLAUSE_ITEMS) {
+    for chunk in sorted_ids.chunks(crate::recovery_state::RECEIPT_LOOKUP_IDS) {
         let sql = format!(
             "SELECT message_id, read_ts, ack_ts FROM message_recipients \
              WHERE agent_id = ? AND message_id IN ({})",
@@ -2036,6 +2036,27 @@ fn direct_read_receipts(
         }
     }
     Ok(receipts)
+}
+
+/// How many of `message_ids` the agent has read, whether they were addressed
+/// to it or reached it through the project's shared mailbox.
+pub fn count_read_messages(
+    conn: &DbConn,
+    agent_id: i64,
+    message_ids: &[i64],
+) -> Result<usize, DbError> {
+    let mut ids = message_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let direct = direct_read_receipts(conn, agent_id, &ids)?;
+    ids.retain(|id| !direct.contains_key(id));
+    let shared = crate::project_mailbox::visible_receipts(conn, agent_id, &ids)?;
+    let direct = direct.values().map(|(read_ts, _)| read_ts);
+    let shared = shared.iter().map(|(_, read_ts, _)| read_ts);
+    Ok(direct
+        .chain(shared)
+        .filter(|read_ts| read_ts.is_some())
+        .count())
 }
 
 #[cfg(test)]
@@ -2480,6 +2501,36 @@ pub fn with_sync_write_transaction<T>(
     transaction.finish(write())
 }
 
+/// The least a long wait for the turn leaves a write to wait inside `SQLite`.
+const MIN_BUSY_TIMEOUT_MS: i64 = 1_000;
+
+/// Take the time a write has waited for its turn off its `busy_timeout`, so
+/// that both together last one `busy_timeout`. Two waits in a row outlast the
+/// request, and its caller then never learns to queue the work (br-x6ufn).
+///
+/// Returns the setting to put back, if this changed it.
+pub(crate) fn shorten_busy_timeout(
+    conn: &DbConn,
+    waited: std::time::Duration,
+) -> Result<Option<i64>, sqlmodel_core::Error> {
+    let waited = i64::try_from(waited.as_millis()).unwrap_or(i64::MAX);
+    if waited < 100 {
+        return Ok(None);
+    }
+    let rows = conn.query_sync("PRAGMA busy_timeout;", &[])?;
+    let Some(timeout) = rows.first().and_then(crate::queries::row_first_i64) else {
+        return Ok(None);
+    };
+    let left = timeout
+        .saturating_sub(waited)
+        .max(timeout.min(MIN_BUSY_TIMEOUT_MS));
+    if left == timeout {
+        return Ok(None);
+    }
+    conn.execute_raw(&format!("PRAGMA busy_timeout = {left};"))?;
+    Ok(Some(timeout))
+}
+
 /// Own only a transaction successfully begun here. COMMIT failure and
 /// unwinding must release it too. A refused nested BEGIN never gives us
 /// ownership of the caller's transaction.
@@ -2489,6 +2540,8 @@ pub(crate) struct SyncWriteTransaction<'a> {
     failure_context: &'static str,
     /// Given up after COMMIT, or after the ROLLBACK in `drop`.
     writer_turn: Option<Turn>,
+    /// Put back in `drop`, see [`shorten_busy_timeout`].
+    busy_timeout: Option<i64>,
 }
 
 impl<'a> SyncWriteTransaction<'a> {
@@ -2517,18 +2570,24 @@ impl<'a> SyncWriteTransaction<'a> {
         failure_context: &'static str,
         place: Place,
     ) -> Result<Self, DbError> {
+        let started = std::time::Instant::now();
         let writer_turn = match crate::turn_queue::sqlite_writer(conn.path()) {
             Some(queue) => queue.wait(place, SQLITE_WRITER_WAIT, &|| Ok::<(), DbError>(()))?,
             None => None,
         };
-        conn.execute_sync("BEGIN IMMEDIATE", &[])
+        let busy_timeout = shorten_busy_timeout(conn, started.elapsed())
             .map_err(|e| DbError::Sqlite(e.to_string()))?;
-        Ok(Self {
+        let mut transaction = Self {
             conn,
-            active: true,
+            active: false,
             failure_context,
             writer_turn,
-        })
+            busy_timeout,
+        };
+        conn.execute_sync("BEGIN IMMEDIATE", &[])
+            .map_err(|e| DbError::Sqlite(e.to_string()))?;
+        transaction.active = true;
+        Ok(transaction)
     }
 
     pub(crate) fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E>
@@ -2609,6 +2668,11 @@ impl Drop for SyncWriteTransaction<'_> {
     fn drop(&mut self) {
         if self.active {
             let _ = self.conn.execute_sync("ROLLBACK", &[]);
+        }
+        if let Some(timeout) = self.busy_timeout {
+            let _ = self
+                .conn
+                .execute_raw(&format!("PRAGMA busy_timeout = {timeout};"));
         }
     }
 }

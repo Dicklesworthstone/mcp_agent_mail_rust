@@ -36,7 +36,7 @@ const READ_REVISION_VERSION: u32 = 2;
 const BATCH_ROWS: usize = 256;
 /// Most message IDs in one receipt lookup. The native engine's cost for an
 /// `IN` list grows with its square: 32 keys took 1.2 ms and 500 took 168 ms.
-const RECEIPT_LOOKUP_IDS: usize = 32;
+pub(crate) const RECEIPT_LOOKUP_IDS: usize = 32;
 const MAX_RECORD_BYTES: u64 = 8 * 1024 * 1024;
 /// Most records published together, and so named by one write-ahead marker.
 const MAX_RECORD_BATCH: usize = 32;

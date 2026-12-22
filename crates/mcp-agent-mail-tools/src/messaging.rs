@@ -181,6 +181,59 @@ pub fn try_write_message_archive(
     try_dispatch_archive_write(op, &format!("message archive write project={project_slug}"));
 }
 
+/// Finish a message from the web UI's human overseer once its row is
+/// committed, as `send_message` finishes its own: archive it, index it and
+/// signal its recipients.
+///
+/// Without this it reached Git only when the archive reconciler next found it
+/// missing, and an agent waiting on its signal file never heard of it. A
+/// sender registered for this message is archived first, so that a rebuild
+/// from the archive knows it.
+pub fn publish_overseer_message(
+    config: &Config,
+    project: &mcp_agent_mail_db::ProjectRow,
+    sender: &mcp_agent_mail_db::AgentRow,
+    sender_is_new: bool,
+    recipients: &[String],
+    message: &mcp_agent_mail_db::MessageRow,
+) {
+    if sender_is_new {
+        crate::identity::try_write_agent_profile(
+            config,
+            &project.slug,
+            &crate::identity::agent_archive_profile_json(sender, None),
+        );
+    }
+    enqueue_message_semantic_index(
+        message.project_id,
+        message.id.unwrap_or(0),
+        &message.subject,
+        &message.body_md,
+    );
+    mcp_agent_mail_db::search_service::note_message_ingested();
+    let envelope = notice_archive_json(
+        message,
+        &sender.name,
+        recipients,
+        &project.human_key,
+        &project.slug,
+        &project.human_key,
+        &project.slug,
+    );
+    try_write_message_archive(
+        config,
+        &project.slug,
+        &envelope,
+        &message.body_md,
+        &sender.name,
+        recipients,
+        &[],
+    );
+    for recipient in recipients {
+        signal_direct_recipient(config, &project.slug, recipient, &sender.name, message);
+    }
+}
+
 pub(crate) fn enqueue_message_semantic_index(
     project_id: i64,
     message_id: i64,
@@ -1552,8 +1605,10 @@ fn invalid_thread_id_error(tid: &str, reason: &str) -> McpError {
     )
 }
 
-async fn validate_explicit_thread_id_for_send(
-    ctx: &McpContext,
+/// Refuse a thread ID that replies could not keep, or a bare number that no
+/// reply has made a thread of yet.
+pub async fn validate_explicit_thread_id_for_send(
+    cx: &asupersync::Cx,
     pool: &mcp_agent_mail_db::DbPool,
     project_id: i64,
     thread_id: &str,
@@ -1570,14 +1625,8 @@ async fn validate_explicit_thread_id_for_send(
     }
 
     let existing_messages = db_outcome_to_mcp_result(
-        mcp_agent_mail_db::queries::list_thread_messages(
-            ctx.cx(),
-            pool,
-            project_id,
-            thread_id,
-            Some(1),
-        )
-        .await,
+        mcp_agent_mail_db::queries::list_thread_messages(cx, pool, project_id, thread_id, Some(1))
+            .await,
     )?;
     let has_exact_thread = existing_messages
         .iter()
@@ -3391,7 +3440,7 @@ effective_free_bytes={free}"
         && reply.is_none()
         && let Some(ref tid) = thread_id
     {
-        validate_explicit_thread_id_for_send(ctx, &pool, project_id, tid).await?;
+        validate_explicit_thread_id_for_send(ctx.cx(), &pool, project_id, tid).await?;
     }
 
     // Validate attachment + total sizes with project-relative path resolution.
@@ -3617,7 +3666,7 @@ effective_free_bytes={free}"
         let delivery_id = foreign_project
             .as_ref()
             .map_or(project_id, |foreign| foreign.id.unwrap_or(0));
-        validate_explicit_thread_id_for_send(ctx, &pool, delivery_id, tid).await?;
+        validate_explicit_thread_id_for_send(ctx.cx(), &pool, delivery_id, tid).await?;
     }
 
     if !missing_local.is_empty() {
@@ -14604,8 +14653,7 @@ mod tests {
                     other => panic!("create_message_with_recipients reply failed: {other:?}"),
                 }
 
-                let ctx = McpContext::new(cx.clone(), 1);
-                validate_explicit_thread_id_for_send(&ctx, &pool, project_id, &numeric_thread_id)
+                validate_explicit_thread_id_for_send(&cx, &pool, project_id, &numeric_thread_id)
                     .await
                     .expect("existing numeric thread id should be allowed");
             },
@@ -14619,8 +14667,7 @@ mod tests {
             |cx, pool| async move {
                 let project = ensure_project_row(&cx, &pool, "/tmp/am-msg-thread-id-missing").await;
                 let project_id = project.id.expect("project id");
-                let ctx = McpContext::new(cx.clone(), 1);
-                let err = validate_explicit_thread_id_for_send(&ctx, &pool, project_id, "424242")
+                let err = validate_explicit_thread_id_for_send(&cx, &pool, project_id, "424242")
                     .await
                     .expect_err("unknown numeric thread id should be rejected");
                 assert!(err.message.contains("reserved for reply-seeded thread"));
@@ -14654,9 +14701,8 @@ mod tests {
                 other => panic!("create_message_with_recipients failed: {other:?}"),
             };
 
-            let ctx = McpContext::new(cx.clone(), 1);
             let err = validate_explicit_thread_id_for_send(
-                &ctx,
+                &cx,
                 &pool,
                 project_id,
                 &root_message.id.expect("message id").to_string(),
@@ -14713,10 +14759,9 @@ mod tests {
                 other => panic!("create_message_with_recipients reply failed: {other:?}"),
             }
 
-            let ctx = McpContext::new(cx.clone(), 1);
             let leading_zero_thread_id = format!("0{numeric_thread_id}");
             let err = validate_explicit_thread_id_for_send(
-                &ctx,
+                &cx,
                 &pool,
                 project_id,
                 &leading_zero_thread_id,

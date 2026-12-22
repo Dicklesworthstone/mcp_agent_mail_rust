@@ -5669,7 +5669,7 @@ fn dispatch_project_route(
         "attachments" => render_attachments(cx, read_pool, project_slug),
         "overseer/compose" => render_overseer_compose(cx, read_pool, project_slug),
         "overseer/send" if method == "POST" => {
-            handle_overseer_send(cx, live_pool, project_slug, body)
+            handle_overseer_send(cx, live_pool, &Config::get(), project_slug, body)
         }
         _ if rest.starts_with("inbox/") => {
             let agent_rest = rest.strip_prefix("inbox/").unwrap_or("");
@@ -6457,22 +6457,34 @@ fn handle_mark_read(
         }
     }
 
-    let mut marked_count = 0i64;
-    let mut already_read_count = 0i64;
-    for mid in &unique_message_ids {
-        let request_started = now_micros();
-        match block_on_outcome(cx, queries::mark_message_read(cx, pool, aid, *mid)) {
-            Ok(read_ts) => {
-                if read_ts >= request_started {
-                    marked_count += 1;
-                } else {
-                    already_read_count += 1;
-                }
-            }
-            Err((404, _)) => {} // Not a recipient in this inbox; skip.
-            Err(e) => return Err(e),
-        }
-    }
+    // One transaction and one recovery publication for the whole selection,
+    // as `fetch_inbox` records a page: one per message took 11 s for 500.
+    // Messages that are not in this inbox are skipped.
+    let recorded = block_on_outcome(
+        cx,
+        std::future::ready(mcp_agent_mail_db::sync::mark_inbox_read_batch_sync_if_live(
+            cx,
+            pool.sqlite_path(),
+            pool.storage_root(),
+            aid,
+            &unique_message_ids,
+            &unique_message_ids,
+            &|| true,
+        )),
+    );
+    // The receipts can be committed even when their publication failed.
+    pool.invalidate_mailbox_inbox_stats(aid);
+    let marked_count = recorded?.map_or(0, |batch| batch.message_ids.len());
+    let read_count = block_on_outcome(cx, async {
+        pool.acquire(cx)
+            .await
+            .map_err(|error| mcp_agent_mail_db::DbError::Sqlite(error.to_string()))
+            .and_then(|conn| {
+                mcp_agent_mail_db::sync::count_read_messages(&conn, aid, &unique_message_ids)
+                    .map_or_else(asupersync::Outcome::Err, asupersync::Outcome::Ok)
+            })
+    })?;
+    let already_read_count = read_count.saturating_sub(marked_count);
 
     json_ok(&serde_json::json!({
         "success": true,
@@ -6562,11 +6574,12 @@ fn parse_overseer_body(body: &str) -> Result<OverseerPayload, (u16, String)> {
     if intent != OVERSEER_SEND_INTENT {
         return Err(err("Missing or invalid overseer send intent"));
     }
-    if payload
-        .get("broadcast")
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-    {
+    // Only an explicit "no" passes: `"true"` or `1` asks for a broadcast too,
+    // and must not turn into a delivery to the named recipients alone.
+    if !matches!(
+        payload.get("broadcast"),
+        None | Some(serde_json::Value::Null | serde_json::Value::Bool(false))
+    ) {
         return Err(err(
             "Broadcast delivery is intentionally unsupported; choose explicit recipients",
         ));
@@ -6659,6 +6672,7 @@ fn parse_overseer_body(body: &str) -> Result<OverseerPayload, (u16, String)> {
 fn handle_overseer_send(
     cx: &Cx,
     pool: &DbPool,
+    config: &Config,
     project_slug: &str,
     body: &str,
 ) -> Result<Option<String>, (u16, String)> {
@@ -6675,29 +6689,43 @@ fn handle_overseer_send(
     let p = block_on_outcome(cx, queries::get_project_by_slug(cx, pool, project_slug))?;
     let pid = p.id.unwrap_or(0);
 
-    // Ensure HumanOverseer agent exists.
-    // Uses insert_system_agent (no name validation) because "HumanOverseer"
-    // is not in the adjective+noun vocabulary enforced by register_agent.
-    let overseer = block_on_outcome(
-        cx,
-        queries::insert_system_agent(
+    // Everything that can refuse the message comes before the first write, so
+    // a refused one leaves nothing behind, not even the sender.
+    if let Some(thread_id) = parsed.thread_id.as_deref() {
+        let checked = spin_block_on(
             cx,
-            pool,
-            pid,
-            OVERSEER_AGENT_NAME,
-            "WebUI",
-            "Human",
-            "Human operator providing guidance and oversight to agents",
-        ),
-    )?;
-    let overseer_id = overseer.id.unwrap_or(0);
+            mcp_agent_mail_tools::messaging::validate_explicit_thread_id_for_send(
+                cx, pool, pid, thread_id,
+            ),
+        )
+        .map_err(DbPollError::into_http_error)?;
+        if let Err(error) = checked {
+            let refused = mcp_agent_mail_tools::mcp_error_is_client_refusal(&error);
+            return json_err(if refused { 400 } else { 503 }, &error.message);
+        }
+    }
 
-    // Resolve valid recipient agent IDs.
+    // Resolve recipients to their registered names. Two spellings of one
+    // agent are one delivery.
     let mut valid: Vec<(String, i64)> = Vec::new();
     let mut missing: Vec<String> = Vec::new();
+    let mut inactive: Vec<String> = Vec::new();
     for name in &parsed.recipients {
         match block_on_outcome(cx, queries::get_agent(cx, pool, pid, name)) {
-            Ok(a) => valid.push((name.clone(), a.id.unwrap_or(0))),
+            Ok(agent) => {
+                let agent_id = agent.id.unwrap_or(0);
+                let gone = agent.retired_at.is_some()
+                    || block_on_outcome(
+                        cx,
+                        queries::get_agent_deregistered_at(cx, pool, agent_id),
+                    )?
+                    .is_some();
+                if gone {
+                    inactive.push(agent.name);
+                } else if !valid.iter().any(|(_, id)| *id == agent_id) {
+                    valid.push((agent.name, agent_id));
+                }
+            }
             Err((404, _)) => missing.push(name.clone()),
             Err(err) => return Err(err),
         }
@@ -6712,6 +6740,33 @@ fn handle_overseer_send(
             ),
         );
     }
+    if !inactive.is_empty() {
+        return json_err(
+            400,
+            &format!(
+                "Retired or deregistered recipient(s) cannot receive messages: {}",
+                inactive.join(", ")
+            ),
+        );
+    }
+
+    // Ensure HumanOverseer agent exists.
+    // Uses insert_system_agent (no name validation) because "HumanOverseer"
+    // is not in the adjective+noun vocabulary enforced by register_agent.
+    let request_started = now_micros();
+    let overseer = block_on_outcome(
+        cx,
+        queries::insert_system_agent(
+            cx,
+            pool,
+            pid,
+            OVERSEER_AGENT_NAME,
+            "WebUI",
+            "Human",
+            "Human operator providing guidance and oversight to agents",
+        ),
+    )?;
+    let overseer_id = overseer.id.unwrap_or(0);
 
     // Build recipients slice for the DB call.
     let recipient_pairs: Vec<(i64, &str)> = valid.iter().map(|(_, id)| (*id, "to")).collect();
@@ -6734,6 +6789,14 @@ fn handle_overseer_send(
     )?;
 
     let valid_names: Vec<String> = valid.iter().map(|(n, _)| n.clone()).collect();
+    mcp_agent_mail_tools::messaging::publish_overseer_message(
+        config,
+        &p,
+        &overseer,
+        overseer.inception_ts >= request_started,
+        &valid_names,
+        &msg,
+    );
     let created = ts_display(msg.created_ts);
     let thread_id = parsed.thread_id.clone().unwrap_or_default();
     tracing::warn!(
@@ -7362,6 +7425,81 @@ mod fresh_eyes_regression_tests {
     }
 
     #[test]
+    fn handle_mark_read_records_direct_and_shared_mail_and_skips_other_inboxes() {
+        let runtime = message_fixture_runtime();
+        let cx = runtime.request_cx_with_budget(Budget::with_deadline_secs(30));
+        let pool = make_test_pool("mail-ui-mark-read-lanes");
+        let project = outcome_ok(block_on(queries::ensure_project(
+            &cx,
+            &pool,
+            "/tmp/mail-ui-mark-read-lanes",
+        )));
+        let project_id = project.id.expect("project id");
+        let agent = |name: &str| {
+            outcome_ok(block_on(queries::register_agent(
+                &cx, &pool, project_id, name, "test", "test", None, None, None,
+            )))
+            .id
+            .expect("agent id")
+        };
+        let (sender, viewer, peer) = (agent("RedFox"), agent("BlueLake"), agent("GreenStone"));
+        let send = |to: Option<i64>| {
+            let recipients: Vec<_> = to.map(|id| (id, "to")).into_iter().collect();
+            outcome_ok(block_on(queries::create_message_with_recipients_topic(
+                &cx,
+                &pool,
+                project_id,
+                sender,
+                "Mark read lanes",
+                "Body",
+                None,
+                None,
+                None,
+                "normal",
+                true,
+                "[]",
+                &recipients,
+                to.is_none().then_some("to"),
+            )))
+            .id
+            .expect("message id")
+        };
+        let (direct, shared, seen, foreign) = (
+            send(Some(viewer)),
+            send(None),
+            send(Some(viewer)),
+            send(Some(peer)),
+        );
+        outcome_ok(block_on(queries::mark_message_read(
+            &cx, &pool, viewer, seen,
+        )));
+
+        let body = serde_json::json!({ "message_ids": [foreign, shared, seen, direct, 999_999] })
+            .to_string();
+        for (marked, already_read) in [(2, 1), (0, 3)] {
+            let payload = handle_mark_read(&cx, &pool, &project.slug, "BlueLake", &body)
+                .expect("mark-read succeeds")
+                .expect("JSON response");
+            let response: serde_json::Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(response["marked_count"], marked, "{response}");
+            assert_eq!(response["already_read_count"], already_read, "{response}");
+            assert_eq!(response["unique_requested_count"], 5, "{response}");
+        }
+        let unread = |agent_id| {
+            outcome_ok(block_on(queries::fetch_inbox_unread(
+                &cx, &pool, project_id, agent_id, false, None, 100,
+            )))
+            .len()
+        };
+        assert_eq!(unread(viewer), 0);
+        assert_eq!(unread(peer), 2, "only the viewer's own copies are read");
+        let unacked = outcome_ok(block_on(queries::fetch_unacked_for_agent(
+            &cx, &pool, project_id, viewer, 100,
+        )));
+        assert_eq!(unacked.len(), 3, "reading never acknowledges mail");
+    }
+
+    #[test]
     fn handle_mark_all_read_clears_shared_and_mixed_inboxes_for_only_the_viewer() {
         for mixed in [false, true] {
             let runtime = message_fixture_runtime();
@@ -7865,14 +8003,19 @@ mod overseer_form_validation_tests {
     #[test]
     fn parse_overseer_body_rejects_broadcast_flag() {
         let mut body = valid_body(json!(["BlueLake"]));
-        body["broadcast"] = json!(true);
-        let body = body.to_string();
-        let (status, msg) = parse_err_message(&body);
-        assert_eq!(status, 400);
-        assert_eq!(
-            msg,
-            "Broadcast delivery is intentionally unsupported; choose explicit recipients"
-        );
+        for asked in [json!(true), json!("true"), json!(1), json!(["all"])] {
+            body["broadcast"] = asked;
+            let (status, msg) = parse_err_message(&body.to_string());
+            assert_eq!(status, 400, "{body}");
+            assert_eq!(
+                msg,
+                "Broadcast delivery is intentionally unsupported; choose explicit recipients"
+            );
+        }
+        for declined in [json!(false), json!(null)] {
+            body["broadcast"] = declined;
+            assert!(parse_overseer_body(&body.to_string()).is_ok(), "{body}");
+        }
     }
 
     #[test]
@@ -7948,8 +8091,18 @@ mod overseer_form_validation_tests {
         assert_eq!(msg, "Message body is required");
     }
 
+    /// The mailbox of a test pool, with its signal files beside its archive.
+    fn overseer_config(pool: &DbPool) -> Config {
+        Config {
+            storage_root: pool.storage_root().to_path_buf(),
+            notifications_enabled: true,
+            notifications_signals_dir: pool.storage_root().with_extension("signals"),
+            ..Config::default()
+        }
+    }
+
     #[test]
-    fn handle_overseer_send_requires_all_recipients_to_exist() {
+    fn a_refused_overseer_message_leaves_nothing_behind() {
         let cx = Cx::for_request_with_budget(Budget::with_deadline_secs(30));
         let pool = make_test_pool("mail-ui-overseer-missing-recipient");
         let project = outcome_ok(block_on(queries::ensure_project(
@@ -7961,16 +8114,69 @@ mod overseer_form_validation_tests {
         outcome_ok(block_on(queries::register_agent(
             &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
         )));
+        let retired = outcome_ok(block_on(queries::register_agent(
+            &cx, &pool, project_id, "RedFox", "test", "test", None, None, None,
+        )));
+        outcome_ok(block_on(queries::set_agent_retired_at(
+            &cx,
+            &pool,
+            retired.id.expect("agent id"),
+            Some(now_micros()),
+        )));
+        let config = overseer_config(&pool);
 
-        let mut body = valid_body(json!(["BlueLake", "MissingAgent"]));
-        body["confirm_multiple"] = json!(true);
-        let (status, payload) = handle_overseer_send(&cx, &pool, &project.slug, &body.to_string())
-            .expect_err("unknown recipient should fail");
-        assert_eq!(status, 400);
+        for (recipients, thread_id, reason) in [
+            (
+                json!(["BlueLake", "MissingAgent"]),
+                "br-123",
+                "Unknown recipient(s): MissingAgent",
+            ),
+            (
+                json!(["BlueLake", "RedFox"]),
+                "br-123",
+                "cannot receive messages: RedFox",
+            ),
+            // A reply would strip the space and land in another thread.
+            (json!(["BlueLake"]), "br 123", "Invalid thread_id"),
+            (json!(["BlueLake"]), "424242", "reserved for reply-seeded"),
+        ] {
+            let mut body = valid_body(recipients);
+            body["thread_id"] = json!(thread_id);
+            let (status, payload) =
+                handle_overseer_send(&cx, &pool, &config, &project.slug, &body.to_string())
+                    .expect_err("the message is refused");
+            assert_eq!(status, 400, "{payload}");
+            assert!(payload.contains(reason), "unexpected payload: {payload}");
+        }
         assert!(
-            payload.contains("Unknown recipient(s): MissingAgent"),
-            "unexpected payload: {payload}"
+            matches!(
+                block_on(queries::get_agent(
+                    &cx,
+                    &pool,
+                    project_id,
+                    OVERSEER_AGENT_NAME
+                )),
+                Outcome::Err(mcp_agent_mail_db::DbError::NotFound { .. })
+            ),
+            "a refused message registers no sender"
         );
+        assert!(!config.notifications_signals_dir.exists());
+    }
+
+    /// Every file below `root`.
+    fn files_below(root: &Path) -> Vec<String> {
+        let (mut files, mut pending) = (Vec::new(), vec![root.to_path_buf()]);
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read archive directory") {
+                let path = entry.expect("archive entry").path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    files.push(path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        files
     }
 
     #[test]
@@ -7999,11 +8205,13 @@ mod overseer_form_validation_tests {
             None,
         )));
 
-        let mut body = valid_body(json!(["BlueLake", "GreenCastle"]));
+        // The registered spelling is what the archive and the reply use.
+        let mut body = valid_body(json!(["bluelake", "GreenCastle"]));
         body["subject"] = json!("Human override");
         body["body_md"] = json!("Pause and inspect the failing deployment.");
         body["reason"] = json!("deployment rollback");
-        let payload = handle_overseer_send(&cx, &pool, &project.slug, &body.to_string())
+        let config = overseer_config(&pool);
+        let payload = handle_overseer_send(&cx, &pool, &config, &project.slug, &body.to_string())
             .expect("overseer send should succeed")
             .expect("route should return json");
         let parsed: serde_json::Value =
@@ -8043,5 +8251,37 @@ mod overseer_form_validation_tests {
             blue.id, green.id,
             "test setup should use distinct recipients"
         );
+
+        storage::wbq_flush();
+        assert!(storage::archive_backlog_flush_blocking(
+            Duration::from_secs(20)
+        ));
+        let files = files_below(&config.storage_root.join("projects").join(&project.slug));
+        assert!(
+            files
+                .iter()
+                .any(|file| file.ends_with("agents/HumanOverseer/profile.json")),
+            "{files:?}"
+        );
+        let copy = format!("__{message_id}.md");
+        for place in [
+            "/messages/",
+            "/agents/BlueLake/inbox/",
+            "/agents/GreenCastle/inbox/",
+        ] {
+            assert!(
+                files
+                    .iter()
+                    .any(|file| file.contains(place) && file.ends_with(&copy)),
+                "no archived copy in {place}: {files:?}"
+            );
+        }
+        let signals = files_below(&config.notifications_signals_dir);
+        for name in ["BlueLake.signal", "GreenCastle.signal"] {
+            assert!(
+                signals.iter().any(|file| file.ends_with(name)),
+                "{signals:?}"
+            );
+        }
     }
 }
