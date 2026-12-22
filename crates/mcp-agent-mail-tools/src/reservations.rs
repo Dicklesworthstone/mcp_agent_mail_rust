@@ -393,7 +393,7 @@ fn dispatch_reservation_archive_write_inner(
         // the disk-critical skip above.
         mcp_agent_mail_storage::DirectArchiveWrite::Failed(error) => {
             let failure = ReservationArchivePublicationError::WriteFailed(error.to_string());
-            if reservation_op_is_terminal_release(&op) {
+            if reservation_op_may_be_queued(&op) {
                 tracing::warn!(
                     error = %error,
                     "{context}; synchronous release-artifact write failed; enqueueing for background retry"
@@ -403,8 +403,9 @@ fn dispatch_reservation_archive_write_inner(
                 tracing::warn!(
                     error = %error,
                     "{context}; synchronous reservation archive write failed; \
-                     leaving the artifact to reconcile-on-read (a queued stale-active \
-                     rewrite could shadow a newer release)"
+                     leaving the artifact to reconcile-on-read (a queued write could \
+                     shadow a newer release, or lacks the database generation it is \
+                     published under)"
                 );
             }
             Err(failure)
@@ -420,8 +421,8 @@ fn dispatch_reservation_archive_write_cancellable(
     dispatch_reservation_archive_write_inner(op, context, Some(ctx))
 }
 
-/// Is every record in this archive op a TERMINAL release artifact (`released_ts`
-/// present and non-null)?
+/// Is every record in this archive op a TERMINAL release artifact
+/// (`released_ts` present and non-null) that storage can still publish later?
 ///
 /// Terminal release artifacts are safe to re-emit from the write-behind queue at
 /// any later time: `file_reservations.id` is `INTEGER PRIMARY KEY AUTOINCREMENT`
@@ -429,7 +430,12 @@ fn dispatch_reservation_archive_write_cancellable(
 /// make a queued release stale. Any op carrying
 /// an ACTIVE record (grant/renew/reconcile heals) is NOT safe to queue after a
 /// failed direct write — see `dispatch_reservation_archive_write_inner`.
-fn reservation_op_is_terminal_release(op: &mcp_agent_mail_storage::WriteOp) -> bool {
+///
+/// Storage refuses a revisioned record without its database generation for
+/// good. Queued, that one refusal is an unverifiable lost write, and the server
+/// turns away all mail until it is restarted (br-x6ufn). The reconcile pass
+/// writes the artifact from the database instead.
+fn reservation_op_may_be_queued(op: &mcp_agent_mail_storage::WriteOp) -> bool {
     match op {
         mcp_agent_mail_storage::WriteOp::FileReservation { reservations, .. } => {
             !reservations.is_empty()
@@ -437,6 +443,11 @@ fn reservation_op_is_terminal_release(op: &mcp_agent_mail_storage::WriteOp) -> b
                     record
                         .get("released_ts")
                         .is_some_and(|value| !value.is_null())
+                        && (record.get("db_generation").is_some()
+                            || record
+                                .get("revision")
+                                .and_then(Value::as_i64)
+                                .is_none_or(|revision| revision <= 0))
                 })
         }
         _ => false,
@@ -510,8 +521,10 @@ fn stamp_db_generation(value: &mut Value, db_generation: Option<&str>) {
 }
 
 /// Best-effort read of this database's generation token for stamping reservation
-/// archive artifacts. Returns `None` (legacy naming) on any error — a missing
-/// generation must never fail a reservation mutation.
+/// archive artifacts. Returns `None` on any error, cancellation included — a
+/// missing generation must never fail a reservation mutation. A release reads it
+/// before its transaction: that can commit after the request was cancelled, and
+/// the archive accepts no release without its generation (br-x6ufn).
 async fn fetch_db_generation(ctx: &McpContext, pool: &mcp_agent_mail_db::DbPool) -> Option<String> {
     match mcp_agent_mail_db::queries::db_generation_id(ctx.cx(), pool).await {
         asupersync::Outcome::Ok(value) => value,
@@ -1521,6 +1534,7 @@ pub async fn release_reservations_for_inactive_agent(
     #[cfg(test)]
     tests::after_automatic_release_snapshot().await;
     ensure_request_live(ctx)?;
+    let db_generation = fetch_db_generation(ctx, &pool).await;
     // Bind the writer to this exact target and the original inference cutoff.
     // The durable heartbeat alone can predate an imported grant.
     let released_ids = db_outcome_to_mcp_result(
@@ -1542,7 +1556,6 @@ pub async fn release_reservations_for_inactive_agent(
     let released_rows = db_outcome_to_mcp_result(
         queries::get_reservations_by_ids(ctx.cx(), &pool, &released_ids).await,
     )?;
-    let db_generation = fetch_db_generation(ctx, &pool).await;
     dispatch_release_archive_write(
         ctx,
         &project,
@@ -1671,6 +1684,7 @@ async fn replay_single_release_intent(
         None
     };
     ensure_request_live(ctx).map_err(release_intent_replay_error)?;
+    let db_generation = fetch_db_generation(ctx, pool).await;
 
     // A durable release expresses the leases held when it was queued, not a
     // standing instruction to release this agent's future work. Enforce its
@@ -1700,7 +1714,6 @@ async fn replay_single_release_intent(
         }
     };
     ensure_request_live(ctx).map_err(release_intent_replay_error)?;
-    let db_generation = fetch_db_generation(ctx, pool).await;
     dispatch_release_archive_write(
         ctx,
         &project,
@@ -3277,6 +3290,7 @@ pub async fn release_file_reservations(
     } else {
         None
     };
+    let db_generation = fetch_db_generation(ctx, &pool).await;
 
     // Perform the DB release (returns the actual updated rows)
     let released_rows = match mcp_agent_mail_db::queries::release_reservations(
@@ -3305,8 +3319,10 @@ pub async fn release_file_reservations(
         other => db_outcome_to_mcp_result(other)?,
     };
 
+    #[cfg(test)]
+    tests::after_release_commit().await;
+
     // Update archive artifacts for the released items
-    let db_generation = fetch_db_generation(ctx, &pool).await;
     dispatch_release_archive_write(
         ctx,
         &project,
@@ -3782,6 +3798,7 @@ pub async fn force_release_file_reservation(
     #[cfg(test)]
     tests::after_force_release_activity().await;
     ensure_request_live(ctx)?;
+    let db_generation = fetch_db_generation(ctx, &pool).await;
     let released_count = if is_expired {
         db_outcome_to_mcp_result(
             mcp_agent_mail_db::queries::force_release_reservation(
@@ -3851,7 +3868,6 @@ pub async fn force_release_file_reservation(
     let released_iso = micros_to_iso(released_ts);
 
     if released_count > 0 {
-        let db_generation = fetch_db_generation(ctx, &pool).await;
         let res_json = released_reservation_artifact_json(
             &project.human_key,
             &holder_agent_name,
@@ -4258,6 +4274,8 @@ mod tests {
             const { std::cell::RefCell::new(None) };
         static AFTER_AUTOMATIC_RELEASE_SNAPSHOT: std::cell::RefCell<Option<ReservationInterleaving>> =
             const { std::cell::RefCell::new(None) };
+        static AFTER_RELEASE_COMMIT: std::cell::RefCell<Option<ReservationInterleaving>> =
+            const { std::cell::RefCell::new(None) };
     }
 
     pub(super) async fn after_reservation_precheck() {
@@ -4276,6 +4294,13 @@ mod tests {
 
     pub(super) async fn after_automatic_release_snapshot() {
         let action = AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(Option::take);
+        if let Some(action) = action {
+            action.await;
+        }
+    }
+
+    pub(super) async fn after_release_commit() {
+        let action = AFTER_RELEASE_COMMIT.with_borrow_mut(Option::take);
         if let Some(action) = action {
             action.await;
         }
@@ -4451,6 +4476,7 @@ mod tests {
                         AFTER_RESERVATION_CONFLICT.with_borrow_mut(|hook| *hook = None);
                         AFTER_FORCE_RELEASE_ACTIVITY.with_borrow_mut(|hook| *hook = None);
                         AFTER_AUTOMATIC_RELEASE_SNAPSHOT.with_borrow_mut(|hook| *hook = None);
+                        AFTER_RELEASE_COMMIT.with_borrow_mut(|hook| *hook = None);
                     }
                 }
                 let _clear_hooks = ClearHooks;
@@ -6404,11 +6430,12 @@ mod tests {
     }
 
     #[test]
-    fn terminal_release_classifier_gates_the_queued_fallback() {
+    fn only_publishable_terminal_releases_may_be_queued() {
         // Only ops whose EVERY record is a terminal release (released_ts present,
         // non-null) may fall back to the write-behind queue after a failed direct
         // write: a queued ACTIVE record drained later would resurrect a
-        // stale-active artifact over a newer direct-written release.
+        // stale-active artifact over a newer direct-written release. A revision
+        // without its database generation is refused by storage for good.
         let fr_op = |records: Vec<Value>| mcp_agent_mail_storage::WriteOp::FileReservation {
             project_slug: "proj".to_string(),
             config: Config::get(),
@@ -6417,22 +6444,85 @@ mod tests {
         let active = json!({"id": 1, "agent": "GreenCastle", "path_pattern": "src/**"});
         let active_null_release = json!({"id": 1, "released_ts": null});
         let released = json!({"id": 1, "released_ts": "2026-07-05T00:00:00.000000Z"});
+        let with = |revision: i64, generation: Option<&str>| {
+            let mut record = released.clone();
+            record["revision"] = json!(revision);
+            stamp_db_generation(&mut record, generation);
+            record
+        };
 
-        assert!(reservation_op_is_terminal_release(&fr_op(vec![
-            released.clone()
+        assert!(reservation_op_may_be_queued(&fr_op(vec![released.clone()])));
+        assert!(reservation_op_may_be_queued(&fr_op(vec![with(0, None)])));
+        assert!(reservation_op_may_be_queued(&fr_op(vec![with(
+            1,
+            Some("ab12")
+        )])));
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![with(1, None)])));
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![
+            with(1, Some("ab12")),
+            with(1, None)
         ])));
-        assert!(!reservation_op_is_terminal_release(&fr_op(vec![
-            active.clone()
-        ])));
-        assert!(!reservation_op_is_terminal_release(&fr_op(vec![
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![active.clone()])));
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![
             active_null_release
         ])));
         // A mixed batch carries an active record -> not safe to queue.
-        assert!(!reservation_op_is_terminal_release(&fr_op(vec![
+        assert!(!reservation_op_may_be_queued(&fr_op(vec![
             released, active
         ])));
         // An empty op has nothing terminal about it.
-        assert!(!reservation_op_is_terminal_release(&fr_op(Vec::new())));
+        assert!(!reservation_op_may_be_queued(&fr_op(Vec::new())));
+    }
+
+    #[test]
+    fn a_release_that_outlives_its_request_reaches_the_archive() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let project_key = format!("/tmp/release-outlives-request-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let agent =
+                    register_agent(&cx, &pool, project.id.expect("project id"), "GreenCastle")
+                        .await;
+                let ctx = McpContext::new(cx.clone(), 1);
+                let granted =
+                    keyed_reservation_response(&ctx, &project_key, &agent.name, &["held.rs"], None)
+                        .await;
+                let id = granted["granted"][0]["id"].as_i64().expect("lease id");
+                let generation = fetch_db_generation(&ctx, &pool).await.expect("generation");
+
+                let request = Cx::for_testing();
+                let cancelled = request.clone();
+                AFTER_RELEASE_COMMIT.with_borrow_mut(|hook| {
+                    *hook = Some(Box::pin(
+                        async move { cancelled.set_cancel_requested(true) },
+                    ));
+                });
+                let _ = release_file_reservations(
+                    &McpContext::new(request, 2),
+                    project_key,
+                    agent.name.clone(),
+                    None,
+                    Some(vec![id]),
+                )
+                .await;
+                assert!(AFTER_RELEASE_COMMIT.with_borrow(Option::is_none));
+
+                mcp_agent_mail_storage::wbq_flush();
+                assert!(!mcp_agent_mail_storage::durability_degraded());
+                let path = Config::get()
+                    .storage_root
+                    .join("projects")
+                    .join(&project.slug)
+                    .join("file_reservations")
+                    .join(format!("id-{id}-g{generation}.json"));
+                let artifact: Value =
+                    serde_json::from_slice(&std::fs::read(path).expect("release artifact"))
+                        .expect("artifact JSON");
+                assert_eq!(artifact["id"], id);
+                assert!(artifact["released_ts"].is_string(), "{artifact}");
+            });
+        });
     }
 
     #[test]

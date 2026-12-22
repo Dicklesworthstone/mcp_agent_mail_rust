@@ -9605,7 +9605,10 @@ fn execute_atc_advisory_effect(
                 Some(effect.trace_id.clone()),
                 None,
                 Some(false),
-                Some(false),
+                // Follow the operator's contact setting, as ordinary senders
+                // do. No agent has a reason to approve ATC beforehand, so
+                // `Some(false)` had every deadlock notice refused.
+                None,
                 None,
                 None, // idempotency_key
             )
@@ -10151,6 +10154,15 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
             }
             let execution =
                 atc_execution_snapshot(now_micros, &effect, executor_mode.as_str(), &status);
+            if execution.status == "failed" {
+                tracing::warn!(
+                    effect_kind = %execution.kind,
+                    agent = %execution.agent,
+                    project = execution.project_key.as_deref().unwrap_or("-"),
+                    detail = execution.status_detail.as_deref().unwrap_or("-"),
+                    "ATC could not carry out an action"
+                );
+            }
             record_atc_operator_execution(
                 &mut recent_executions,
                 &mut recent_actions,
@@ -28031,6 +28043,67 @@ first body
             execute_atc_effect(None, AtcExecutorMode::Live, &mut ensured_projects, &effect),
             "failed:executor_unavailable"
         );
+    }
+
+    #[test]
+    fn live_deadlock_notice_reaches_agents_that_never_approved_atc() {
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            assert!(mcp_agent_mail_core::Config::get().contact_enforcement_enabled);
+            crate::tui_screens::seed_operator_test_project(project_key, &["GreenStone", "RedFox"]);
+            let ctx = crate::tui_screens::operator_tool_context();
+            for (agent, policy) in [("GreenStone", "auto"), ("RedFox", "block_all")] {
+                block_on(mcp_agent_mail_tools::set_contact_policy(
+                    &ctx,
+                    project_key.to_string(),
+                    agent.to_string(),
+                    policy.to_string(),
+                ))
+                .expect("set_contact_policy");
+            }
+            let runtime = RuntimeBuilder::current_thread()
+                .build()
+                .expect("ATC executor runtime");
+            let mut ensured_projects = AtcExecutorProjectCache::default();
+            let mut deliver = |mode: AtcExecutorMode, agent: &str| {
+                let mut effect = sample_probe_effect();
+                effect.kind = "send_advisory".to_string();
+                effect.category = "conflict".to_string();
+                effect.agent = agent.to_string();
+                effect.project_key = Some(project_key.to_string());
+                effect.message = Some("[ATC] Deadlock: GreenStone and RedFox".to_string());
+                effect.semantics =
+                    sample_effect_semantics("deadlock_remediation", agent, Some(project_key));
+                execute_atc_effect(Some(&runtime), mode, &mut ensured_projects, &effect)
+            };
+
+            assert_eq!(
+                deliver(AtcExecutorMode::Shadow, "GreenStone"),
+                "suppressed:executor_mode_shadow"
+            );
+            assert_eq!(deliver(AtcExecutorMode::Live, "GreenStone"), "executed");
+            let refused = deliver(AtcExecutorMode::Live, "RedFox");
+            assert!(
+                refused.starts_with("failed:"),
+                "an agent that blocks everyone blocks ATC too: {refused}"
+            );
+
+            let notified: Vec<String> = crate::tui_screens::with_operator_test_conn(|conn| {
+                conn.query_sync(
+                    "SELECT r.name AS name FROM messages m \
+                     JOIN agents s ON s.id = m.sender_id \
+                     JOIN message_recipients mr ON mr.message_id = m.id \
+                     JOIN agents r ON r.id = mr.agent_id \
+                     WHERE s.name = 'AirTrafficControl' \
+                       AND m.subject LIKE '[ATC] deadlock remediation%'",
+                    &[],
+                )
+                .expect("read delivered notices")
+                .iter()
+                .map(|row| row.get_named::<String>("name").expect("recipient name"))
+                .collect()
+            });
+            assert_eq!(notified, ["GreenStone"]);
+        });
     }
 
     #[test]

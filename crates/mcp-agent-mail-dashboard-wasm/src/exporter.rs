@@ -1310,7 +1310,11 @@ mod tests {
         drop(decoy_writer);
 
         let uri_shaped_tmpdir = dir.path().join("file:decoy?mode=ro#");
-        std::fs::create_dir(&uri_shaped_tmpdir).expect("create URI-shaped temp root");
+        // The exporter refuses a group-writable temp root, which is what umask
+        // 002 would create here.
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700)
+            .create(&uri_shaped_tmpdir)
+            .expect("create URI-shaped temp root");
         let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
             .arg("--exact")
             .arg(

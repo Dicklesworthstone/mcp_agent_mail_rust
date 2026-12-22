@@ -1197,9 +1197,19 @@ mod tests {
             );
         });
         assert_eq!(cursors.acknowledgements.after, Some(after));
+        // Admission reads every record twice: once for candidates, once for
+        // terminal markers. 257 records at 256 per poll therefore need a third
+        // poll, and the candidate found by the first must not be used before it.
         let second = readers.poll(&config, &stop, now + SCAN_INTERVAL);
-        assert!(second.needs_db());
-        assert_eq!(second.acknowledgements.unwrap().unwrap().len(), 1);
+        assert!(second.acknowledgements.as_ref().unwrap().is_none());
+        assert!(
+            !second.needs_db(),
+            "an unvalidated candidate is not an admitted snapshot"
+        );
+        assert_eq!(readers.next_delay(now + SCAN_INTERVAL), SCAN_INTERVAL);
+        let third = readers.poll(&config, &stop, now + 2 * SCAN_INTERVAL);
+        assert!(third.needs_db());
+        assert_eq!(third.acknowledgements.unwrap().unwrap().len(), 1);
         assert_eq!(std::fs::read(path).unwrap(), before);
     }
 

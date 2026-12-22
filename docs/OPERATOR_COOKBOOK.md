@@ -845,7 +845,32 @@ a bundle directory, not an archive: to check what you will ship, run
 the unpacked directory. It hashes every file the export wrote against the
 manifest (`Files valid`), so with a signature the whole bundle is covered; the
 hosting config the deploy wizard rewrites per provider (`_headers`,
-`_redirects`, `.nojekyll`) is left out.
+`_redirects`, `.nojekyll`) is left out, and a file added to the directory later
+is not flagged. Pass `--public-key` with the publisher's key: without it, a
+signature only shows that the bundle matches the key it carries.
+
+**What a reader can see:** `--scrub-preset` decides, and the default is
+`standard`.
+
+| | `standard` | `strict` | `archive` |
+|---|---|---|---|
+| Subject, thread ID, topic, agent names, programs and task descriptions | Yes | Yes | Yes |
+| Message bodies and attachments | Yes | No | Yes |
+| To and Cc recipients | Yes | No | Yes |
+| Bcc recipients | No | No | Yes |
+| Read and acknowledgement times, reservations, contact links | No | No | Yes |
+| Project paths and recognized credentials in text | Redacted | Redacted | Yes |
+
+Credentials are found by pattern, and the contents of an attached file are not
+scanned, so review a `standard` export before you publish it. Every preset keeps
+the project's slug, which is usually its path with hyphens
+(`home-alice-clients-acme`), so directory names can still be read from it.
+`archive` is for your own backups.
+
+`am share static-export --output DIR --project "$PROJECT"` writes plain web
+pages for a static host instead of a bundle. It takes the same `--scrub-preset`
+with the same default, and unlike `am share export` it can run while the server
+is up. Its Attachments page names each attached file but does not include it.
 
 **Troubleshooting:** If you need a different scrub profile or chunking behavior,
 add the relevant `am share export` flags explicitly. Use a real Age recipient

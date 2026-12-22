@@ -6240,25 +6240,43 @@ fn queued_ack_intent_response(
     .map_err(|e| McpError::new(McpErrorCode::InternalError, format!("JSON error: {e}")))
 }
 
+/// What a failed replay means for the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AckReplayRetry {
+    /// The intent can never succeed (e.g. the message no longer exists), so it
+    /// is abandoned rather than retried forever.
+    Never,
+    /// The intent stays queued. The cause may be its own.
+    Later,
+    /// The intent stays queued, and the next one would wait just as long for
+    /// the same recovery lock or connection.
+    StoreBusy,
+}
+
 /// Identity lookup cancellation is not evidence that an accepted intent is
 /// permanently invalid. Keep this replay policy separate from foreground
 /// admission: a cancelled request must never enqueue a new acknowledgement.
-fn ack_intent_replay_error(error: McpError) -> (String, bool) {
-    let retryable =
-        error.code == McpErrorCode::RequestCancelled || mcp_error_supports_ack_intent(&error);
-    (error.to_string(), retryable)
+fn ack_intent_replay_error(error: McpError) -> (String, AckReplayRetry) {
+    let retry = if matches!(
+        crate::tool_error_code(&error),
+        Some("RESOURCE_BUSY" | "DATABASE_POOL_EXHAUSTED")
+    ) {
+        AckReplayRetry::StoreBusy
+    } else if error.code == McpErrorCode::RequestCancelled || mcp_error_supports_ack_intent(&error)
+    {
+        AckReplayRetry::Later
+    } else {
+        AckReplayRetry::Never
+    };
+    (error.to_string(), retry)
 }
 
 /// Replay a single queued ack intent against the now-reachable DB.
-///
-/// Returns `Err((detail, retryable))` where `retryable == false` marks the
-/// intent permanently un-replayable (e.g. the message no longer exists) so it
-/// is abandoned rather than retried forever.
 async fn replay_single_ack_intent(
     ctx: &McpContext,
     pool: &mcp_agent_mail_db::DbPool,
     intent: &crate::degraded_intents::QueuedAckIntent,
-) -> Result<(), (String, bool)> {
+) -> Result<(), (String, AckReplayRetry)> {
     ensure_request_live(ctx).map_err(ack_intent_replay_error)?;
     // Replay may acknowledge only an existing mailbox. A queued absolute key
     // is not permission to recreate a project removed since the outage.
@@ -6309,18 +6327,58 @@ async fn replay_single_ack_intent(
         ) => Ok(()),
         Outcome::Ok(mcp_agent_mail_db::IdempotentOutcome::Conflict(_)) => Err((
             "IDEMPOTENCY_KEY_CONFLICT: the original acknowledgement stands".to_string(),
-            false,
+            AckReplayRetry::Never,
         )),
         Outcome::Err(error) => {
-            let retryable = db_error_supports_ack_intent(&error);
-            Err((error.to_string(), retryable))
+            let retry = match &error {
+                DbError::ResourceBusy(_) | DbError::PoolExhausted { .. } => {
+                    AckReplayRetry::StoreBusy
+                }
+                error if db_error_supports_ack_intent(error) => AckReplayRetry::Later,
+                _ => AckReplayRetry::Never,
+            };
+            Err((error.to_string(), retry))
         }
-        Outcome::Cancelled(_) => Err(("ack replay cancelled".to_string(), true)),
-        Outcome::Panicked(_) => Err(("ack replay panicked".to_string(), true)),
+        Outcome::Cancelled(_) => Err(("ack replay cancelled".to_string(), AckReplayRetry::Later)),
+        Outcome::Panicked(_) => Err(("ack replay panicked".to_string(), AckReplayRetry::Later)),
+    }
+}
+
+/// The mailboxes whose queued acknowledgements a request of this process is
+/// replaying now.
+static ACK_REPLAYS: std::sync::Mutex<std::collections::BTreeSet<std::path::PathBuf>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// The sole right to replay one mailbox's queue, until dropped.
+struct AckReplayTurn(std::path::PathBuf);
+
+impl AckReplayTurn {
+    /// `None` while another request of this process holds it.
+    fn take(storage_root: &Path) -> Option<Self> {
+        let added = ACK_REPLAYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(storage_root.to_path_buf());
+        added.then(|| Self(storage_root.to_path_buf()))
+    }
+}
+
+impl Drop for AckReplayTurn {
+    fn drop(&mut self) {
+        ACK_REPLAYS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
 /// Replay every queued ack intent (best-effort) now that the DB is reachable.
+///
+/// The caller's own acknowledgement has already succeeded, so this must not
+/// hold it up: one request replays at a time, and it stops as soon as a shared
+/// resource is busy. Otherwise a few intents queued behind the recovery lock
+/// make every later acknowledgement wait for that lock once per intent, which
+/// under 60 agents took up to 27 s (br-kp1in.13).
 async fn replay_queued_ack_intents(
     ctx: &McpContext,
     pool: &mcp_agent_mail_db::DbPool,
@@ -6329,6 +6387,9 @@ async fn replay_queued_ack_intents(
     if ensure_request_live(ctx).is_err() {
         return;
     }
+    let Some(_turn) = AckReplayTurn::take(&config.storage_root) else {
+        return;
+    };
     let intents = match crate::degraded_intents::read_queued_ack_intents(config) {
         Ok(intents) => intents,
         Err(error) => {
@@ -6358,7 +6419,8 @@ async fn replay_queued_ack_intents(
                     None,
                 );
             }
-            Err((detail, retryable)) => {
+            Err((detail, retry)) => {
+                let retryable = retry != AckReplayRetry::Never;
                 let status = if retryable {
                     crate::degraded_intents::REPLAY_STATUS_FAILED
                 } else {
@@ -6377,6 +6439,9 @@ async fn replay_queued_ack_intents(
                     error = %detail,
                     "queued ack intent replay failed"
                 );
+                if retry == AckReplayRetry::StoreBusy {
+                    break;
+                }
             }
         }
     }
@@ -12201,9 +12266,125 @@ mod tests {
     fn ack_replay_cancellation_does_not_change_foreground_queue_policy() {
         let cancelled = McpError::request_cancelled();
         assert!(!mcp_error_supports_ack_intent(&cancelled));
-        assert!(ack_intent_replay_error(cancelled).1);
+        assert_eq!(ack_intent_replay_error(cancelled).1, AckReplayRetry::Later);
         let missing = db_error_to_mcp_error(DbError::not_found("Agent", "missing"));
-        assert!(!ack_intent_replay_error(missing).1);
+        assert_eq!(ack_intent_replay_error(missing).1, AckReplayRetry::Never);
+        let busy = db_error_to_mcp_error(DbError::ResourceBusy("recovery lock".into()));
+        assert_eq!(ack_intent_replay_error(busy).1, AckReplayRetry::StoreBusy);
+    }
+
+    /// Two acknowledgements are queued. While the recovery lock is held, a
+    /// replay waits for it once rather than once per intent, and a replay that
+    /// finds another one running does not repeat its work.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn ack_replay_waits_once_for_a_busy_store_and_never_runs_twice_at_once() {
+        use std::task::{Context, Poll, Waker};
+
+        with_messaging_mailbox(
+            &[("DATABASE_POOL_SIZE", "1"), ("DATABASE_MAX_OVERFLOW", "0")],
+            |mailbox| {
+                let runtime = RuntimeBuilder::current_thread().build().expect("runtime");
+                runtime.block_on(async {
+                    let cx = Cx::current().expect("runtime installs test context");
+                    let pool = get_db_pool().expect("live mailbox pool");
+                    let config = Config::get();
+                    let project = ensure_project_row(&cx, &pool, "/ack-replay-busy-store").await;
+                    let project_id = project.id.unwrap();
+                    let sender = register_agent_row(&cx, &pool, project_id, "RedPeak").await;
+                    let recipient = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                    let recipient_id = recipient.id.unwrap();
+                    for _ in 0..2 {
+                        let message_id = create_ack_test_message(
+                            &cx,
+                            &pool,
+                            project_id,
+                            sender.id.unwrap(),
+                            &[(recipient_id, "to")],
+                        )
+                        .await;
+                        crate::degraded_intents::append_ack_intent(
+                            &config,
+                            &project.human_key,
+                            &recipient.name,
+                            message_id,
+                            "acknowledge_message",
+                            "recovery lock busy",
+                            None,
+                        )
+                        .expect("queue acknowledgement");
+                    }
+                    let queued = || crate::degraded_intents::read_queued_ack_intents(&config);
+                    let pending = queued().unwrap();
+                    assert_eq!(pending.len(), 2);
+                    let markers = || {
+                        let log = crate::degraded_intents::log_path(
+                            &config,
+                            crate::degraded_intents::ACK_INTENT_LOG_FILE,
+                        );
+                        std::fs::read_to_string(log)
+                            .unwrap()
+                            .lines()
+                            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+                            .filter(|record| {
+                                record["kind"] == crate::degraded_intents::ACK_INTENT_REPLAY_KIND
+                            })
+                            .map(|record| record["status"].as_str().unwrap().to_string())
+                            .collect::<Vec<_>>()
+                    };
+                    let ctx = McpContext::new(cx.clone(), 1);
+
+                    let lock = std::fs::File::open(
+                        mailbox.storage_root.join("recovery-state/.state.lock"),
+                    )
+                    .expect("recovery state lock");
+                    fs2::FileExt::try_lock_exclusive(&lock).expect("hold the recovery state lock");
+                    replay_queued_ack_intents(&ctx, &pool, &config).await;
+                    assert_eq!(
+                        markers(),
+                        [crate::degraded_intents::REPLAY_STATUS_FAILED],
+                        "the second intent must not wait for the same lock"
+                    );
+                    assert_eq!(queued().unwrap(), pending);
+                    drop(lock);
+
+                    // Make the first replay wait for the only connection, at
+                    // the identity lookup that precedes its first intent.
+                    mcp_agent_mail_db::cache::read_cache()
+                        .invalidate_scope(&pool.sqlite_identity_key());
+                    let held = pool.acquire(&cx).await.into_result().unwrap();
+                    let mut first = std::pin::pin!(replay_queued_ack_intents(&ctx, &pool, &config));
+                    let mut context = Context::from_waker(Waker::noop());
+                    assert!(matches!(first.as_mut().poll(&mut context), Poll::Pending));
+                    let mut second =
+                        std::pin::pin!(replay_queued_ack_intents(&ctx, &pool, &config));
+                    assert!(
+                        matches!(second.as_mut().poll(&mut context), Poll::Ready(())),
+                        "a second replay must leave the queue to the first"
+                    );
+                    assert_eq!(queued().unwrap(), pending);
+                    drop(held);
+                    first.await;
+
+                    assert_eq!(
+                        markers(),
+                        [
+                            crate::degraded_intents::REPLAY_STATUS_FAILED,
+                            crate::degraded_intents::REPLAY_STATUS_REPLAYED,
+                            crate::degraded_intents::REPLAY_STATUS_REPLAYED,
+                        ]
+                    );
+                    assert_eq!(queued().unwrap(), []);
+                    let inbox =
+                        queries::fetch_inbox(&cx, &pool, project_id, recipient_id, false, None, 10)
+                            .await
+                            .into_result()
+                            .unwrap();
+                    assert_eq!(inbox.len(), 2);
+                    assert!(inbox.iter().all(|row| row.ack_ts.is_some()));
+                });
+            },
+        );
     }
 
     #[test]

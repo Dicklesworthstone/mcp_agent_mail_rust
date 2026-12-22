@@ -15555,7 +15555,9 @@ mod alien_enhancement_tests {
         assert_eq!(status["write_mode"], "off");
         assert_eq!(status["effective_mode"], "off");
         assert_eq!(status["active"], false);
-        atc_note_reservation_granted("BlueFox", &[], false, "/second", 100);
+        // A grant is never an outcome (d06682b60), so only a release can show
+        // whether this mode recorded the observation.
+        atc_note_reservation_released("BlueFox", &[], "/second", 100);
         assert_eq!(
             atc_reservation_outcome_for_agent("BlueFox", "/second", 0),
             None
@@ -15576,16 +15578,22 @@ mod alien_enhancement_tests {
 
         config.atc_write_mode = AtcWriteMode::Live;
         crate::atc::init_global_atc(&config);
-        atc_note_reservation_granted("BlueFox", &[], false, "/second", 200);
+        atc_note_reservation_released("BlueFox", &[], "/second", 200);
         assert_eq!(
             atc_reservation_outcome_for_agent("BlueFox", "/second", 0),
-            Some(ReservationEventKind::Granted)
+            Some(ReservationEventKind::Released)
         );
         activate_kill_switch("suppress new observations").expect("stop live observation");
         atc_note_reservation_released("BlueFox", &[], "/second", 300);
         assert_eq!(
+            atc_reservation_outcome_for_agent("BlueFox", "/second", 201),
+            None,
+            "a stopped mailbox must not record the later release"
+        );
+        assert_eq!(
             atc_reservation_outcome_for_agent("BlueFox", "/second", 0),
-            Some(ReservationEventKind::Granted)
+            Some(ReservationEventKind::Released),
+            "the earlier release stays recorded"
         );
 
         config.atc_write_mode = AtcWriteMode::Shadow;

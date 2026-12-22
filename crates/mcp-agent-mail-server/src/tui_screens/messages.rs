@@ -1014,7 +1014,7 @@ impl ComposeFormState {
             submit_feedback: None,
         };
         if let Some(to) = prefill_to {
-            form.to_input.set_value(&to);
+            fill_input(&mut form.to_input, &to);
         }
         form.update_focus();
         form.refresh_suggestions();
@@ -1139,7 +1139,7 @@ impl ComposeFormState {
         } else {
             format!("{base}, {selected}")
         };
-        input.set_value(&next);
+        fill_input(input, &next);
         self.refresh_suggestions();
         true
     }
@@ -2315,7 +2315,7 @@ impl MessageBrowserScreen {
         let idx = index % QUERY_PRESETS.len();
         self.preset_index = idx;
         let preset = &QUERY_PRESETS[idx];
-        self.search_input.set_value(preset.query);
+        fill_input(&mut self.search_input, preset.query);
         self.search_dirty = true;
         self.search_debounce.clear();
     }
@@ -2381,8 +2381,8 @@ impl MessageBrowserScreen {
     }
 
     fn apply_preset_values(&mut self, values: &BTreeMap<String, String>) {
-        let query = values.get("query").cloned().unwrap_or_default();
-        self.search_input.set_value(&query);
+        let query = values.get("query").map_or("", String::as_str);
+        fill_input(&mut self.search_input, query);
         if let Some(raw_index) = values
             .get("preset_index")
             .and_then(|raw| raw.parse::<usize>().ok())
@@ -6498,6 +6498,13 @@ fn runtime_telemetry_line(state: &TuiSharedState) -> String {
 // Utility helpers
 // ──────────────────────────────────────────────────────────────────────
 
+/// Replace a field's text and leave the caret after it, ready to continue.
+/// `TextInput::set_value` keeps the old caret, so typing would land inside.
+fn fill_input(input: &mut TextInput, text: &str) {
+    input.clear();
+    input.insert_text(text);
+}
+
 fn split_recipient_prefix(input: &str) -> (usize, String) {
     let start = input.rfind(',').map_or(0, |idx| idx + 1);
     let prefix = input[start..].trim_start().to_string();
@@ -10591,6 +10598,10 @@ first body
         assert_ne!(form.suggestions, [] as [String; 0]);
         assert!(form.apply_suggestion());
         assert_eq!(form.to_input.value(), "BlueLake");
+        // The next keystroke continues after the accepted name.
+        form.to_input
+            .handle_event(&Event::Key(ftui::KeyEvent::new(KeyCode::Char(','))));
+        assert_eq!(form.to_input.value(), "BlueLake,");
     }
 
     // ── truncate_str UTF-8 safety ────────────────────────────────────

@@ -18,21 +18,18 @@
 #   H3 — after replay the intent disappears from `queued_intents[]`.
 #   H4 — under an unavailable mailbox `am robot status` reports a non-`ok`
 #        (degraded/recovering/error) health rather than lying that all is well.
+#   H1/H2/H3, once only (br-kp1in.148, lib/queued_work_once.py) — against a real
+#        server: queued sends, acknowledgements and lease releases happen once
+#        although answers are lost, clients and servers are killed between an
+#        effect and its record, and replays run at the same time.
 #
 # "Unavailable" mailbox: DATABASE_URL points at a path whose parent component is
 # a regular file, so the DB can never be opened/created — a clean, deterministic
 # failure that fails the verb closed without dragging in repair/reconstruct.
 #
 # SCOPED OUT (honest SKIPs):
-#   * The H1 release-intent + H3 ack-intent QUEUE paths trip only through the MCP
-#     server: the CLI `file_reservations release` / `mail ack` verbs use a direct
-#     sync-SQLite path, so there is no black-box CLI trigger for their queue
-#     write. Their on-disk schema + auto-replay + abandon-on-missing are covered,
-#     in-process, by DB-backed integration tests:
-#       mcp-agent-mail-tools  messaging::tests::replay_queued_ack_intent_acks_once_on_success
+#   * Abandoning an ack intent whose message is gone is covered in-process only:
 #       mcp-agent-mail-tools  messaging::tests::replay_abandons_ack_intent_for_missing_message
-#       mcp-agent-mail-tools  reservations::tests::replay_queued_release_intent_releases_once
-#       mcp-agent-mail-cli    robot::tests::build_queued_intents_surfaces_ack_and_send
 #   * `am doctor repair`/`reconstruct` are NOT invoked: under a live owner they
 #     broadcast a process-group signal that destabilises a non-interactive
 #     harness (br-mms51). `am mail send` / `am robot status` against an
@@ -270,10 +267,18 @@ fi
 export DATABASE_URL="${HEALTHY_DB}"
 
 # ---------------------------------------------------------------------------
-# Honest SKIPs — surfaces with no black-box CLI trigger.
+# H1/H2/H3: queued work happens once, whatever is lost on the way.
 # ---------------------------------------------------------------------------
-e2e_case_banner "H1/H3 release + ack queue paths — MCP-server-only trigger"
-e2e_skip "the H1 release-intent + H3 ack-intent QUEUE paths trip only through the MCP server (the CLI release/ack verbs use a direct sync-SQLite path); on-disk schema + auto-replay + abandon-on-missing are covered by DB-backed integration tests: tools messaging::tests::replay_queued_ack_intent_acks_once_on_success / replay_abandons_ack_intent_for_missing_message, tools reservations::tests::replay_queued_release_intent_releases_once, cli robot::tests::build_queued_intents_surfaces_ack_and_send"
+e2e_case_banner "H1/H2/H3: queued sends, acks and releases happen once across lost answers and kills"
+ONCE_DIR="${WORK}/once"
+if python3 "${SCRIPT_DIR}/lib/queued_work_once.py" "${AM_BIN}" "${ONCE_DIR}" \
+    >"${ART}/queued_work_once.log" 2>&1; then
+    e2e_pass "every queued action happened once ($(jq -r .passed "${ONCE_DIR}/out/report.json") checks)"
+else
+    e2e_fail "queued work was lost, repeated or misreported"
+    grep -a -E 'FAIL|Error|must be' "${ART}/queued_work_once.log" | head -20
+fi
+cp "${ONCE_DIR}/out/report.json" "${ART}/queued_work_once.json" 2>/dev/null || true
 
 e2e_case_banner "Unified replay-intents --dry-run + cancellation — partially implemented"
 e2e_skip "no unified 'am replay-intents --dry-run' surface yet: ack & release auto-replay on the next successful call and still have no cancel verb; queued SENDS now have an explicit audited cancel — 'am mail discard-queued --artifact <p> --reason <why>' writes a terminal .discarded.json receipt and retires the intent (GH#306, unit-covered by cli mail_server_cli_bridge_tests::discard_* and robot::tests::scan_pending_sends_skips_discarded_artifacts_and_offers_a_discard_command); would-replay/no-op preview remains a future N-track surface"

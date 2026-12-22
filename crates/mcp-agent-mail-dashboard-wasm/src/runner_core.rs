@@ -780,7 +780,7 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_p_opens_browser_search_even_from_dashboard_text_mode() {
+    fn ctrl_p_waits_for_dashboard_text_entry_to_end_like_the_native_shell() {
         let mut runner = loaded_runner(120, 36);
         runner.init();
         assert!(runner.push_encoded_input(
@@ -793,7 +793,15 @@ mod tests {
             r#"{"kind":"key","phase":"down","key":"p","code":"KeyP","mods":4,"repeat":false}"#,
         ));
         let _ = runner.step();
+        assert_eq!(runner.status().active_screen, "dashboard");
 
+        for input in [
+            r#"{"kind":"key","phase":"down","key":"Escape","code":"Escape","mods":0,"repeat":false}"#,
+            r#"{"kind":"key","phase":"down","key":"p","code":"KeyP","mods":4,"repeat":false}"#,
+        ] {
+            assert!(runner.push_encoded_input(input));
+            let _ = runner.step();
+        }
         assert_eq!(runner.status().active_screen, "search");
         assert_eq!(runner.status().last_deep_link.as_deref(), Some("search:"));
     }

@@ -2029,20 +2029,27 @@ mod tests {
             .storage_root
             .join("projects")
             .join("cleanup-recovery");
-        let agent = project.join("agents").join("Alice");
         let messages = project.join("messages").join("2026").join("10");
-        std::fs::create_dir_all(&agent).unwrap();
         std::fs::create_dir_all(&messages).unwrap();
         std::fs::write(
             project.join("project.json"),
             r#"{"slug":"cleanup-recovery","human_key":"/cleanup-recovery"}"#,
         )
         .unwrap();
-        std::fs::write(
-            agent.join("profile.json"),
-            r#"{"name":"Alice","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}"#,
-        )
-        .unwrap();
+        // Registration archives a profile for every agent, recipients included.
+        // A rebuild without Bob's is incomplete, and only an operator may
+        // accept that.
+        for name in ["Alice", "Bob"] {
+            let agent = project.join("agents").join(name);
+            std::fs::create_dir_all(&agent).unwrap();
+            std::fs::write(
+                agent.join("profile.json"),
+                format!(
+                    r#"{{"name":"{name}","program":"coder","model":"test","inception_ts":"2026-10-28T00:00:00Z","last_active_ts":"2026-10-28T00:00:01Z"}}"#
+                ),
+            )
+            .unwrap();
+        }
         std::fs::write(
             messages.join("2026-10-28T12-00-00Z__first__1.md"),
             "---json\n{\"id\":1,\"from\":\"Alice\",\"to\":[\"Bob\"],\"subject\":\"First\",\"importance\":\"normal\",\"ack_required\":false,\"created_ts\":\"2026-10-28T12:00:00Z\",\"attachments\":[]}\n---\n\nfirst body\n",

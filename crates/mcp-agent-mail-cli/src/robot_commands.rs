@@ -2384,6 +2384,8 @@ struct AtcRobotExecution {
     #[serde(default)]
     status: String,
     #[serde(default)]
+    status_detail: Option<String>,
+    #[serde(default)]
     message: Option<String>,
 }
 
@@ -2523,6 +2525,8 @@ struct AtcExecutionData {
     policy_id: Option<String>,
     execution_mode: String,
     status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    status_detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     message: Option<String>,
 }
@@ -4869,8 +4873,27 @@ fn scan_pending_send_intents(config: &mcp_agent_mail_core::Config) -> Vec<Queued
         if crate::pending_send_is_consumed(&path) {
             continue;
         }
-        let Ok(artifact) = crate::load_pending_send_artifact(&path) else {
-            continue;
+        let artifact = match crate::load_pending_send_artifact(&path) {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                // Nothing records what became of this message. Leaving it out
+                // would report an empty queue.
+                out.push(QueuedIntentSummary {
+                    kind: "send_message".to_string(),
+                    id: name.trim_end_matches(".json").to_string(),
+                    agent: None,
+                    summary: format!(
+                        "UNREADABLE queued message, not known to be delivered: {error}"
+                    ),
+                    replay: format!(
+                        "am mail replay-queued --artifact {}",
+                        crate::shell_quote(&path.display().to_string())
+                    ),
+                    discard: None,
+                    path: Some(path.display().to_string()),
+                });
+                continue;
+            }
         };
         if artifact.status != crate::PENDING_SEND_UNSENT_STATUS {
             continue;
@@ -15531,6 +15554,7 @@ fn atc_execution_data(
             policy_id: execution.policy_id,
             execution_mode: execution.execution_mode,
             status: execution.status,
+            status_detail: execution.status_detail,
             message: execution.message,
         })
         .collect()
@@ -19074,6 +19098,37 @@ mod tests {
         );
     }
 
+    /// A torn artifact proves nothing about its message, so it stays listed
+    /// beside the readable ones, marked as unknown.
+    #[test]
+    fn scan_pending_sends_lists_an_unreadable_artifact_as_unresolved() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = queued_intents_test_config(tmp.path());
+        let pending_dir = tmp.path().join("pending_sends");
+        std::fs::create_dir_all(&pending_dir).expect("mkdir");
+        let whole =
+            serde_json::to_vec(&pending_send_artifact_json("feedface", "x")).expect("serialize");
+        std::fs::write(pending_dir.join("feedface.json"), &whole).expect("write");
+        let torn = pending_dir.join("abadcafe.json");
+        std::fs::write(&torn, &whole[..whole.len() / 2]).expect("write torn artifact");
+
+        let intents = scan_pending_send_intents(&config);
+        assert_eq!(intents.len(), 2);
+        assert_eq!(intents[0].id, "abadcafe");
+        assert!(
+            intents[0].summary.starts_with("UNREADABLE queued message"),
+            "{}",
+            intents[0].summary
+        );
+        assert_eq!(intents[0].path, Some(torn.display().to_string()));
+        assert_eq!(intents[0].discard, None);
+        assert!(intents[1].summary.starts_with("UNSENT message"));
+
+        // A terminal receipt settles it like any other.
+        std::fs::write(pending_dir.join("abadcafe.sent.json"), b"{}").expect("write receipt");
+        assert_eq!(scan_pending_send_intents(&config).len(), 1);
+    }
+
     /// A terminal receipt file is never itself mistaken for a queued artifact.
     #[test]
     fn scan_pending_sends_ignores_terminal_receipt_files() {
@@ -20134,6 +20189,7 @@ mod tests {
                 policy_id: Some("liveness-incumbent-r7".to_string()),
                 execution_mode: "shadow".to_string(),
                 status: "shadowed".to_string(),
+                status_detail: Some("executor".to_string()),
                 message: Some("Deadlock detected".to_string()),
             }],
             recent_actions: vec![
@@ -20585,8 +20641,11 @@ mod tests {
             data.executions
                 .as_ref()
                 .and_then(|executions| executions.first())
-                .map(|execution| execution.status.as_str()),
-            Some("shadowed")
+                .map(|execution| (
+                    execution.status.as_str(),
+                    execution.status_detail.as_deref()
+                )),
+            Some(("shadowed", Some("executor")))
         );
         assert_eq!(
             data.executions

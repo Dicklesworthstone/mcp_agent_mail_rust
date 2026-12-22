@@ -39,12 +39,15 @@ pub mod evidence_ledger {
 pub mod tui_chrome;
 #[path = "../../mcp-agent-mail-server/src/tui_events.rs"]
 pub mod tui_events;
+// The server's other screens use the parts of these two that are unused here.
+#[allow(dead_code)]
 #[path = "../../mcp-agent-mail-server/src/tui_hit_regions.rs"]
 pub mod tui_hit_regions;
 #[path = "../../mcp-agent-mail-server/src/tui_layout.rs"]
 pub mod tui_layout;
 #[path = "../../mcp-agent-mail-server/src/tui_markdown.rs"]
 pub mod tui_markdown;
+#[allow(dead_code)]
 #[path = "../../mcp-agent-mail-server/src/tui_theme.rs"]
 pub mod tui_theme;
 #[path = "../../mcp-agent-mail-server/src/tui_widgets.rs"]

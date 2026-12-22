@@ -2843,6 +2843,12 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     // requests can be retired to let healthy work progress. Keep this visible
     // without tripping the WBQ write-admission latch or blocking new writes.
     effective_level = effective_level.max(coalescer_retirement_level);
+    // Every send is refused while a lost archive write is unverified. Mail that
+    // cannot be sent is not a healthy mail server (br-x6ufn).
+    let mail_refused = mcp_agent_mail_storage::durability_degraded();
+    if mail_refused {
+        effective_level = mcp_agent_mail_core::HealthLevel::Red;
+    }
     // br-kp1in.17: descriptor exhaustion is what took v0.3.36 daemons down;
     // name the headroom and a rising descriptor floor before it bites.
     let descriptors = mcp_agent_mail_core::fd_metrics_snapshot();
@@ -2958,6 +2964,18 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
             name: "executable_deleted".to_string(),
             level: mcp_agent_mail_core::HealthLevel::Yellow.to_string(),
             detail: "the executable owning the mailbox locks was deleted or replaced".to_string(),
+        });
+    }
+    if mail_refused {
+        health_level_contributors.push(HealthLevelContributor {
+            name: "mail_refused".to_string(),
+            level: mcp_agent_mail_core::HealthLevel::Red.to_string(),
+            detail: format!(
+                "send_message and reply_message are refused (DURABILITY_DEGRADED): {} archive \
+                 writes failed and are not verified as repaired; if this lasts for more than a few \
+                 minutes, a supervised restart reruns the archive reconcile",
+                metrics.storage.wbq_unrecoverable_errors_total
+            ),
         });
     }
 
@@ -8663,6 +8681,27 @@ body
                         .unwrap()
                         .contains("git rev-parse --git-path agent-mail-commit-repair")
                 );
+                assert_not_started();
+
+                // While every send is refused, health must not stay green.
+                metrics.storage.wbq_last_unrecoverable_error_us.set(1);
+                let refusing: serde_json::Value =
+                    serde_json::from_str(&health_check(&ctx).unwrap()).unwrap();
+                metrics.storage.wbq_last_unrecoverable_error_us.set(0);
+                assert_eq!(refusing["health_level"], "red");
+                let mail_refused = |health: &serde_json::Value| {
+                    health["health_level_contributors"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|row| row["name"] == "mail_refused")
+                        .cloned()
+                };
+                assert_eq!(
+                    mail_refused(&refusing).expect("refusal contributor")["level"],
+                    "red"
+                );
+                assert!(mail_refused(&retired).is_none());
                 assert_not_started();
 
                 // Startup remains explicit and functional. Observational

@@ -11413,30 +11413,67 @@ fn commit_paths_lockfree(
             // with a tree containing only this batch's files.
             .map(|parent| parent.tree())
             .transpose()?;
-        if let Some(tree) = &base_tree {
-            for (path, blob) in &updates {
-                let needs_index = match tree.get_path(Path::new(path)) {
-                    // core.filemode=false (including Windows) can require
-                    // retaining a tracked executable mode despite a plain
-                    // worktree file. The index already implements that rule.
-                    Ok(entry) => blob.is_some() && entry.filemode() != 0o100_644,
-                    // Recursing a missing deletion through an existing parent
-                    // blob would replace that parent with an empty tree.
-                    Err(error) if error.code() == git2::ErrorCode::NotFound => blob.is_none(),
-                    Err(error) => return Err(error.into()),
-                };
-                if needs_index {
-                    return Err(git2::Error::from_str(
-                        "archive path requires index-based publication",
-                    )
-                    .into());
-                }
-            }
+        if let Some(tree) = &base_tree
+            && updates_need_index(repo, tree, &updates)?
+        {
+            return Err(
+                git2::Error::from_str("archive path requires index-based publication").into(),
+            );
         }
         build_tree_with_updates(repo, base_tree.as_ref(), &updates).map(Some)
     })?;
 
     Ok(())
+}
+
+/// Whether any of `updates` is beyond the plain tree builder.
+///
+/// Opens each folder once. libgit2 does not cache trees over 4 KiB, so asking
+/// `base` for every path read the whole folder every time: 1.7 s for 659 of
+/// 4,331 recovery files, while inbox reads waited for the lock (br-kp1in.13).
+fn updates_need_index(
+    repo: &Repository,
+    base: &git2::Tree<'_>,
+    updates: &[(String, Option<git2::Oid>)],
+) -> Result<bool> {
+    let open_folder = |folder: &str| -> Result<Option<git2::Tree<'_>>> {
+        if folder.is_empty() {
+            return Ok(Some(repo.find_tree(base.id())?));
+        }
+        match base.get_path(Path::new(folder)) {
+            Ok(entry) if entry.kind() == Some(git2::ObjectType::Tree) => {
+                Ok(Some(repo.find_tree(entry.id())?))
+            }
+            Ok(_) => Ok(None),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.into()),
+        }
+    };
+
+    let mut folders = HashMap::new();
+    for (path, blob) in updates {
+        let (folder, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let tree = match folders.entry(folder) {
+            std::collections::hash_map::Entry::Occupied(opened) => opened.into_mut(),
+            std::collections::hash_map::Entry::Vacant(folder_slot) => {
+                folder_slot.insert(open_folder(folder)?)
+            }
+        };
+        let entry = tree.as_ref().and_then(|tree| tree.get_name(name));
+        let needs_index = match entry {
+            // core.filemode=false (including Windows) can require retaining a
+            // tracked executable mode despite a plain worktree file. The index
+            // already implements that rule.
+            Some(entry) => blob.is_some() && entry.filemode() != 0o100_644,
+            // Recursing a missing deletion through an existing parent blob
+            // would replace that parent with an empty tree.
+            None => blob.is_none(),
+        };
+        if needs_index {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Recursively build a git tree with updates applied to the base tree.
@@ -44957,6 +44994,59 @@ mod tests {
                     assert!(!lock_path.exists());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn only_plain_files_and_known_deletions_skip_the_index() {
+        let tmp = TempDir::new().unwrap();
+        let repo = Repository::init(tmp.path()).unwrap();
+        let blob = repo.blob(b"content").unwrap();
+        let folder = {
+            let mut entries = repo.treebuilder(None).unwrap();
+            entries.insert("plain", blob, 0o100_644).unwrap();
+            entries.insert("script", blob, 0o100_755).unwrap();
+            entries.insert("link", blob, 0o120_000).unwrap();
+            entries.write().unwrap()
+        };
+        let base = {
+            let mut entries = repo.treebuilder(None).unwrap();
+            entries.insert("top", blob, 0o100_644).unwrap();
+            entries.insert("folder", folder, 0o040_000).unwrap();
+            repo.find_tree(entries.write().unwrap()).unwrap()
+        };
+
+        let write = Some(blob);
+        for (path, update, expected) in [
+            ("top", write, false),
+            ("top", None, false),
+            ("new", write, false),
+            ("missing", None, true),
+            ("folder", write, true),
+            ("folder/plain", write, false),
+            ("folder/plain", None, false),
+            ("folder/new", write, false),
+            ("folder/missing", None, true),
+            ("folder/script", write, true),
+            ("folder/script", None, false),
+            ("folder/link", write, true),
+            ("elsewhere/new", write, false),
+            ("elsewhere/missing", None, true),
+            // The parent is a file, not a folder.
+            ("top/below", write, false),
+            ("top/below", None, true),
+        ] {
+            // The plain update comes first, so an answer for one path of a
+            // folder must not stand for the others.
+            let updates = [
+                ("folder/plain".to_owned(), write),
+                (path.to_owned(), update),
+            ];
+            assert_eq!(
+                updates_need_index(&repo, &base, &updates).unwrap(),
+                expected,
+                "{path} {update:?}"
+            );
         }
     }
 

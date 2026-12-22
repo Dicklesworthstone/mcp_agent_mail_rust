@@ -1783,9 +1783,12 @@ pub struct ShareStaticExportArgs {
     /// Output directory for static HTML files.
     #[arg(long, short = 'o')]
     pub output: PathBuf,
-    /// Project slugs to export (omit for all).
+    /// Projects to export, by slug or path (omit for all).
     #[arg(long = "project", short = 'p')]
     pub projects: Vec<String>,
+    /// What to remove before publishing: `standard` (secrets, project paths, blind copies), `strict` (also message bodies and recipients) or `archive` (nothing in the mail itself).
+    #[arg(long, default_value = "standard")]
+    pub scrub_preset: String,
     /// Include archive visualization routes. Disabled by default because archive pages are not yet self-contained offline.
     #[arg(long, default_value_t = false)]
     pub include_archive: bool,
@@ -2388,6 +2391,12 @@ const PENDING_SEND_UNSENT_STATUS: &str = "UNSENT_UNTIL_REPLAY";
 /// loop (a stuck producer re-sending the same message every outage) cannot
 /// fill the disk silently.
 const PENDING_SEND_MAX_DUPLICATE_SLOTS: u32 = 10_000;
+const PENDING_SEND_LOCK_FILE: &str = ".pending_sends.lock";
+/// Longer than one replay can take: 30 s waiting for the server and 30 s for
+/// the local fallback.
+const PENDING_SEND_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(90);
+/// How long a failed send waits before it queues in a slot of its own.
+const PENDING_SEND_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct PendingMailSendEnvelope {
@@ -2427,8 +2436,31 @@ struct PendingSendArtifact {
     replay_command: String,
     sender_token_was_provided: bool,
     sender_token_stored: bool,
+    /// Key the failed send was made with. Every replay repeats it, so a message
+    /// the server stored after this client gave up is not delivered twice.
+    /// Artifacts queued before v0.3.42 have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    idempotency_key: Option<String>,
     envelope: PendingMailSendEnvelope,
     failure: PendingSendFailure,
+}
+
+impl PendingSendArtifact {
+    fn replay_key(&self) -> String {
+        use sha2::{Digest as _, Sha256};
+
+        self.idempotency_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map_or_else(
+                || {
+                    let identity = format!("{}\0{}", self.content_hash, self.created_ts);
+                    format!("am-replay-{}", hex::encode(Sha256::digest(identity)))
+                },
+                str::to_string,
+            )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -7156,29 +7188,81 @@ fn handle_share(action: ShareCommand) -> CliResult<()> {
             Ok(())
         }
         ShareCommand::Wizard(args) => run_native_wizard(args),
-        ShareCommand::StaticExport(args) => {
-            let output_display = args.output.display().to_string();
-            let config = mcp_agent_mail_server::static_export::ExportConfig {
-                // GH#230: resolve macOS firmlinks in the operator-supplied
-                // output path before the symlink-refusing guards walk it.
-                output_dir: canonicalize_existing_prefix(&args.output),
-                projects: args.projects,
-                include_archive: args.include_archive,
-                include_search_index: args.include_search_index,
-            };
-            let manifest = mcp_agent_mail_server::static_export::export_static_site(&config)
-                .map_err(|e| CliError::Other(format!("static export failed: {e}")))?;
-            ftui_runtime::ftui_println!(
-                "Static export complete: {} files, {} bytes, hash: {}",
-                manifest.file_count,
-                manifest.total_bytes,
-                &manifest.content_hash[..12.min(manifest.content_hash.len())]
-            );
-            ftui_runtime::ftui_println!("Output: {output_display}");
-            Ok(())
-        }
+        ShareCommand::StaticExport(args) => run_share_static_export(&args),
         ShareCommand::Deploy { action } => handle_deploy(action),
     }
+}
+
+fn run_share_static_export(args: &ShareStaticExportArgs) -> CliResult<()> {
+    use mcp_agent_mail_server::static_export;
+
+    let scrub_preset = share::normalize_scrub_preset(&args.scrub_preset)?;
+    // The site is rendered from this private copy, never from the mailbox, so
+    // it can only show what the preset allows. A failure takes the copy with it.
+    let stage = tempfile::tempdir()?;
+    // GH#230: resolve macOS firmlinks in both paths before the
+    // symlink-refusing guards walk them.
+    let stage_path = canonicalize_existing_prefix(stage.path());
+    let snapshot_dir = stage_path.join("snapshot");
+    let engine_files = stage_path.join("engine-files");
+    std::fs::create_dir(&snapshot_dir)?;
+    std::fs::create_dir(&engine_files)?;
+    let config = static_export::ExportConfig {
+        snapshot: snapshot_dir.join("snapshot.sqlite3"),
+        output_dir: canonicalize_existing_prefix(&args.output),
+        include_archive: args.include_archive,
+        include_search_index: args.include_search_index,
+    };
+    let export_error = |error: String| CliError::Other(format!("static export failed: {error}"));
+    static_export::preflight(&config).map_err(export_error)?;
+
+    let snapshot = {
+        let database_url = mcp_agent_mail_db::DbPoolConfig::from_env().database_url;
+        let storage_root = resolve_mailbox_activity_storage_root(None);
+        // The shared SQLite lock keeps repairs from swapping the file, but
+        // lets a site be exported while the server is running.
+        let _mailbox_read_locks = acquire_cli_mailbox_read_locks(&database_url, None)?;
+        resolve_canonical_snapshot_source_with_database_url(
+            &database_url,
+            &storage_root,
+            mailbox_activity_storage_root_is_explicit(&storage_root, None),
+            "share static export",
+            CanonicalReadRequirement::ArchiveFallback,
+        )?
+        .create_share_snapshot_context_with_progress(
+            &config.snapshot,
+            &args.projects,
+            scrub_preset,
+            share::SnapshotPurpose::Publish,
+            &engine_files,
+            &mut |_| Ok(()),
+        )?
+    };
+    ftui_runtime::ftui_println!(
+        "Scrub preset: {scrub_preset} (projects: {})",
+        snapshot.scope.projects.len()
+    );
+    if scrub_preset == share::ScrubPreset::Archive {
+        ftui_runtime::ftui_println!(
+            "  Mail is published as it is, with its secrets, project paths and blind copies."
+        );
+    } else {
+        ftui_runtime::ftui_println!(
+            "  Secrets replaced: {}, message bodies removed: {}",
+            snapshot.scrub_summary.secrets_replaced,
+            snapshot.scrub_summary.bodies_redacted
+        );
+    }
+
+    let manifest = static_export::export_static_site(&config).map_err(export_error)?;
+    ftui_runtime::ftui_println!(
+        "Static export complete: {} files, {} bytes, hash: {}",
+        manifest.file_count,
+        manifest.total_bytes,
+        &manifest.content_hash[..12.min(manifest.content_hash.len())]
+    );
+    ftui_runtime::ftui_println!("Output: {}", args.output.display());
+    Ok(())
 }
 
 fn read_share_passphrase() -> CliResult<zeroize::Zeroizing<String>> {
@@ -30739,47 +30823,114 @@ fn doctor_is_preserved_missing_agent_fk_violation(
         && preserved_missing_agent_recipient_rowids.contains(&violation.rowid)
 }
 
-/// A `file_reservations` row whose `agents`/`projects` parent no longer exists is
-/// a preserved-by-design orphan, NOT a repairable violation (br-d75xt).
+/// Does `am doctor repair` clear this violation?
 ///
-/// The app intentionally keeps orphaned-holder reservations visible (rendered as
-/// `[unknown-agent-<id>]`) and every reservation carries an `expires_ts`, so the
-/// leases lapse on their own — there is nothing durable to "repair". Counting
-/// them as repairable routes the strategy to Repair, but the repair path only
-/// prunes orphaned `message_recipients`; the reservation rows survive and every
-/// startup re-repairs the same rows forever (the endless self-heal loop the
-/// macOS field report captured). Excluding them here (mirroring the missing-agent
-/// `message_recipients` preservation) lets the strategy attest them as
-/// preserved-by-design and return `None`, breaking the loop idempotently.
-fn doctor_is_preserved_orphaned_file_reservation_fk_violation(
+/// Repair prunes recipients whose message is gone and rebuilds `inbox_stats`.
+/// It leaves every other row that refers to a deleted agent, project or message
+/// in place: a reservation lapses on its own, and a contact link is history.
+/// Calling such a row repairable stops every startup over something no repair
+/// removes (br-d75xt, br-gihfx).
+fn doctor_repairs_foreign_key_violation(
     violation: &DoctorForeignKeyViolation,
-) -> bool {
-    violation.table == "file_reservations"
-        && (violation.parent == "agents" || violation.parent == "projects")
-}
-
-fn doctor_preserved_orphaned_file_reservation_count(
-    violations: &[DoctorForeignKeyViolation],
-) -> usize {
-    violations
-        .iter()
-        .filter(|violation| doctor_is_preserved_orphaned_file_reservation_fk_violation(violation))
-        .count()
-}
-
-fn doctor_repairable_foreign_key_violation_count(
-    violations: &[DoctorForeignKeyViolation],
     preserved_missing_agent_recipient_rowids: &std::collections::BTreeSet<i64>,
-) -> usize {
-    violations
+) -> bool {
+    match violation.table.as_str() {
+        "message_recipients" => !doctor_is_preserved_missing_agent_fk_violation(
+            violation,
+            preserved_missing_agent_recipient_rowids,
+        ),
+        "inbox_stats" => true,
+        _ => false,
+    }
+}
+
+/// The rows repair keeps although their agent, project or message is gone, by
+/// kind. Empty when there are none.
+fn doctor_preserved_orphan_details(
+    diagnostics: &DoctorRelationalIntegrityDiagnostics,
+) -> Vec<String> {
+    let mut details = Vec::new();
+    let recipients = doctor_missing_agent_only_recipient_count(&diagnostics.orphaned_recipients);
+    if recipients > 0 {
+        details.push(format!(
+            "{recipients} recipient row(s) with missing agent metadata \
+             (run `am doctor repair --prune-orphan-recipients` to delete them)"
+        ));
+    }
+    // One row can miss several parents; it is still one row.
+    let mut rows_by_table =
+        std::collections::BTreeMap::<&str, std::collections::BTreeSet<i64>>::new();
+    for violation in &diagnostics.foreign_key_violations {
+        if !matches!(
+            violation.table.as_str(),
+            "message_recipients" | "inbox_stats"
+        ) {
+            rows_by_table
+                .entry(&violation.table)
+                .or_default()
+                .insert(violation.rowid);
+        }
+    }
+    for (table, rows) in rows_by_table {
+        let rows = rows.len();
+        details.push(if table == "file_reservations" {
+            format!(
+                "{rows} orphaned file-reservation row(s) whose holder agent/project no longer \
+                 exists (kept visible as `[unknown-agent-<id>]`; leases lapse via expires_ts)"
+            )
+        } else {
+            format!("{rows} {table} row(s) that refer to a deleted agent, project or message")
+        });
+    }
+    details
+}
+
+fn doctor_relational_fix_strategy(
+    opened_path: &str,
+    diagnostics: &DoctorRelationalIntegrityDiagnostics,
+) -> DoctorDatabaseFixStrategy {
+    let evidence = doctor_relational_integrity_detail_prefix(diagnostics);
+    let orphaned = &diagnostics.orphaned_recipients;
+    let missing_message_recipients = doctor_missing_message_recipient_count(orphaned);
+    let missing_agent_only_recipient_rowids = doctor_missing_agent_only_recipient_rowids(orphaned);
+    let repairable = diagnostics
+        .foreign_key_violations
         .iter()
         .filter(|violation| {
-            !doctor_is_preserved_missing_agent_fk_violation(
-                violation,
-                preserved_missing_agent_recipient_rowids,
-            ) && !doctor_is_preserved_orphaned_file_reservation_fk_violation(violation)
+            doctor_repairs_foreign_key_violation(violation, &missing_agent_only_recipient_rowids)
         })
-        .count()
+        .count();
+    let preserved = doctor_preserved_orphan_details(diagnostics);
+    if repairable > 0 || missing_message_recipients > 0 {
+        let mut details = Vec::new();
+        if repairable > 0 {
+            details.push(format!("{repairable} repairable foreign-key violation(s)"));
+        }
+        if missing_message_recipients > 0 {
+            details.push(format!(
+                "{missing_message_recipients} orphaned message recipient row(s)"
+            ));
+        }
+        if !preserved.is_empty() {
+            details.push(format!("preserved {}", preserved.join("; ")));
+        }
+        return DoctorDatabaseFixStrategy::Repair(format!(
+            "Database consistency issues detected in {opened_path} ({evidence}): {}",
+            details.join(", ")
+        ));
+    }
+    DoctorDatabaseFixStrategy::None(if preserved.is_empty() {
+        format!(
+            "Database at {opened_path} passed file, integrity, and relational consistency probes \
+             ({evidence})"
+        )
+    } else {
+        format!(
+            "Database at {opened_path} passed file, integrity, and relational consistency probes; \
+             preserved {}; diagnostics: {evidence}",
+            preserved.join("; ")
+        )
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34332,6 +34483,48 @@ fn doctor_server_restart_needed(diagnostics: &DoctorServerFixDiagnostics) -> boo
     diagnostics.restart_recommended
 }
 
+/// Why `doctor fix` must leave the listener alone although it looks unhealthy.
+///
+/// The port says nothing about whose server it is. Repairing a mailbox named in
+/// the environment once stopped the shared server of another one, because both
+/// defaulted to the same port (br-xp0uo). `listener_owns_mailbox` settles it for
+/// a server too stuck to report its mailbox.
+fn doctor_listener_outside_scope(
+    target: &DoctorMailboxTarget,
+    listener_owns_mailbox: impl FnOnce() -> bool,
+) -> Option<String> {
+    if !target.explicit_process_scope {
+        return None;
+    }
+    match &target.daemon {
+        Some(daemon) if target.process_config_differs => Some(format!(
+            "Left the server running: it serves a different mailbox (database_url={}, \
+             storage_root={}). Unset DATABASE_URL and STORAGE_ROOT to repair that one",
+            daemon.database_url,
+            daemon.storage_root.display()
+        )),
+        None if !listener_owns_mailbox() => Some(format!(
+            "Left the server running: it did not say which mailbox it serves, and it holds no \
+             lock of {}. Set HTTP_PORT to the port of this mailbox's server",
+            target.database_url
+        )),
+        _ => None,
+    }
+}
+
+/// Is a process listening on the configured port an owner of this mailbox?
+fn doctor_listener_owns_mailbox(config: &Config, target: &DoctorMailboxTarget) -> bool {
+    let Ok(sqlite_path) = resolve_mailbox_activity_sqlite_path(&target.database_url) else {
+        return false;
+    };
+    let owners =
+        mcp_agent_mail_db::pool::inspect_mailbox_ownership(&sqlite_path, &target.storage_root)
+            .competing_pids;
+    resolved_agent_mail_listener_pids(&config.http_host, config.http_port)
+        .iter()
+        .any(|pid| owners.contains(pid))
+}
+
 fn doctor_server_fix_detail_summary(diagnostics: &DoctorServerFixDiagnostics) -> String {
     format!(
         "{}; {}; {}; {}",
@@ -36616,87 +36809,10 @@ fn doctor_database_fix_strategy_read_only_probes(
                 );
             }
         };
-    let relational_diagnostic_detail =
-        doctor_relational_integrity_detail_prefix(&relational_diagnostics);
-    let fk_violations = relational_diagnostics.foreign_key_violations;
-    let orphaned_recipients = relational_diagnostics.orphaned_recipients;
-    let missing_message_recipients = doctor_missing_message_recipient_count(&orphaned_recipients);
-    let missing_agent_only_recipients =
-        doctor_missing_agent_only_recipient_count(&orphaned_recipients);
-    let missing_agent_only_recipient_rowids =
-        doctor_missing_agent_only_recipient_rowids(&orphaned_recipients);
-    let repairable_fk_violations = doctor_repairable_foreign_key_violation_count(
-        &fk_violations,
-        &missing_agent_only_recipient_rowids,
-    );
-    let preserved_orphaned_file_reservations =
-        doctor_preserved_orphaned_file_reservation_count(&fk_violations);
-    if repairable_fk_violations > 0 || missing_message_recipients > 0 {
-        let mut details = Vec::new();
-        if repairable_fk_violations > 0 {
-            details.push(format!(
-                "{} repairable foreign-key violation(s)",
-                repairable_fk_violations
-            ));
-        }
-        if missing_message_recipients > 0 {
-            details.push(format!(
-                "{} orphaned message recipient row(s)",
-                missing_message_recipients
-            ));
-        }
-        if missing_agent_only_recipients > 0 {
-            details.push(format!(
-                "{} preserved missing-agent recipient row(s)",
-                missing_agent_only_recipients
-            ));
-        }
-        if preserved_orphaned_file_reservations > 0 {
-            details.push(format!(
-                "{} preserved orphaned file-reservation row(s)",
-                preserved_orphaned_file_reservations
-            ));
-        }
-        return Ok(DoctorDatabaseFixStrategy::Repair(format!(
-            "Database consistency issues detected in {} ({}): {}",
-            opened.opened_path,
-            relational_diagnostic_detail,
-            details.join(", ")
-        )));
-    }
-    if missing_agent_only_recipients > 0 || preserved_orphaned_file_reservations > 0 {
-        // br-d75xt: orphaned-holder file_reservations are preserved-by-design (kept
-        // visible, and their leases lapse via expires_ts), so they are NOT counted
-        // repairable — this attests them and returns None instead of routing to a
-        // Repair that never touches them, which is what looped self-heal forever.
-        let mut preserved = Vec::new();
-        if missing_agent_only_recipients > 0 {
-            preserved.push(format!(
-                "{} recipient row(s) with missing agent metadata \
-                 (run `am doctor repair --prune-orphan-recipients` to delete them)",
-                missing_agent_only_recipients
-            ));
-        }
-        if preserved_orphaned_file_reservations > 0 {
-            preserved.push(format!(
-                "{} orphaned file-reservation row(s) whose holder agent/project no longer exists \
-                 (kept visible as `[unknown-agent-<id>]`; leases lapse via expires_ts)",
-                preserved_orphaned_file_reservations
-            ));
-        }
-        return Ok(DoctorDatabaseFixStrategy::None(format!(
-            "Database at {} passed file, integrity, and relational consistency probes; \
-             preserved {}; diagnostics: {}",
-            opened.opened_path,
-            preserved.join("; "),
-            relational_diagnostic_detail
-        )));
-    }
-
-    Ok(DoctorDatabaseFixStrategy::None(format!(
-        "Database at {} passed file, integrity, and relational consistency probes ({})",
-        opened.opened_path, relational_diagnostic_detail
-    )))
+    Ok(doctor_relational_fix_strategy(
+        &opened.opened_path,
+        &relational_diagnostics,
+    ))
 }
 
 fn doctor_database_fix_strategy_with_wal_cleanup(
@@ -36985,87 +37101,10 @@ fn doctor_database_fix_strategy_with_wal_cleanup(
                 );
             }
         };
-    let relational_diagnostic_detail =
-        doctor_relational_integrity_detail_prefix(&relational_diagnostics);
-    let fk_violations = relational_diagnostics.foreign_key_violations;
-    let orphaned_recipients = relational_diagnostics.orphaned_recipients;
-    let missing_message_recipients = doctor_missing_message_recipient_count(&orphaned_recipients);
-    let missing_agent_only_recipients =
-        doctor_missing_agent_only_recipient_count(&orphaned_recipients);
-    let missing_agent_only_recipient_rowids =
-        doctor_missing_agent_only_recipient_rowids(&orphaned_recipients);
-    let repairable_fk_violations = doctor_repairable_foreign_key_violation_count(
-        &fk_violations,
-        &missing_agent_only_recipient_rowids,
-    );
-    let preserved_orphaned_file_reservations =
-        doctor_preserved_orphaned_file_reservation_count(&fk_violations);
-    if repairable_fk_violations > 0 || missing_message_recipients > 0 {
-        let mut details = Vec::new();
-        if repairable_fk_violations > 0 {
-            details.push(format!(
-                "{} repairable foreign-key violation(s)",
-                repairable_fk_violations
-            ));
-        }
-        if missing_message_recipients > 0 {
-            details.push(format!(
-                "{} orphaned message recipient row(s)",
-                missing_message_recipients
-            ));
-        }
-        if missing_agent_only_recipients > 0 {
-            details.push(format!(
-                "{} preserved missing-agent recipient row(s)",
-                missing_agent_only_recipients
-            ));
-        }
-        if preserved_orphaned_file_reservations > 0 {
-            details.push(format!(
-                "{} preserved orphaned file-reservation row(s)",
-                preserved_orphaned_file_reservations
-            ));
-        }
-        return Ok(DoctorDatabaseFixStrategy::Repair(format!(
-            "Database consistency issues detected in {} ({}): {}",
-            opened.opened_path,
-            relational_diagnostic_detail,
-            details.join(", ")
-        )));
-    }
-    if missing_agent_only_recipients > 0 || preserved_orphaned_file_reservations > 0 {
-        // br-d75xt: orphaned-holder file_reservations are preserved-by-design (kept
-        // visible, and their leases lapse via expires_ts), so they are NOT counted
-        // repairable — this attests them and returns None instead of routing to a
-        // Repair that never touches them, which is what looped self-heal forever.
-        let mut preserved = Vec::new();
-        if missing_agent_only_recipients > 0 {
-            preserved.push(format!(
-                "{} recipient row(s) with missing agent metadata \
-                 (run `am doctor repair --prune-orphan-recipients` to delete them)",
-                missing_agent_only_recipients
-            ));
-        }
-        if preserved_orphaned_file_reservations > 0 {
-            preserved.push(format!(
-                "{} orphaned file-reservation row(s) whose holder agent/project no longer exists \
-                 (kept visible as `[unknown-agent-<id>]`; leases lapse via expires_ts)",
-                preserved_orphaned_file_reservations
-            ));
-        }
-        return Ok(DoctorDatabaseFixStrategy::None(format!(
-            "Database at {} passed file, integrity, and relational consistency probes; \
-             preserved {}; diagnostics: {}",
-            opened.opened_path,
-            preserved.join("; "),
-            relational_diagnostic_detail
-        )));
-    }
-
-    Ok(DoctorDatabaseFixStrategy::None(format!(
-        "Database at {} passed file, integrity, and relational consistency probes ({})",
-        opened.opened_path, relational_diagnostic_detail
-    )))
+    Ok(doctor_relational_fix_strategy(
+        &opened.opened_path,
+        &relational_diagnostics,
+    ))
 }
 
 fn verify_doctor_database_repair_cleared(
@@ -38194,10 +38233,11 @@ fn handle_doctor_check_with_target(
                         doctor_missing_agent_only_recipient_count(orphaned);
                     let missing_agent_only_recipient_rowids =
                         doctor_missing_agent_only_recipient_rowids(orphaned);
+                    let preserved = doctor_preserved_orphan_details(&relational_diagnostics);
                     let repairable_violations = violations
                         .iter()
                         .filter(|violation| {
-                            !doctor_is_preserved_missing_agent_fk_violation(
+                            doctor_repairs_foreign_key_violation(
                                 violation,
                                 &missing_agent_only_recipient_rowids,
                             )
@@ -38206,7 +38246,7 @@ fn handle_doctor_check_with_target(
 
                     if repairable_violations.is_empty()
                         && missing_message_recipients == 0
-                        && missing_agent_only_recipients == 0
+                        && preserved.is_empty()
                     {
                         checks.push(serde_json::json!({
                             "check": "foreign_key_integrity",
@@ -38219,26 +38259,33 @@ fn handle_doctor_check_with_target(
                     } else if repairable_violations.is_empty() && missing_message_recipients == 0 {
                         let orphan_examples = orphaned
                             .iter()
-                            .filter(|row| !row.missing_message && row.missing_agent)
-                            .take(5)
                             .map(|row| {
                                 format!(
                                     "message_id={}, agent_id={} (missing agent)",
                                     row.message_id, row.agent_id
                                 )
                             })
+                            .chain(
+                                violations
+                                    .iter()
+                                    .filter(|violation| violation.table != "message_recipients")
+                                    .map(|violation| {
+                                        format!(
+                                            "{} rowid {} -> {}",
+                                            violation.table, violation.rowid, violation.parent
+                                        )
+                                    }),
+                            )
+                            .take(5)
                             .collect::<Vec<_>>()
                             .join(", ");
                         checks.push(serde_json::json!({
                             "check": "foreign_key_integrity",
                             "status": "warn",
                             "detail": format!(
-                                "Preserved {} recipient row(s) with missing agent metadata; \
-                                 run `am doctor repair --prune-orphan-recipients` to delete them; \
-                                 examples: {}; diagnostics: {}",
-                                missing_agent_only_recipients,
-                                orphan_examples,
-                                diagnostic_detail
+                                "Preserved {}; examples: {orphan_examples}; \
+                                 diagnostics: {diagnostic_detail}",
+                                preserved.join("; ")
                             ),
                             "diagnostic_evidence": diagnostic_evidence,
                         }));
@@ -41055,6 +41102,18 @@ fn handle_doctor_fix(dry_run: bool, yes: bool, json: bool) -> CliResult<()> {
                 "detail": doctor_server_fix_detail_summary(&server_diagnostics),
             }));
             skipped_count += 1;
+        } else if let Some(reason) = doctor_listener_outside_scope(&mailbox_target, || {
+            doctor_listener_owns_mailbox(&config, &mailbox_target)
+        }) {
+            results.push(serde_json::json!({
+                "check": "server_runtime",
+                "action": "skip",
+                "detail": format!(
+                    "{reason} ({})",
+                    doctor_server_fix_detail_summary(&server_diagnostics)
+                ),
+            }));
+            skipped_count += 1;
         } else if dry_run {
             ftui_runtime::ftui_eprintln!(
                 "[dry-run] {mode_label}: stop unhealthy Agent Mail listener on {}:{}",
@@ -41436,32 +41495,28 @@ async fn send_mail_envelope_via_server_or_local(
     bearer: Option<&str>,
     envelope: &PendingMailSendEnvelope,
     sender_token: Option<&str>,
+    idempotency_key: &str,
 ) -> CliResult<serde_json::Value> {
     let cc_names = if envelope.cc.is_empty() {
         None
     } else {
         Some(envelope.cc.as_slice())
     };
-    match try_call_server_tool(
-        server_url,
-        bearer,
-        "send_message",
-        build_server_send_message_arguments(
-            &envelope.project_key,
-            &envelope.sender,
-            &envelope.to,
-            &envelope.subject,
-            &envelope.body_md,
-            cc_names,
-            &envelope.importance,
-            envelope.ack_required,
-            envelope.thread_id.as_deref(),
-            envelope.topic.as_deref(),
-            sender_token,
-        ),
-    )
-    .await
-    {
+    let mut arguments = build_server_send_message_arguments(
+        &envelope.project_key,
+        &envelope.sender,
+        &envelope.to,
+        &envelope.subject,
+        &envelope.body_md,
+        cc_names,
+        &envelope.importance,
+        envelope.ack_required,
+        envelope.thread_id.as_deref(),
+        envelope.topic.as_deref(),
+        sender_token,
+    );
+    arguments["idempotency_key"] = idempotency_key.into();
+    match try_call_server_tool(server_url, bearer, "send_message", arguments).await {
         ServerToolCall::Success(result) => {
             let payload = coerce_tool_result_json_or_error("send_message", result)?;
             return server_message_payload_to_cli_json(payload).ok_or_else(|| {
@@ -41502,6 +41557,7 @@ async fn send_mail_envelope_via_server_or_local(
         envelope.thread_id.as_deref(),
         envelope.topic.as_deref(),
         sender_token,
+        idempotency_key,
     ));
     let payload = match asupersync::time::timeout(
         asupersync::time::wall_now(),
@@ -41531,6 +41587,173 @@ fn pending_send_content_hash(envelope: &PendingMailSendEnvelope) -> CliResult<St
 
 fn shell_quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+/// A fresh key for one `am mail send`. Its queued artifact keeps the key.
+fn new_send_idempotency_key() -> CliResult<String> {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes)
+        .map_err(|error| CliError::Other(format!("generate send key: {error}")))?;
+    Ok(format!("am-send-{}", hex::encode(bytes)))
+}
+
+fn pending_send_directory(file: &Path) -> &Path {
+    file.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+}
+
+/// Take the lock that every replay and discard in this directory holds from
+/// its first look at an artifact until the terminal receipt is on disk.
+/// `None` means another process still held it after `wait`.
+fn try_lock_pending_sends(
+    artifact_path: &Path,
+    wait: std::time::Duration,
+) -> CliResult<Option<std::fs::File>> {
+    let path = pending_send_directory(artifact_path).join(PENDING_SEND_LOCK_FILE);
+    let describe = |error: std::io::Error| {
+        CliError::Other(format!("lock queued sends {}: {error}", path.display()))
+    };
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(describe)?;
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => return Ok(Some(lock)),
+            Err(error)
+                if error.kind() == fs2::lock_contended_error().kind()
+                    || error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(describe(error)),
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// [`try_lock_pending_sends`] for a command that must not run without it.
+fn lock_pending_sends(artifact_path: &Path) -> CliResult<std::fs::File> {
+    try_lock_pending_sends(artifact_path, PENDING_SEND_LOCK_WAIT)?.ok_or_else(|| {
+        CliError::Other(format!(
+            "another replay or discard of the queued sends in {} is still running after {} s; \
+             nothing was changed, try again",
+            pending_send_directory(artifact_path).display(),
+            PENDING_SEND_LOCK_WAIT.as_secs()
+        ))
+    })
+}
+
+/// Create `path` with `value` as JSON. The file appears complete or not at
+/// all, so a crash cannot leave a torn receipt that looks like a finished one.
+/// Returns `false`, leaving the file alone, when `path` already exists.
+fn create_pending_send_file(path: &Path, value: &impl Serialize, what: &str) -> CliResult<bool> {
+    use std::io::Write as _;
+
+    let mut bytes = serde_json::to_vec_pretty(value)
+        .map_err(|error| CliError::Format(format!("serialize {what}: {error}")))?;
+    bytes.push(b'\n');
+    let describe = |error: std::io::Error| {
+        CliError::Other(format!("create {what} {}: {error}", path.display()))
+    };
+    let directory = pending_send_directory(path);
+    let mut staged = tempfile::Builder::new()
+        .prefix(".pending-send-")
+        .tempfile_in(directory)
+        .map_err(describe)?;
+    staged.write_all(&bytes).map_err(describe)?;
+    staged.as_file().sync_all().map_err(describe)?;
+    match staged.persist_noclobber(path) {
+        Ok(_) => {}
+        Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(describe(error.error)),
+    }
+    // Windows cannot open a directory for syncing.
+    #[cfg(unix)]
+    std::fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(describe)?;
+    Ok(true)
+}
+
+/// Refuse to replay an artifact that may already have been delivered.
+///
+/// The server forgets a send's key after the retention window. Until then the
+/// key settles the question; for an older artifact, look for the message.
+fn refuse_possible_second_delivery(
+    artifact_path: &Path,
+    artifact: &PendingSendArtifact,
+    config: &Config,
+    database_url: &str,
+) -> CliResult<()> {
+    let retention = mcp_agent_mail_db::idempotency_retention_secs();
+    let age = pending_send_queued_age_seconds(artifact, Utc::now());
+    if age.is_some_and(|age| age < retention) {
+        return Ok(());
+    }
+    let opened = open_db_sync_canonical_read_with_database_url(
+        database_url,
+        Some(&config.storage_root),
+        "mail replay-queued",
+        CanonicalReadRequirement::ArchiveFallback,
+    )?;
+    let Some((id, created_ts)) = find_stored_pending_send(opened.conn(), artifact)? else {
+        return Ok(());
+    };
+    Err(CliError::InvalidArgument(format!(
+        "queued-send artifact {} may already have been delivered: message {id}, stored {}, has the \
+         same sender, subject and body, and this artifact is too old for the server to tell a \
+         retry from a new message. Nothing was sent. If message {id} is this one, run `am mail \
+         discard-queued --artifact {} --reason 'delivered as message {id}'`; to send a second \
+         copy, use `am mail send`",
+        artifact_path.display(),
+        mcp_agent_mail_db::micros_to_iso(created_ts),
+        shell_quote(&artifact_path.display().to_string()),
+    )))
+}
+
+/// The first stored message that could be this queued send, as (id, time).
+fn find_stored_pending_send(
+    conn: &impl mcp_agent_mail_db::pool::SyncQuery,
+    artifact: &PendingSendArtifact,
+) -> CliResult<Option<(i64, i64)>> {
+    // The failed send ran before the artifact was written.
+    const SEND_LEAD_MICROS: i64 = 5 * 60 * 1_000_000;
+
+    let envelope = &artifact.envelope;
+    let project = crate::context::resolve_project(conn, &envelope.project_key)?;
+    let since = mcp_agent_mail_db::iso_to_micros(&artifact.created_ts)
+        .map_or(0, |created| created.saturating_sub(SEND_LEAD_MICROS));
+    // `send_message` stores at most 200 characters of a subject.
+    let subject: String = envelope.subject.chars().take(200).collect();
+    let rows = conn
+        .query_sync(
+            "SELECT m.id AS id, m.created_ts AS created_ts FROM messages m \
+             JOIN agents a ON a.id = m.sender_id \
+             WHERE m.project_id = ? AND m.created_ts >= ? AND a.name = ? COLLATE NOCASE \
+             AND m.subject = ? AND m.body_md = ? ORDER BY m.id LIMIT 1",
+            &[
+                sqlmodel_core::Value::BigInt(project.id),
+                sqlmodel_core::Value::BigInt(since),
+                sqlmodel_core::Value::Text(envelope.sender.clone()),
+                sqlmodel_core::Value::Text(subject),
+                sqlmodel_core::Value::Text(envelope.body_md.clone()),
+            ],
+        )
+        .map_err(|error| CliError::Other(format!("look for an earlier delivery: {error}")))?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let read = |column: &str| {
+        row.get_named::<i64>(column)
+            .map_err(|error| CliError::Other(format!("look for an earlier delivery: {error}")))
+    };
+    Ok(Some((read("id")?, read("created_ts")?)))
 }
 
 fn pending_send_artifact_path(storage_root: &Path, content_hash: &str) -> PathBuf {
@@ -41677,8 +41900,6 @@ fn write_pending_send_discard_receipt(
     actor: &str,
     reason: &str,
 ) -> CliResult<(PathBuf, PendingSendDiscardReceipt, bool)> {
-    use std::io::Write as _;
-
     let sent_receipt_path = pending_send_receipt_path(artifact_path);
     if sent_receipt_path.exists() {
         return Err(CliError::InvalidArgument(format!(
@@ -41707,40 +41928,12 @@ fn write_pending_send_discard_receipt(
         queued_age_seconds: pending_send_queued_age_seconds(artifact, Utc::now()),
         original_failure: artifact.failure.message.clone(),
     };
-    let mut bytes = serde_json::to_vec_pretty(&receipt).map_err(|error| {
-        CliError::Format(format!("serialize queued-send discard receipt: {error}"))
-    })?;
-    bytes.push(b'\n');
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&receipt_path)
-    {
-        Ok(mut file) => {
-            file.write_all(&bytes).map_err(|error| {
-                CliError::Other(format!(
-                    "write queued-send discard receipt {}: {error}",
-                    receipt_path.display()
-                ))
-            })?;
-            file.sync_all().map_err(|error| {
-                CliError::Other(format!(
-                    "sync queued-send discard receipt {}: {error}",
-                    receipt_path.display()
-                ))
-            })?;
-            Ok((receipt_path, receipt, false))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let receipt = load_pending_send_discard_receipt(&receipt_path)?;
-            validate_pending_send_discard_receipt(&receipt_path, artifact, &receipt)?;
-            Ok((receipt_path, receipt, true))
-        }
-        Err(error) => Err(CliError::Other(format!(
-            "create queued-send discard receipt {}: {error}",
-            receipt_path.display()
-        ))),
+    if create_pending_send_file(&receipt_path, &receipt, "queued-send discard receipt")? {
+        return Ok((receipt_path, receipt, false));
     }
+    let receipt = load_pending_send_discard_receipt(&receipt_path)?;
+    validate_pending_send_discard_receipt(&receipt_path, artifact, &receipt)?;
+    Ok((receipt_path, receipt, true))
 }
 
 /// Resolve which pending-send artifact path to (re)use for a content hash
@@ -41757,23 +41950,45 @@ fn write_pending_send_discard_receipt(
 /// canonical `{hash}.json` slot is always preferred while it remains
 /// un-replayed, preserving the documented reproducible-path contract for the
 /// common (single-outage) case.
-fn resolve_unconsumed_pending_send_path(base_path: &Path) -> CliResult<PathBuf> {
-    if !pending_send_is_consumed(base_path) {
-        return Ok(base_path.to_path_buf());
-    }
+///
+/// Returns the artifact when the slot holds one. With `reuse_pending` off,
+/// every occupied slot is passed over. A slot whose artifact cannot be replayed
+/// is always passed over: it stays for inspection, and must not stop a later
+/// message from being queued.
+fn resolve_unconsumed_pending_send_path(
+    base_path: &Path,
+    reuse_pending: bool,
+) -> CliResult<(PathBuf, Option<PendingSendArtifact>)> {
     let stem = base_path
         .file_stem()
         .and_then(OsStr::to_str)
         .unwrap_or("pending-send")
         .to_string();
-    for n in 2..=PENDING_SEND_MAX_DUPLICATE_SLOTS {
-        let candidate = base_path.with_file_name(format!("{stem}.{n}.json"));
-        if !pending_send_is_consumed(&candidate) {
-            return Ok(candidate);
+    for n in 1..=PENDING_SEND_MAX_DUPLICATE_SLOTS {
+        let candidate = if n == 1 {
+            base_path.to_path_buf()
+        } else {
+            base_path.with_file_name(format!("{stem}.{n}.json"))
+        };
+        if pending_send_is_consumed(&candidate) {
+            continue;
+        }
+        if candidate.symlink_metadata().is_err() {
+            return Ok((candidate, None));
+        }
+        if !reuse_pending {
+            continue;
+        }
+        let pending = load_pending_send_artifact(&candidate).and_then(|artifact| {
+            validate_pending_send_artifact(&candidate, &artifact)?;
+            Ok(artifact)
+        });
+        if let Ok(artifact) = pending {
+            return Ok((candidate, Some(artifact)));
         }
     }
     Err(CliError::Other(format!(
-        "too many replayed duplicates of pending-send {stem} (limit {PENDING_SEND_MAX_DUPLICATE_SLOTS}); \
+        "too many queued duplicates of pending-send {stem} (limit {PENDING_SEND_MAX_DUPLICATE_SLOTS}); \
          refusing to queue another byte-identical message — investigate the producer re-sending the same content every outage"
     )))
 }
@@ -41964,84 +42179,53 @@ fn create_pending_send_artifact(
     envelope: &PendingMailSendEnvelope,
     failure: PendingSendFailure,
     sender_token_was_provided: bool,
+    idempotency_key: &str,
 ) -> CliResult<(PathBuf, PendingSendArtifact)> {
-    use std::io::Write as _;
-
     let content_hash = pending_send_content_hash(envelope)?;
     let base_path = pending_send_artifact_path(&config.storage_root, &content_hash);
-    // br-0ycog: reuse the canonical {hash}.json slot for an in-flight (not yet
-    // replayed) duplicate, but spill to a fresh {hash}.N.json slot when the
-    // canonical one has already been consumed (replayed), so a byte-identical
-    // message sent during a *later* outage is never deduped into a spent slot
-    // and silently dropped.
-    let artifact_path = resolve_unconsumed_pending_send_path(&base_path)?;
-    if artifact_path.exists() {
-        let artifact = load_pending_send_artifact(&artifact_path)?;
-        validate_pending_send_artifact(&artifact_path, &artifact)?;
-        return Ok((artifact_path, artifact));
-    }
-
-    let parent = artifact_path.parent().ok_or_else(|| {
-        CliError::Other(format!(
-            "queued-send artifact path has no parent: {}",
-            artifact_path.display()
-        ))
-    })?;
+    let parent = pending_send_directory(&base_path);
     std::fs::create_dir_all(parent).map_err(|error| {
         CliError::Other(format!(
             "create queued-send artifact directory {}: {error}",
             parent.display()
         ))
     })?;
-
-    let replay_command = format!(
-        "am mail replay-queued --artifact {}",
-        shell_quote(&artifact_path.display().to_string())
-    );
-    let artifact = PendingSendArtifact {
+    let mut artifact = PendingSendArtifact {
         schema_version: PENDING_SEND_SCHEMA_VERSION.to_string(),
         status: PENDING_SEND_UNSENT_STATUS.to_string(),
         content_hash,
         created_ts: Utc::now().to_rfc3339(),
-        replay_command,
+        replay_command: String::new(),
         sender_token_was_provided,
         sender_token_stored: false,
+        idempotency_key: Some(idempotency_key.to_string()),
         envelope: envelope.clone(),
         failure,
     };
-
-    let mut bytes = serde_json::to_vec_pretty(&artifact)
-        .map_err(|error| CliError::Format(format!("serialize queued-send artifact: {error}")))?;
-    bytes.push(b'\n');
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&artifact_path)
-    {
-        Ok(mut file) => {
-            file.write_all(&bytes).map_err(|error| {
-                CliError::Other(format!(
-                    "write queued-send artifact {}: {error}",
-                    artifact_path.display()
-                ))
-            })?;
-            file.sync_all().map_err(|error| {
-                CliError::Other(format!(
-                    "sync queued-send artifact {}: {error}",
-                    artifact_path.display()
-                ))
-            })?;
-            Ok((artifact_path, artifact))
+    // br-0ycog: reuse the canonical {hash}.json slot for an in-flight (not yet
+    // replayed) duplicate, but spill to a fresh {hash}.N.json slot when the
+    // canonical one has already been consumed (replayed), so a byte-identical
+    // message sent during a *later* outage is never deduped into a spent slot
+    // and silently dropped.
+    //
+    // A slot being replayed right now is about to be spent, so without the
+    // lock no occupied slot is reused. Failing to lock must not lose the
+    // message.
+    let lock = try_lock_pending_sends(&base_path, PENDING_SEND_QUEUE_WAIT).unwrap_or_default();
+    loop {
+        let (artifact_path, pending) =
+            resolve_unconsumed_pending_send_path(&base_path, lock.is_some())?;
+        if let Some(pending) = pending {
+            return Ok((artifact_path, pending));
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let artifact = load_pending_send_artifact(&artifact_path)?;
-            validate_pending_send_artifact(&artifact_path, &artifact)?;
-            Ok((artifact_path, artifact))
+        artifact.replay_command = format!(
+            "am mail replay-queued --artifact {}",
+            shell_quote(&artifact_path.display().to_string())
+        );
+        if create_pending_send_file(&artifact_path, &artifact, "queued-send artifact")? {
+            return Ok((artifact_path, artifact));
         }
-        Err(error) => Err(CliError::Other(format!(
-            "create queued-send artifact {}: {error}",
-            artifact_path.display()
-        ))),
+        // Another failed send took this slot first.
     }
 }
 
@@ -42050,11 +42234,18 @@ fn queue_or_return_mail_send_error(
     envelope: &PendingMailSendEnvelope,
     error: CliError,
     sender_token_was_provided: bool,
+    idempotency_key: &str,
 ) -> CliError {
     let Some(failure) = pending_send_failure_from_error(&error) else {
         return error;
     };
-    match create_pending_send_artifact(config, envelope, failure, sender_token_was_provided) {
+    match create_pending_send_artifact(
+        config,
+        envelope,
+        failure,
+        sender_token_was_provided,
+        idempotency_key,
+    ) {
         Ok((path, artifact)) => CliError::Other(format!(
             "send_message failed; queued a durable UNSENT artifact at {}\nReplay command: {}\nOriginal failure: {}",
             path.display(),
@@ -42072,8 +42263,6 @@ fn write_pending_send_receipt(
     artifact: &PendingSendArtifact,
     response: &serde_json::Value,
 ) -> CliResult<PathBuf> {
-    use std::io::Write as _;
-
     let receipt_path = pending_send_receipt_path(artifact_path);
     if receipt_path.exists() {
         let receipt = load_pending_send_receipt(&receipt_path)?;
@@ -42088,39 +42277,11 @@ fn write_pending_send_receipt(
         sent_ts: Utc::now().to_rfc3339(),
         response: response.clone(),
     };
-    let mut bytes = serde_json::to_vec_pretty(&receipt)
-        .map_err(|error| CliError::Format(format!("serialize queued-send receipt: {error}")))?;
-    bytes.push(b'\n');
-    match std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&receipt_path)
-    {
-        Ok(mut file) => {
-            file.write_all(&bytes).map_err(|error| {
-                CliError::Other(format!(
-                    "write queued-send receipt {}: {error}",
-                    receipt_path.display()
-                ))
-            })?;
-            file.sync_all().map_err(|error| {
-                CliError::Other(format!(
-                    "sync queued-send receipt {}: {error}",
-                    receipt_path.display()
-                ))
-            })?;
-            Ok(receipt_path)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let receipt = load_pending_send_receipt(&receipt_path)?;
-            validate_pending_send_receipt(&receipt_path, artifact, &receipt)?;
-            Ok(receipt_path)
-        }
-        Err(error) => Err(CliError::Other(format!(
-            "create queued-send receipt {}: {error}",
-            receipt_path.display()
-        ))),
+    if !create_pending_send_file(&receipt_path, &receipt, "queued-send receipt")? {
+        let receipt = load_pending_send_receipt(&receipt_path)?;
+        validate_pending_send_receipt(&receipt_path, artifact, &receipt)?;
     }
+    Ok(receipt_path)
 }
 
 #[allow(clippy::too_many_lines)]
@@ -42180,6 +42341,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                 thread_id,
                 topic,
             };
+            let idempotency_key = new_send_idempotency_key()?;
             let data = send_mail_envelope_via_server_or_local(
                 &server_config,
                 &database_url,
@@ -42187,6 +42349,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                 bearer.as_deref(),
                 &envelope,
                 resolved_sender_token.as_deref(),
+                &idempotency_key,
             )
             .await
             .map_err(|error| {
@@ -42195,6 +42358,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                     &envelope,
                     error,
                     resolved_sender_token.is_some(),
+                    &idempotency_key,
                 )
             })?;
             output::emit_output(&data, fmt, || {
@@ -42213,6 +42377,8 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
             let fmt = output::CliOutputFormat::resolve(format, json);
             let queued = load_pending_send_artifact(&artifact)?;
             validate_pending_send_artifact(&artifact, &queued)?;
+            // Held until the receipt is written.
+            let _queue_lock = lock_pending_sends(&artifact)?;
             // GH#306: a discarded intent is terminal. Replaying it anyway
             // would publish exactly the stale state the discard was recorded
             // to avoid, and would leave two contradictory terminal receipts.
@@ -42256,6 +42422,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                 None,
                 None,
             )?;
+            refuse_possible_second_delivery(&artifact, &queued, &server_config, &database_url)?;
             let mut data = send_mail_envelope_via_server_or_local(
                 &server_config,
                 &database_url,
@@ -42263,9 +42430,16 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
                 bearer.as_deref(),
                 &queued.envelope,
                 resolved_sender_token.as_deref(),
+                &queued.replay_key(),
             )
             .await?;
-            let receipt_path = write_pending_send_receipt(&artifact, &queued, &data)?;
+            let receipt_path =
+                write_pending_send_receipt(&artifact, &queued, &data).map_err(|error| {
+                    CliError::Other(format!(
+                        "the queued message was sent, but its receipt was not saved: {error}. Run \
+                         the same command again to save it; the message is not sent twice"
+                    ))
+                })?;
             if let Some(object) = data.as_object_mut() {
                 object.insert(
                     "queued_status".to_string(),
@@ -42309,6 +42483,7 @@ async fn handle_mail_async(action: MailCommand) -> CliResult<()> {
             // against an artifact we could not have replayed.
             let queued = load_pending_send_artifact(&artifact)?;
             validate_pending_send_artifact(&artifact, &queued)?;
+            let _queue_lock = lock_pending_sends(&artifact)?;
             let (receipt_path, receipt, already_discarded) =
                 write_pending_send_discard_receipt(&artifact, &queued, &actor, &reason)?;
             let data = serde_json::json!({
@@ -45609,11 +45784,11 @@ fn server_message_payload_to_cli_json(payload: serde_json::Value) -> Option<serd
     // Whether the saved or supplied credential authenticated the sender is
     // part of the send contract, in full and redacted receipts alike (GH#396).
     // Carry the tool's verdict through; never infer one it did not report.
-    if let Some(verified) = payload
-        .get("verified_sender")
-        .and_then(serde_json::Value::as_bool)
-    {
-        bridged["verified_sender"] = verified.into();
+    // The same holds for a retry the server answered from its first send.
+    for field in ["verified_sender", "idempotent_replay"] {
+        if let Some(reported) = payload.get(field).and_then(serde_json::Value::as_bool) {
+            bridged[field] = reported.into();
+        }
     }
     Some(bridged)
 }
@@ -45689,10 +45864,11 @@ mod mail_server_cli_bridge_tests {
         build_server_send_message_arguments, build_server_whois_arguments,
         classify_server_tool_call, coerce_tool_result_json, coerce_tool_result_json_or_error,
         create_pending_send_artifact, ensure_message_in_project,
-        fetch_inbox_server_rejection_allows_local_fallback, get_blocking_http_request,
-        is_resource_busy_cli_error, load_pending_send_artifact, load_pending_send_receipt,
-        load_sender_identity_token, mail_server_rejection_allows_local_fallback,
-        mailbox_activity_lock_cli_error, normalize_cli_product_inbox_agent_name,
+        fetch_inbox_server_rejection_allows_local_fallback, find_stored_pending_send,
+        get_blocking_http_request, is_resource_busy_cli_error, load_pending_send_artifact,
+        load_pending_send_receipt, load_sender_identity_token,
+        mail_server_rejection_allows_local_fallback, mailbox_activity_lock_cli_error,
+        new_send_idempotency_key, normalize_cli_product_inbox_agent_name,
         normalize_pending_send_discard_reason, parse_blocking_http_url,
         parse_cli_fetch_inbox_product_limit, parse_cli_search_limit, pending_send_content_hash,
         pending_send_discard_receipt_path, pending_send_failure_from_error,
@@ -45701,11 +45877,12 @@ mod mail_server_cli_bridge_tests {
         post_jsonrpc_request_blocking_http, product_inbox_row_to_json, redact_registration_token,
         reject_local_fallback_with_ownership_probe, reject_local_registration_when_gate,
         resolve_mailbox_activity_sqlite_path, resolve_pending_send_discard_actor,
-        resolve_sender_token, server_inbox_payload_to_cli_json, server_message_payload_to_cli_json,
+        resolve_sender_token, resolve_unconsumed_pending_send_path,
+        server_inbox_payload_to_cli_json, server_message_payload_to_cli_json,
         sort_product_inbox_items_desc, sqlite_doctor_sanity_with_health_probe,
-        validate_pending_send_artifact, validate_pending_send_discard_receipt,
-        validate_pending_send_receipt, write_pending_send_discard_receipt,
-        write_pending_send_receipt,
+        try_lock_pending_sends, validate_pending_send_artifact,
+        validate_pending_send_discard_receipt, validate_pending_send_receipt,
+        write_pending_send_discard_receipt, write_pending_send_receipt,
     };
     use chrono::{DateTime, Utc};
     use mcp_agent_mail_core::config::Config;
@@ -45812,7 +45989,7 @@ mod mail_server_cli_bridge_tests {
                 .expect("lock failure should be queueable");
 
         let (path, artifact) =
-            create_pending_send_artifact(&config, &envelope, failure.clone(), true)
+            create_pending_send_artifact(&config, &envelope, failure.clone(), true, "send-1")
                 .expect("create queued-send artifact");
 
         assert_eq!(artifact.schema_version, PENDING_SEND_SCHEMA_VERSION);
@@ -45841,12 +46018,23 @@ mod mail_server_cli_bridge_tests {
         validate_pending_send_artifact(&path, &loaded).expect("valid queued-send artifact");
         assert_eq!(loaded.envelope, envelope);
         assert_eq!(loaded.failure, failure);
+        assert_eq!(loaded.replay_key(), "send-1");
 
-        let (second_path, second_artifact) =
-            create_pending_send_artifact(&config, &loaded.envelope, loaded.failure.clone(), true)
-                .expect("idempotent create");
+        let (second_path, second_artifact) = create_pending_send_artifact(
+            &config,
+            &loaded.envelope,
+            loaded.failure.clone(),
+            true,
+            "send-2",
+        )
+        .expect("idempotent create");
         assert_eq!(second_path, path);
         assert_eq!(second_artifact.content_hash, loaded.content_hash);
+        assert_eq!(
+            second_artifact.replay_key(),
+            "send-1",
+            "a duplicate folded into a queued send is that send"
+        );
     }
 
     // ---- GH#306: audited discard path for stale queued sends ----
@@ -45856,8 +46044,183 @@ mod mail_server_cli_bridge_tests {
         let failure =
             pending_send_failure_from_error(&CliError::Other("database is locked".to_string()))
                 .expect("lock failure should be queueable");
-        create_pending_send_artifact(config, &envelope, failure, false)
-            .expect("create queued-send artifact")
+        create_pending_send_artifact(
+            config,
+            &envelope,
+            failure,
+            false,
+            &new_send_idempotency_key().expect("send key"),
+        )
+        .expect("create queued-send artifact")
+    }
+
+    #[test]
+    fn artifacts_queued_without_a_key_replay_under_a_stable_one() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = config_with_storage_root(temp.path());
+        let (path, artifact) = queue_one_pending_send(&config);
+        assert!(artifact.replay_key().starts_with("am-send-"));
+
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read")).expect("parse");
+        raw.as_object_mut()
+            .expect("artifact object")
+            .remove("idempotency_key")
+            .expect("new artifacts store their key");
+        std::fs::write(&path, raw.to_string()).expect("write v0.3.41 artifact");
+        let old = load_pending_send_artifact(&path).expect("load v0.3.41 artifact");
+        validate_pending_send_artifact(&path, &old).expect("still replayable");
+        assert_eq!(old.idempotency_key, None);
+        assert!(old.replay_key().starts_with("am-replay-"));
+        assert_eq!(
+            old.replay_key(),
+            load_pending_send_artifact(&path)
+                .expect("reload")
+                .replay_key()
+        );
+
+        // The same text queued in another outage is another message.
+        let mut later = old.clone();
+        later.created_ts = "2026-12-22T00:00:00+00:00".to_string();
+        assert_ne!(later.replay_key(), old.replay_key());
+        // A blank key would switch the server's duplicate check off.
+        let mut blank = old.clone();
+        blank.idempotency_key = Some("  ".to_string());
+        assert_eq!(blank.replay_key(), old.replay_key());
+    }
+
+    #[test]
+    fn a_send_that_fails_during_a_replay_gets_its_own_slot() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = config_with_storage_root(temp.path());
+        let (path, artifact) = queue_one_pending_send(&config);
+
+        let replay = try_lock_pending_sends(&path, std::time::Duration::ZERO)
+            .expect("lock")
+            .expect("nobody else holds it");
+        assert!(
+            try_lock_pending_sends(&path, std::time::Duration::ZERO)
+                .expect("second attempt")
+                .is_none(),
+            "a second replay must not run at the same time"
+        );
+        let (during, _) = queue_one_pending_send(&config);
+        assert_ne!(
+            during, path,
+            "the running replay is about to spend this slot, and the new message with it"
+        );
+        write_pending_send_receipt(&path, &artifact, &serde_json::json!({"id": 1}))
+            .expect("finish the replay");
+        drop(replay);
+
+        assert!(!pending_send_is_consumed(&during));
+        let (after, _) = queue_one_pending_send(&config);
+        assert_eq!(after, during, "later duplicates join the one still queued");
+    }
+
+    #[test]
+    fn a_damaged_artifact_does_not_stop_later_messages_from_queueing() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = config_with_storage_root(temp.path());
+        let (path, _) = queue_one_pending_send(&config);
+        let whole = std::fs::read_to_string(&path).expect("read");
+        let torn = &whole[..whole.len() / 2];
+        std::fs::write(&path, torn).expect("tear the artifact");
+
+        let (second, artifact) = queue_one_pending_send(&config);
+        assert_ne!(second, path);
+        validate_pending_send_artifact(&second, &artifact).expect("replayable");
+        assert!(
+            artifact
+                .replay_command
+                .contains(&second.display().to_string())
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("reread"),
+            torn,
+            "the damaged artifact is evidence"
+        );
+    }
+
+    #[test]
+    fn a_full_set_of_spent_slots_refuses_without_touching_any() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let base = temp.path().join("feed.json");
+        for n in 1..=super::PENDING_SEND_MAX_DUPLICATE_SLOTS {
+            let stem = if n == 1 {
+                "feed".to_string()
+            } else {
+                format!("feed.{n}")
+            };
+            std::fs::write(temp.path().join(format!("{stem}.sent.json")), n.to_string())
+                .expect("write receipt");
+        }
+        for reuse_pending in [true, false] {
+            let error = resolve_unconsumed_pending_send_path(&base, reuse_pending)
+                .expect_err("every slot is spent");
+            assert!(error.to_string().contains("limit 10000"), "{error}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(temp.path().join("feed.10000.sent.json")).expect("last"),
+            "10000"
+        );
+        assert_eq!(
+            std::fs::read_dir(temp.path()).expect("list").count(),
+            super::PENDING_SEND_MAX_DUPLICATE_SLOTS as usize
+        );
+    }
+
+    #[test]
+    fn an_earlier_delivery_is_found_only_by_everything_the_message_says() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = config_with_storage_root(temp.path());
+        let (_, mut artifact) = queue_one_pending_send(&config);
+        artifact.envelope.subject = "s".repeat(250);
+        let queued = mcp_agent_mail_db::iso_to_micros(&artifact.created_ts).expect("queued time");
+
+        let conn = mcp_agent_mail_db::DbConn::open_memory().expect("database");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("schema");
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) \
+             VALUES (1, 'tmp-project', '/tmp/project', 1)",
+        )
+        .expect("project");
+        for (id, name) in [(1, "PinkStone"), (2, "WindyGate")] {
+            conn.execute_raw(&format!(
+                "INSERT INTO agents (id, project_id, name, program, model, inception_ts, \
+                 last_active_ts) VALUES ({id}, 1, '{name}', 'test', 'test', 1, 1)"
+            ))
+            .expect("agent");
+        }
+        let stored = "s".repeat(200);
+        let hour = 3_600_000_000;
+        let store = |id: i64, sender: i64, subject: &str, body: &str, created_ts: i64| {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, \
+                 importance, ack_required, created_ts, attachments) VALUES \
+                 ({id}, 1, {sender}, 'br-test', '{subject}', '{body}', 'normal', 0, \
+                 {created_ts}, '[]')"
+            ))
+            .expect("message");
+        };
+        // The same words long before the outage, from someone else, and with
+        // another subject or body are other messages.
+        store(1, 1, &stored, "Proof and status", queued - hour);
+        store(2, 2, &stored, "Proof and status", queued);
+        store(3, 1, "Closeout", "Proof and status", queued);
+        store(4, 1, &stored, "Proof", queued);
+        assert_eq!(
+            find_stored_pending_send(&conn, &artifact).expect("look"),
+            None
+        );
+
+        // The send that failed for its sender was stored just before the queue.
+        store(5, 1, &stored, "Proof and status", queued - 1_000_000);
+        assert_eq!(
+            find_stored_pending_send(&conn, &artifact).expect("look"),
+            Some((5, queued - 1_000_000))
+        );
     }
 
     #[test]
@@ -46110,8 +46473,9 @@ mod mail_server_cli_bridge_tests {
         let failure =
             pending_send_failure_from_error(&CliError::Other("database is locked".to_string()))
                 .expect("lock failure should be queueable");
-        let (path, artifact) = create_pending_send_artifact(&config, &envelope, failure, false)
-            .expect("create queued-send artifact");
+        let (path, artifact) =
+            create_pending_send_artifact(&config, &envelope, failure, false, "send-1")
+                .expect("create queued-send artifact");
         let response = serde_json::json!({"id": 7, "to": ["WindyGate"]});
 
         let receipt =
@@ -46171,13 +46535,13 @@ mod mail_server_cli_bridge_tests {
 
         // First outage: canonical {hash}.json slot.
         let (first_path, first_artifact) =
-            create_pending_send_artifact(&config, &envelope, failure.clone(), false)
+            create_pending_send_artifact(&config, &envelope, failure.clone(), false, "send-1")
                 .expect("create first artifact");
 
         // Same content during the SAME outage (not yet replayed) must dedupe
         // into the canonical slot — no duplicate artifact.
         let (dedup_path, _) =
-            create_pending_send_artifact(&config, &envelope, failure.clone(), false)
+            create_pending_send_artifact(&config, &envelope, failure.clone(), false, "send-2")
                 .expect("dedupe while un-replayed");
         assert_eq!(
             dedup_path, first_path,
@@ -46191,8 +46555,13 @@ mod mail_server_cli_bridge_tests {
         // Second outage, byte-identical content: must mint a FRESH slot, never
         // reuse the consumed canonical one.
         let (second_path, second_artifact) =
-            create_pending_send_artifact(&config, &envelope, failure, false)
+            create_pending_send_artifact(&config, &envelope, failure, false, "send-3")
                 .expect("create after canonical consumed");
+        assert_ne!(
+            second_artifact.replay_key(),
+            first_artifact.replay_key(),
+            "the server must not take the new message for a retry of the old one"
+        );
         assert_ne!(
             second_path, first_path,
             "a byte-identical send after replay must not reuse the consumed slot"
@@ -46748,6 +47117,51 @@ mod mail_server_cli_bridge_tests {
         assert_eq!(response.body, br#"{"status":"ready"}"#);
 
         server.join().expect("server thread");
+    }
+
+    /// A server that dies while working on a request closes the connection.
+    /// The request may have taken effect, exactly as after a timeout, so it
+    /// must be retried or queued and never reported as refused.
+    #[test]
+    fn an_answer_cut_short_is_an_unavailable_server_not_a_refusal() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        for answer in [
+            "",
+            "HTTP/1.1 200 OK\r\nContent-Le",
+            "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\n{\"jsonrpc\":",
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").expect("bind listener");
+            let addr = listener.local_addr().expect("listener address");
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().expect("accept client");
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                while !request.ends_with(b"{}") {
+                    let read = stream.read(&mut buffer).expect("read request");
+                    assert!(read > 0, "the client sends its whole request");
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                stream.write_all(answer.as_bytes()).expect("write");
+            });
+            let result = super::post_jsonrpc_request_blocking_http(
+                &format!("http://{addr}/mcp/"),
+                None,
+                &serde_json::json!({}),
+                5,
+            );
+            server.join().expect("server thread");
+            let error = result.err().expect("no complete answer arrived");
+            assert!(
+                error.to_string().contains("closed the connection"),
+                "{error}"
+            );
+            assert!(matches!(
+                classify_server_tool_call("send_message", Err(error)),
+                ServerToolCall::Unavailable(_)
+            ));
+        }
     }
 
     #[test]
@@ -47311,6 +47725,22 @@ mod mail_server_cli_bridge_tests {
             let bridged = server_message_payload_to_cli_json(payload).expect("bridge result");
             assert_eq!(bridged["id"], 7);
             assert_eq!(bridged["verified_sender"], verified);
+            assert!(bridged.get("idempotent_replay").is_none());
+        }
+    }
+
+    #[test]
+    fn server_message_payload_bridge_reports_a_replayed_send() {
+        for replayed in [true, false] {
+            let payload = serde_json::json!({
+                "deliveries": [{ "payload": { "id": 7, "from": "BlueLake", "to": ["BlueLake"] } }],
+                "count": 1,
+                "idempotent_replay": replayed,
+            });
+            let bridged = server_message_payload_to_cli_json(payload).expect("bridge result");
+            assert_eq!(bridged["id"], 7);
+            assert_eq!(bridged["idempotent_replay"], replayed);
+            assert!(bridged.get("verified_sender").is_none());
         }
     }
 
@@ -68921,6 +69351,46 @@ startup_timeout_sec = 42
         );
     }
 
+    /// br-xp0uo: `doctor fix` on a private mailbox stopped the shared server
+    /// of another one, which it had just named.
+    #[test]
+    fn doctor_stops_only_a_server_of_the_mailbox_it_repairs() {
+        let mailbox = |name: &str| {
+            let root = PathBuf::from("/tmp/doctor-listener-scope").join(name);
+            let url = format!("sqlite:///{}", root.join("storage.sqlite3").display());
+            (url, root)
+        };
+        let (url, root) = mailbox("mine");
+        let reports = |name: &str| {
+            let (database_url, storage_root) = mailbox(name);
+            Some(DoctorDaemonMailboxTarget {
+                database_url,
+                storage_root,
+                endpoint: None,
+            })
+        };
+        let left_running = |daemon, explicit, owns| {
+            let target = doctor_select_mailbox_target(&url, &root, daemon, explicit);
+            doctor_listener_outside_scope(&target, || owns)
+        };
+
+        let reason = left_running(reports("other"), true, true).expect("another mailbox's server");
+        assert!(
+            reason.contains("/tmp/doctor-listener-scope/other"),
+            "{reason}"
+        );
+        assert!(
+            left_running(None, true, false).is_some(),
+            "a stuck server that holds none of this mailbox's locks"
+        );
+
+        assert_eq!(left_running(reports("mine"), true, false), None);
+        assert_eq!(left_running(None, true, true), None);
+        // Without an explicit scope the repair follows the server's mailbox.
+        assert_eq!(left_running(reports("other"), false, false), None);
+        assert_eq!(left_running(None, false, false), None);
+    }
+
     #[test]
     fn doctor_mailbox_target_explicit_scope_still_confirms_matching_daemon() {
         let dir = tempfile::tempdir().unwrap();
@@ -72459,40 +72929,87 @@ startup_timeout_sec = 42
     }
 
     #[test]
-    fn doctor_repairable_foreign_key_violation_count_excludes_orphaned_file_reservations() {
-        // br-d75xt: file_reservations orphans (missing agent OR project parent) are
-        // preserved-by-design; only the genuinely-repairable violation is counted.
-        let violations = vec![
-            DoctorForeignKeyViolation {
-                table: "file_reservations".to_string(),
-                rowid: 1,
-                parent: "agents".to_string(),
-                fkid: 0,
-            },
-            DoctorForeignKeyViolation {
-                table: "file_reservations".to_string(),
-                rowid: 2,
-                parent: "projects".to_string(),
-                fkid: 0,
-            },
-            DoctorForeignKeyViolation {
-                table: "messages".to_string(),
-                rowid: 3,
-                parent: "projects".to_string(),
-                fkid: 0,
-            },
+    fn only_rows_the_repair_clears_are_called_repairable() {
+        let violation = |table: &str, rowid, parent: &str| DoctorForeignKeyViolation {
+            table: table.to_string(),
+            rowid,
+            parent: parent.to_string(),
+            fkid: 0,
+        };
+        let mut diagnostics = DoctorRelationalIntegrityDiagnostics {
+            foreign_key_violations: vec![
+                violation("file_reservations", 1, "agents"),
+                violation("file_reservations", 1, "projects"),
+                violation("file_reservations", 2, "projects"),
+                violation("agent_links", 7, "agents"),
+                violation("messages", 3, "projects"),
+            ],
+            orphaned_recipients: Vec::new(),
+            evidence: Vec::new(),
+        };
+        let kept = [
+            "2 orphaned file-reservation row(s)",
+            "1 agent_links row(s)",
+            "1 messages row(s)",
         ];
-        let no_preserved_recipients = std::collections::BTreeSet::new();
-        assert_eq!(
-            doctor_preserved_orphaned_file_reservation_count(&violations),
-            2
-        );
-        assert_eq!(
-            doctor_repairable_foreign_key_violation_count(&violations, &no_preserved_recipients),
-            1,
-            "only the messages->projects violation is repairable; the two file_reservations \
-             orphans are preserved-by-design"
-        );
+        match doctor_relational_fix_strategy("/db", &diagnostics) {
+            DoctorDatabaseFixStrategy::None(detail) => {
+                assert!(kept.iter().all(|row| detail.contains(row)), "{detail}");
+            }
+            other => panic!("nothing here can be repaired: {other:?}"),
+        }
+
+        diagnostics
+            .foreign_key_violations
+            .push(violation("message_recipients", 9, "messages"));
+        diagnostics
+            .foreign_key_violations
+            .push(violation("inbox_stats", 5, "agents"));
+        match doctor_relational_fix_strategy("/db", &diagnostics) {
+            DoctorDatabaseFixStrategy::Repair(detail) => {
+                assert!(
+                    detail.contains("2 repairable foreign-key violation(s)"),
+                    "{detail}"
+                );
+                assert!(kept.iter().all(|row| detail.contains(row)), "{detail}");
+            }
+            other => panic!("two of these are repaired: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_contact_link_to_a_deleted_agent_does_not_stop_startup() {
+        // br-gihfx: the repair never touches agent_links, so calling this row
+        // repairable made every startup repair, verify and give up.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("startup_orphan_link.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        seed_startup_self_heal_orphaned_file_reservation(&db_path);
+        let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(db_path.display().to_string())
+            .expect("open db");
+        conn.execute_raw(
+            "PRAGMA foreign_keys = OFF; \
+             INSERT INTO agent_links \
+             (a_project_id, a_agent_id, b_project_id, b_agent_id, status, reason, created_ts, updated_ts) \
+             VALUES (1, 1, 1, 999, 'approved', 'orphan', 0, 0)",
+        )
+        .expect("insert orphaned link");
+        drop(conn);
+
+        run_startup_database_self_heal_with(
+            &db_url,
+            dir.path(),
+            || panic!("no repair clears a contact link"),
+            |_| panic!("no reconstruction is needed"),
+        )
+        .expect("the server starts with the link kept");
+
+        match doctor_database_fix_strategy(&db_url, dir.path()).expect("strategy") {
+            DoctorDatabaseFixStrategy::None(detail) => {
+                assert!(detail.contains("1 agent_links row(s)"), "{detail}");
+            }
+            other => panic!("expected the link to be reported and kept: {other:?}"),
+        }
     }
 
     #[test]
@@ -103592,7 +104109,8 @@ fn read_http_body_bytes(
         let read = read_blocking_http_chunk(stream, &mut chunk, server_url, deadline)?;
         if read == 0 {
             return Err(CliError::Other(format!(
-                "truncated HTTP response from {server_url}: expected {content_length} body bytes, got {}",
+                "transport failure calling {server_url}: the server closed the connection after {} \
+                 of {content_length} body bytes",
                 body.len()
             )));
         }
@@ -103628,7 +104146,8 @@ fn read_blocking_http_response(
     }
     .ok_or_else(|| {
         CliError::Other(format!(
-            "malformed HTTP response from {server_url}: missing header terminator"
+            "transport failure calling {server_url}: the server closed the connection without a \
+             complete answer"
         ))
     })?;
 
@@ -105478,6 +105997,7 @@ async fn call_send_message_tool_locally(
     thread_id: Option<&str>,
     topic: Option<&str>,
     sender_token: Option<&str>,
+    idempotency_key: &str,
 ) -> CliResult<serde_json::Value> {
     let ctx = McpContext::new(
         mcp_agent_mail_server::runtime_request_cx(asupersync::Budget::INFINITE),
@@ -105501,7 +106021,7 @@ async fn call_send_message_tool_locally(
         None,
         None,
         sender_token.filter(|t| !t.is_empty()).map(str::to_string),
-        None, // idempotency_key
+        Some(idempotency_key.to_string()),
     )
     .await
     .map_err(mcp_error_to_cli_error)?;
@@ -111931,6 +112451,113 @@ fn run_share_export_uses_archive_snapshot_when_live_db_is_stale() {
         max_id, 2,
         "exported bundle should include the latest archive message id"
     );
+}
+
+/// Run `am share static-export` as typed against a private mailbox.
+#[cfg(test)]
+fn static_export_for_test(
+    source_db: &Path,
+    storage_root: &Path,
+    output: &Path,
+    extra: &[&str],
+) -> CliResult<()> {
+    let mut argv = vec!["am", "share", "static-export", "-o"];
+    argv.push(output.to_str().expect("UTF-8 output path"));
+    argv.extend_from_slice(extra);
+    let cli = Cli::try_parse_from(argv).expect("static-export arguments");
+    let Some(Commands::Share {
+        action: ShareCommand::StaticExport(args),
+    }) = cli.command
+    else {
+        panic!("expected share static-export");
+    };
+    let database_url = format!("sqlite:///{}", source_db.display());
+    let storage_root = storage_root.to_string_lossy().to_string();
+    mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+        &[
+            ("DATABASE_URL", database_url.as_str()),
+            ("STORAGE_ROOT", storage_root.as_str()),
+        ],
+        || run_share_static_export(&args),
+    )
+}
+
+#[test]
+fn run_share_static_export_scrubs_archive_ahead_mail_while_the_server_runs() {
+    let _lock = SHARE_EXPORT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_db = temp.path().join("static-export-source.sqlite3");
+    let storage_root = temp.path().join("storage");
+    let message_dir = seed_archive_mailbox_project(&storage_root);
+    write_archive_mailbox_message(
+        &message_dir,
+        "2026-03-22T12-00-00Z__first__1.md",
+        1,
+        "Bob",
+        "First",
+        "normal",
+        "2026-03-22T12:00:00Z",
+        "first body",
+    );
+    mcp_agent_mail_db::reconstruct_from_archive(&source_db, &storage_root)
+        .expect("seed stale source db from archive");
+    let token = format!("ghp_{}", "Z".repeat(36));
+    write_archive_mailbox_message(
+        &message_dir,
+        "2026-03-22T12-05-00Z__second__2.md",
+        2,
+        "Carol",
+        "Second",
+        "urgent",
+        "2026-03-22T12:05:00Z",
+        &format!("second body {token}"),
+    );
+    // A running server holds this lock for its whole life.
+    let _server_lock = mcp_agent_mail_server::acquire_mailbox_activity_lock_for_storage_root(
+        &storage_root,
+        mcp_agent_mail_server::MailboxActivityLockMode::Exclusive,
+    )
+    .expect("acquire exclusive storage-root lock");
+
+    for (preset, extra, publishes_token) in [
+        ("default", &[][..], false),
+        ("archive", &["--scrub-preset", "archive"][..], true),
+    ] {
+        let output = temp.path().join(preset);
+        static_export_for_test(&source_db, &storage_root, &output, extra)
+            .unwrap_or_else(|error| panic!("{preset} static export failed: {error}"));
+        let page = std::fs::read_to_string(output.join("mail/ahead-project/message/2/index.html"))
+            .expect("page of the message only the archive holds");
+        assert!(page.contains("second body"), "{preset}");
+        assert_eq!(page.contains(&token), publishes_token, "{preset}");
+    }
+}
+
+#[test]
+fn run_share_static_export_publishes_nothing_when_refused() {
+    let _lock = SHARE_EXPORT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_db = temp.path().join("static-export-source.sqlite3");
+    let storage_root = temp.path().join("storage");
+    let output = temp.path().join("site");
+    std::fs::create_dir_all(&storage_root).expect("create storage root");
+    seed_share_export_source_db(&source_db);
+
+    for (extra, reason) in [
+        (["--project", "missing"], "missing"),
+        (["--scrub-preset", "bogus"], "bogus"),
+    ] {
+        let error = static_export_for_test(&source_db, &storage_root, &output, &extra)
+            .expect_err("static export should be refused");
+        assert!(error.to_string().contains(reason), "{error}");
+        assert!(!output.exists(), "{reason} left a site behind");
+    }
 }
 
 #[test]

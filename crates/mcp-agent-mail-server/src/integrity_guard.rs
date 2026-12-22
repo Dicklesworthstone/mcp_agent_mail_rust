@@ -3225,9 +3225,9 @@ mod tests {
             .as_secs();
         let mut schedule = AutomaticBackupSchedule::default();
         let capture = WarnCapture::default();
-        let mut stopped_lines = Vec::new();
+        let (mut seen, mut finished, mut stopped) = (0, 0_usize, 0);
         tracing::subscriber::with_default(capture.clone(), || {
-            for hour in 0..3_u64 {
+            for hour in 0..48_u64 {
                 let now = start + Duration::from_secs(hour * 3600);
                 let requested = schedule.next_attempt(now).expect("this attempt is due");
                 backup_budget::with_admission(&primary, |admission| {
@@ -3252,19 +3252,29 @@ mod tests {
                     Ok(())
                 })
                 .unwrap();
-                stopped_lines.push(
-                    capture
-                        .0
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|line| line.contains("automatic backups have stopped"))
-                        .count(),
-                );
+                let lines = capture.0.lock().unwrap().clone();
+                // A slow disk can use up a pass's second before it has checked
+                // every image. Such a pass continues next time and has nothing
+                // to report yet.
+                let deferred = lines[seen..].iter().any(|line| {
+                    line.contains("before automatic publication")
+                        && line.contains("work_deferred=true")
+                });
+                seen = lines.len();
+                finished += usize::from(!deferred);
+                stopped = lines
+                    .iter()
+                    .filter(|line| line.contains("automatic backups have stopped"))
+                    .count();
+                // The first finished pass takes the repair export. Every one
+                // after it must say that backups have stopped.
+                assert_eq!(stopped, finished.saturating_sub(1), "{lines:?}");
+                if stopped == 2 {
+                    break;
+                }
             }
         });
-        // The repair export takes hour 0. Each hour after it says so again.
-        assert_eq!(stopped_lines, [0, 1, 2], "{:?}", capture.0.lock().unwrap());
+        assert_eq!(stopped, 2, "{:?}", capture.0.lock().unwrap());
     }
 
     #[cfg(unix)]

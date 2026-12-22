@@ -613,9 +613,7 @@ impl DashboardScreen {
 
     /// Restore operator state after the deterministic replay loops.
     pub fn restore_interaction(&mut self, snapshot: &DashboardInteractionSnapshot) {
-        self.quick_query_input.set_value(&snapshot.query);
-        self.quick_query_input.set_focused(snapshot.query_active);
-        self.quick_query_active = snapshot.query_active;
+        self.set_query_interaction(&snapshot.query, snapshot.query_active);
         self.quick_filter = snapshot.quick_filter;
         self.type_filter.clone_from(&snapshot.type_filter);
         self.verbosity = snapshot.verbosity;
@@ -629,7 +627,10 @@ impl DashboardScreen {
     /// Set the browser-visible live-query editor state without exposing the
     /// underlying text widget implementation.
     pub fn set_query_interaction(&mut self, query: &str, active: bool) {
-        self.quick_query_input.set_value(query);
+        // Insert rather than `set_value`, which leaves the caret where it was:
+        // at the start of a new screen, so typing would go before the query.
+        self.quick_query_input.clear();
+        self.quick_query_input.insert_text(query);
         self.quick_query_input.set_focused(active);
         self.quick_query_active = active;
         self.invalidate_visible_cache();
