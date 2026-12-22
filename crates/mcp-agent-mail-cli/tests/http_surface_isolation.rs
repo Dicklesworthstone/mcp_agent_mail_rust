@@ -531,6 +531,249 @@ fn spawn_database_ready_server(
     Err(format!("private server must become ready: {failures:?}"))
 }
 
+/// Call one MCP tool over HTTP and return the decoded text payload.
+#[cfg(unix)]
+fn call_tool(
+    port: u16,
+    token: &str,
+    name: &str,
+    arguments: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": name, "arguments": arguments},
+    })
+    .to_string();
+    let mut raw = Vec::new();
+    TcpStream::connect(("127.0.0.1", port))
+        .and_then(|mut stream| {
+            stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+            write!(
+                stream,
+                "POST /mcp/ HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+                 Accept: application/json\r\nConnection: close\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )?;
+            stream.read_to_end(&mut raw)
+        })
+        .map_err(|error| format!("{name}: {error}"))?;
+    let text = String::from_utf8_lossy(&raw);
+    let json = text
+        .split_once("\r\n\r\n")
+        .and_then(|(_, body)| body.find('{').map(|start| &body[start..]))
+        .ok_or_else(|| format!("{name} returned no JSON body: {text}"))?;
+    // A chunked body leaves its terminator after the document.
+    let reply: serde_json::Value = serde_json::Deserializer::from_str(json)
+        .into_iter()
+        .next()
+        .and_then(Result::ok)
+        .ok_or_else(|| format!("{name} returned malformed JSON: {text}"))?;
+    if reply.get("error").is_some() || reply["result"]["isError"] == true {
+        return Err(format!("{name} failed: {reply}"));
+    }
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .and_then(|payload| serde_json::from_str(payload).ok())
+        .ok_or_else(|| format!("{name} returned no JSON payload: {reply}"))
+}
+
+/// Ask a server to stop the way its supervisor does, and require a clean exit.
+#[cfg(unix)]
+fn stop_cleanly(mut guard: ChildGuard, stage: &str, log: &Path) {
+    let pid = nix::unistd::Pid::from_raw(i32::try_from(guard.0.id()).unwrap());
+    nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM).expect("signal own server");
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = guard.0.try_wait().expect("inspect own server") {
+            assert!(
+                status.success(),
+                "{stage}: server exited with {status}\n{}",
+                std::fs::read_to_string(log).unwrap_or_default()
+            );
+            return;
+        }
+        assert!(Instant::now() < deadline, "{stage}: server ignored SIGTERM");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A Python-era mailbox whose rows are still only in the source WAL. The
+/// returned connection keeps them there while the import runs.
+#[cfg(unix)]
+fn seed_live_python_mailbox(path: &Path) -> mcp_agent_mail_db::CanonicalDbConn {
+    let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+    conn.query_sync("PRAGMA journal_mode=WAL", &[]).unwrap();
+    conn.execute_raw(
+        "CREATE TABLE projects(id INTEGER PRIMARY KEY, slug VARCHAR(255) UNIQUE NOT NULL,
+             human_key VARCHAR(255) NOT NULL, created_at DATETIME NOT NULL);
+         CREATE TABLE agents(id INTEGER PRIMARY KEY,
+             project_id INTEGER NOT NULL REFERENCES projects(id), name VARCHAR(128) NOT NULL,
+             program VARCHAR(128) NOT NULL, model VARCHAR(128) NOT NULL,
+             task_description VARCHAR(2048) NOT NULL DEFAULT '', inception_ts DATETIME NOT NULL,
+             last_active_ts DATETIME NOT NULL,
+             attachments_policy VARCHAR(16) NOT NULL DEFAULT 'auto',
+             contact_policy VARCHAR(16) NOT NULL DEFAULT 'auto',
+             CONSTRAINT uq_agent_project_name UNIQUE(project_id, name));
+         CREATE TABLE messages(id INTEGER PRIMARY KEY,
+             project_id INTEGER NOT NULL REFERENCES projects(id),
+             sender_id INTEGER NOT NULL REFERENCES agents(id), thread_id VARCHAR(128),
+             subject VARCHAR(512) NOT NULL, body_md TEXT NOT NULL,
+             importance VARCHAR(16) NOT NULL DEFAULT 'normal',
+             ack_required BOOLEAN NOT NULL DEFAULT 0, created_ts DATETIME NOT NULL,
+             attachments JSON NOT NULL DEFAULT '[]');
+         CREATE TABLE message_recipients(
+             message_id INTEGER NOT NULL REFERENCES messages(id),
+             agent_id INTEGER NOT NULL REFERENCES agents(id),
+             kind VARCHAR(8) NOT NULL DEFAULT 'to', read_ts DATETIME, ack_ts DATETIME,
+             PRIMARY KEY(message_id, agent_id));
+         CREATE TABLE file_reservations(id INTEGER PRIMARY KEY,
+             project_id INTEGER NOT NULL REFERENCES projects(id),
+             agent_id INTEGER NOT NULL REFERENCES agents(id),
+             path_pattern VARCHAR(512) NOT NULL, exclusive BOOLEAN NOT NULL DEFAULT 1,
+             reason VARCHAR(512) NOT NULL DEFAULT '', created_ts DATETIME NOT NULL,
+             expires_ts DATETIME NOT NULL, released_ts DATETIME);
+         INSERT INTO projects VALUES(1, 'data-legacy', '/data/legacy',
+             '2026-01-02 03:04:05.000000');
+         INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts)
+             VALUES(1, 1, 'BlueLake', 'python', 'legacy', '2026-01-02 03:04:05.000000',
+                    '2026-01-02 03:04:05.000000'),
+                   (2, 1, 'RedFox', 'python', 'legacy', '2026-01-02 03:04:05.000000',
+                    '2026-01-02 03:04:05.000000');
+         INSERT INTO messages(id, project_id, sender_id, thread_id, subject, body_md, created_ts)
+             VALUES(1, 1, 1, 'LEG-1', 'legacy one', 'body one', '2026-01-02 03:04:05.000000'),
+                   (2, 1, 1, 'LEG-1', 'legacy two', 'body two', '2026-01-02 03:04:06.000000'),
+                   (3, 1, 1, 'LEG-1', 'legacy three', 'body three', '2026-01-02 03:04:07.000000');
+         INSERT INTO message_recipients(message_id, agent_id) VALUES(1, 2), (2, 2), (3, 2);",
+    )
+    .unwrap();
+    let wal = std::fs::metadata(format!("{}-wal", path.display())).expect("source WAL");
+    assert!(wal.len() > 0, "the rows must still be in the source WAL");
+    conn
+}
+
+/// GH#268: `am legacy import` exited successfully, and the next `serve-http`
+/// could not open the namespace of the database it had just published. Only
+/// separate processes see that, so each stage here is its own `am`.
+///
+/// This guards the handoff. It does not reproduce the report, which came from
+/// a Kubernetes volume: v0.3.30, the reported version, passes here as well.
+#[cfg(unix)]
+#[test]
+fn legacy_import_target_serves_mutates_and_reopens_in_later_processes() {
+    let am_bin = Path::new(env!("CARGO_BIN_EXE_am"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let work = dir.path();
+    let token = mcp_agent_mail_core::setup::generate_token().expect("private bearer token");
+    let target = work.join("storage.sqlite3");
+    std::fs::create_dir_all(work.join("legacy-archive")).unwrap();
+    let source = seed_live_python_mailbox(&work.join("legacy.sqlite3"));
+
+    let import = isolated_command(am_bin, work)
+        .unwrap()
+        .args(["legacy", "import", "--yes", "--json"])
+        .arg("--db")
+        .arg(work.join("legacy.sqlite3"))
+        .arg("--storage-root")
+        .arg(work.join("legacy-archive"))
+        .arg("--target-db")
+        .arg(&target)
+        .arg("--target-storage-root")
+        .arg(work.join("archive"))
+        .output()
+        .expect("run the importer");
+    assert!(
+        import.status.success(),
+        "import: {}\n{}",
+        String::from_utf8_lossy(&import.stdout),
+        String::from_utf8_lossy(&import.stderr)
+    );
+    drop(source);
+
+    // No sidecar cleanup between any two processes.
+    let ready = Duration::from_secs(90);
+    let (first, port) =
+        spawn_database_ready_server(am_bin, work, &token, ready).expect("first serve after import");
+    let project = "/data/legacy";
+    call_tool(
+        port,
+        &token,
+        "register_agent",
+        &serde_json::json!({"project_key": project, "program": "test", "model": "test",
+                            "name": "GreenStone"}),
+    )
+    .expect("first serve after import");
+    let sent = call_tool(
+        port,
+        &token,
+        "send_message",
+        &serde_json::json!({"project_key": project, "sender_name": "GreenStone",
+                            "to": ["GreenStone"], "subject": "after import",
+                            "body_md": "written by the first server"}),
+    )
+    .expect("first serve after import");
+    assert_eq!(sent["count"], 1, "first serve after import: {sent}");
+    stop_cleanly(
+        first,
+        "first serve after import",
+        &work.join(format!("server-{port}.log")),
+    );
+
+    let (second, port) = spawn_database_ready_server(am_bin, work, &token, ready)
+        .expect("second serve after import");
+    let inbox = call_tool(
+        port,
+        &token,
+        "fetch_inbox",
+        &serde_json::json!({"project_key": project, "agent_name": "GreenStone",
+                            "include_bodies": true}),
+    )
+    .expect("second serve after import");
+    let rows = inbox.as_array().expect("inbox rows");
+    assert_eq!(rows.len(), 1, "second serve after import: {inbox}");
+    assert_eq!(rows[0]["body_md"], "written by the first server");
+    stop_cleanly(
+        second,
+        "second serve after import",
+        &work.join(format!("server-{port}.log")),
+    );
+
+    // The original engine judges the final file, not the one that wrote it.
+    let conn = mcp_agent_mail_db::CanonicalDbConn::open_file(target.to_str().unwrap()).unwrap();
+    let integrity = conn.query_sync("PRAGMA integrity_check", &[]).unwrap();
+    assert_eq!(integrity.len(), 1, "integrity findings: {integrity:?}");
+    assert_eq!(
+        integrity[0].get_named::<String>("integrity_check").unwrap(),
+        "ok"
+    );
+    let orphans = conn.query_sync("PRAGMA foreign_key_check", &[]).unwrap();
+    assert!(orphans.is_empty(), "foreign key violations: {orphans:?}");
+    for (table, expected) in [
+        ("projects", 1_i64),
+        ("agents", 3),
+        ("messages", 4),
+        ("message_recipients", 4),
+    ] {
+        let rows = conn
+            .query_sync(&format!("SELECT COUNT(*) AS c FROM {table}"), &[])
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("c").unwrap(), expected, "{table}");
+    }
+    let archived = walkdir::WalkDir::new(work.join("archive/projects/data-legacy/messages"))
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "md"))
+        .filter(|entry| {
+            std::fs::read_to_string(entry.path())
+                .is_ok_and(|text| text.contains("written by the first server"))
+        })
+        .count();
+    assert_eq!(archived, 1, "the new message must be in the Git archive");
+}
+
 /// GH#184: the full reported wedge sequence, against a real server process.
 #[test]
 fn non_mcp_requests_do_not_wedge_the_mcp_surface() {
