@@ -5157,6 +5157,38 @@ impl DbPool {
         self.apply_archive_floor(archive_max)
     }
 
+    /// Advance the `file_reservations` autoincrement allocator past every
+    /// reservation that the archive holds for this database's generation
+    /// (GH#441). Returns the new floor, or `None` when nothing had to change.
+    ///
+    /// Safe to call on every startup, and independent of message drift: a
+    /// rebuilt database gets a new generation, so its ids cannot collide.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on changed authority, an unlistable archive directory
+    /// or a failed allocator update.
+    pub fn advance_reservation_id_floor_from_archive(&self) -> DbResult<Option<i64>> {
+        if self.sqlite_path == ":memory:" {
+            return Ok(None);
+        }
+        let sqlite_path = self.validated_sqlite_path("reservation-id floor database authority")?;
+        if !sqlite_path.exists() {
+            return Ok(None);
+        }
+        let storage_root = self.validated_storage_root("reservation-id floor archive scan")?;
+        self.verify_storage_root_authority("reservation-id floor archive scan")?;
+        let conn = self.live_maintenance_connection("reservation-id floor advance", 20_000)?;
+        let Some(generation) = crate::queries::db_generation_id_conn(&conn) else {
+            return Ok(None);
+        };
+        let archive_max =
+            crate::id_floor::max_reservation_id_in_archive(storage_root, &generation)?;
+        self.verify_storage_root_authority("reservation-id floor archive scan")?;
+        self.verify_sqlite_authority("reservation-id floor database authority")?;
+        crate::id_floor::advance_reservations_id_floor_franken(&conn, archive_max)
+    }
+
     fn apply_archive_floor(&self, archive_max: Option<i64>) -> DbResult<Option<i64>> {
         self.verify_storage_root_authority("message-id floor archive scan")?;
         self.verify_sqlite_authority("message-id floor database authority")?;
@@ -27874,6 +27906,105 @@ mod tests {
             Some(9002),
             "next normal INSERT must allocate strictly above the archive max"
         );
+    }
+
+    /// GH#441: a database that lost its newest rows keeps its generation, and
+    /// the archive refuses to give a reservation id to a second owner.
+    #[test]
+    fn reservation_id_floor_skips_the_ids_the_archive_holds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let storage_root = dir.path().join("storage");
+        let pool = create_pool(&DbPoolConfig {
+            database_url: format!(
+                "sqlite:///{}",
+                dir.path().join("reservation_floor.sqlite3").display()
+            ),
+            storage_root: Some(storage_root.clone()),
+            min_connections: 1,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("create pool");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (project_id, agent_id, generation) = rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs a context");
+            let project =
+                crate::queries::ensure_project(&cx, &pool, "/data/projects/am-reservation-floor")
+                    .await
+                    .into_result()
+                    .expect("ensure project");
+            let project_id = project.id.expect("project id");
+            let agent = crate::queries::register_agent(
+                &cx, &pool, project_id, "BlueLake", "test", "test", None, None, None,
+            )
+            .await
+            .into_result()
+            .expect("register agent");
+            let generation = crate::queries::db_generation_id(&cx, &pool)
+                .await
+                .into_result()
+                .expect("read generation")
+                .expect("a seeded generation");
+            (project_id, agent.id.expect("agent id"), generation)
+        });
+        let reserve = |path: &str| {
+            rt.block_on(async {
+                let cx = Cx::current().expect("runtime installs a context");
+                crate::queries::create_file_reservations(
+                    &cx,
+                    &pool,
+                    project_id,
+                    agent_id,
+                    &[path],
+                    3_600,
+                    true,
+                    "floor",
+                )
+                .await
+                .into_result()
+                .expect("create reservation")[0]
+                    .id
+            })
+        };
+        assert_eq!(
+            pool.advance_reservation_id_floor_from_archive()
+                .expect("no archive yet"),
+            None
+        );
+        assert_eq!(reserve("src/one.rs"), Some(1));
+
+        let write = |project: &str, name: &str| {
+            let reservations = storage_root
+                .join("projects")
+                .join(project)
+                .join("file_reservations");
+            std::fs::create_dir_all(&reservations).expect("reservation directory");
+            // The name decides, not the content.
+            std::fs::write(reservations.join(name), "not JSON").expect("artifact");
+        };
+        write("first", &format!("id-3-g{generation}.json"));
+        write("second", &format!("id-7-g{generation}.json"));
+        // None of these can collide with an id of this generation.
+        write("second", "id-9000-gfeedface.json");
+        write("second", "id-8000.json");
+        write("second", "da39a3ee5e6b4b0d3255bfef95601890afd80709.json");
+        std::fs::write(storage_root.join("projects/README"), "").expect("stray file");
+
+        assert_eq!(
+            pool.advance_reservation_id_floor_from_archive()
+                .expect("advance the reservation floor"),
+            Some(7)
+        );
+        assert_eq!(reserve("src/two.rs"), Some(8));
+        assert_eq!(
+            pool.advance_reservation_id_floor_from_archive()
+                .expect("already past the archive"),
+            None
+        );
+        assert_eq!(reserve("src/three.rs"), Some(9));
     }
 
     #[cfg(target_os = "linux")]

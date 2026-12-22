@@ -2506,6 +2506,22 @@ fn probe_integrity_with_cancellation(
         Ok(_) => {
             #[cfg(test)]
             record_startup_work(1);
+            // A database that lost its newest commits still opens cleanly and
+            // keeps its generation, so it would issue reservation ids again
+            // that the archive holds for other reservations. Every such
+            // reservation fails to publish, and its release then blocks all
+            // sends (GH#441). As below, a failure here does not stop startup.
+            match pool.advance_reservation_id_floor_from_archive() {
+                Ok(Some(new_floor)) => tracing::warn!(
+                    new_floor,
+                    "startup: advanced the reservation id allocator past the archive (GH#441)"
+                ),
+                Ok(None) => {}
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "startup: reservation id floor check failed; continuing without advance (GH#441)"
+                ),
+            }
             // The admitted integrity check above has already proved the
             // database. Only archive drift is needed here: the full mailbox
             // verdict repeats size-proportional database sanity probes,
@@ -6123,6 +6139,123 @@ mod tests {
             matches!(result, ProbeResult::Fail(ProbeFailure { name: "integrity", ref problem, .. }) if problem.contains("Failed to acquire mailbox activity lock") && !problem.contains("cancelled")),
             "the real lock-file error must remain visible: {result:?}"
         );
+    }
+
+    /// GH#441: a crash or a restore took the newest rows from the database,
+    /// while the archive kept the reservations that those rows recorded.
+    #[test]
+    fn startup_does_not_reissue_reservation_ids_that_the_archive_holds() {
+        use asupersync::{Cx, Outcome};
+        use fastmcp_core::block_on;
+        use mcp_agent_mail_db::{DbPool, queries};
+        use mcp_agent_mail_storage::StorageError;
+
+        const PROJECT: &str = "/data/projects/am-reservation-reissue";
+
+        fn ok<T: fmt::Debug, E: fmt::Debug>(outcome: Outcome<T, E>) -> T {
+            match outcome {
+                Outcome::Ok(value) => value,
+                other => panic!("fixture step failed: {other:?}"),
+            }
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config_for = |database: &str| {
+            let mut config = default_config();
+            config.database_url = format!("sqlite:///{}", dir.path().join(database).display());
+            config.storage_root = dir.path().join("archive");
+            config
+        };
+        let open = |config: &Config| {
+            DbPool::new(&DbPoolConfig {
+                database_url: config.database_url.clone(),
+                storage_root: Some(config.storage_root.clone()),
+                min_connections: 1,
+                max_connections: 1,
+                warmup_connections: 0,
+                ..DbPoolConfig::default()
+            })
+            .expect("open pool")
+        };
+        let cx = Cx::for_testing();
+        // Reserve one path and publish it to the archive, as a tool call does.
+        let reserve = |config: &Config, agent: &str, path: &str| {
+            let pool = open(config);
+            let project = ok(block_on(queries::ensure_project(&cx, &pool, PROJECT)));
+            let project_id = project.id.expect("project id");
+            let owner = ok(block_on(queries::register_agent(
+                &cx, &pool, project_id, agent, "test", "test", None, None, None,
+            )));
+            let row = ok(block_on(queries::create_file_reservations(
+                &cx,
+                &pool,
+                project_id,
+                owner.id.expect("agent id"),
+                &[path],
+                3_600,
+                true,
+                "reissue",
+            )))
+            .remove(0);
+            let archive = mcp_agent_mail_storage::ensure_archive(config, &project.slug)
+                .expect("project archive");
+            let published = mcp_agent_mail_storage::write_file_reservation_record(
+                &archive,
+                config,
+                &serde_json::json!({
+                    "id": row.id,
+                    "project": PROJECT,
+                    "agent": agent,
+                    "path_pattern": path,
+                    "exclusive": true,
+                    "reason": row.reason,
+                    "created_ts": mcp_agent_mail_db::micros_to_iso(row.created_ts),
+                    "expires_ts": mcp_agent_mail_db::micros_to_iso(row.expires_ts),
+                    "revision": row.revision,
+                    "db_generation": ok(block_on(queries::db_generation_id(&cx, &pool))),
+                }),
+            );
+            (row.id, published)
+        };
+
+        // Two copies of the database from before the reservations.
+        let live = config_for("live.sqlite3");
+        let pool = open(&live);
+        ok(block_on(queries::ensure_project(&cx, &pool, PROJECT)));
+        assert!(ok(block_on(queries::db_generation_id(&cx, &pool))).is_some());
+        drop(pool);
+        let live_path = dir.path().join("live.sqlite3");
+        let conn = mcp_agent_mail_db::DbConn::open_file(live_path.to_string_lossy().as_ref())
+            .expect("open live database");
+        conn.execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
+            .expect("checkpoint before copying");
+        drop(conn);
+        for copy in ["unchecked.sqlite3", "restored.sqlite3"] {
+            std::fs::copy(&live_path, dir.path().join(copy)).expect("copy database");
+        }
+        for (path, id) in [("src/one.rs", 1), ("src/two.rs", 2)] {
+            let (reserved, published) = reserve(&live, "GreenLake", path);
+            assert_eq!(reserved, Some(id));
+            published.expect("publish a new reservation");
+        }
+
+        // Control: without the startup check the first id is issued again.
+        let (reissued, refused) = reserve(&config_for("unchecked.sqlite3"), "BlueLake", "src/b.rs");
+        assert_eq!(reissued, Some(1));
+        assert!(
+            matches!(
+                refused,
+                Err(StorageError::ReservationPublicationConflict { id: 1, .. })
+            ),
+            "{refused:?}"
+        );
+
+        let restored = config_for("restored.sqlite3");
+        let result = probe_integrity(&restored);
+        assert!(matches!(result, ProbeResult::Ok { .. }), "{result:?}");
+        let (reserved, published) = reserve(&restored, "BlueLake", "src/b.rs");
+        assert_eq!(reserved, Some(3), "ids 1 and 2 belong to GreenLake");
+        published.expect("the archive accepts a new id");
     }
 
     #[test]
