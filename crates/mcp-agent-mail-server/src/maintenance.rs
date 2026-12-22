@@ -18,6 +18,7 @@ mod output_capture;
 use mcp_agent_mail_core::Config;
 use serde::Serialize;
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 #[cfg(unix)]
@@ -448,49 +449,50 @@ fn executable_on_path(name: &str) -> bool {
     std::env::split_paths(&paths).any(|dir| dir.join(name).is_file())
 }
 
-/// Build the `git maintenance run` command, wrapping it in `nice`/`ionice` only
-/// when those tools actually exist on this host.
+/// Start a command for `program`, wrapping it in `nice`/`ionice` only when
+/// those tools actually exist on this host.
 ///
 /// `ionice` is util-linux-only: it is absent on macOS/BSD (#137) and may be
 /// stripped from minimal Linux images. Invoking it unconditionally made `nice`
 /// exec-fail with exit 127 and broke every archive-maintenance run plus
 /// `am doctor pack-archive`. `nice` is POSIX and kept when present; when neither
-/// wrapper is available we fall back to a bare `git`, which always exists.
+/// wrapper is available we fall back to the bare program. Both wrappers exec,
+/// so the child PID is still `program`'s.
+fn low_priority_command(program: &Path) -> Command {
+    let mut argv: Vec<&OsStr> = Vec::with_capacity(7);
+    if executable_on_path("nice") {
+        argv.extend(["nice", "-n", "19"].map(OsStr::new));
+    }
+    if cfg!(target_os = "linux") && executable_on_path("ionice") {
+        argv.extend(["ionice", "-c", "3"].map(OsStr::new));
+    }
+    argv.push(program.as_os_str());
+
+    // `argv[0]` is always set (`program` at minimum).
+    let mut command = Command::new(argv[0]);
+    command.args(&argv[1..]);
+    command
+}
+
+/// Build the low-priority `git maintenance run` command.
 fn build_git_maintenance_command(
     git_dir: &Path,
     work_tree: &Path,
     include_incremental_repack: bool,
 ) -> Command {
-    let use_ionice = cfg!(target_os = "linux") && executable_on_path("ionice");
-    let use_nice = executable_on_path("nice");
-
-    let mut argv: Vec<String> = Vec::with_capacity(15);
-    if use_nice {
-        argv.extend(["nice".to_string(), "-n".to_string(), "19".to_string()]);
-    }
-    if use_ionice {
-        argv.extend(["ionice".to_string(), "-c".to_string(), "3".to_string()]);
-    }
-    argv.extend([
-        "git".to_string(),
-        "--git-dir".to_string(),
-        git_dir.display().to_string(),
-        "--work-tree".to_string(),
-        work_tree.display().to_string(),
-        "maintenance".to_string(),
-        "run".to_string(),
-        "--task=loose-objects".to_string(),
-    ]);
+    let mut command = low_priority_command(Path::new("git"));
+    command
+        .arg("--git-dir")
+        .arg(git_dir)
+        .arg("--work-tree")
+        .arg(work_tree)
+        .args(["maintenance", "run", "--task=loose-objects"]);
     if include_incremental_repack {
-        argv.push("--task=incremental-repack".to_string());
+        command.arg("--task=incremental-repack");
     }
     // Git otherwise emits no diagnostic while a maintenance.lock makes it
     // skip every task but still exits successfully (GH#234).
-    argv.push("--no-quiet".to_string());
-
-    // `argv[0]` is always set (`git` at minimum).
-    let mut command = Command::new(&argv[0]);
-    command.args(&argv[1..]);
+    command.arg("--no-quiet");
     command
 }
 

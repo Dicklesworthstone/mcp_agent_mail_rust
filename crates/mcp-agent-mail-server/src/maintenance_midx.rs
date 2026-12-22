@@ -101,6 +101,9 @@ fn repair(git_dir: &Path, stop: &AtomicBool) -> Result<Option<String>, String> {
 
 #[cfg(unix)]
 mod unix {
+    use super::super::low_priority_command;
+    use super::super::output_capture::CapturedChild;
+    use mcp_agent_mail_core::git_binary::resolve_git_binary;
     use mcp_agent_mail_core::git_cmd::GitCmd;
     use nix::fcntl::OFlag;
     use sha2::{Digest, Sha256};
@@ -114,8 +117,13 @@ mod unix {
 
     const MAX_INDEX_BYTES: u64 = 16 * 1024 * 1024;
     const MAX_RETAINED_INDEXES: usize = 4;
+    // These commands run through GitCmd, which holds the repository mutex and
+    // flock for the whole child. Mail commits wait on them, so keep them short.
     const COMMAND_TIMEOUT: Duration = Duration::from_secs(5);
     const REPAIR_BUDGET: Duration = Duration::from_secs(20);
+    // The full fsck grows with the archive (19.5 s at 290k objects) and only
+    // reads, so it runs outside those locks with its own budget (br-bzl2k).
+    const FSCK_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
     fn refused(message: &str) -> io::Error {
         io::Error::other(message)
@@ -259,6 +267,23 @@ mod unix {
         Ok(output)
     }
 
+    /// Prove every object is readable without the suspect MIDX. A concurrent
+    /// commit can only make this fail, which refuses the rebuild until the next
+    /// cycle. The caller rechecks the index and controls before publishing.
+    fn verify_objects(git_binary: &Path, git_dir: &Path, stop: &AtomicBool) -> io::Result<()> {
+        live(stop)?;
+        let mut command = low_priority_command(git_binary);
+        command
+            .arg("--git-dir")
+            .arg(git_dir)
+            .args(["-c", "core.multiPackIndex=false"])
+            .args(["fsck", "--full", "--no-dangling"]);
+        // Dropping the child on any error, including shutdown, kills and reaps it.
+        let output = CapturedChild::spawn(command, stop)?.wait_output(stop, FSCK_TIMEOUT)?;
+        live(stop)?;
+        require_success(output, "independent object-store verification")
+    }
+
     fn require_success(output: Output, phase: &str) -> io::Result<()> {
         if !output.status.success() {
             return Err(refused(&format!(
@@ -340,6 +365,15 @@ mod unix {
     }
 
     pub(super) fn repair(git_dir: &Path, stop: &AtomicBool) -> io::Result<Option<String>> {
+        let git_binary = resolve_git_binary().map_err(io::Error::other)?;
+        repair_with(git_dir, stop, &git_binary.path)
+    }
+
+    pub(super) fn repair_with(
+        git_dir: &Path,
+        stop: &AtomicBool,
+        fsck_binary: &Path,
+    ) -> io::Result<Option<String>> {
         live(stop)?;
         let started = Instant::now();
         let git_dir = directory(git_dir)?;
@@ -357,21 +391,9 @@ mod unix {
                 "MIDX verification did not return a content-failure verdict",
             ));
         }
-        require_success(
-            git(
-                &git_dir,
-                stop,
-                started,
-                &[
-                    "-c",
-                    "core.multiPackIndex=false",
-                    "fsck",
-                    "--full",
-                    "--no-dangling",
-                ],
-            )?,
-            "independent object-store verification",
-        )?;
+        verify_objects(fsck_binary, &git_dir, stop)?;
+        // The fsck spent its own budget, not the one for lock-holding commands.
+        let started = Instant::now();
         controls(&git_dir)?;
         if read_index(&path)? != original {
             return Err(refused(
@@ -891,6 +913,86 @@ mod tests {
                     .exists()
             );
         }
+    }
+
+    /// A `git` that marks its start and waits before running the real one, as a
+    /// full fsck does on a large archive. Returns once `during` has run.
+    #[cfg(unix)]
+    fn repair_with_slow_fsck(
+        fixture: &Fixture,
+        seconds: u32,
+        stop: &AtomicBool,
+        during: impl FnOnce(),
+    ) -> std::io::Result<Option<String>> {
+        use std::os::unix::fs::PermissionsExt;
+        let script = fixture.root.path().join("slow-git");
+        let started = fixture.root.path().join("fsck-started");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n: > '{}'\nsleep {seconds}\nexec git \"$@\"\n",
+                started.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::thread::scope(|scope| {
+            let repair = scope.spawn(|| unix::repair_with(&fixture.git_dir, stop, &script));
+            while !started.exists() {
+                assert!(!repair.is_finished(), "{:?}", repair.join());
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            during();
+            repair.join().unwrap()
+        })
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_slow_fsck_repairs_without_holding_the_repository_lock() {
+        if isolated() {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.make_stale();
+        // Longer than the budget of the commands that hold the lock (br-bzl2k).
+        let repaired = repair_with_slow_fsck(&fixture, 7, &AtomicBool::new(false), || {
+            let output = mcp_agent_mail_core::git_cmd::GitCmd::new(&fixture.git_dir)
+                .args(["rev-parse", "--git-dir"])
+                .timeout(std::time::Duration::from_secs(2))
+                .run()
+                .expect("a locked Git command must not wait for the fsck");
+            assert!(output.status.success());
+        });
+        assert!(repaired.unwrap().is_some());
+        fixture.ok(&["multi-pack-index", "verify"], None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn real_shutdown_interrupts_a_running_fsck_and_preserves_the_index() {
+        if isolated() {
+            return;
+        }
+        let fixture = Fixture::new();
+        fixture.make_stale();
+        let before = std::fs::read(fixture.index()).unwrap();
+        let stop = AtomicBool::new(false);
+        let stopped = Cell::new(None);
+        let error = repair_with_slow_fsck(&fixture, 30, &stop, || {
+            stopped.set(Some(std::time::Instant::now()));
+            stop.store(true, Ordering::Release);
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::Interrupted);
+        assert!(stopped.get().unwrap().elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(std::fs::read(fixture.index()).unwrap(), before);
+        assert!(
+            !fixture
+                .git_dir
+                .join("agent-mail-maintenance/midx-recovery")
+                .exists()
+        );
     }
 
     #[cfg(unix)]
