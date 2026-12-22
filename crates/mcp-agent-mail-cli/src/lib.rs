@@ -32338,35 +32338,36 @@ fn detect_legacy_am_aliases_in_rc_files(home: &Path) -> Vec<String> {
 }
 
 fn detect_legacy_python_processes_from_ps(ps_output: &str) -> Vec<String> {
-    let mut hits = Vec::new();
-    for raw_line in ps_output.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let lowered = line.to_ascii_lowercase();
+    ps_output
+        .lines()
+        .map(str::trim)
+        .filter(|line| is_legacy_python_server(&line.to_ascii_lowercase()))
+        .map(str::to_string)
+        .collect()
+}
 
-        // Skip common false positives (like rsync exclusions or editors)
-        if lowered.contains("rsync")
-            || lowered.contains("grep")
-            || lowered.contains("nano")
-            || lowered.contains("vim")
-            || lowered.contains("nvim")
-            || lowered.contains("code ")
-        {
-            continue;
-        }
-
-        let has_legacy_marker = lowered.contains("mcp_agent_mail")
-            || lowered.contains("run_server_with_token")
-            || lowered.contains("run_server");
-        let looks_python_launcher =
-            lowered.contains("python") || lowered.contains("uvx") || lowered.contains("uv ");
-        if has_legacy_marker && looks_python_launcher {
-            hits.push(line.to_string());
-        }
+/// `ps_line` is a lowercase `pid args` row. The launcher must be the program
+/// itself: doctor tells operators to stop whatever matches, and a shell, editor
+/// or agent whose command line only mentions these names is not a server.
+fn is_legacy_python_server(ps_line: &str) -> bool {
+    let command = ps_line.split_whitespace().skip(1);
+    let Some(program) = command
+        .clone()
+        .next()
+        .and_then(|path| path.rsplit('/').next())
+    else {
+        return false;
+    };
+    if !(program.starts_with("python") || program == "uv" || program == "uvx") {
+        return false;
     }
-    hits
+    // Everything after `-c` is inline code, not a server module.
+    command.take_while(|word| *word != "-c").any(|word| {
+        word.contains("run_server_with_token")
+            || word
+                .replace("mcp_agent_mail_rust", "")
+                .contains("mcp_agent_mail")
+    })
 }
 
 fn detect_legacy_python_processes() -> Result<Vec<String>, String> {
@@ -51604,6 +51605,33 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
                 .any(|line| line.contains("mcp-agent-mail serve")),
             "native rust process should not match"
         );
+    }
+
+    #[test]
+    fn detect_legacy_python_processes_only_matches_the_running_program() {
+        let servers = r"
+           10 /srv/mcp_agent_mail/.venv/bin/python3.14 -m mcp_agent_mail.cli serve-http
+           11 /Library/Frameworks/Python.app/Contents/MacOS/Python -m mcp_agent_mail serve-http
+           12 uv run python -m mcp_agent_mail.cli serve-http
+           13 uvx --from mcp_agent_mail run_server_with_token.sh
+        ";
+        assert_eq!(
+            detect_legacy_python_processes_from_ps(servers).len(),
+            4,
+            "every way of launching the Python server must be reported"
+        );
+
+        // Doctor says to stop each match, so naming the server is not enough.
+        let bystanders = r"
+           20 /usr/bin/zsh -c cd /srv/mcp_agent_mail && python3 -m mcp_agent_mail --help
+           21 claude -p stop the python mcp_agent_mail server
+           22 less /srv/mcp_agent_mail/scripts/run_server_with_token.sh.python.log
+           23 python3 -I -c print('mcp_agent_mail')
+           24 python3 /data/projects/mcp_agent_mail_rust/tests/e2e/lib/release_smoke.py --bin am
+           25 python3 run_server.py
+        ";
+        let hits = detect_legacy_python_processes_from_ps(bystanders);
+        assert!(hits.is_empty(), "doctor would stop bystanders: {hits:?}");
     }
 
     #[test]
