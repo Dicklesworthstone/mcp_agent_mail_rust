@@ -90,7 +90,7 @@ pub fn start(config: &Config) {
     drop(worker);
 }
 
-pub(super) fn request_shutdown() {
+pub fn request_shutdown() {
     SHUTDOWN.store(true, Ordering::Release);
 }
 
