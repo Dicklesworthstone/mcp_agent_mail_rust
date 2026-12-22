@@ -5663,7 +5663,7 @@ mod tests {
 
     #[test]
     fn heatmap_label_clipping_never_splits_graphemes() {
-        for cluster in ["⚠️", "❤️", "👨‍👩‍👧‍👦", "界", "é"] {
+        for cluster in ["⚠️", "❤️", "👨‍👩‍👧‍👦", "界", "e\u{301}"] {
             let width = u16::try_from(display_width(cluster)).unwrap();
             let label = format!("{cluster}X");
             assert_eq!(truncate_width(&label, width), cluster);
@@ -6874,7 +6874,7 @@ mod tests {
         assert_eq!(wrap_text("界 界", 4), ["界", "界"]);
         assert_eq!(ledger_column("界", 4), "界  ");
         assert_eq!(ledger_column("A界界界", 5), "A... ");
-        assert_eq!(ledger_column("é", 1), "é");
+        assert_eq!(ledger_column("e\u{301}", 1), "e\u{301}");
     }
 
     #[test]
