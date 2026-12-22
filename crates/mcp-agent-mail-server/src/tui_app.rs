@@ -14098,8 +14098,16 @@ first body
         });
         let cmd = model.update(MailMsg::Terminal(key_event));
 
-        // Should not crash, returns Cmd::None.
-        assert!(matches!(cmd, Cmd::None));
+        // Should not crash. The shell may reschedule its own timer after any
+        // input, but nothing from the panicking screen may survive.
+        fn only_reschedules(cmd: &Cmd<MailMsg>) -> bool {
+            match cmd {
+                Cmd::None | Cmd::Tick(_) => true,
+                Cmd::Batch(commands) => commands.iter().all(only_reschedules),
+                _ => false,
+            }
+        }
+        assert!(only_reschedules(&cmd), "{cmd:?}");
         assert!(
             model
                 .screen_panics
