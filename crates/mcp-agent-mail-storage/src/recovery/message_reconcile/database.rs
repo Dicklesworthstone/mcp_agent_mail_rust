@@ -316,9 +316,9 @@ pub struct ReconcileReport {
     pub payload_bytes: usize,
     pub interrupted: bool,
     /// More bounded work should follow at catch-up cadence: an execution limit
-    /// was reached, or a consumed startup history page has not yet proved the
-    /// end of its round, or a consumed forward page has an eligible successor.
-    /// This is not a count of missing archive messages.
+    /// left more than healthy history behind, or a consumed startup history page
+    /// has not yet proved the end of its round, or a consumed forward page has an
+    /// eligible successor. This is not a count of missing archive messages.
     pub budget_exhausted: bool,
     /// Scheduling hints were restored, not archive authority or read/ack state.
     pub checkpoint_restored: bool,
@@ -1399,7 +1399,8 @@ impl CommittedMessages {
 /// The first descending history round requests catch-up after each consumed
 /// page, including already-archived pages. It resumes the checkpoint's position
 /// rather than restarting at the newest ID. Once that round reaches its end,
-/// subsequent healthy history rounds return to the ordinary polling cadence.
+/// subsequent healthy history rounds return to the ordinary polling cadence,
+/// also when a page takes longer than one pass may work.
 /// A restored, lagging tail also receives a finite newest-first startup lane,
 /// restricted to rows predating this process. It interleaves with the original
 /// scans without advancing their durable watermarks or enlarging pass budgets.
@@ -1470,6 +1471,23 @@ fn reconcile_message_batch_at(
     now_us: i64,
 ) -> Result<ReconcileReport, String> {
     reconcile_message_batch_with_clock(cx, pool, config, cursor, stop, now_us, Instant::now)
+}
+
+/// Whether a pass that reached an execution limit needs a prompt successor.
+///
+/// Later history rounds only look for silent losses in mail that this process
+/// has already checked once. On an archive where a page does not fit one pass,
+/// treating its healthy rest as backlog would repeat the whole history without
+/// a pause (#383). New mail, startup work, due retries and rounds that found
+/// something to repair do not wait.
+fn leftover_needs_catch_up(
+    cursor: &ReconcileCursor,
+    report: &ReconcileReport,
+    mut leftover: impl Iterator<Item = Option<ScanLane>>,
+) -> bool {
+    !cursor.startup_backfill_complete
+        || report.repaired > 0
+        || leftover.any(|lane| lane != Some(ScanLane::History))
 }
 
 fn reconcile_message_batch_with_clock(
@@ -1551,7 +1569,10 @@ fn reconcile_message_batch_with_clock(
             || report.scanned >= MAX_IDS_PER_PASS
             || (report.scanned > 0 && clock().saturating_duration_since(now) >= MAX_BATCH_TURN)
         {
-            report.budget_exhausted = true;
+            let leftover = std::iter::once(lane)
+                .chain(selected.map(|(_, lane)| lane))
+                .chain(retries.map(|(_, lane)| lane));
+            report.budget_exhausted = leftover_needs_catch_up(cursor, &report, leftover);
             break;
         }
         // A scan-lane duplicate cannot bypass a retry's cooldown or cause a
@@ -1606,7 +1627,10 @@ fn reconcile_message_batch_with_clock(
                 PayloadAdmission::NextBatch => {
                     // This item CAN fit a fresh batch. Do not consume its
                     // cursor or lane priority before it has been attempted.
-                    report.budget_exhausted = true;
+                    let leftover = std::iter::once(lane)
+                        .chain(selected.map(|(_, lane)| lane))
+                        .chain(retries.map(|(_, lane)| lane));
+                    report.budget_exhausted = leftover_needs_catch_up(cursor, &report, leftover);
                     break;
                 }
                 PayloadAdmission::Fits => {
@@ -3774,6 +3798,74 @@ mod tests {
                 assert_eq!(receipt.get_named::<i64>("read_ts").unwrap(), 2_000_000);
                 assert_eq!(receipt.get_named::<i64>("ack_ts").unwrap(), 2_500_000);
             }
+        });
+    }
+
+    #[test]
+    fn gh383_slow_healthy_history_waits_for_the_next_poll() {
+        retention_fixture(40, |cx, pool, config| {
+            archive_fixture_range(cx, pool, config, 901..939);
+            archive_fixture_range(cx, pool, config, 940..941);
+            let stop = AtomicBool::new(false);
+            // Every message takes 300 ms, so four fit one pass and a page of 16
+            // never does.
+            let slow_pass = |cursor: &mut ReconcileCursor| {
+                let started = Instant::now();
+                let mut samples = 0;
+                let report = reconcile_message_batch_with_clock(
+                    cx,
+                    pool,
+                    config,
+                    cursor,
+                    &stop,
+                    mcp_agent_mail_db::now_micros(),
+                    || {
+                        samples += 1;
+                        started + Duration::from_millis(300) * (samples - 1)
+                    },
+                )
+                .unwrap();
+                assert_eq!((report.scanned, report.deferred), (4, 0), "{report:?}");
+                report
+            };
+            let settled = || ReconcileCursor {
+                source_identity: pool.sqlite_identity_key(),
+                tail_after: Some(940),
+                startup_backfill_complete: true,
+                ..Default::default()
+            };
+
+            // A page that needed a repair is followed up at once.
+            let mut cursor = settled();
+            let damaged = slow_pass(&mut cursor);
+            assert_eq!((damaged.repaired, damaged.unchanged), (1, 3));
+            assert!(damaged.budget_exhausted, "{damaged:?}");
+            // Healthy history goes on from the same place, once per poll.
+            for ceiling in [932, 928] {
+                let healthy = slow_pass(&mut cursor);
+                assert_eq!(healthy.unchanged, 4);
+                assert!(!healthy.budget_exhausted, "{healthy:?}");
+                assert_eq!(cursor.backfill_ceiling, Some(ceiling));
+            }
+
+            // The first round of a process, new mail and due retries do not wait.
+            let mut startup = ReconcileCursor {
+                startup_backfill_complete: false,
+                ..settled()
+            };
+            assert!(slow_pass(&mut startup).budget_exhausted);
+            let mut new_mail = ReconcileCursor {
+                tail_after: Some(930),
+                ..settled()
+            };
+            assert!(slow_pass(&mut new_mail).budget_exhausted);
+            let mut retries = settled();
+            for id in 901..906 {
+                retries.defer_transient(id, Instant::now());
+            }
+            let retried = slow_pass(&mut retries);
+            assert_eq!(retried.retry_len, 3);
+            assert!(retried.budget_exhausted);
         });
     }
 
