@@ -15801,7 +15801,7 @@ pub async fn fetch_inbox_global(
     let Ok(limit_i64) = i64::try_from(limit) else {
         return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
     };
-    sql.push_str(" ORDER BY m.created_ts DESC LIMIT ?");
+    sql.push_str(" ORDER BY m.created_ts DESC, m.id DESC LIMIT ?");
     params.push(Value::BigInt(limit_i64));
 
     let rows_out = map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await);
@@ -16023,7 +16023,7 @@ async fn run_like_fallback_global(
          LEFT JOIN agents a ON a.id = m.sender_id \
          LEFT JOIN projects p ON p.id = m.project_id \
          WHERE {where_clause} \
-         ORDER BY m.created_ts DESC \
+         ORDER BY m.created_ts DESC, m.id DESC \
          LIMIT ?"
     );
     params.push(Value::BigInt(limit));
@@ -55007,6 +55007,66 @@ mod tests {
         });
     }
 
+    const LOCKED_DATABASE: &str = "AM_TEST_LOCKED_DATABASE";
+
+    /// Another process that holds the write lock of a database until it is
+    /// released or dropped. A second connection here would not do: file locks
+    /// belong to the process, so they never conflict with its own.
+    struct WriteLockHolder {
+        child: std::process::Child,
+        // Open until the end: the test harness there still prints its result.
+        stdout: std::io::BufReader<std::process::ChildStdout>,
+    }
+
+    impl WriteLockHolder {
+        fn lock(database: &std::path::Path) -> Self {
+            use std::io::{BufRead as _, Read as _};
+
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "queries::tests::holds_the_write_lock_for_another_process",
+                    "--exact",
+                    "--nocapture",
+                ])
+                .env(LOCKED_DATABASE, database)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .expect("start the lock holder");
+            let mut stdout = std::io::BufReader::new(child.stdout.take().expect("holder stdout"));
+            let locked = stdout
+                .by_ref()
+                .lines()
+                .map_while(std::io::Result::ok)
+                .any(|line| line.contains("write lock taken"));
+            assert!(locked, "the holder never took the lock: {:?}", child.wait());
+            Self { child, stdout }
+        }
+
+        fn release(mut self) {
+            drop(self.child.stdin.take());
+            let output = std::io::read_to_string(&mut self.stdout).expect("holder output");
+            let status = self.child.wait().expect("wait for the lock holder");
+            assert!(status.success(), "{status}: {output}");
+        }
+    }
+
+    /// The other process of [`WriteLockHolder`]; without its variable, nothing.
+    #[test]
+    fn holds_the_write_lock_for_another_process() {
+        let Some(database) = std::env::var_os(LOCKED_DATABASE) else {
+            return;
+        };
+        let conn = crate::CanonicalDbConn::open_file(database.to_str().expect("utf-8 path"))
+            .expect("open the database");
+        conn.execute_raw("BEGIN IMMEDIATE")
+            .expect("take the write lock");
+        println!("write lock taken");
+        // Ends when the test releases the lock, and also when it dies.
+        std::io::copy(&mut std::io::stdin(), &mut std::io::sink()).expect("wait for the test");
+        conn.execute_raw("ROLLBACK").expect("release the lock");
+    }
+
     /// br-x6ufn: the activity write comes before the tool's own work. With the
     /// database locked by another process it used to wait 20 s of a 30 s request.
     #[test]
@@ -55038,14 +55098,7 @@ mod tests {
             let due = || {
                 agent_touch_throttle().remove(&(agent_touch_throttle_key(&pool), agent_id));
             };
-            let holder = crate::CanonicalDbConn::open_file(
-                dir.path()
-                    .join("touch_agent_locked.db")
-                    .display()
-                    .to_string(),
-            )
-            .expect("second process's connection");
-            holder.execute_raw("BEGIN IMMEDIATE").expect("take the write lock");
+            let holder = WriteLockHolder::lock(&dir.path().join("touch_agent_locked.db"));
             // Another write of this process is already waiting for that lock.
             let first_in_line = crate::turn_queue::sqlite_writer(pool.sqlite_path())
                 .expect("writer line")
@@ -55070,7 +55123,7 @@ mod tests {
             );
             drop(conn);
 
-            holder.execute_raw("ROLLBACK").expect("release the write lock");
+            holder.release();
             due();
             assert!(matches!(
                 touch_agent(&cx, &pool, agent_id).await,
@@ -55098,13 +55151,7 @@ mod tests {
                 .expect("checkout");
             conn.execute_raw("PRAGMA busy_timeout = 4000;")
                 .expect("shorten the wait");
-            let holder = crate::CanonicalDbConn::open_file(
-                dir.path().join("one_wait.db").display().to_string(),
-            )
-            .expect("second process's connection");
-            holder
-                .execute_raw("BEGIN IMMEDIATE")
-                .expect("take the write lock");
+            let _holder = WriteLockHolder::lock(&dir.path().join("one_wait.db"));
             let queue = crate::turn_queue::sqlite_writer(pool.sqlite_path()).expect("line");
             let place = crate::turn_queue::Place::Back;
             let ahead = queue
@@ -55159,13 +55206,7 @@ mod tests {
                 .expect("checkout");
             conn.execute_raw("PRAGMA busy_timeout = 2000;")
                 .expect("shorten the wait");
-            let holder = crate::CanonicalDbConn::open_file(
-                dir.path().join("refused_commit.db").display().to_string(),
-            )
-            .expect("second process's connection");
-            holder
-                .execute_raw("BEGIN IMMEDIATE")
-                .expect("take the write lock");
+            let holder = WriteLockHolder::lock(&dir.path().join("refused_commit.db"));
 
             conn.execute_raw("BEGIN CONCURRENT").expect("begin");
             conn.execute_raw("UPDATE projects SET human_key = '/tmp/never-written'")
@@ -55185,14 +55226,129 @@ mod tests {
             );
             conn.execute_raw("ROLLBACK").expect("roll back");
 
-            holder
-                .execute_raw("ROLLBACK")
-                .expect("release the write lock");
+            holder.release();
             let kept = conn
                 .query_sync("SELECT human_key FROM projects", &[])
                 .expect("read back");
             assert_eq!(kept[0].get_as::<String>(0).unwrap(), "/tmp/refused-commit");
         });
+    }
+
+    /// br-dw0vz: `mark_all_read` stood still until a 15 s `busy_timeout` ran
+    /// out, and then failed, while other agents read and sent mail.
+    #[test]
+    fn agents_marking_all_read_while_others_read_and_send_do_not_stall() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        const AGENTS: [&str; 6] = [
+            "BlueLake",
+            "GreenStone",
+            "RedCat",
+            "AmberHill",
+            "RedFox",
+            "GreenLake",
+        ];
+        const UNREAD: &str = "SELECT message_id FROM message_recipients \
+                              WHERE agent_id = ? AND read_ts IS NULL ORDER BY message_id";
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mark_all_together.db");
+        let storage = dir.path().join("storage");
+        let pool = crate::create_pool(&crate::pool::DbPoolConfig {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(storage.clone()),
+            min_connections: 1,
+            max_connections: AGENTS.len(),
+            run_migrations: true,
+            warmup_connections: 1,
+            ..Default::default()
+        })
+        .expect("create pool");
+        let runtime = || RuntimeBuilder::current_thread().build().expect("runtime");
+        let (project_id, agents) = runtime().block_on(async {
+            let cx = Cx::current().expect("context");
+            let project = ensure_project(&cx, &pool, "/tmp/mark-all-together").await;
+            let project_id = project.into_result().expect("project").id.expect("id");
+            let mut agents = Vec::with_capacity(AGENTS.len());
+            for name in AGENTS {
+                let agent = register_agent(
+                    &cx, &pool, project_id, name, "test", "test", None, None, None,
+                );
+                agents.push(agent.await.into_result().expect("agent").id.expect("id"));
+            }
+            (project_id, agents)
+        });
+
+        let use_the_mailbox = |agent: i64| {
+            let mut slowest = std::time::Duration::ZERO;
+            let mut timed = |started: std::time::Instant| slowest = slowest.max(started.elapsed());
+            runtime().block_on(async {
+                let cx = Cx::current().expect("context");
+                let others: Vec<_> = agents
+                    .iter()
+                    .filter(|other| **other != agent)
+                    .map(|other| (*other, "to"))
+                    .collect();
+                for _ in 0..4 {
+                    let started = std::time::Instant::now();
+                    let sent = create_message_with_recipients(
+                        &cx, &pool, project_id, agent, "s", "b", None, "normal", false, "[]",
+                        &others,
+                    );
+                    sent.await.into_result().expect("send");
+                    timed(started);
+
+                    let conn = acquire_conn(&cx, &pool).await.into_result().expect("conn");
+                    let unread: Vec<i64> = conn
+                        .query_sync(UNREAD, &[Value::BigInt(agent)])
+                        .expect("unread")
+                        .iter()
+                        .take(2)
+                        .map(|row| row.get_as(0).expect("message id"))
+                        .collect();
+                    drop(conn);
+                    let started = std::time::Instant::now();
+                    crate::sync::mark_inbox_read_batch_sync_if_live(
+                        &cx,
+                        pool.sqlite_path(),
+                        &storage,
+                        agent,
+                        &unread,
+                        &[],
+                        &|| true,
+                    )
+                    .into_result()
+                    .expect("read the inbox");
+                    timed(started);
+
+                    let started = std::time::Instant::now();
+                    mark_messages_read_bulk(&cx, &pool, project_id, agent, None, 500)
+                        .await
+                        .into_result()
+                        .expect("mark all read");
+                    timed(started);
+                }
+            });
+            slowest
+        };
+        let slowest = std::thread::scope(|scope| {
+            // Start every agent before joining any: they work side by side.
+            let mut threads = Vec::with_capacity(agents.len());
+            for &agent in &agents {
+                threads.push(scope.spawn(move || use_the_mailbox(agent)));
+            }
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .max()
+        });
+        assert!(
+            slowest
+                < Some(std::time::Duration::from_millis(
+                    mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
+                )),
+            "a call waited out a whole busy_timeout: {slowest:?}"
+        );
     }
 
     #[test]

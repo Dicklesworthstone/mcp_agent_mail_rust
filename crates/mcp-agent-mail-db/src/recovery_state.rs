@@ -8,7 +8,7 @@
 
 use crate::error::{DbError, DbResult};
 use crate::pool::SyncQuery;
-use crate::turn_queue::{Place, SharedLine, SharedLines, SharedTurn, Turn};
+use crate::turn_queue::{Place, SQLITE_WRITER_WAIT, SharedLine, SharedLines, SharedTurn, Turn};
 use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -628,14 +628,21 @@ impl LockedState {
     /// Take the lock in arrival order among this process's publishers.
     #[track_caller]
     fn open(root: &Path, create: bool) -> DbResult<Self> {
+        Self::open_in_line(root, create)?.ok_or_else(receipt_publication_busy)
+    }
+
+    /// [`Self::open`], or `None` if the lock stayed taken for [`LOCK_TIMEOUT`].
+    #[track_caller]
+    fn open_in_line(root: &Path, create: bool) -> DbResult<Option<Self>> {
         let deadline = Instant::now() + LOCK_TIMEOUT;
         let turn =
             crate::turn_queue::recovery_state(root)
                 .wait(Place::Back, LOCK_TIMEOUT, &|| Ok::<(), DbError>(()))?;
         let remaining = deadline.saturating_duration_since(Instant::now());
-        let mut state =
-            Self::acquire(root, create, remaining)?.ok_or_else(receipt_publication_busy)?;
-        state.turn = turn;
+        let mut state = Self::acquire(root, create, remaining)?;
+        if let Some(state) = &mut state {
+            state.turn = turn;
+        }
         Ok(state)
     }
 
@@ -1243,6 +1250,14 @@ pub(crate) fn record_reads_ahead(
     if message_ids.is_empty() {
         return Ok(());
     }
+    if let Err(error) = conn.query_sync("SELECT 1 FROM recovery_receipt_outbox LIMIT 1", &[]) {
+        // A mailbox that still awaits migration has no triggers either.
+        let missing = error.to_string();
+        if crate::project_mailbox::missing_table_name(&missing) == Some("recovery_receipt_outbox") {
+            return Ok(());
+        }
+        return Err(error);
+    }
     let agents = conn.query_sync(
         "SELECT name, project_id FROM agents WHERE id = ?",
         &[Value::BigInt(agent_id)],
@@ -1296,7 +1311,7 @@ pub(crate) fn record_reads_ahead(
         if rows.is_empty() {
             continue;
         }
-        let recorded = conn.execute_sync(
+        conn.execute_sync(
             &format!(
                 "INSERT INTO recovery_receipt_outbox \
                  (message_id, agent_id, shared, read_ts, message_created_ts, message_subject, \
@@ -1306,16 +1321,7 @@ pub(crate) fn record_reads_ahead(
                 rows.join(", ")
             ),
             &params,
-        );
-        if let Err(error) = recorded {
-            // A mailbox that still awaits migration has no triggers either.
-            if crate::project_mailbox::missing_table_name(&error.to_string())
-                == Some("recovery_receipt_outbox")
-            {
-                return Ok(());
-            }
-            return Err(error);
-        }
+        )?;
     }
     Ok(())
 }
@@ -3769,6 +3775,18 @@ fn retire_pending_state(
     conn: &impl SyncQuery,
     completed: &[(PendingStateKind, i64)],
 ) -> DbResult<()> {
+    if completed.is_empty() {
+        return Ok(());
+    }
+    // Take a place in the writer line: its members pass the slot on directly,
+    // so a write that only polls for it can wait out its whole busy timeout.
+    let _writer_turn = match conn
+        .database_path()
+        .and_then(crate::turn_queue::sqlite_writer)
+    {
+        Some(line) => line.wait(Place::Back, SQLITE_WRITER_WAIT, &|| Ok::<(), DbError>(()))?,
+        None => None,
+    };
     for kind in PendingStateKind::ALL {
         let versions = completed
             .iter()
@@ -3893,7 +3911,15 @@ fn try_reconcile_pending_state_in_scope(
         report.more = true;
         return Ok(report);
     }
-    let Some(state) = LockedState::acquire(root, true, Duration::ZERO)? else {
+    let state = match scope {
+        PendingStateScope::All => LockedState::acquire(root, true, Duration::ZERO)?,
+        // The caller's receipts are committed and its answer waits only for
+        // this, so it takes a place in line like every other receipt. Under
+        // load the lock is rarely free at the first look, and giving up there
+        // failed one `mark_all_read` in three.
+        PendingStateScope::ProjectReceipts { .. } => LockedState::open_in_line(root, true)?,
+    };
+    let Some(state) = state else {
         report.contended = true;
         report.more = true;
         return Ok(report);
@@ -6630,7 +6656,7 @@ mod tests {
     }
 
     #[test]
-    fn foreground_empty_receipts_validate_baseline_and_never_wait_for_publication() {
+    fn foreground_empty_receipts_validate_baseline_and_wait_in_line_for_publication() {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path().join("archive");
         let conn = database();
@@ -6644,6 +6670,21 @@ mod tests {
 
         persist_project_receipts(&conn, &root, 19, 29).unwrap();
         let before = read_revision_witness(&root).unwrap().unwrap();
+        // Another publisher that finishes delays this one but does not fail it.
+        let hold = Duration::from_millis(300);
+        let state = LockedState::open(&root, false).unwrap();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                std::thread::sleep(hold);
+                drop(state);
+            });
+            persist_project_receipts(&conn, &root, 19, 29).unwrap();
+        });
+        assert!(started.elapsed() >= hold);
+        assert_eq!(read_revision_witness(&root).unwrap().unwrap(), before);
+
+        // One that never does ends the wait after `LOCK_TIMEOUT`.
         let state = LockedState::open(&root, false).unwrap();
         let started = Instant::now();
         let error = persist_project_receipts(&conn, &root, 19, 29).unwrap_err();
@@ -6652,7 +6693,11 @@ mod tests {
             matches!(error, DbError::Internal(_)),
             "post-commit contention cannot request an MVCC retry"
         );
-        assert!(started.elapsed() < Duration::from_secs(1));
+        let waited = started.elapsed();
+        assert!(
+            waited >= LOCK_TIMEOUT && waited < LOCK_TIMEOUT + Duration::from_secs(5),
+            "{waited:?}"
+        );
         drop(state);
         persist_project_receipts(&conn, &root, 19, 29).unwrap();
         assert_eq!(read_revision_witness(&root).unwrap().unwrap(), before);
@@ -7721,7 +7766,7 @@ mod tests {
                 sql: &str,
                 params: &[Value],
             ) -> Result<Vec<Row>, sqlmodel_core::Error> {
-                if sql.contains("FROM project_mailbox_receipts r") {
+                if sql.contains("FROM project_mailbox_receipts WHERE agent_id") {
                     return Err(sqlmodel_core::Error::Custom(
                         "injected shared receipt read failure".to_string(),
                     ));
@@ -8831,8 +8876,9 @@ mod tests {
 
         let incomplete = tempfile::tempdir().unwrap();
         let corrupt_db = database();
+        // A receipt without its message: no checkpoint may leave that out.
         corrupt_db
-            .execute_raw("DELETE FROM projects WHERE id = 7;")
+            .execute_raw("DELETE FROM messages WHERE id = 41;")
             .unwrap();
         assert!(ensure_checkpoint(&corrupt_db, incomplete.path()).is_err());
         assert!(
@@ -8845,7 +8891,10 @@ mod tests {
         assert!(visit_records(incomplete.path(), |_| Ok(())).is_err());
         assert_eq!(read_revision_witness(incomplete.path()).unwrap(), None);
         corrupt_db
-            .execute_raw("INSERT INTO projects VALUES (7, 'sender-project', '/work/sender')")
+            .execute_raw(
+                "INSERT INTO messages(id, project_id, created_ts, subject) \
+                 VALUES (41, 19, 100, 'Cross-project message')",
+            )
             .unwrap();
         ensure_checkpoint(&corrupt_db, incomplete.path()).unwrap();
         assert!(read_revision_witness(incomplete.path()).unwrap().is_some());

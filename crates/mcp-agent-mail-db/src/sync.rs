@@ -7714,6 +7714,8 @@ mod tests {
             crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
             let ids = [first, second];
             let agents = insert_readers(conn, project, ids, 4);
+            // The archive keeps the earliest time of a read, so every round
+            // records an earlier one than the round before.
             let commit_reads = |read_ts: i64| {
                 for agent in &agents {
                     conn.execute_raw(&format!(
@@ -7729,7 +7731,7 @@ mod tests {
 
             // The others cannot read anything, so their receipts can only come
             // from the first.
-            let committed = commit_reads(101);
+            let committed = commit_reads(103);
             let requests: Vec<_> = agents
                 .iter()
                 .enumerate()
@@ -7756,7 +7758,7 @@ mod tests {
             assert_recorded_reads(conn, root.path(), ids, &committed);
 
             // An error reaches only the request it belongs to.
-            let committed = commit_reads(103);
+            let committed = commit_reads(101);
             requests[1].1 = Refuse::Everything;
             let results = publish_receipts_together(conn.path(), root.path(), ids, &requests);
             for (index, result) in results.iter().enumerate() {
