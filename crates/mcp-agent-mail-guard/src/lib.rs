@@ -4895,6 +4895,57 @@ mod tests {
         }
     }
 
+    /// An older lease on the same path is over, but it can be marked released
+    /// long after the newer one was granted.
+    #[test]
+    fn an_older_release_never_covers_a_newer_grant_on_the_same_path() {
+        let td = tempfile::TempDir::new().expect("tempdir");
+        let dir = td.path().join("file_reservations");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let write = |id: i64, holder: &str, created: &str, released: Option<&str>| {
+            let lease = serde_json::json!({
+                "id": id, "db_generation": "aabb", "agent": holder,
+                "path_pattern": "main.rs", "exclusive": true, "created_ts": created,
+                "expires_ts": "2099-01-01T00:00:00Z", "released_ts": released,
+            });
+            std::fs::write(dir.join(format!("id-{id}-gaabb.json")), lease.to_string())
+                .expect("write lease");
+        };
+        let holders = || {
+            let active = read_active_reservations_from_archive(td.path(), false).expect("read");
+            check_path_conflicts(&["main.rs".to_string()], &active, "PinkStone", false)
+                .expect("check path")
+                .into_iter()
+                .map(|conflict| conflict.holder)
+                .collect::<Vec<_>>()
+        };
+
+        write(2, "GreenLake", "2026-12-20T10:00:00Z", None);
+        for older_release in ["2026-12-20T09:00:00Z", "2026-12-20T11:00:00Z"] {
+            write(1, "BlueLake", "2026-12-20T08:00:00Z", Some(older_release));
+            assert_eq!(holders(), ["GreenLake"], "{older_release}");
+        }
+        // The archive has not heard of the older release yet: both still count.
+        write(1, "BlueLake", "2026-12-20T08:00:00Z", None);
+        let mut both = holders();
+        both.sort();
+        assert_eq!(both, ["BlueLake", "GreenLake"]);
+
+        write(
+            1,
+            "BlueLake",
+            "2026-12-20T08:00:00Z",
+            Some("2026-12-20T11:00:00Z"),
+        );
+        write(
+            2,
+            "GreenLake",
+            "2026-12-20T10:00:00Z",
+            Some("2026-12-20T12:00:00Z"),
+        );
+        assert_eq!(holders(), Vec::<String>::new());
+    }
+
     #[test]
     fn read_active_reservations_filters_correctly() {
         let td = tempfile::TempDir::new().expect("tempdir");
