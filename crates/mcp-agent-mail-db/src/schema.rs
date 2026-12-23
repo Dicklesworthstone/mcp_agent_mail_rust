@@ -4959,6 +4959,19 @@ const V15_MESSAGES_COLUMNS: [&str; 11] = [
     "attachments",
 ];
 
+/// Where the Python server (0.3.5 and later) stores a reply's parent, and the
+/// index it puts on that column.
+const PYTHON_REPLY_COLUMN: &str = "reply_to";
+const PYTHON_REPLY_INDEX: &str = "ix_messages_reply_to";
+/// Where this schema stores it.
+const ARCHIVE_METADATA_COLUMN: &str = "archive_metadata_json";
+/// A Python row's reply parent in the form a reply sent by this server has.
+/// NULL, "not known", for a row that names none: older Python versions did not
+/// record it. The conditions are those the readers of this column require.
+const PYTHON_REPLY_METADATA_SQL: &str = "CASE WHEN typeof(reply_to) = 'integer' \
+     AND reply_to > 0 AND reply_to <> id AND COALESCE(thread_id, '') <> '' \
+     THEN '{\"reply_to\":' || CAST(reply_to AS TEXT) || '}' END";
+
 /// Definition (`name TYPE ...`) of a `messages` column that an authored
 /// `ALTER TABLE messages ADD COLUMN` migration introduces.
 fn authored_messages_column_definition(column: &str) -> Option<String> {
@@ -5114,6 +5127,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
     let mut later_columns = Vec::new();
+    let mut python_reply_parents = false;
     for column in columns {
         let name = match column.get_named::<String>("name") {
             Ok(name) => name,
@@ -5137,12 +5151,33 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         {
             continue;
         }
+        if name.eq_ignore_ascii_case(PYTHON_REPLY_COLUMN) {
+            python_reply_parents = true;
+            continue;
+        }
         let Some(definition) = authored_messages_column_definition(&name) else {
             return Outcome::Err(SqlError::Custom(format!(
                 "v15 rebuild refuses unsupported messages column {name}; preserve or migrate this schema before retrying"
             )));
         };
         later_columns.push((name, definition));
+    }
+    // A Python reply parent moves to the column this schema keeps it in. That
+    // column is already there when the base pass ran first.
+    let mut metadata_value = ARCHIVE_METADATA_COLUMN.to_string();
+    if python_reply_parents {
+        if later_columns
+            .iter()
+            .any(|(name, _)| name == ARCHIVE_METADATA_COLUMN)
+        {
+            metadata_value =
+                format!("COALESCE({ARCHIVE_METADATA_COLUMN}, {PYTHON_REPLY_METADATA_SQL})");
+        } else if let Some(definition) =
+            authored_messages_column_definition(ARCHIVE_METADATA_COLUMN)
+        {
+            later_columns.push((ARCHIVE_METADATA_COLUMN.to_string(), definition));
+            metadata_value = PYTHON_REPLY_METADATA_SQL.to_string();
+        }
     }
     let external_cursor_delete = match v15_owned_cursor_delete_trigger(cx, conn).await {
         Outcome::Ok(sql) => sql,
@@ -5217,19 +5252,27 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
         Outcome::Panicked(payload) => return Outcome::Panicked(payload),
     };
+    if python_reply_parents {
+        dependents.retain(|(name, _)| name != PYTHON_REPLY_INDEX);
+    }
     if let Some(sql) = external_cursor_delete {
         dependents.push(("trg_inbox_delivery_cursor_delete".to_string(), sql));
     }
     dependents.extend(external_lexical);
     dependents.extend(external_receipts);
 
-    let carried = later_columns
-        .iter()
-        .fold(String::new(), |mut carried, (name, _)| {
-            carried.push_str(", ");
-            carried.push_str(name);
-            carried
+    let mut carried = String::new();
+    let mut carried_values = String::new();
+    for (name, _) in &later_columns {
+        carried.push_str(", ");
+        carried.push_str(name);
+        carried_values.push_str(", ");
+        carried_values.push_str(if name == ARCHIVE_METADATA_COLUMN {
+            &metadata_value
+        } else {
+            name
         });
+    }
     let mut rebuild = vec![
         "CREATE TABLE messages_v15_rebuild (\
             id INTEGER PRIMARY KEY AUTOINCREMENT,\
@@ -5258,7 +5301,7 @@ async fn execute_v15_add_recipients_json_to_messages<C: Connection>(
                 COALESCE(ack_required, 0), \
                 created_ts, \
                 '{{}}', \
-                COALESCE(NULLIF(attachments, ''), '[]'){carried} \
+                COALESCE(NULLIF(attachments, ''), '[]'){carried_values} \
          FROM messages"
     ));
     rebuild.push("DROP TABLE messages".to_string());
@@ -9306,6 +9349,92 @@ mod tests {
             "pre-v15 Python-era mailboxes failed to upgrade:\n{}",
             failures.join("\n")
         );
+    }
+
+    /// Python 0.3.5 records a reply's parent in `messages.reply_to`. v0.3.40
+    /// and v0.3.41 refused that column, so no mailbox from a current Python
+    /// server could be moved here.
+    #[test]
+    fn python_reply_parents_survive_the_v15_rebuild() {
+        // Python 0.3.5 at startup, then a reply, a reply whose parent is gone
+        // and an index of the operator's own.
+        const PYTHON_035_SQL: [&str; 6] = [
+            "ALTER TABLE messages ADD COLUMN topic VARCHAR(64) DEFAULT NULL",
+            "ALTER TABLE messages ADD COLUMN reply_to INTEGER DEFAULT NULL",
+            "CREATE INDEX ix_messages_reply_to ON messages (reply_to)",
+            "CREATE INDEX operator_subject ON messages (subject)",
+            "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments, topic, reply_to) VALUES (2, 1, 2, 'python-thread', 'Re: Python-era message', 'an answer', 'normal', 0, '2026-02-24 15:33:00.000000', '[]', 'Release', 1)",
+            "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments, reply_to) VALUES (3, 1, 2, '77', 'Re: deleted', 'too late', 'normal', 0, '2026-02-24 15:34:00.000000', '[]', 77)",
+        ];
+        // A server start runs v15 after the base pass has added
+        // archive_metadata_json; the full pass runs v15 before v30 adds it.
+        for base_pass_first in [true, false] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("python_035.sqlite3").display().to_string();
+            seed_python_era_mailbox(&path, None).unwrap();
+            let python = crate::CanonicalDbConn::open_file(path.clone()).unwrap();
+            for statement in PYTHON_035_SQL {
+                python.execute_raw(statement).expect(statement);
+            }
+            drop(python);
+            let canonical = if base_pass_first {
+                upgrade_like_startup(&path).unwrap()
+            } else {
+                let canonical = crate::CanonicalDbConn::open_file(path.clone()).unwrap();
+                canonical.execute_raw(PRAGMA_DB_INIT_SQL).unwrap();
+                let connection = &canonical;
+                block_on(move |cx| async move {
+                    migrate_to_latest(&cx, connection)
+                        .await
+                        .into_result()
+                        .expect("the full pass");
+                });
+                canonical
+            };
+
+            let text = |value: &str| Value::Text(value.to_string());
+            assert_eq!(
+                v15_fixture_rows(
+                    &canonical,
+                    "SELECT id, thread_id, subject, topic, archive_metadata_json \
+                     FROM messages ORDER BY id",
+                ),
+                [
+                    vec![
+                        Value::BigInt(1),
+                        text("python-thread"),
+                        text("Python-era message"),
+                        Value::Null,
+                        Value::Null,
+                    ],
+                    vec![
+                        Value::BigInt(2),
+                        text("python-thread"),
+                        text("Re: Python-era message"),
+                        text("Release"),
+                        text("{\"reply_to\":1}"),
+                    ],
+                    vec![
+                        Value::BigInt(3),
+                        text("77"),
+                        text("Re: deleted"),
+                        Value::Null,
+                        text("{\"reply_to\":77}"),
+                    ],
+                ],
+                "base pass first: {base_pass_first}"
+            );
+            assert_eq!(
+                v15_fixture_rows(
+                    &canonical,
+                    "SELECT name FROM pragma_table_info('messages') WHERE name = 'reply_to' \
+                     UNION ALL SELECT name FROM sqlite_master \
+                     WHERE name IN ('ix_messages_reply_to', 'operator_subject')",
+                ),
+                [vec![text("operator_subject")]],
+                "base pass first: {base_pass_first}"
+            );
+        }
     }
 
     async fn seed_v15_owned_trigger_fixture<C: Connection>(cx: &Cx, conn: &C) {
