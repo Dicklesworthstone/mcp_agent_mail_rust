@@ -395,7 +395,7 @@ pub async fn macro_prepare_thread(
         // Refresh (or create) the profile as register_agent does, but leave a
         // running agent's registration token alone: rotating it here would
         // make that agent's next verified send fail with a token mismatch.
-        let agent_json = crate::identity::register_agent_with_token_policy(
+        let agent_json = Box::pin(crate::identity::register_agent_with_token_policy(
             ctx,
             project.human_key.clone(),
             program,
@@ -409,7 +409,7 @@ pub async fn macro_prepare_thread(
             registration_proof,
             crate::identity::TokenPolicy::KeepExisting,
             return_registration_token.unwrap_or(true),
-        )
+        ))
         .await?;
         parse_json(agent_json, "agent")?
     } else {
@@ -488,7 +488,7 @@ pub async fn macro_prepare_thread(
         llm_stub,
     };
 
-    let inbox_json = crate::messaging::fetch_inbox(
+    let inbox_json = Box::pin(crate::messaging::fetch_inbox(
         ctx,
         project.human_key.clone(),
         agent.name.clone(),
@@ -500,7 +500,7 @@ pub async fn macro_prepare_thread(
         None,
         None,
         None,
-    )
+    ))
     .await?;
     let inbox: Vec<InboxMessage> = parse_json(inbox_json, "inbox")?;
 
