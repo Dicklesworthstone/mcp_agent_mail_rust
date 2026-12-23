@@ -1877,6 +1877,16 @@ fn placeholders(count: usize) -> String {
         .join(",")
 }
 
+/// `column = ?` for one value, `column IN (?,…)` for more. In an UPDATE the
+/// engine takes five times as long to find the one row through `IN (?)`.
+fn is_one_of(column: &str, count: usize) -> String {
+    if count == 1 {
+        format!("{column} = ?")
+    } else {
+        format!("{column} IN ({})", placeholders(count))
+    }
+}
+
 fn is_missing_inbox_stats_table_error(message: &str) -> bool {
     let lowered = message.to_ascii_lowercase();
     lowered.contains("no such table") && lowered.contains("inbox_stats")
@@ -1975,6 +1985,87 @@ fn rebuild_agent_inbox_stats_sync(conn: &DbConn, agent_id: i64) -> Result<(), Db
                 Err(DbError::Sqlite(message))
             }
         }
+    }
+}
+
+/// How much an agent's `inbox_stats` row says it has yet to read and to
+/// acknowledge.
+///
+/// Every receipt used to recount the agent's whole inbox, while all other
+/// writers waited: 10 ms per transaction after eight minutes with 60 agents,
+/// and more with every message (br-kp1in.13). Every start recounts, and each
+/// write since then keeps the row exact, so a receipt only has to take itself
+/// off. `None` and `false` below mean that the caller has to recount.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct OpenInboxCounts {
+    unread: i64,
+    ack_pending: i64,
+}
+
+impl OpenInboxCounts {
+    /// Read them in the transaction that writes the receipts, but before it does.
+    fn read(conn: &DbConn, agent_id: i64) -> Option<Self> {
+        let rows = conn
+            .query_sync(
+                "SELECT unread_count, ack_pending_count FROM inbox_stats WHERE agent_id = ?",
+                &[Value::BigInt(agent_id)],
+            )
+            .ok()?;
+        let row = rows.first()?;
+        Some(Self {
+            unread: row.get_named("unread_count").ok()?,
+            ack_pending: row.get_named("ack_pending_count").ok()?,
+        })
+    }
+
+    /// Take receipts off, unless the row cannot have counted them.
+    fn without(self, read: i64, acknowledged: i64) -> Option<Self> {
+        (self.unread >= read && self.ack_pending >= acknowledged).then(|| Self {
+            unread: self.unread - read,
+            ack_pending: self.ack_pending - acknowledged,
+        })
+    }
+
+    /// What is left once the agent has read this message and, if `acknowledge`,
+    /// acknowledged it. Call it before the receipt is written.
+    pub(crate) fn after_receipt(
+        conn: &DbConn,
+        agent_id: i64,
+        message_id: i64,
+        acknowledge: bool,
+    ) -> Option<Self> {
+        let counts = Self::read(conn, agent_id)?;
+        let receipts = direct_read_receipts(conn, agent_id, &[message_id]).ok()?;
+        let Some((read_ts, ack_ts)) = receipts.get(&message_id) else {
+            // Shared mail is not part of these counts.
+            return Some(counts);
+        };
+        // Nor is a recipient row whose message is gone.
+        let messages = conn
+            .query_sync(
+                "SELECT ack_required FROM messages WHERE id = ?",
+                &[Value::BigInt(message_id)],
+            )
+            .ok()?;
+        let ack_required: i64 = messages.first()?.get_named("ack_required").ok()?;
+        counts.without(
+            i64::from(read_ts.is_none()),
+            i64::from(acknowledge && ack_ts.is_none() && ack_required == 1),
+        )
+    }
+
+    /// Store the counts themselves instead of subtracting in SQL: a trigger
+    /// that an import brought back may have counted the same receipts.
+    pub(crate) fn store(self, conn: &DbConn, agent_id: i64) -> bool {
+        conn.execute_sync(
+            "UPDATE inbox_stats SET unread_count = ?, ack_pending_count = ? WHERE agent_id = ?",
+            &[
+                Value::BigInt(self.unread),
+                Value::BigInt(self.ack_pending),
+                Value::BigInt(agent_id),
+            ],
+        )
+        .is_ok()
     }
 }
 
@@ -2139,21 +2230,32 @@ fn apply_direct_read_receipts(
             }
         }
     }
-    crate::recovery_state::record_reads_ahead(conn, false, agent_id, read_ts, &unacknowledged)
-        .map_err(|error| DbError::Sqlite(error.to_string()))?;
+    if updated.is_empty() {
+        return Ok(updated);
+    }
+    let counts = OpenInboxCounts::read(conn, agent_id);
+    let existing =
+        crate::recovery_state::record_reads_ahead(conn, false, agent_id, read_ts, &unacknowledged)
+            .map_err(|error| DbError::Sqlite(error.to_string()))?;
     for chunk in updated.chunks(MAX_SYNC_IN_CLAUSE_ITEMS) {
         checkpoint()?;
         let sql = format!(
             "UPDATE message_recipients SET read_ts = ? \
-             WHERE agent_id = ? AND read_ts IS NULL AND message_id IN ({})",
-            placeholders(chunk.len())
+             WHERE agent_id = ? AND read_ts IS NULL AND {}",
+            is_one_of("message_id", chunk.len())
         );
         let mut params = vec![Value::BigInt(read_ts), Value::BigInt(agent_id)];
         params.extend(chunk.iter().copied().map(Value::BigInt));
         conn.execute_sync(&sql, &params)
             .map_err(|error| DbError::Sqlite(error.to_string()))?;
     }
-    if !updated.is_empty() {
+    // The row counts only messages that exist, so take these off only if each
+    // of them was found.
+    let left = i64::try_from(updated.len())
+        .ok()
+        .filter(|_| existing == updated.len())
+        .and_then(|read| counts?.without(read, 0));
+    if !left.is_some_and(|left| left.store(conn, agent_id)) {
         rebuild_agent_inbox_stats_sync(conn, agent_id)?;
     }
     Ok(updated)
@@ -2162,6 +2264,14 @@ fn apply_direct_read_receipts(
 /// Most inbox reads recorded by one transaction, so that a long line of them
 /// still leaves the `SQLite` writer to other work in between.
 const MAX_INBOX_READS_PER_TRANSACTION: usize = 32;
+
+/// Longest an inbox read waits for its receipts to be published, its turn
+/// included. This is twice the usual [`crate::recovery_state::LOCK_TIMEOUT`]:
+/// the agent gets no mail when it runs out, and a read waits only once, so it
+/// still fits the 30 s dispatch deadline together with the `SQLite` writer.
+/// With 5 s, two slow disk syncs in a row made 14 reads fail at once under 60
+/// agents (br-kp1in.13).
+const INBOX_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The inbox reads waiting to be recorded.
 ///
@@ -2208,7 +2318,7 @@ fn record_inbox_read(
     let (sqlite_path, storage_root) = (pool.sqlite_path(), pool.storage_root());
     let publishers = crate::turn_queue::recovery_state(storage_root);
     let line = SharedLine::of(&INBOX_READS, sqlite_path, storage_root);
-    let limit = crate::recovery_state::LOCK_TIMEOUT;
+    let limit = INBOX_READ_WAIT;
     let (place, turn, deadline) = match line.wait(&publishers, receipts, limit, checkpoint)? {
         SharedTurn::Done(batch) => return Ok(batch),
         SharedTurn::Own {
@@ -2874,6 +2984,8 @@ fn insert_message_recipients(
                 ],
             )
             .map_err(|e| DbError::Sqlite(e.to_string()))?;
+            // Receipts and later sends count on from this row.
+            rebuild_agent_inbox_stats_sync(conn, aid)?;
         }
     }
 
@@ -7108,6 +7220,109 @@ mod tests {
         assert_eq!(stored_read_ts, existing_read_ts);
     }
 
+    /// A receipt takes itself off the agent's counts. It recounts the inbox
+    /// only when the row is missing or cannot be right, and either way a
+    /// trigger from an older import must not count it a second time.
+    #[test]
+    fn a_receipt_takes_itself_off_the_inbox_counts_without_a_recount() {
+        let stored = |conn: &DbConn, agent: i64| {
+            let rows = conn
+                .query_sync(
+                    "SELECT total_count, unread_count, ack_pending_count, last_message_ts \
+                     FROM inbox_stats WHERE agent_id = ?",
+                    &[Value::BigInt(agent)],
+                )
+                .unwrap();
+            rows.first().map(|row| {
+                [
+                    "total_count",
+                    "unread_count",
+                    "ack_pending_count",
+                    "last_message_ts",
+                ]
+                .map(|column| row.get_named::<i64>(column).unwrap())
+            })
+        };
+        let recounted = |conn: &DbConn, agent: i64| {
+            compute_agent_inbox_stats_sync(conn, agent)
+                .unwrap()
+                .map(|stats| {
+                    [
+                        stats.total_count,
+                        stats.unread_count,
+                        stats.ack_pending_count,
+                        stats.last_message_ts.unwrap(),
+                    ]
+                })
+        };
+        for triggers in [false, true] {
+            write_failure_fixture(|conn, project, recipient, first, second| {
+                let sender = insert_agent(conn, project, "Other");
+                let third = insert_message(conn, project, sender, "third");
+                conn.execute_raw(&format!(
+                    "UPDATE messages SET ack_required = 1 WHERE id IN ({first}, {third}); \
+                     INSERT INTO message_recipients(message_id, agent_id, kind) \
+                     VALUES ({third}, {recipient}, 'to'); \
+                     DROP TRIGGER IF EXISTS trg_inbox_stats_insert; \
+                     DROP TRIGGER IF EXISTS trg_inbox_stats_mark_read; \
+                     DROP TRIGGER IF EXISTS trg_inbox_stats_ack"
+                ))
+                .unwrap();
+                if triggers {
+                    conn.execute_raw(
+                        "CREATE TRIGGER trg_inbox_stats_mark_read \
+                         AFTER UPDATE OF read_ts ON message_recipients \
+                         WHEN OLD.read_ts IS NULL AND NEW.read_ts IS NOT NULL BEGIN \
+                         UPDATE inbox_stats SET unread_count = MAX(0, unread_count - 1) \
+                         WHERE agent_id = NEW.agent_id; END",
+                    )
+                    .unwrap();
+                }
+                let read = |ids: &[i64]| {
+                    mark_messages_read_batch_sync_conn(conn, recipient, ids)
+                        .unwrap()
+                        .map_or(0, |batch| batch.message_ids.len())
+                };
+
+                // Twenty more of each than there are: a recount would lose them.
+                rebuild_agent_inbox_stats_sync(conn, recipient).unwrap();
+                conn.execute_raw(
+                    "UPDATE inbox_stats SET total_count = total_count + 20, \
+                     unread_count = unread_count + 20, ack_pending_count = ack_pending_count + 20",
+                )
+                .unwrap();
+                assert_eq!(stored(conn, recipient).unwrap()[..3], [23, 23, 22]);
+                assert_eq!(read(&[first]), 1);
+                assert_eq!(stored(conn, recipient).unwrap()[..3], [23, 22, 22]);
+                assert_eq!(read(&[first, second, third]), 2);
+                assert_eq!(stored(conn, recipient).unwrap()[..3], [23, 20, 22]);
+
+                // Without a row, or with one that never counted the message,
+                // the counts come from the inbox itself.
+                for damage in [
+                    "DELETE FROM inbox_stats",
+                    "UPDATE inbox_stats SET unread_count = 0",
+                ] {
+                    conn.execute_raw("UPDATE message_recipients SET read_ts = NULL")
+                        .unwrap();
+                    conn.execute_raw(damage).unwrap();
+                    assert_eq!(read(&[second]), 1);
+                    assert_eq!(stored(conn, recipient), recounted(conn, recipient));
+                    assert_eq!(stored(conn, recipient).unwrap()[..3], [3, 2, 2]);
+                }
+
+                // A recipient row whose message is gone was never counted.
+                conn.execute_raw(&format!("DELETE FROM messages WHERE id = {third}"))
+                    .unwrap();
+                rebuild_agent_inbox_stats_sync(conn, recipient).unwrap();
+                assert!(
+                    OpenInboxCounts::after_receipt(conn, recipient, third, true).is_none(),
+                    "a receipt for a message that is gone has to recount"
+                );
+            });
+        }
+    }
+
     #[test]
     fn mark_messages_read_batch_sync_conn_reports_only_rows_it_updates() {
         let conn = test_conn();
@@ -7563,6 +7778,46 @@ mod tests {
             assert_no_fixture_reads(conn, agents[2]);
             assert_eq!(read(agents[2]), 1);
             assert_recorded_reads(conn, root.path(), ids, &recorded);
+        });
+    }
+
+    #[test]
+    fn an_inbox_read_outlasts_a_publisher_slower_than_the_lock_timeout() {
+        write_failure_fixture(|conn, project, _, first, second| {
+            let root = tempfile::tempdir().unwrap();
+            crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
+            let ids = [first, second];
+            let agent = insert_readers(conn, project, ids, 1)[0];
+            let pool = fixture_pool(conn.path(), root.path());
+            let publishers = crate::turn_queue::recovery_state(pool.storage_root());
+            let turn = publishers
+                .wait(Place::Back, SQLITE_WRITER_WAIT, &|| Ok::<(), DbError>(()))
+                .unwrap()
+                .expect("nobody else publishes here");
+            let outcome = std::thread::scope(|scope| {
+                let reader = scope.spawn(|| {
+                    let cx = asupersync::Cx::for_testing();
+                    mark_inbox_read_batch_sync_if_live(&cx, &pool, agent, &ids, &[], &|| true)
+                });
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+                while publishers.waiters() != 1 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the inbox read does not wait"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                std::thread::sleep(
+                    crate::recovery_state::LOCK_TIMEOUT + std::time::Duration::from_secs(1),
+                );
+                drop(turn);
+                reader.join().unwrap()
+            });
+            let asupersync::Outcome::Ok(Some(batch)) = outcome else {
+                panic!("{outcome:?}");
+            };
+            assert_eq!(batch.message_ids, ids);
+            assert_recorded_reads(conn, root.path(), ids, &[(agent, batch.read_ts)]);
         });
     }
 
@@ -8110,18 +8365,22 @@ mod tests {
 
     #[test]
     fn sync_read_write_failure_refuses_ack_changes_and_stats_side_effects() {
-        for mutate_stats in [false, true] {
+        // The counts are updated, or inserted again when their row is missing.
+        for stats_write in [None, Some("UPDATE"), Some("INSERT")] {
             write_failure_fixture(|conn, _, recipient, first, second| {
                 rebuild_agent_inbox_stats_sync(conn, recipient).unwrap();
+                if stats_write == Some("INSERT") {
+                    conn.execute_raw("DELETE FROM inbox_stats").unwrap();
+                }
                 let before = conn
                     .query_sync(
                         "SELECT * FROM inbox_stats WHERE agent_id=?",
                         &[Value::BigInt(recipient)],
                     )
                     .unwrap();
-                let sql = if mutate_stats {
+                let sql = if let Some(write) = stats_write {
                     format!(
-                        "CREATE TRIGGER undo_read_from_stats AFTER INSERT ON inbox_stats \
+                        "CREATE TRIGGER undo_read_from_stats AFTER {write} ON inbox_stats \
                         BEGIN UPDATE message_recipients SET read_ts=NULL WHERE message_id={first}; END"
                     )
                 } else {
@@ -8140,6 +8399,10 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(before.len(), after.len());
+                if stats_write == Some("INSERT") {
+                    assert!(before.is_empty());
+                    return;
+                }
                 for field in [
                     "total_count",
                     "unread_count",

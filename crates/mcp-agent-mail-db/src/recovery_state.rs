@@ -1152,6 +1152,8 @@ fn agent(row: &Row, prefix: &str) -> DbResult<AgentIdentity> {
     })
 }
 
+/// The receipts as one join returns them: what the reads by key must equal.
+#[cfg(test)]
 fn receipt_select(shared: bool) -> String {
     let table = if shared {
         "project_mailbox_receipts"
@@ -1194,9 +1196,9 @@ fn receipt(row: &Row, shared: bool) -> DbResult<ReceiptRecord> {
     })
 }
 
-/// One agent's committed receipts for `message_ids`, as [`receipt_select`]
-/// would return them. A receipt without its message, agent or project is left
-/// out, as it is by those joins.
+/// One agent's committed receipts for `message_ids`, as a join with their
+/// messages, agent and projects would return them: a receipt that lacks one of
+/// these is left out.
 ///
 /// Each table is read by its own key. The native engine scans the joined
 /// tables, so reading one receipt back took 37 ms at 8,000 messages, and this
@@ -1226,66 +1228,74 @@ fn committed_receipts(
         ),
         &params,
     )?;
-    if receipts.is_empty() {
+    receipt_records(
+        conn,
+        shared,
+        agent_id,
+        &receipts,
+        &mut Identities::default(),
+    )
+}
+
+/// Complete one agent's receipt `rows` (`message_id`, `read_ts`, `ack_ts`).
+fn receipt_records(
+    conn: &impl SyncQuery,
+    shared: bool,
+    agent_id: i64,
+    rows: &[Row],
+    identities: &mut Identities,
+) -> DbResult<Vec<ReceiptRecord>> {
+    if rows.is_empty() {
         return Ok(Vec::new());
     }
-    let agents = query(
-        conn,
-        "SELECT name, project_id FROM agents WHERE id = ?",
-        &params[..1],
-    )?;
-    let Some(row) = agents.first() else {
+    let Some(agent) = identities.agent(conn, agent_id)? else {
         return Ok(Vec::new());
     };
-    let name: String = row
-        .get_named("name")
-        .map_err(|error| state_error("agent identity", error))?;
-    let agent_project: i64 = row
-        .get_named("project_id")
-        .map_err(|error| state_error("agent identity", error))?;
-    let messages = query(
-        conn,
-        &format!("SELECT id, project_id, created_ts, subject FROM messages WHERE id IN ({ids})"),
-        &params[1..],
-    )?;
     let read = |error: sqlmodel_core::Error| state_error("receipt", error);
-    let mut sources = BTreeMap::new();
-    for row in &messages {
-        let id: i64 = row.get_named("id").map_err(read)?;
-        let project_id: i64 = row.get_named("project_id").map_err(read)?;
-        let created_ts: i64 = row.get_named("created_ts").map_err(read)?;
-        let subject: String = row.get_named("subject").map_err(read)?;
-        sources.insert(id, (project_id, created_ts, subject));
-    }
-    let project_ids = sources.values().map(|source| source.0);
-    let projects = projects_by_id(conn, project_ids.chain([agent_project]).collect())?;
-    let Some(agent_project) = projects.get(&agent_project) else {
-        return Ok(Vec::new());
-    };
-    let agent = AgentIdentity {
-        id: agent_id,
-        name,
-        project: agent_project.clone(),
-    };
-    let mut records = Vec::with_capacity(receipts.len());
-    for row in &receipts {
-        let message_id: i64 = row.get_named("message_id").map_err(read)?;
-        let Some((project_id, created_ts, subject)) = sources.get(&message_id) else {
-            continue;
-        };
-        let Some(message_project) = projects.get(project_id) else {
-            continue;
-        };
-        records.push(ReceiptRecord {
-            message_id,
-            message_project: message_project.clone(),
-            message_created_ts: *created_ts,
-            message_subject: subject.clone(),
-            agent: agent.clone(),
-            shared,
-            read_ts: row.get_named("read_ts").map_err(read)?,
-            ack_ts: row.get_named("ack_ts").map_err(read)?,
-        });
+    let mut records = Vec::with_capacity(rows.len());
+    for rows in rows.chunks(RECEIPT_LOOKUP_IDS) {
+        let ids = rows
+            .iter()
+            .map(|row| row.get_named("message_id").map(Value::BigInt))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(read)?;
+        let marks = std::iter::repeat_n("?", ids.len())
+            .collect::<Vec<_>>()
+            .join(",");
+        let messages = query(
+            conn,
+            &format!(
+                "SELECT id, project_id, created_ts, subject FROM messages WHERE id IN ({marks})"
+            ),
+            &ids,
+        )?;
+        let mut sources = BTreeMap::new();
+        for row in &messages {
+            let id: i64 = row.get_named("id").map_err(read)?;
+            let project_id: i64 = row.get_named("project_id").map_err(read)?;
+            let created_ts: i64 = row.get_named("created_ts").map_err(read)?;
+            let subject: String = row.get_named("subject").map_err(read)?;
+            sources.insert(id, (project_id, created_ts, subject));
+        }
+        for row in rows {
+            let message_id: i64 = row.get_named("message_id").map_err(read)?;
+            let Some((project_id, created_ts, subject)) = sources.get(&message_id) else {
+                continue;
+            };
+            let Some(message_project) = identities.project(conn, *project_id)? else {
+                continue;
+            };
+            records.push(ReceiptRecord {
+                message_id,
+                message_project,
+                message_created_ts: *created_ts,
+                message_subject: subject.clone(),
+                agent: agent.clone(),
+                shared,
+                read_ts: row.get_named("read_ts").map_err(read)?,
+                ack_ts: row.get_named("ack_ts").map_err(read)?,
+            });
+        }
     }
     Ok(records)
 }
@@ -1297,6 +1307,8 @@ fn committed_receipts(
 /// a receipt that is already recorded as it will be, so this only saves time:
 /// one left out here, such as for another project's message, is still recorded
 /// by its trigger.
+///
+/// Returns how many of the messages exist, or 0 if it had no reason to look.
 #[allow(clippy::result_large_err)]
 pub(crate) fn record_reads_ahead(
     conn: &crate::DbConn,
@@ -1304,15 +1316,16 @@ pub(crate) fn record_reads_ahead(
     agent_id: i64,
     read_ts: i64,
     message_ids: &[i64],
-) -> Result<(), sqlmodel_core::Error> {
+) -> Result<usize, sqlmodel_core::Error> {
+    let mut existing = 0;
     if message_ids.is_empty() {
-        return Ok(());
+        return Ok(existing);
     }
     if let Err(error) = conn.query_sync("SELECT 1 FROM recovery_receipt_outbox LIMIT 1", &[]) {
         // A mailbox that still awaits migration has no triggers either.
         let missing = error.to_string();
         if crate::project_mailbox::missing_table_name(&missing) == Some("recovery_receipt_outbox") {
-            return Ok(());
+            return Ok(existing);
         }
         return Err(error);
     }
@@ -1321,7 +1334,7 @@ pub(crate) fn record_reads_ahead(
         &[Value::BigInt(agent_id)],
     )?;
     let Some(agent) = agents.first() else {
-        return Ok(());
+        return Ok(existing);
     };
     let project_id: i64 = agent.get_named("project_id")?;
     let projects = conn.query_sync(
@@ -1329,7 +1342,7 @@ pub(crate) fn record_reads_ahead(
         &[Value::BigInt(project_id)],
     )?;
     let Some(project) = projects.first() else {
-        return Ok(());
+        return Ok(existing);
     };
     let agent_name = Value::Text(agent.get_named("name")?);
     let project = [
@@ -1347,6 +1360,7 @@ pub(crate) fn record_reads_ahead(
             ),
             &ids.iter().copied().map(Value::BigInt).collect::<Vec<_>>(),
         )?;
+        existing += messages.len();
         let mut rows = Vec::with_capacity(messages.len());
         let mut params = Vec::with_capacity(messages.len() * 13);
         for message in &messages {
@@ -1381,28 +1395,63 @@ pub(crate) fn record_reads_ahead(
             &params,
         )?;
     }
-    Ok(())
+    Ok(existing)
 }
 
-fn projects_by_id(
-    conn: &impl SyncQuery,
-    ids: BTreeSet<i64>,
-) -> DbResult<BTreeMap<i64, ProjectIdentity>> {
-    let mut projects = BTreeMap::new();
-    for id in ids {
+/// Agents and projects by key, each read once for all the records that name
+/// them. `None`: there is no such row.
+#[derive(Default)]
+struct Identities {
+    projects: BTreeMap<i64, Option<ProjectIdentity>>,
+    agents: BTreeMap<i64, Option<AgentIdentity>>,
+}
+
+impl Identities {
+    fn project(&mut self, conn: &impl SyncQuery, id: i64) -> DbResult<Option<ProjectIdentity>> {
+        if let Some(known) = self.projects.get(&id) {
+            return Ok(known.clone());
+        }
         let rows = query(
             conn,
             "SELECT id AS project_id, slug AS project_slug, human_key AS project_human_key \
              FROM projects WHERE id = ?",
             &[Value::BigInt(id)],
         )?;
-        if let Some(row) = rows.first() {
-            projects.insert(id, project(row, "")?);
-        }
+        let found = rows.first().map(|row| project(row, "")).transpose()?;
+        self.projects.insert(id, found.clone());
+        Ok(found)
     }
-    Ok(projects)
+
+    /// An agent whose project is gone counts as absent too.
+    fn agent(&mut self, conn: &impl SyncQuery, id: i64) -> DbResult<Option<AgentIdentity>> {
+        if let Some(known) = self.agents.get(&id) {
+            return Ok(known.clone());
+        }
+        let rows = query(
+            conn,
+            "SELECT name, project_id FROM agents WHERE id = ?",
+            &[Value::BigInt(id)],
+        )?;
+        let found = match rows.first() {
+            Some(row) => {
+                let name = row
+                    .get_named("name")
+                    .map_err(|error| state_error("agent identity", error))?;
+                let project_id = row
+                    .get_named("project_id")
+                    .map_err(|error| state_error("agent identity", error))?;
+                self.project(conn, project_id)?
+                    .map(|project| AgentIdentity { id, name, project })
+            }
+            None => None,
+        };
+        self.agents.insert(id, found.clone());
+        Ok(found)
+    }
 }
 
+/// The links as one join returns them: what the reads by key must equal.
+#[cfg(test)]
 const CONTACT_SELECT: &str = "SELECT l.id, l.status, l.reason, l.created_ts, l.updated_ts, l.expires_ts, \
      a.id AS from_agent_id, a.name AS from_agent_name, \
      ap.id AS from_project_id, ap.slug AS from_project_slug, ap.human_key AS from_project_human_key, \
@@ -1443,8 +1492,8 @@ fn contact_between(row: &Row, from: AgentIdentity, to: AgentIdentity) -> DbResul
 
 /// Read one committed contact decision, by keys only.
 ///
-/// For [`CONTACT_SELECT`] the engine reads every link and every agent: 34 ms
-/// with 9,000 links, while all other publishers wait for the lock.
+/// To join them the engine reads every link and every agent: 34 ms with 9,000
+/// links, while all other publishers wait for the lock.
 fn committed_contact(
     conn: &impl SyncQuery,
     from_agent_id: i64,
@@ -2546,61 +2595,98 @@ fn checkpoint_identities(conn: &impl SyncQuery, writer: &mut BaselineWriter<'_>)
     Ok(())
 }
 
+/// Every committed receipt, by agent and message, at most [`BATCH_ROWS`] at a
+/// time.
+///
+/// The native engine cannot start a page of the join in the middle: it joins
+/// the whole table for each. With 200,000 messages that was 700 pages of about
+/// two seconds, at the first start after an upgrade (br-kp1in.116). It does
+/// find one agent's receipts at once.
 fn visit_current_receipts(
     conn: &impl SyncQuery,
     visit: &mut impl FnMut(RecoveryRecord) -> DbResult<()>,
 ) -> DbResult<()> {
-    for shared in [false, true] {
-        let mut last_agent = i64::MIN;
-        let mut last_message = i64::MIN;
-        loop {
-            let sql = format!(
-                "{} WHERE (r.agent_id > ? OR (r.agent_id = ? AND r.message_id > ?)) \
-                 AND (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
-                 ORDER BY r.agent_id, r.message_id LIMIT {BATCH_ROWS}",
-                receipt_select(shared),
-            );
-            let rows = query(
-                conn,
-                &sql,
-                &[
-                    Value::BigInt(last_agent),
-                    Value::BigInt(last_agent),
-                    Value::BigInt(last_message),
-                ],
-            )?;
-            if rows.is_empty() {
-                break;
-            }
-            for row in &rows {
-                let receipt = receipt(row, shared)?;
-                last_agent = receipt.agent.id;
-                last_message = receipt.message_id;
-                visit(RecoveryRecord::Receipt(receipt))?;
+    let read = |error: sqlmodel_core::Error| state_error("receipt", error);
+    let mut identities = Identities::default();
+    for (shared, table) in [
+        (false, "message_recipients"),
+        (true, "project_mailbox_receipts"),
+    ] {
+        let agents = query(
+            conn,
+            &format!(
+                "SELECT DISTINCT r.agent_id AS agent_id FROM {table} r \
+                 WHERE r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL ORDER BY r.agent_id"
+            ),
+            &[],
+        )?;
+        let page = format!(
+            "SELECT r.message_id AS message_id, r.read_ts AS read_ts, r.ack_ts AS ack_ts \
+             FROM {table} r WHERE r.agent_id = ? AND r.message_id > ? \
+             AND (r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL) \
+             ORDER BY r.message_id LIMIT {BATCH_ROWS}"
+        );
+        for agent in &agents {
+            let agent_id = agent.get_named("agent_id").map_err(read)?;
+            let mut last_message = i64::MIN;
+            loop {
+                let rows = query(
+                    conn,
+                    &page,
+                    &[Value::BigInt(agent_id), Value::BigInt(last_message)],
+                )?;
+                for record in receipt_records(conn, shared, agent_id, &rows, &mut identities)? {
+                    visit(RecoveryRecord::Receipt(record))?;
+                }
+                match rows.last() {
+                    Some(last) if rows.len() == BATCH_ROWS => {
+                        last_message = last.get_named("message_id").map_err(read)?;
+                    }
+                    _ => break,
+                }
             }
         }
     }
     Ok(())
 }
 
+/// Every committed contact decision whose two agents exist where it says.
 fn visit_current_contacts(
     conn: &impl SyncQuery,
     visit: &mut impl FnMut(RecoveryRecord) -> DbResult<()>,
 ) -> DbResult<()> {
+    let read = |error: sqlmodel_core::Error| state_error("contact", error);
+    let mut identities = Identities::default();
+    // As the joins did: an agent that is gone or in another project is none.
+    let mut party = |row: &Row, agent: &str, project: &str| {
+        let agent_id = row.get_named(agent).map_err(read)?;
+        let project_id: i64 = row.get_named(project).map_err(read)?;
+        let found = identities.agent(conn, agent_id)?;
+        DbResult::Ok(found.filter(|agent| agent.project.id == project_id))
+    };
     let mut last_id = i64::MIN;
     loop {
         let rows = query(
             conn,
-            &format!("{CONTACT_SELECT} WHERE l.id > ? ORDER BY l.id LIMIT {BATCH_ROWS}"),
+            &format!(
+                "SELECT l.id AS id, l.a_project_id AS a_project_id, l.a_agent_id AS a_agent_id, \
+                 l.b_project_id AS b_project_id, l.b_agent_id AS b_agent_id, l.status AS status, \
+                 l.reason AS reason, l.created_ts AS created_ts, l.updated_ts AS updated_ts, \
+                 l.expires_ts AS expires_ts \
+                 FROM agent_links l WHERE l.id > ? ORDER BY l.id LIMIT {BATCH_ROWS}"
+            ),
             &[Value::BigInt(last_id)],
         )?;
         if rows.is_empty() {
             break;
         }
         for row in &rows {
-            let contact = contact(row)?;
-            last_id = contact.id;
-            visit(RecoveryRecord::Contact(contact))?;
+            last_id = row.get_named("id").map_err(read)?;
+            let from = party(row, "a_agent_id", "a_project_id")?;
+            let to = party(row, "b_agent_id", "b_project_id")?;
+            if let (Some(from), Some(to)) = (from, to) {
+                visit(RecoveryRecord::Contact(contact_between(row, from, to)?))?;
+            }
         }
     }
     Ok(())
@@ -6409,7 +6495,7 @@ mod tests {
                 sql: &str,
                 params: &[Value],
             ) -> Result<Vec<Row>, sqlmodel_core::Error> {
-                assert!(!sql.contains("ORDER BY r.agent_id, r.message_id"));
+                assert!(!sql.contains("ORDER BY r.message_id LIMIT"));
                 assert!(!sql.contains("WHERE l.id > ?"));
                 let rows = self.conn.query_sync(sql, params)?;
                 self.maximum_rows
@@ -6550,6 +6636,39 @@ mod tests {
                     assert_eq!(by_key.len(), count, "shared={shared}, agent {agent_id}");
                 }
             }
+
+            // The walk over all of them, and the one over the contacts beside
+            // links to an agent that is gone or is in another project.
+            conn.execute_raw(
+                "INSERT INTO agent_links VALUES (94, 7, 17, 19, 999, 'pending', '', 30, 40, NULL), \
+                 (95, 19, 17, 19, 29, 'pending', '', 30, 40, NULL), \
+                 (96, 19, 29, 7, 17, 'blocked', 'no', 50, 60, NULL)",
+            )
+            .unwrap();
+            let mut joined = Vec::new();
+            for shared in [false, true] {
+                let sql = format!(
+                    "{} WHERE r.read_ts IS NOT NULL OR r.ack_ts IS NOT NULL \
+                     ORDER BY r.agent_id, r.message_id",
+                    receipt_select(shared)
+                );
+                for row in &query(conn, &sql, &[]).unwrap() {
+                    joined.push(RecoveryRecord::Receipt(receipt(row, shared).unwrap()));
+                }
+            }
+            assert_eq!(joined.len(), 4);
+            for row in &query(conn, &format!("{CONTACT_SELECT} ORDER BY l.id"), &[]).unwrap() {
+                joined.push(RecoveryRecord::Contact(contact(row).unwrap()));
+            }
+            assert_eq!(joined.len(), 6);
+            let mut walked = Vec::new();
+            let mut keep = |record| {
+                walked.push(record);
+                Ok(())
+            };
+            visit_current_receipts(conn, &mut keep).unwrap();
+            visit_current_contacts(conn, &mut keep).unwrap();
+            assert_eq!(walked, joined);
         }
         check(&crate::CanonicalDbConn::open_memory().unwrap());
         check(&crate::DbConn::open_memory().unwrap());
@@ -8393,7 +8512,7 @@ mod tests {
                 params: &[Value],
             ) -> Result<Vec<Row>, sqlmodel_core::Error> {
                 let rows = self.source.query_sync(sql, params)?;
-                if sql.contains("ORDER BY r.agent_id, r.message_id LIMIT") {
+                if sql.contains("ORDER BY r.message_id LIMIT") {
                     self.reconciliation_seen.set(true);
                     if self.when == AckAttempt::DuringRead {
                         // Attempt a real first ACK after the repair reads the
@@ -8784,7 +8903,7 @@ mod tests {
                 sql: &str,
                 params: &[Value],
             ) -> Result<Vec<Row>, sqlmodel_core::Error> {
-                if sql.contains("ORDER BY r.agent_id, r.message_id")
+                if sql.contains("ORDER BY r.message_id LIMIT")
                     || sql.contains("WHERE l.id > ?")
                     || sql.contains("AS receipts")
                 {
@@ -8964,6 +9083,9 @@ mod tests {
                 sql: &str,
                 params: &[Value],
             ) -> Result<Vec<Row>, sqlmodel_core::Error> {
+                // The native engine repeats a join of all receipts or links in
+                // full for each page of it.
+                assert!(!sql.contains("JOIN messages") && !sql.contains("JOIN agents"));
                 let rows = self.conn.query_sync(sql, params)?;
                 self.maximum_page
                     .set(self.maximum_page.get().max(rows.len()));

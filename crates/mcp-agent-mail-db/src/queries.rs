@@ -11534,15 +11534,29 @@ async fn ensure_agents_active_in_tx(
 ) -> Outcome<HashMap<i64, AgentLifecycle>, DbError> {
     let mut states = HashMap::with_capacity(agent_ids.len());
     for chunk in agent_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-        let mut sql = format!(
-            "SELECT a.id, a.name, a.retired_at, d.deregistered_at, d.agent_id, \
-             a.project_id, a.contact_policy \
-             FROM agents a \
-             LEFT JOIN agent_deregistrations d ON d.agent_id = a.id \
-             WHERE a.id IN ({})",
-            placeholders(chunk.len())
-        );
+        let ph = placeholders(chunk.len());
         let mut params: Vec<Value> = chunk.iter().copied().map(Value::BigInt).collect();
+        // Two reads of one snapshot: joined, they take the engine twice as long.
+        let tombstone_sql = format!(
+            "SELECT agent_id, deregistered_at FROM agent_deregistrations \
+             WHERE agent_id IN ({ph})"
+        );
+        let tombstones =
+            match map_sql_outcome(traw_query(cx, tracked, &tombstone_sql, &params).await) {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error) => return Outcome::Err(error),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+        let tombstones: HashMap<_, _> = tombstones
+            .iter()
+            .filter_map(|row| Some((row_first_i64(row)?, row.get(1))))
+            .collect();
+        let mut sql = format!(
+            "SELECT a.id, a.name, a.retired_at, a.project_id, a.contact_policy \
+             FROM agents a \
+             WHERE a.id IN ({ph})"
+        );
         if let Some(project_id) = project_id {
             sql.push_str(" AND a.project_id = ?");
             params.push(Value::BigInt(project_id));
@@ -11567,30 +11581,25 @@ async fn ensure_agents_active_in_tx(
                 Ok(timestamp) => timestamp,
                 Err(error) => return Outcome::Err(error),
             };
-            // NULL from a missing LEFT JOIN row means no tombstone. NULL in
-            // an existing tombstone is corrupt authority, never reactivation.
-            let deregistered_at = match row.get(4) {
-                Some(Value::Null) => None,
-                Some(_) => match decode_lifecycle_timestamp(
-                    row.get(3),
+            // No row means no tombstone. NULL in an existing tombstone is
+            // corrupt authority, never reactivation.
+            let deregistered_at = match tombstones.get(&agent_id) {
+                None => None,
+                Some(timestamp) => match decode_lifecycle_timestamp(
+                    *timestamp,
                     "agent_deregistrations.deregistered_at",
                     false,
                 ) {
                     Ok(timestamp) => timestamp,
                     Err(error) => return Outcome::Err(error),
                 },
-                None => {
-                    return Outcome::Err(DbError::Schema(
-                        "missing lifecycle tombstone identity column".to_string(),
-                    ));
-                }
             };
             states.insert(
                 agent_id,
                 AgentLifecycle {
                     name,
-                    project_id: row.get(5).and_then(value_as_i64),
-                    contact_policy: text(6),
+                    project_id: row.get(3).and_then(value_as_i64),
+                    contact_policy: text(4),
                     retired_at,
                     deregistered_at,
                 },
@@ -12001,6 +12010,12 @@ async fn create_message_with_recipients_tx(
         attachments: attachments.to_string(),
     };
 
+    let stats_before = try_in_tx!(
+        cx,
+        tracked,
+        recipients_inbox_stats_in_tx(cx, tracked, recipients).await
+    );
+
     // Insert recipients one row at a time inside the same transaction.
     // This avoids a known multi-row INSERT + trigger path that can surface
     // spurious PRIMARY KEY conflicts in the franken sqlite engine.
@@ -12115,6 +12130,7 @@ async fn create_message_with_recipients_tx(
         add_new_message_to_inbox_stats_in_tx(
             cx,
             tracked,
+            stats_before,
             &delivered_agent_ids,
             &recount_agent_ids,
             ack_required,
@@ -16246,6 +16262,8 @@ async fn mark_message_read_impl(
         }
 
         let now = try_in_tx!(cx, &tracked, mailbox_time(pool, request_time));
+        let counts =
+            crate::sync::OpenInboxCounts::after_receipt(tracked.inner, agent_id, message_id, false);
         // Idempotent: set read_ts if NULL. Acknowledgements are intentionally
         // separate state; callers must use acknowledge_message to set ack_ts.
         let sql = "UPDATE message_recipients \
@@ -16262,12 +16280,15 @@ async fn mark_message_read_impl(
             map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
         );
 
-        // Rebuild inbox_stats from ground truth.
-        try_in_tx!(
-            cx,
-            &tracked,
-            rebuild_agents_inbox_stats_in_tx(cx, &tracked, &[agent_id]).await
-        );
+        // The read-back below refuses a receipt that was not stored, and that
+        // takes these counts back as well.
+        if !counts.is_some_and(|counts| counts.store(tracked.inner, agent_id)) {
+            try_in_tx!(
+                cx,
+                &tracked,
+                rebuild_agents_inbox_stats_in_tx(cx, &tracked, &[agent_id]).await
+            );
+        }
 
         // Read back the actual stored timestamp (may differ from `now` on
         // idempotent calls where COALESCE preserved the original value).
@@ -17839,6 +17860,8 @@ async fn acknowledge_message_impl(
             }
         }
 
+        let counts =
+            crate::sync::OpenInboxCounts::after_receipt(tracked.inner, agent_id, message_id, true);
         // Idempotent: set read_ts if NULL; set ack_ts if NULL.
         let sql = "UPDATE message_recipients \
                    SET read_ts = COALESCE(read_ts, ?), ack_ts = COALESCE(ack_ts, ?) \
@@ -17855,12 +17878,14 @@ async fn acknowledge_message_impl(
             map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
         );
 
-        // Rebuild inbox_stats from ground truth.
-        try_in_tx!(
-            cx,
-            &tracked,
-            rebuild_agents_inbox_stats_in_tx(cx, &tracked, &[agent_id]).await
-        );
+        // Taken back with everything else if the read-back below refuses.
+        if !counts.is_some_and(|counts| counts.store(tracked.inner, agent_id)) {
+            try_in_tx!(
+                cx,
+                &tracked,
+                rebuild_agents_inbox_stats_in_tx(cx, &tracked, &[agent_id]).await
+            );
+        }
 
         // Read back the actual stored timestamps (may differ from `now` on
         // idempotent calls where COALESCE preserved the original values).
@@ -18252,94 +18277,95 @@ fn is_tolerable_inbox_stats_rebuild_error(error: &DbError) -> bool {
     }
 }
 
-/// Count one new message into an existing `inbox_stats` row.
-const ADD_NEW_MESSAGE_TO_INBOX_STATS_SQL: &str = "UPDATE inbox_stats SET \
-     total_count = total_count + 1, \
-     unread_count = unread_count + 1, \
-     ack_pending_count = ack_pending_count + ?2, \
-     last_message_ts = MAX(COALESCE(last_message_ts, 0), ?3) \
-     WHERE agent_id = ?1";
+/// The `inbox_stats` rows of a message's recipients, before it is delivered.
+async fn recipients_inbox_stats_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    recipients: &[(i64, &str)],
+) -> Outcome<HashMap<i64, AgentInboxStatsRebuild>, DbError> {
+    // The engine's time for one IN list grows with the square of its length.
+    const AGENTS_PER_READ: usize = 50;
+
+    let mut stats = HashMap::with_capacity(recipients.len());
+    for chunk in recipients.chunks(AGENTS_PER_READ) {
+        let sql = format!(
+            "SELECT agent_id, total_count, unread_count, ack_pending_count, last_message_ts \
+             FROM inbox_stats WHERE agent_id IN ({})",
+            placeholders(chunk.len())
+        );
+        let params: Vec<_> = chunk.iter().map(|(id, _)| Value::BigInt(*id)).collect();
+        let rows = match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
+            Outcome::Ok(rows) => rows,
+            // The recount knows how to do without the table.
+            Outcome::Err(error) if is_tolerable_inbox_stats_rebuild_error(&error) => break,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(panic) => return Outcome::Panicked(panic),
+        };
+        stats.extend(rows.iter().filter_map(|row| {
+            let count = |index: usize| row.get(index).and_then(value_as_i64);
+            let counts = AgentInboxStatsRebuild {
+                total_count: count(1)?,
+                unread_count: count(2)?,
+                ack_pending_count: count(3)?,
+                last_message_ts: count(4),
+            };
+            Some((row_first_i64(row)?, counts))
+        }));
+    }
+    Outcome::Ok(stats)
+}
 
 /// Count a just-inserted message into its recipients' `inbox_stats` rows.
 ///
 /// Sends used to recount every recipient's whole inbox here, O(inbox) per
-/// recipient under the message write serializer (br-qbhs0). Read, ack and
-/// repair paths still recount, so an existing row is exact before the send,
-/// and adding each inserted recipient row as one unread message keeps it
-/// exact, as the recount counts rows. Agents without a row yet, and
-/// recipients whose insert was a no-op, get the full recount instead. The
-/// row is looked up rather than inferred from the UPDATE's affected-row
-/// count, which older engines reported unreliably. A legacy insert trigger
-/// also requires a recount because it may already have counted the delivery.
+/// recipient under the message write serializer (br-qbhs0). Every start
+/// recounts and every write since then keeps the row exact, so an existing row
+/// is exact before the send, and adding each inserted recipient row as one
+/// unread message keeps it exact, as the recount counts rows. Agents without a
+/// row yet, and recipients whose insert was a no-op, get the full recount
+/// instead.
+///
+/// `before` was read in this transaction ahead of the inserts, and the sums
+/// are stored as they are. A migration or import can restore the insert
+/// trigger after pool startup removed it; this way it cannot count a delivery
+/// twice, and a row that only the trigger created is still recounted.
 async fn add_new_message_to_inbox_stats_in_tx(
     cx: &Cx,
     tracked: &TrackedConnection<'_>,
+    mut before: HashMap<i64, AgentInboxStatsRebuild>,
     delivered_agent_ids: &[i64],
     recount_agent_ids: &[i64],
     ack_required: bool,
     created_ts: i64,
 ) -> Outcome<(), DbError> {
     let mut recount = recount_agent_ids.to_vec();
-    if delivered_agent_ids.is_empty() {
-        return rebuild_agents_inbox_stats_in_tx(cx, tracked, &recount).await;
-    }
-
-    // A migration/import can restore the compatibility trigger after pool
-    // startup removed it. Check inside the same write transaction as the
-    // recipient inserts, so concurrent schema changes cannot invalidate the
-    // answer; caching it across sends would let the trigger and this path both
-    // count a delivery. Recount just the affected agents when the trigger owns
-    // inserts, also recovering rows that the trigger could only partly repair.
-    let insert_trigger = match map_sql_outcome(
-        traw_query(
-            cx,
-            tracked,
-            "SELECT 1 FROM sqlite_master WHERE type = 'trigger' \
-             AND name = 'trg_inbox_stats_insert' \
-             AND tbl_name = 'message_recipients' LIMIT 1",
-            &[],
-        )
-        .await,
-    ) {
-        Outcome::Ok(rows) => rows,
-        Outcome::Err(error) => return Outcome::Err(error),
-        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-        Outcome::Panicked(panic) => return Outcome::Panicked(panic),
-    };
-    if !insert_trigger.is_empty() {
-        recount.extend_from_slice(delivered_agent_ids);
-        return rebuild_agents_inbox_stats_in_tx(cx, tracked, &recount).await;
-    }
-
     for &agent_id in delivered_agent_ids {
-        let existing = match map_sql_outcome(
-            traw_query(
-                cx,
-                tracked,
-                "SELECT agent_id FROM inbox_stats WHERE agent_id = ?",
-                &[Value::BigInt(agent_id)],
-            )
-            .await,
-        ) {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(error) if is_tolerable_inbox_stats_rebuild_error(&error) => {
-                return Outcome::Ok(());
-            }
-            Outcome::Err(error) => return Outcome::Err(error),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(panic) => return Outcome::Panicked(panic),
-        };
-        if existing.is_empty() {
+        // Taken out, so a second delivery to the same agent recounts.
+        let Some(stats) = before.remove(&agent_id) else {
             recount.push(agent_id);
             continue;
-        }
+        };
         let params = [
+            Value::BigInt(stats.total_count.saturating_add(1)),
+            Value::BigInt(stats.unread_count.saturating_add(1)),
+            Value::BigInt(
+                stats
+                    .ack_pending_count
+                    .saturating_add(i64::from(ack_required)),
+            ),
+            Value::BigInt(stats.last_message_ts.unwrap_or(0).max(created_ts)),
             Value::BigInt(agent_id),
-            Value::BigInt(i64::from(ack_required)),
-            Value::BigInt(created_ts),
         ];
         match map_sql_outcome(
-            traw_execute(cx, tracked, ADD_NEW_MESSAGE_TO_INBOX_STATS_SQL, &params).await,
+            traw_execute(
+                cx,
+                tracked,
+                "UPDATE inbox_stats SET total_count = ?, unread_count = ?, \
+                 ack_pending_count = ?, last_message_ts = ? WHERE agent_id = ?",
+                &params,
+            )
+            .await,
         ) {
             Outcome::Ok(_) => {}
             Outcome::Err(error) if is_tolerable_inbox_stats_rebuild_error(&error) => {
@@ -22395,6 +22421,43 @@ pub async fn request_contact(
     .await
 }
 
+/// Leave a link as its request alone leaves it, because its approval did not
+/// reach the archive.
+///
+/// The caller hears that the introduction failed and tries again, so until then
+/// no mail may rely on an approval that a rebuild from the archive would lose.
+/// A decision that somebody else made about the link since then stays.
+async fn withdraw_approval(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    requested: &AgentLinkRow,
+    approved: &AgentLinkRow,
+) -> Outcome<(), DbError> {
+    let expires = |link: &AgentLinkRow| link.expires_ts.map_or(Value::Null, Value::BigInt);
+    try_in_tx!(cx, tracked, begin_immediate_tx(cx, tracked).await);
+    let sql = "UPDATE agent_links SET status = ?, updated_ts = ?, expires_ts = ? \
+               WHERE a_project_id = ? AND a_agent_id = ? AND b_project_id = ? AND b_agent_id = ? \
+                 AND status = 'approved' AND updated_ts = ? AND expires_ts IS ?";
+    let params = [
+        Value::Text(requested.status.clone()),
+        Value::BigInt(requested.updated_ts),
+        expires(requested),
+        Value::BigInt(approved.a_project_id),
+        Value::BigInt(approved.a_agent_id),
+        Value::BigInt(approved.b_project_id),
+        Value::BigInt(approved.b_agent_id),
+        Value::BigInt(approved.updated_ts),
+        expires(approved),
+    ];
+    try_in_tx!(
+        cx,
+        tracked,
+        map_sql_outcome(traw_execute(cx, tracked, sql, &params).await)
+    );
+    try_in_tx!(cx, tracked, commit_tx(cx, tracked).await);
+    Outcome::Ok(())
+}
+
 /// Request contact and approve it at once on the recipient's behalf, without
 /// lifting a block of the recipient's.
 ///
@@ -22402,6 +22465,9 @@ pub async fn request_contact(
 /// transaction. So the recipient's block comes either before it and stays, or
 /// after it and wins, and a crowd of agents writing to each other for the first
 /// time takes one turn at the database writer per introduction, not two.
+///
+/// If the archive cannot record the approval, this fails and leaves only the
+/// request.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn request_and_approve_contact(
     cx: &Cx,
@@ -22547,6 +22613,16 @@ pub async fn request_and_approve_contact(
         );
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         if let Err(error) = archive_contact_after_commit(pool, &conn, from_agent_id, to_agent_id) {
+            if let Outcome::Err(withdrawal) =
+                withdraw_approval(cx, &tracked, &requested, &link).await
+            {
+                tracing::warn!(
+                    from_agent_id,
+                    to_agent_id,
+                    error = %withdrawal,
+                    "a contact approval missing from the archive could not be withdrawn"
+                );
+            }
             return Outcome::Err(error);
         }
         Outcome::Ok(AutomaticContact {
@@ -46306,7 +46382,7 @@ mod tests {
             assert_exact("first send");
             // Existing rows are counted in place; plain mail adds no ack debt,
             // and a duplicated recipient entry counts once.
-            send("second", false, vec![(a, "to"), (a, "cc"), (c, "bcc")]).await;
+            let second = send("second", false, vec![(a, "to"), (a, "cc"), (c, "bcc")]).await;
             assert_exact("second send");
             mark_message_read(&cx, &pool, a, first)
                 .await
@@ -46317,15 +46393,38 @@ mod tests {
                 .into_result()
                 .expect("acknowledge");
             assert_exact("after read and ack");
+            // Repeated, or read first and acknowledged later, a receipt still
+            // counts once, and plain mail never owed an acknowledgement.
+            for agent in [a, b] {
+                mark_message_read(&cx, &pool, agent, first)
+                    .await
+                    .into_result()
+                    .expect("mark read again");
+                assert_exact("after a second read");
+            }
+            for (agent, message) in [(a, second), (b, first)] {
+                acknowledge_message(&cx, &pool, agent, message)
+                    .await
+                    .into_result()
+                    .expect("acknowledge plain mail, or once more");
+                assert_exact("after acknowledging plain mail, or once more");
+            }
             let third = send("third", true, vec![(a, "to"), (b, "to")]).await;
             assert_exact("third send");
 
             let (stored_a, _) = stored_and_recounted(&path, a);
             assert_eq!(
                 stored_a[..3],
-                [3, 2, 2],
-                "a: three messages, the first read, two still awaiting an ack"
+                [3, 1, 2],
+                "a: three messages, two of them read, two still awaiting an ack"
             );
+            acknowledge_message(&cx, &pool, a, first)
+                .await
+                .into_result()
+                .expect("acknowledge what was read before");
+            assert_exact("after acknowledging what was read before");
+            let (stored_a, _) = stored_and_recounted(&path, a);
+            assert_eq!(stored_a[..3], [3, 1, 1]);
             let (stored_b, _) = stored_and_recounted(&path, b);
             assert_eq!(stored_b[0], 2, "b received two messages");
             assert_eq!(
@@ -50862,6 +50961,153 @@ mod tests {
                     "{before}: stored"
                 );
                 assert_eq!(links.len(), 2, "{before}: one link per direction and pair");
+            }
+        });
+    }
+
+    /// While the archive cannot record it, an introduction fails and leaves the
+    /// link as the request alone does, so that no mail goes out on an approval
+    /// that a rebuild would lose. The next try, once the archive is free again,
+    /// succeeds and is recorded.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn an_automatic_introduction_the_archive_cannot_record_is_withdrawn() {
+        const HOUR: i64 = 3600;
+
+        let (_cx, pool, directory) = setup_test_pool("contact-withdrawn.db");
+        let root = directory.path().join("storage");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project = ensure_project(&cx, &pool, "/tmp/contact-withdrawn")
+                .await
+                .into_result()
+                .expect("project")
+                .id
+                .unwrap();
+            let mut agents = Vec::new();
+            for name in ["BlueLake", "GreenStone", "RedFox"] {
+                let agent =
+                    register_agent(&cx, &pool, project, name, "test", "test", None, None, None)
+                        .await
+                        .into_result()
+                        .expect("agent");
+                agents.push(agent.id.unwrap());
+            }
+            let [requester, stranger, acquaintance] = agents[..] else {
+                unreachable!("three agents")
+            };
+            request_and_approve_contact(
+                &cx,
+                &pool,
+                project,
+                requester,
+                project,
+                acquaintance,
+                "earlier",
+                2 * HOUR,
+            )
+            .await
+            .into_result()
+            .expect("an approval that is in force");
+
+            for target in [stranger, acquaintance] {
+                let stored = async || {
+                    list_contacts(&cx, &pool, project, requester)
+                        .await
+                        .into_result()
+                        .expect("links")
+                        .0
+                        .into_iter()
+                        .find(|link| link.b_agent_id == target)
+                };
+                let earlier = stored().await;
+                let lock = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(
+                        root.join(crate::recovery_state::DIRECTORY)
+                            .join(".state.lock"),
+                    )
+                    .expect("recovery state lock");
+                fs2::FileExt::lock_exclusive(&lock).expect("keep the archive busy");
+                let refused = request_and_approve_contact(
+                    &cx, &pool, project, requester, project, target, "now", HOUR,
+                )
+                .await;
+                let Outcome::Err(error) = refused else {
+                    panic!("an approval the archive lacks must not count: {refused:?}");
+                };
+                assert!(
+                    crate::recovery_state::is_publication_error(&error),
+                    "{error:?}"
+                );
+                let left = stored().await.expect("the request stays");
+                match earlier {
+                    None => {
+                        assert_eq!(left.status, "pending");
+                        assert_eq!(left.reason, "now");
+                        assert_eq!(left.expires_ts, Some(left.updated_ts + HOUR * 1_000_000));
+                    }
+                    // An approval in force needs no request, so it stays as it was.
+                    Some(earlier) => assert_eq!(
+                        serde_json::to_value(&left).unwrap(),
+                        serde_json::to_value(&earlier).unwrap()
+                    ),
+                }
+                drop(lock);
+
+                let introduced = request_and_approve_contact(
+                    &cx, &pool, project, requester, project, target, "now", HOUR,
+                )
+                .await
+                .into_result()
+                .expect("the next try");
+                assert_eq!(introduced.link.status, "approved");
+                assert_eq!(
+                    introduced.link.id,
+                    Some(left.id.unwrap()),
+                    "the same link, not a second one"
+                );
+                let mut archived = Vec::new();
+                crate::recovery_state::visit_records(&root, |record| {
+                    if let crate::recovery_state::RecoveryRecord::Contact(contact) = record {
+                        archived.push((contact.status, contact.updated_ts));
+                    }
+                    Ok(())
+                })
+                .expect("read the archive");
+                assert!(
+                    archived.contains(&("approved".to_string(), introduced.link.updated_ts)),
+                    "{archived:?}"
+                );
+
+                // What the recipient decides in the meantime is not withdrawn.
+                let (_, blocked) =
+                    respond_contact(&cx, &pool, project, requester, project, target, false, HOUR)
+                        .await
+                        .into_result()
+                        .expect("the recipient's block");
+                let conn = acquire_conn(&cx, &pool)
+                    .await
+                    .into_result()
+                    .expect("connection");
+                withdraw_approval(
+                    &cx,
+                    &tracked(&*conn),
+                    &introduced.requested,
+                    &introduced.link,
+                )
+                .await
+                .into_result()
+                .expect("nothing to withdraw");
+                drop(conn);
+                assert_eq!(
+                    serde_json::to_value(stored().await).unwrap(),
+                    serde_json::to_value(Some(&blocked)).unwrap()
+                );
             }
         });
     }
