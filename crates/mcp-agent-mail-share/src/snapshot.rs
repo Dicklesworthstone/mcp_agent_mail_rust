@@ -1836,6 +1836,7 @@ fn full_archive_context(path: &Path) -> Result<SnapshotContext, ShareError> {
         // No viewer index was built. Any existing runtime FTS schema is still
         // preserved verbatim as part of the full database image.
         fts_enabled: false,
+        attachment_sources: crate::bundle::AttachmentSources::new(),
     })
 }
 
@@ -1872,8 +1873,12 @@ fn finish_snapshot_context(
         scrub_summary.secrets_replaced += removed;
         clear_published_archive_metadata(snapshot_path)?;
     }
+    let mut attachment_sources = crate::bundle::AttachmentSources::new();
     if !matches!(scrub_preset, crate::ScrubPreset::Archive) {
         crate::scrub::publish_scope_projects(snapshot_path, &mut scope)?;
+        if purpose == SnapshotPurpose::Publish {
+            attachment_sources = crate::bundle::publish_attachment_paths(snapshot_path)?;
+        }
     }
     phase_observer(SnapshotPhaseEvent::Finished(SnapshotPhase::Scrub));
     phase_observer(SnapshotPhaseEvent::Started(SnapshotPhase::Finalize));
@@ -1906,6 +1911,7 @@ fn finish_snapshot_context(
         scope,
         scrub_summary,
         fts_enabled,
+        attachment_sources,
     })
 }
 
@@ -1951,6 +1957,9 @@ pub struct SnapshotContext {
     pub scope: crate::scope::ProjectScopeResult,
     pub scrub_summary: crate::scrub::ScrubSummary,
     pub fts_enabled: bool,
+    /// The files behind attachments whose path in the snapshot was shortened
+    /// for publication. They are never written to the snapshot or the bundle.
+    pub attachment_sources: crate::bundle::AttachmentSources,
 }
 
 #[cfg(test)]
@@ -5246,7 +5255,7 @@ mod tests {
         conn.execute_raw(
             "INSERT INTO messages VALUES (1, 1, 1, 'T1', 'Hello', \
              'Body text for home-alice-clients-myproj with api_key=SECRET123', 'normal', 0, '2026-01-01', \
-             '[{\"type\":\"file\",\"path\":\"projects/home-alice-clients-myproj/attachments/test.txt\",\"media_type\":\"text/plain\"}]')",
+             '[{\"type\":\"file\",\"path\":\"projects/home-alice-clients-myproj/attachments/test.txt\",\"media_type\":\"text/plain\",\"metadata\":{\"path\":\"projects/home-alice-clients-myproj/draft.txt\"}}]')",
         ).unwrap();
         conn.execute_raw("INSERT INTO message_recipients VALUES (1, 1, 'to', NULL, NULL)")
             .unwrap();
@@ -5274,6 +5283,14 @@ mod tests {
             "[project path redacted: myproj]"
         );
         assert!(context.scrub_summary.secrets_replaced >= 0);
+        // Static pages are rendered from this file, and a bundle ships it with
+        // its unused bytes. The bundle below still finds the attachment.
+        let bytes = std::fs::read(&snapshot).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("home-alice"));
+        assert_eq!(
+            context.attachment_sources.get(&(1, 0)).map(String::as_str),
+            Some("projects/home-alice-clients-myproj/attachments/test.txt")
+        );
 
         let output = dir.path().join("bundle");
         let export = crate::export_bundle_from_snapshot_context(

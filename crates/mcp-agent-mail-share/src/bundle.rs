@@ -110,6 +110,110 @@ fn publishable_attachment_path(path: &str, slugs: &HashSet<String>) -> String {
     path.to_string()
 }
 
+/// Where attachments are stored, by message id and position in its list, when
+/// the snapshot records only the path that a shared copy may show.
+pub type AttachmentSources = HashMap<(i64, usize), String>;
+
+/// The path an attachment is recorded under, which locates its file.
+fn recorded_attachment_path(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    obj.get("path")
+        .or_else(|| obj.get("original_path"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn snapshot_slugs(conn: &Conn) -> ShareResult<HashSet<String>> {
+    Ok(conn
+        .query_sync("SELECT slug FROM projects", &[])
+        .map_err(|e| ShareError::Sqlite {
+            message: format!("SELECT projects.slug failed: {e}"),
+        })?
+        .iter()
+        .filter_map(|row| row.get_named("slug").ok())
+        .collect())
+}
+
+/// Up to 500 messages with attachments, in the order of their ids.
+fn messages_with_attachments(conn: &Conn, after_id: i64) -> ShareResult<Vec<sqlmodel_core::Row>> {
+    conn.query_sync(
+        "SELECT id, attachments \
+         FROM messages \
+         WHERE attachments != '[]' AND attachments != '' AND id > ? \
+         ORDER BY id ASC LIMIT 500",
+        &[SqlValue::BigInt(after_id)],
+    )
+    .map_err(|e| ShareError::Sqlite {
+        message: format!("SELECT messages failed: {e}"),
+    })
+}
+
+fn store_attachments(conn: &Conn, message_id: i64, attachments: &[Value]) -> ShareResult<()> {
+    let json = crate::encode_json(&attachments, "attachment manifest serialization failed")?;
+    conn.execute_sync(
+        "UPDATE messages SET attachments = ? WHERE id = ?",
+        &[SqlValue::Text(json), SqlValue::BigInt(message_id)],
+    )
+    .map_err(|e| ShareError::Sqlite {
+        message: format!("UPDATE attachments failed: {e}"),
+    })?;
+    Ok(())
+}
+
+/// Leave only attachment paths in the snapshot that a shared copy may show,
+/// and return those this replaced, which the bundler needs to find the files.
+///
+/// The snapshot must be scrubbed already, and still be rebuilt afterwards: then
+/// nothing rendered from it can show the old paths, and none of its pages keeps
+/// them as unused bytes.
+pub(crate) fn publish_attachment_paths(snapshot_path: &Path) -> ShareResult<AttachmentSources> {
+    let snapshot_path = crate::require_real_share_sqlite_path(snapshot_path)?;
+    let conn =
+        Conn::open_file(snapshot_path.display().to_string()).map_err(|e| ShareError::Sqlite {
+            message: format!("cannot open snapshot: {e}"),
+        })?;
+    let slugs = snapshot_slugs(&conn)?;
+    let unreadable = |e: &dyn std::fmt::Display| ShareError::Validation {
+        message: format!("message attachments cannot be published: {e}"),
+    };
+    let mut sources = AttachmentSources::new();
+    let mut last_id = i64::MIN;
+    loop {
+        let rows = messages_with_attachments(&conn, last_id)?;
+        if rows.is_empty() {
+            return Ok(sources);
+        }
+        for row in &rows {
+            last_id = row.get_named("id").map_err(|e| unreadable(&e))?;
+            let stored: String = row.get_named("attachments").map_err(|e| unreadable(&e))?;
+            let mut attachments: Vec<Value> =
+                serde_json::from_str(&stored).map_err(|e| unreadable(&e))?;
+            let known = sources.len();
+            for (index, attachment) in attachments.iter_mut().enumerate() {
+                let Some(obj) = attachment.as_object_mut() else {
+                    continue;
+                };
+                let Some(source) = recorded_attachment_path(obj) else {
+                    continue;
+                };
+                let mut replaced = false;
+                for key in ["path", "original_path"] {
+                    if let Some(Value::String(path)) = obj.get_mut(key) {
+                        let published = publishable_attachment_path(path, &slugs);
+                        replaced |= published != *path;
+                        *path = published;
+                    }
+                }
+                if replaced {
+                    sources.insert((last_id, index), source);
+                }
+            }
+            if sources.len() > known {
+                store_attachments(&conn, last_id, &attachments)?;
+            }
+        }
+    }
+}
+
 fn rewrite_original_path(obj: &mut serde_json::Map<String, Value>, original_path: &Option<String>) {
     match original_path {
         Some(path) => {
@@ -167,6 +271,28 @@ pub fn bundle_attachments(
     detach_threshold: usize,
     allow_absolute_paths: bool,
 ) -> ShareResult<AttachmentManifest> {
+    bundle_attachments_from(
+        snapshot_path,
+        &AttachmentSources::new(),
+        output_dir,
+        storage_root,
+        inline_threshold,
+        detach_threshold,
+        allow_absolute_paths,
+    )
+}
+
+/// [`bundle_attachments`] for a snapshot whose attachment paths were shortened
+/// for publication; `sources` says where those files are.
+fn bundle_attachments_from(
+    snapshot_path: &Path,
+    sources: &AttachmentSources,
+    output_dir: &Path,
+    storage_root: &Path,
+    inline_threshold: usize,
+    detach_threshold: usize,
+    allow_absolute_paths: bool,
+) -> ShareResult<AttachmentManifest> {
     use base64::Engine;
 
     let snapshot_path = crate::require_real_share_sqlite_path(snapshot_path)?;
@@ -182,14 +308,7 @@ pub fn bundle_attachments(
             message: format!("messages table not accessible: {e}"),
         })?;
 
-    let published_slugs: HashSet<String> = conn
-        .query_sync("SELECT slug FROM projects", &[])
-        .map_err(|e| ShareError::Sqlite {
-            message: format!("SELECT projects.slug failed: {e}"),
-        })?
-        .iter()
-        .filter_map(|row| row.get_named("slug").ok())
-        .collect();
+    let published_slugs = snapshot_slugs(&conn)?;
     let attachments_dir = output_dir.join("attachments");
     let mut stats = AttachmentStats {
         inline: 0,
@@ -205,18 +324,7 @@ pub fn bundle_attachments(
 
     let mut last_id = 0i64;
     loop {
-        let rows = conn
-            .query_sync(
-                "SELECT id, attachments \
-                 FROM messages \
-                 WHERE attachments != '[]' AND attachments != '' AND id > ? \
-                 ORDER BY id ASC LIMIT 500",
-                &[SqlValue::BigInt(last_id)],
-            )
-            .map_err(|e| ShareError::Sqlite {
-                message: format!("SELECT messages failed: {e}"),
-            })?;
-
+        let rows = messages_with_attachments(&conn, last_id)?;
         if rows.is_empty() {
             break;
         }
@@ -232,17 +340,16 @@ pub fn bundle_attachments(
             };
 
             let mut updated = false;
-            for att in &mut attachments {
+            for (index, att) in attachments.iter_mut().enumerate() {
                 let Some(obj) = att.as_object_mut() else {
                     continue;
                 };
 
                 // Try to resolve the source file path
-                let original_path = obj
-                    .get("path")
-                    .or_else(|| obj.get("original_path"))
-                    .and_then(|v| v.as_str())
-                    .map(std::string::ToString::to_string);
+                let original_path = sources
+                    .get(&(msg_id, index))
+                    .cloned()
+                    .or_else(|| recorded_attachment_path(obj));
 
                 let Some(orig_path_str) = &original_path else {
                     continue;
@@ -410,15 +517,7 @@ pub fn bundle_attachments(
 
             // Write back updated attachments
             if updated {
-                let new_json =
-                    crate::encode_json(&attachments, "attachment manifest serialization failed")?;
-                conn.execute_sync(
-                    "UPDATE messages SET attachments = ? WHERE id = ?",
-                    &[SqlValue::Text(new_json), SqlValue::BigInt(msg_id)],
-                )
-                .map_err(|e| ShareError::Sqlite {
-                    message: format!("UPDATE attachments failed: {e}"),
-                })?;
+                store_attachments(&conn, msg_id, &attachments)?;
                 attachments_rewritten = true;
             }
         }
@@ -682,8 +781,9 @@ pub fn export_bundle_from_snapshot_context(
             config.detach_attachment_threshold,
         );
 
-        let attachment_manifest = bundle_attachments(
+        let attachment_manifest = bundle_attachments_from(
             &context.snapshot_path,
+            &context.attachment_sources,
             staged_output_dir,
             storage_root,
             config.inline_attachment_threshold,
@@ -3566,6 +3666,7 @@ mod tests {
             },
             scrub_summary: test_scrub_summary(),
             fts_enabled: false,
+            attachment_sources: AttachmentSources::new(),
         };
 
         let err = export_bundle_from_snapshot_context(
@@ -3617,6 +3718,7 @@ mod tests {
             },
             scrub_summary: test_scrub_summary(),
             fts_enabled: false,
+            attachment_sources: AttachmentSources::new(),
         };
 
         let err = export_bundle_from_snapshot_context(

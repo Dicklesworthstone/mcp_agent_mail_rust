@@ -1324,9 +1324,12 @@ fn redact_project_paths_in_value(
             let mut redacted = serde_json::Map::new();
             for (key, val) in obj {
                 let val = match val {
-                    // The bundler still has to find the file in the archive by
-                    // its slug, and leaves that out of what it publishes.
-                    Value::String(path) if matches!(key.as_str(), "path" | "original_path") => {
+                    // An attachment's own path still has to locate the file;
+                    // `bundle::publish_attachment_paths` shortens it. Below
+                    // that, a path is text like any other.
+                    Value::String(path)
+                        if depth == 1 && matches!(key.as_str(), "path" | "original_path") =>
+                    {
                         Value::String(redact_project_paths_in_text(
                             path,
                             redactions

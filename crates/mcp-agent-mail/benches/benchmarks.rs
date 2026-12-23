@@ -3009,6 +3009,7 @@ fn run_share_export_once(
         scope,
         scrub_summary,
         fts_enabled: finalize.fts_enabled,
+        attachment_sources: mcp_agent_mail_share::AttachmentSources::new(),
     };
 
     // Canonical bundle pipeline (attachments -> viewer -> static render -> scaffold).
