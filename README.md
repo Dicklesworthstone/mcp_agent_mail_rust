@@ -1791,8 +1791,13 @@ two canary-report paths.
 | `AM_ATC_CANARY_REPORT_DIR` | `(unset)` | Directory holding `latest_canary_report.json`; `AM_ATC_CANARY_REPORT_PATH` wins if both are set. Read per render. |
 | `ATC_LEARNING_DISABLED` | `false` | Hard kill switch (no `AM_` prefix, kept for compatibility): forces `AM_ATC_ENABLED=false` and `AM_ATC_WRITE_MODE=off` regardless of the values above. Dynamic: `am flags on ATC_LEARNING_DISABLED`. |
 
-The file `<STORAGE_ROOT>/.atc_kill_switch` additionally stops durable ATC writes
-without a restart (checked every operator tick).
+The file `<STORAGE_ROOT>/.atc_kill_switch` additionally stops ATC without a
+restart: no durable ATC writes, no mail and no reservation releases. ATC reads it
+every operator tick and again before each action; an action already under way
+finishes. Once the file is gone, ATC reports a deadlock it still knows about; it
+forgets a conflict after a few minutes. It does not repeat a stopped release.
+While the file is there, ATC takes no note of new conflicts: a deadlock that
+arises then is reported only after its agents ask for the paths again.
 To keep ATC's observation but stop it from writing mail, leave the default
 `AM_ATC_EXECUTOR_MODE=shadow`; to switch ATC off entirely use
 `AM_ATC_ENABLED=false`.

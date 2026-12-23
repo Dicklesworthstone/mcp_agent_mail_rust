@@ -188,6 +188,11 @@ opening the mailbox. Retry the read with a short backoff within the client's
 deadline. Keep the last known inbox until a read succeeds. An empty inbox
 and a failed read have different meanings.
 
+If `/health` answers 503 with the reason `database_initialization_failed`, the
+start was tried and refused, and waiting alone may not end it. `health_check`
+names the cause as `mailbox_start`, and refused writes return the same text. Each
+write tries the start again, so a cause that goes away needs no restart.
+
 For `DATABASE_POOL_EXHAUSTED`, check `error_detail` before changing the pool
 size. The phrase `connection setup started after` means a slot was available.
 The first duration measures the wait before setup. Later durations cover

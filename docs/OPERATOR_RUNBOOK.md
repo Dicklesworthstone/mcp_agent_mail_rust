@@ -1161,8 +1161,16 @@ echo "latency spike incident 2026-04-18" > ~/.mcp_agent_mail_git_mailbox_repo/.a
 rm ~/.mcp_agent_mail_git_mailbox_repo/.atc_kill_switch
 ```
 
-The ATC operator loop checks for this file every tick (~5 seconds). When present,
-`atc_write_mode()` returns `Off` regardless of `AM_ATC_WRITE_MODE`.
+The ATC operator loop checks for this file every tick (~5 seconds) and again before
+each action. When present, `atc_write_mode()` returns `Off` regardless of
+`AM_ATC_WRITE_MODE`, and actions already decided are stopped as
+`suppressed:kill_switch_active` instead of sending mail or releasing reservations.
+After the file is removed, a deadlock that ATC still knows about is reported in the
+next rounds. ATC forgets a conflict after `AM_ATC_ADVISORY_COOLDOWN_SECS` or four
+probe intervals, whichever is longer. It takes no note of conflicts while the file is
+there, so a deadlock that arises then is reported only after its agents ask for the
+paths again. A stopped reservation release is not repeated:
+the reservation ends with its own TTL.
 
 ### Verify
 

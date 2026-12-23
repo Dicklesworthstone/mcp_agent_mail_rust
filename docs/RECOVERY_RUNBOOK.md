@@ -36,6 +36,8 @@ manifest. A checkpoint replacement, appearance or disappearance between those
 passes refuses the candidate and rolls back before resetting delivery cursors.
 Restoring a superseded database generation requires its matching archive
 checkpoint; otherwise reconstruct a fresh database from the active archive.
+Until then the server refuses writes with that reason and `/health` answers 503
+with `database_initialization_failed`. Reads keep working.
 
 If a consuming inbox fetch returns `RECOVERY_STATE_UNAVAILABLE`, its read may
 already be committed in the database. Repair archive access, then explicitly
@@ -302,6 +304,38 @@ systemctl --user start agent-mail
 
 If the loop persists because live and archive genuinely diverged,
 upgrade to a fixed build rather than hand-merging the candidate.
+
+---
+
+## Damaged message file in the archive
+
+A crash or a full disk can leave one file under
+`projects/<slug>/messages/<year>/<month>/` empty or cut short.
+`health_check` then lists `message_files` in `health_level_contributors`
+with the path.
+
+- **Yellow:** the file name still tells the message id. Mail continues and the
+  id stays reserved; only this archive copy is unusable.
+- **Red:** nothing tells which id the file holds, so every new message is
+  refused.
+
+If the database file is lost as well, the server does not start: a mailbox
+rebuilt from the archive would lack that message. The error names the file.
+Put it back and start the server again.
+
+Put the file back from the archive's Git history:
+
+```bash
+ROOT=/path/to/STORAGE_ROOT
+FILE=projects/<slug>/messages/<year>/<month>/<name>.md
+git -C "$ROOT" show "HEAD:$FILE" > /tmp/restored.md   # read it before copying
+cp /tmp/restored.md "$ROOT/$FILE"
+```
+
+If that copy is damaged too, `git -C "$ROOT" log --oneline -- "$FILE"` lists
+older ones. A file that never was a message can be moved out of the
+`messages` directory. The next `health_check` reads the file again; no restart
+is needed.
 
 ---
 
