@@ -2541,8 +2541,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-btree"
 version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1e050652cd42bcb95a63fb4aeca4694540d285a2f6c615e7e32fbdfea256ea43"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=d5938125dad9be190c5972f4c755b76c2a1b37b1#d5938125dad9be190c5972f4c755b76c2a1b37b1"
 dependencies = [
  "foldhash",
  "fsqlite-error",
@@ -2559,7 +2558,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-core"
 version = "0.4.14"
-source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=d8dd2890d5f4227be77b67074e743691e628f849#d8dd2890d5f4227be77b67074e743691e628f849"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=5778c5a3832c105f13ac7ca7b53736973aa7dbb9#5778c5a3832c105f13ac7ca7b53736973aa7dbb9"
 dependencies = [
  "asupersync",
  "blake3",

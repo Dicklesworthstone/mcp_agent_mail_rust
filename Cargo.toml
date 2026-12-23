@@ -208,9 +208,18 @@ asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2
 # br-x6ufn: a COMMIT refused behind another process's writer waits its
 # busy_timeout once, not twice (upstream bd-4qocc); twice 20 s outlived the
 # 30 s request, so callers never learned that the database was locked.
+# br-dw0vz: a COMMIT waits for another connection's write lock without the
+# guard that connection needs for its own COMMIT (upstream bd-39dla, bd-i0tn6);
+# such a pair stood still for the whole busy_timeout.
 # This core-only backport preserves the existing 0.4.14 package and dependencies;
-# the other engine packages, except fsqlite-vfs, stay on their registry versions.
-fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "d8dd2890d5f4227be77b67074e743691e628f849" }
+# except for the two packages below, the engine stays on its registry versions.
+fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "5778c5a3832c105f13ac7ca7b53736973aa7dbb9" }
+# br-l8gax / GH#439: replacing a separator on an interior index page moved the
+# cells but kept the page's old freeblock pointer, so one release of 128
+# reservations could leave an index that fails integrity_check. This is the
+# exact registry 0.4.13 package plus the upstream fix. Drop it with the move to
+# fsqlite 0.5.
+fsqlite-btree = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "d5938125dad9be190c5972f4c755b76c2a1b37b1" }
 # br-kp1in.33: the registry 0.4.13 VFS reuses a cached -shm mapping after the
 # file shrinks, and the server dies with SIGBUS. This is that exact package plus
 # the upstream fix (bd-7do1d). Drop it with the move to fsqlite 0.5.
