@@ -7145,64 +7145,23 @@ fn build_inbox_with_snapshot_cache(
     Ok(result)
 }
 
+/// The primary recipients of a message or, without any, its copied ones
+/// labelled `cc:` and `bcc:`.
+///
+/// `IN` keeps the engine on the primary key. With `=` it probes an agent-led
+/// index once per agent, and joined to `agents` it reads every delivery in the
+/// mailbox (br-nk0bk).
 fn load_recipient_display_names(
     conn: &DbConn,
     message_id: i64,
     context: &'static str,
 ) -> Result<Vec<String>, CliError> {
-    let primary_rows = match conn.query_sync(
-        "SELECT CASE
-                    WHEN a.name IS NULL OR a.name = '' THEN ?1
-                    ELSE a.name
-                END AS name
-         FROM message_recipients mr
-         LEFT JOIN agents a ON a.id = mr.agent_id
-         WHERE mr.message_id = ?2 AND mr.kind = 'to'
-         ORDER BY name COLLATE NOCASE ASC, name ASC",
-        &[
-            Value::Text(UNKNOWN_RECIPIENT_DISPLAY.to_string()),
-            Value::BigInt(message_id),
-        ],
-    ) {
-        Ok(rows) => rows,
-        Err(error) if is_missing_agents_table_error(&error) => {
-            return load_recipient_placeholders_without_agents(conn, message_id, context);
-        }
-        Err(error) => {
-            return Err(CliError::Other(format!(
-                "{context} recipient to-query failed: {error}"
-            )));
-        }
-    };
-    let primary_names: Vec<String> = primary_rows
-        .iter()
-        .filter_map(|row| row.get_named::<String>("name").ok())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if !primary_names.is_empty() {
-        return Ok(primary_names);
-    }
-
-    let fallback_rows = match conn.query_sync(
+    let rows = match conn.query_sync(
         "SELECT mr.kind AS kind,
-                CASE
-                    WHEN a.name IS NULL OR a.name = '' THEN ?1
-                    ELSE a.name
-                END AS name
+                (SELECT a.name FROM agents a WHERE a.id = mr.agent_id) AS name
          FROM message_recipients mr
-         LEFT JOIN agents a ON a.id = mr.agent_id
-         WHERE mr.message_id = ?2
-         ORDER BY CASE mr.kind
-                    WHEN 'cc' THEN 0
-                    WHEN 'bcc' THEN 1
-                    ELSE 2
-                  END ASC,
-                  name COLLATE NOCASE ASC,
-                  name ASC",
-        &[
-            Value::Text(UNKNOWN_RECIPIENT_DISPLAY.to_string()),
-            Value::BigInt(message_id),
-        ],
+         WHERE mr.message_id IN (?1)",
+        &[Value::BigInt(message_id)],
     ) {
         Ok(rows) => rows,
         Err(error) if is_missing_agents_table_error(&error) => {
@@ -7210,22 +7169,37 @@ fn load_recipient_display_names(
         }
         Err(error) => {
             return Err(CliError::Other(format!(
-                "{context} recipient fallback query failed: {error}"
+                "{context} recipient query failed: {error}"
             )));
         }
     };
-    Ok(fallback_rows
+    let mut recipients: Vec<(String, String)> = rows
         .iter()
-        .filter_map(|row| {
-            let name = row.get_named::<String>("name").ok()?;
-            if name.is_empty() {
-                return None;
-            }
-            let kind = row.get_named::<String>("kind").ok().unwrap_or_default();
-            Some(match kind.as_str() {
-                "cc" | "bcc" => format!("{kind}: {name}"),
-                _ => name,
-            })
+        .map(|row| {
+            let name = row
+                .get_named::<String>("name")
+                .ok()
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| UNKNOWN_RECIPIENT_DISPLAY.to_string());
+            (row.get_named("kind").unwrap_or_default(), name)
+        })
+        .collect();
+    recipients.sort_by_cached_key(|(kind, name)| {
+        let rank = match kind.as_str() {
+            "cc" => 0,
+            "bcc" => 1,
+            _ => 2,
+        };
+        (rank, name.to_ascii_lowercase(), name.clone())
+    });
+    if recipients.iter().any(|(kind, _)| kind == "to") {
+        recipients.retain(|(kind, _)| kind == "to");
+    }
+    Ok(recipients
+        .into_iter()
+        .map(|(kind, name)| match kind.as_str() {
+            "cc" | "bcc" => format!("{kind}: {name}"),
+            _ => name,
         })
         .collect())
 }
@@ -7813,48 +7787,81 @@ fn load_thread_subject(
     }
 }
 
+/// Everyone who sent or received a message of the thread, in order of first
+/// appearance.
+///
+/// The messages are read first and everything else by id. Joined in one
+/// statement, the engine reads every delivery in the mailbox (br-nk0bk).
 fn load_thread_participants(
     conn: &DbConn,
     project_id: i64,
     thread_ref: &str,
 ) -> Result<Vec<String>, CliError> {
-    let (sender_where, mut sender_params) = thread_scope_params("m1", project_id, thread_ref);
-    let (recipient_where, mut recipient_params) = thread_scope_params("m2", project_id, thread_ref);
-    let sql = format!(
-        "SELECT name, MIN(first_ts), MIN(first_id), lower(name)
-         FROM (
-             SELECT COALESCE(a_sender.name, '{UNKNOWN_SENDER_DISPLAY}') AS name,
-                    MIN(m1.created_ts) AS first_ts,
-                    MIN(m1.id) AS first_id
-             FROM messages m1
-             LEFT JOIN agents a_sender ON a_sender.id = m1.sender_id
-             WHERE {sender_where}
-             GROUP BY a_sender.name
-             UNION ALL
-             SELECT COALESCE(NULLIF(a_rec.name, ''), '[unknown-agent-' || mr.agent_id || ']') AS name,
-                    MIN(m2.created_ts) AS first_ts,
-                    MIN(m2.id) AS first_id
-             FROM message_recipients mr
-             JOIN messages m2 ON m2.id = mr.message_id
-             LEFT JOIN agents a_rec ON a_rec.id = mr.agent_id
-             WHERE {recipient_where}
-             GROUP BY COALESCE(NULLIF(a_rec.name, ''), '[unknown-agent-' || mr.agent_id || ']')
-         ) participants
-         GROUP BY name
-         ORDER BY MIN(first_ts) ASC, MIN(first_id) ASC, lower(name) ASC, name ASC"
-    );
-    let mut params = Vec::with_capacity(sender_params.len() + recipient_params.len());
-    params.append(&mut sender_params);
-    params.append(&mut recipient_params);
-    let rows = conn
-        .query_sync(&sql, &params)
-        .map_err(|e| CliError::Other(format!("thread participants query failed: {e}")))?;
-    rows.iter()
-        .map(|row| {
-            row.get_named::<String>("name")
-                .map_err(|e| CliError::Other(format!("thread participant decode failed: {e}")))
-        })
-        .collect()
+    // The engine's cost of an `IN` list grows with the square of its length.
+    const IDS_PER_READ: usize = 50;
+    let failed = |e| CliError::Other(format!("thread participants query failed: {e}"));
+    let read_by_id = |select: &str, ids: &[i64]| -> Result<Vec<_>, CliError> {
+        let mut rows = Vec::with_capacity(ids.len());
+        for ids in ids.chunks(IDS_PER_READ) {
+            let marks = vec!["?"; ids.len()].join(",");
+            let ids: Vec<Value> = ids.iter().copied().map(Value::BigInt).collect();
+            let sql = format!("{select} IN ({marks})");
+            rows.extend(conn.query_sync(&sql, &ids).map_err(failed)?);
+        }
+        Ok(rows)
+    };
+
+    let (thread_where, thread_params) = thread_scope_params("m", project_id, thread_ref);
+    let messages = conn
+        .query_sync(
+            &format!(
+                "SELECT m.id, m.sender_id, m.created_ts FROM messages m
+                 WHERE {thread_where} ORDER BY m.created_ts ASC, m.id ASC"
+            ),
+            &thread_params,
+        )
+        .map_err(failed)?;
+    let mut positions = HashMap::with_capacity(messages.len());
+    // (position in the thread, agent, whether as the sender)
+    let mut appearances = Vec::with_capacity(messages.len());
+    for (position, row) in messages.iter().enumerate() {
+        positions.insert(row.get_named::<i64>("id").map_err(failed)?, position);
+        appearances.push((position, row.get_named("sender_id").map_err(failed)?, true));
+    }
+    let message_ids: Vec<i64> = positions.keys().copied().collect();
+    for row in read_by_id(
+        "SELECT message_id, agent_id FROM message_recipients WHERE message_id",
+        &message_ids,
+    )? {
+        let message_id = row.get_named::<i64>("message_id").map_err(failed)?;
+        let agent_id = row.get_named("agent_id").map_err(failed)?;
+        appearances.push((positions[&message_id], agent_id, false));
+    }
+
+    let agent_ids: HashSet<i64> = appearances.iter().map(|&(_, agent, _)| agent).collect();
+    let agent_ids: Vec<i64> = agent_ids.into_iter().collect();
+    let mut names: HashMap<i64, String> = HashMap::with_capacity(agent_ids.len());
+    for row in read_by_id("SELECT id, name FROM agents WHERE id", &agent_ids)? {
+        let name = row.get_named("name").map_err(failed)?;
+        names.insert(row.get_named("id").map_err(failed)?, name);
+    }
+
+    let mut first_seen: HashMap<String, usize> = HashMap::new();
+    for (position, agent_id, sent) in appearances {
+        let name = match names.get(&agent_id) {
+            Some(name) if sent || !name.is_empty() => name.clone(),
+            None if sent => UNKNOWN_SENDER_DISPLAY.to_string(),
+            _ => format!("[unknown-agent-{agent_id}]"),
+        };
+        first_seen
+            .entry(name)
+            .and_modify(|first| *first = position.min(*first))
+            .or_insert(position);
+    }
+    let mut participants: Vec<(String, usize)> = first_seen.into_iter().collect();
+    participants
+        .sort_by_cached_key(|(name, first)| (*first, name.to_ascii_lowercase(), name.clone()));
+    Ok(participants.into_iter().map(|(name, _)| name).collect())
 }
 
 fn canonical_thread_ref(message_id: i64, thread_id: &str) -> String {
@@ -28369,6 +28376,49 @@ mod tests {
         assert_eq!(
             thread.participants,
             vec!["Alice".to_string(), "Bob".to_string(), "Carol".to_string()]
+        );
+    }
+
+    /// br-nk0bk: recipients are read by message id, fifty at a time.
+    #[test]
+    fn thread_participants_cover_every_message_of_a_long_thread() {
+        let (_temp_dir, conn) = setup_robot_thread_message_test_db();
+        let created_ts = mcp_agent_mail_db::now_micros();
+        for position in 0..120_i64 {
+            // Alice writes to Bob; only the oldest message also goes to Carol,
+            // and only the newest to an agent whose row is gone.
+            let id = 5_000 - position;
+            conn.query_sync(
+                "INSERT INTO messages
+                 (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
+                 VALUES (?, 1, 1, 'Long', 'LONG', 'normal', 0, ?, 'body', '[]')",
+                &[Value::BigInt(id), Value::BigInt(created_ts + position)],
+            )
+            .expect("insert message");
+            let extra = match position {
+                0 => Some(3),
+                119 => Some(999),
+                _ => None,
+            };
+            for agent_id in [2].into_iter().chain(extra) {
+                conn.query_sync(
+                    "INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (?, ?, 'to')",
+                    &[Value::BigInt(id), Value::BigInt(agent_id)],
+                )
+                .expect("insert recipient");
+            }
+        }
+        assert_eq!(
+            load_thread_participants(&conn, 1, "LONG").expect("participants"),
+            ["Alice", "Bob", "Carol", "[unknown-agent-999]"]
+        );
+        assert_eq!(
+            load_thread_participants(&conn, 1, "5000").expect("a thread named by its root"),
+            ["Alice", "Bob", "Carol"]
+        );
+        assert_eq!(
+            load_recipient_display_names(&conn, 5_000, "test").expect("recipients"),
+            ["Bob", "Carol"]
         );
     }
 
