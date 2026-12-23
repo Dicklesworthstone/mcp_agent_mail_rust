@@ -1106,6 +1106,18 @@ fn receipt_optional_text(
         .map_err(|error| recovery_receipt_error(context, db_path, error))
 }
 
+/// One timestamp column in microseconds, whether the row holds this server's
+/// integer or a Python server's text.
+///
+/// `CAST` alone keeps only the year of the text. A migrated row then never
+/// matched its original, and any two text timestamps of one year did.
+fn receipt_micros_sql(column: &str) -> String {
+    format!(
+        "COALESCE(CASE WHEN typeof({column}) = 'text' THEN {} END, CAST({column} AS INTEGER))",
+        crate::schema::legacy_text_timestamp_to_micros_sql(column)
+    )
+}
+
 fn receipt_required_i64(
     row: &sqlmodel_core::Row,
     column: &str,
@@ -1293,8 +1305,11 @@ fn collect_recovery_continuity_sets_with_overrides(
     if tables.contains("products") {
         let rows = conn
             .query_sync(
-                "SELECT product_uid, name, CAST(created_at AS INTEGER) AS created_at \
-                 FROM products AS product NOT INDEXED",
+                &format!(
+                    "SELECT product_uid, name, {} AS created_at \
+                     FROM products AS product NOT INDEXED",
+                    receipt_micros_sql("created_at")
+                ),
                 &[],
             )
             .map_err(|error| recovery_receipt_error("product snapshot query", db_path, error))?;
@@ -1327,12 +1342,15 @@ fn collect_recovery_continuity_sets_with_overrides(
         }
         let rows = conn
             .query_sync(
-                "SELECT product.product_uid AS product_uid, product.name AS product_name, \
-                        project.slug AS project_slug, project.human_key AS project_human_key, \
-                        CAST(link.created_at AS INTEGER) AS created_at \
-                 FROM product_project_links AS link NOT INDEXED \
-                 JOIN products AS product NOT INDEXED ON product.id = link.product_id \
-                 JOIN projects AS project NOT INDEXED ON project.id = link.project_id",
+                &format!(
+                    "SELECT product.product_uid AS product_uid, product.name AS product_name, \
+                            project.slug AS project_slug, project.human_key AS project_human_key, \
+                            {} AS created_at \
+                     FROM product_project_links AS link NOT INDEXED \
+                     JOIN products AS product NOT INDEXED ON product.id = link.product_id \
+                     JOIN projects AS project NOT INDEXED ON project.id = link.project_id",
+                    receipt_micros_sql("link.created_at")
+                ),
                 &[],
             )
             .map_err(|error| {
@@ -1551,17 +1569,20 @@ fn collect_recovery_continuity_sets_with_overrides(
         }
         let rows = conn
             .query_sync(
-                "SELECT ap.slug AS a_slug, ap.human_key AS a_human_key, aa.name AS a_name, \
-                        bp.slug AS b_slug, bp.human_key AS b_human_key, ba.name AS b_name, \
-                        al.status AS status, al.reason AS reason, \
-                        CAST(al.created_ts AS INTEGER) AS created_ts, \
-                        CAST(al.updated_ts AS INTEGER) AS updated_ts, \
-                        CAST(al.expires_ts AS INTEGER) AS expires_ts \
-                 FROM agent_links AS al NOT INDEXED \
-                 JOIN projects AS ap NOT INDEXED ON ap.id = al.a_project_id \
-                 JOIN agents AS aa NOT INDEXED ON aa.id = al.a_agent_id AND aa.project_id = al.a_project_id \
-                 JOIN projects AS bp NOT INDEXED ON bp.id = al.b_project_id \
-                 JOIN agents AS ba NOT INDEXED ON ba.id = al.b_agent_id AND ba.project_id = al.b_project_id",
+                &format!(
+                    "SELECT ap.slug AS a_slug, ap.human_key AS a_human_key, aa.name AS a_name, \
+                            bp.slug AS b_slug, bp.human_key AS b_human_key, ba.name AS b_name, \
+                            al.status AS status, al.reason AS reason, \
+                            {} AS created_ts, {} AS updated_ts, {} AS expires_ts \
+                     FROM agent_links AS al NOT INDEXED \
+                     JOIN projects AS ap NOT INDEXED ON ap.id = al.a_project_id \
+                     JOIN agents AS aa NOT INDEXED ON aa.id = al.a_agent_id AND aa.project_id = al.a_project_id \
+                     JOIN projects AS bp NOT INDEXED ON bp.id = al.b_project_id \
+                     JOIN agents AS ba NOT INDEXED ON ba.id = al.b_agent_id AND ba.project_id = al.b_project_id",
+                    receipt_micros_sql("al.created_ts"),
+                    receipt_micros_sql("al.updated_ts"),
+                    receipt_micros_sql("al.expires_ts")
+                ),
                 &[],
             )
             .map_err(|error| recovery_receipt_error("contact snapshot query", db_path, error))?;
@@ -1666,13 +1687,14 @@ fn collect_recovery_continuity_sets_with_overrides(
             "SELECT p.slug AS project_slug, p.human_key AS project_human_key, \
                     a.name AS agent_name, fr.path_pattern AS path_pattern, \
                     CAST(fr.exclusive AS INTEGER) AS exclusive, fr.reason AS reason, \
-                    CAST(fr.created_ts AS INTEGER) AS created_ts, \
-                    CAST(fr.expires_ts AS INTEGER) AS expires_ts, \
-                    CAST({released_ts_expr} AS INTEGER) AS released_ts \
+                    {} AS created_ts, {} AS expires_ts, {} AS released_ts \
              FROM file_reservations AS fr NOT INDEXED \
              JOIN projects AS p NOT INDEXED ON p.id = fr.project_id \
              JOIN agents AS a NOT INDEXED ON a.id = fr.agent_id AND a.project_id = fr.project_id \
-             {release_join}"
+             {release_join}",
+            receipt_micros_sql("fr.created_ts"),
+            receipt_micros_sql("fr.expires_ts"),
+            receipt_micros_sql(released_ts_expr)
         );
         let rows = conn
             .query_sync(&reservation_snapshot_sql, &[])
@@ -1831,12 +1853,13 @@ fn collect_recovery_continuity_sets_with_overrides(
                     m.subject AS subject, m.body_md AS body_md, \
                     m.importance AS importance, \
                     CAST(m.ack_required AS INTEGER) AS ack_required, \
-                    CAST(m.created_ts AS INTEGER) AS created_ts, \
+                    {} AS created_ts, \
                     {recipients_json} AS recipients_json, m.attachments AS attachments \
              FROM messages AS m NOT INDEXED \
              JOIN projects AS p NOT INDEXED ON p.id = m.project_id \
              JOIN agents AS sender NOT INDEXED \
-               ON sender.id = m.sender_id"
+               ON sender.id = m.sender_id",
+            receipt_micros_sql("m.created_ts")
         );
         let rows = conn
             .query_sync(&message_snapshot_sql, &[])
@@ -1966,16 +1989,19 @@ fn collect_recovery_continuity_sets_with_overrides(
         }
         let rows = conn
             .query_sync(
-                "SELECT mr.message_id AS message_id, \
-                        p.slug AS project_slug, p.human_key AS project_human_key, \
-                        recipient.name AS recipient_name, mr.kind AS kind, \
-                        CAST(mr.read_ts AS INTEGER) AS read_ts, \
-                        CAST(mr.ack_ts AS INTEGER) AS ack_ts \
-                 FROM message_recipients AS mr NOT INDEXED \
-                 JOIN messages AS m NOT INDEXED ON m.id = mr.message_id \
-                 JOIN projects AS p NOT INDEXED ON p.id = m.project_id \
-                 JOIN agents AS recipient NOT INDEXED \
-                   ON recipient.id = mr.agent_id",
+                &format!(
+                    "SELECT mr.message_id AS message_id, \
+                            p.slug AS project_slug, p.human_key AS project_human_key, \
+                            recipient.name AS recipient_name, mr.kind AS kind, \
+                            {} AS read_ts, {} AS ack_ts \
+                     FROM message_recipients AS mr NOT INDEXED \
+                     JOIN messages AS m NOT INDEXED ON m.id = mr.message_id \
+                     JOIN projects AS p NOT INDEXED ON p.id = m.project_id \
+                     JOIN agents AS recipient NOT INDEXED \
+                       ON recipient.id = mr.agent_id",
+                    receipt_micros_sql("mr.read_ts"),
+                    receipt_micros_sql("mr.ack_ts")
+                ),
                 &[],
             )
             .map_err(|error| {
@@ -5195,6 +5221,70 @@ mod tests {
             assert_eq!(document.body.delta.messages.lost_count, 0);
             assert_eq!(document.body.delta.message_recipients.lost_count, 0);
             assert_eq!(std::fs::read(&source).unwrap(), source_before);
+        }
+    }
+
+    /// A migration that fails halfway puts its own backup back. The backup
+    /// then has Python's text timestamps and the live file integers.
+    #[test]
+    fn recovery_receipt_compares_text_and_integer_timestamps_as_instants() {
+        const TEXT_TIMESTAMPS: [&str; 5] = [
+            "UPDATE products SET created_at = '2026-02-24 15:30:00.000001'",
+            "UPDATE agent_links SET created_ts = '2026-02-24 15:30:00.000002', \
+             updated_ts = '2026-02-24 15:30:00', expires_ts = '2026-03-24 15:30:00.500000'",
+            "UPDATE messages SET created_ts = '2026-02-24 15:32:11.079199'",
+            "UPDATE message_recipients SET read_ts = '2026-02-24 15:40:00.000000'",
+            "UPDATE file_reservations SET created_ts = '2026-02-24 15:30:00.000003', \
+             expires_ts = '2026-02-24 16:30:00.000000'",
+        ];
+        // The same instants, as the migration writes them.
+        const MICROS: [&str; 5] = [
+            "UPDATE products SET created_at = 1771947000000001",
+            "UPDATE agent_links SET created_ts = 1771947000000002, \
+             updated_ts = 1771947000000000, expires_ts = 1774366200500000",
+            "UPDATE messages SET created_ts = 1771947131079199",
+            "UPDATE message_recipients SET read_ts = 1771947600000000",
+            "UPDATE file_reservations SET created_ts = 1771947000000003, \
+             expires_ts = 1771950600000000",
+        ];
+        // Another instant of the same year.
+        const LATER_MESSAGE: &str = "UPDATE messages SET created_ts = '2026-02-24 15:32:12.079199'";
+        let dir = tempfile::tempdir().expect("tempdir");
+        let seeded = |name: &str, updates: &[&str]| {
+            let path = dir.path().join(name);
+            seed_recovery_receipt_db(&path, true);
+            let conn = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+            for update in updates {
+                conn.execute_raw(update).unwrap();
+            }
+            path
+        };
+        let text = seeded("text.sqlite3", &TEXT_TIMESTAMPS);
+        let micros = seeded("micros.sqlite3", &MICROS);
+        let later = seeded(
+            "later.sqlite3",
+            &[&TEXT_TIMESTAMPS[..], &[LATER_MESSAGE]].concat(),
+        );
+        for (case, source, candidate, messages_lost) in [
+            ("restore of a text backup", &micros, &text, false),
+            ("migrated copy", &text, &micros, false),
+            ("a text message replaced", &text, &later, true),
+            ("a migrated message replaced", &micros, &later, true),
+        ] {
+            let storage_root = dir.path().join(case.replace(' ', "-"));
+            std::fs::create_dir(&storage_root).unwrap();
+            let primary = storage_root.join("storage.sqlite3");
+            let prepared =
+                prepare_recovery_receipt(&storage_root, &primary, Some(source), candidate);
+            if messages_lost {
+                let error = prepared.expect_err(case).to_string();
+                // What follows counts drift that does not block.
+                let (lost, _) = error.split_once(';').expect(case);
+                assert!(lost.contains(" messages=1,"), "{case}: {error}");
+                assert!(lost.contains(" reservations=0,"), "{case}: {error}");
+            } else {
+                prepared.expect(case);
+            }
         }
     }
 
