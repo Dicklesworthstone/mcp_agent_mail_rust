@@ -1855,7 +1855,10 @@ fn finish_snapshot_context(
     let all_project_paths = if project_filters.is_empty() {
         Vec::new()
     } else {
-        crate::scope::project_paths_before_scope(snapshot_path)?
+        crate::scope::snapshot_projects(snapshot_path)?
+            .into_iter()
+            .map(|project| (project.slug, project.human_key))
+            .collect()
     };
     let mut scope = crate::apply_project_scope(snapshot_path, project_filters)?;
     phase_observer(SnapshotPhaseEvent::Finished(SnapshotPhase::Filter));
@@ -1870,7 +1873,7 @@ fn finish_snapshot_context(
         clear_published_archive_metadata(snapshot_path)?;
     }
     if !matches!(scrub_preset, crate::ScrubPreset::Archive) {
-        crate::scrub::redact_scope_project_human_keys(&mut scope);
+        crate::scrub::publish_scope_projects(snapshot_path, &mut scope)?;
     }
     phase_observer(SnapshotPhaseEvent::Finished(SnapshotPhase::Scrub));
     phase_observer(SnapshotPhaseEvent::Started(SnapshotPhase::Finalize));
@@ -5232,14 +5235,18 @@ mod tests {
              created_ts TEXT DEFAULT '', updated_ts TEXT DEFAULT '', expires_ts TEXT)",
         )
         .unwrap();
-        conn.execute_raw("INSERT INTO projects VALUES (1, 'myproj', '/test/proj', '')")
-            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects VALUES \
+             (1, 'home-alice-clients-myproj', '/home/alice/clients/myproj', '')",
+        )
+        .unwrap();
         conn.execute_raw(
             "INSERT INTO agents VALUES (1, 1, 'Alice', 'claude-code', 'opus', 'testing', '', '', 'auto', 'auto')",
         ).unwrap();
         conn.execute_raw(
-            "INSERT INTO messages VALUES (1, 1, 1, 'T1', 'Hello', 'Body text with api_key=SECRET123', \
-             'normal', 0, '2026-01-01', '[{\"type\":\"file\",\"path\":\"test.txt\",\"media_type\":\"text/plain\"}]')",
+            "INSERT INTO messages VALUES (1, 1, 1, 'T1', 'Hello', \
+             'Body text for home-alice-clients-myproj with api_key=SECRET123', 'normal', 0, '2026-01-01', \
+             '[{\"type\":\"file\",\"path\":\"projects/home-alice-clients-myproj/attachments/test.txt\",\"media_type\":\"text/plain\"}]')",
         ).unwrap();
         conn.execute_raw("INSERT INTO message_recipients VALUES (1, 1, 'to', NULL, NULL)")
             .unwrap();
@@ -5247,8 +5254,9 @@ mod tests {
 
         // Create an attachment file
         let storage = dir.path().join("storage");
-        std::fs::create_dir_all(&storage).unwrap();
-        std::fs::write(storage.join("test.txt"), b"attachment content").unwrap();
+        let attachments = storage.join("projects/home-alice-clients-myproj/attachments");
+        std::fs::create_dir_all(&attachments).unwrap();
+        std::fs::write(attachments.join("test.txt"), b"attachment content").unwrap();
 
         let snapshot = dir.path().join("snapshot.sqlite3");
         let context = create_snapshot_context(
@@ -5296,6 +5304,33 @@ mod tests {
         assert!(output.join("index.html").exists());
         assert!(output.join("_headers").exists());
         assert!(output.join(".nojekyll").exists());
+
+        // No file or file name spells out the project's parent directories.
+        let mut unread = vec![output.clone()];
+        let mut files = 0;
+        while let Some(path) = unread.pop() {
+            assert!(
+                !path
+                    .strip_prefix(&output)
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains("alice")
+            );
+            if path.is_dir() {
+                unread.extend(
+                    std::fs::read_dir(&path)
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path()),
+                );
+                continue;
+            }
+            files += 1;
+            let bytes = std::fs::read(&path).unwrap();
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains("home-alice"), "{}", path.display());
+            assert!(!text.contains("home/alice"), "{}", path.display());
+        }
+        assert!(files > 10, "{files} files read");
 
         // 13. Verify manifest.json is valid JSON with sorted keys
         let manifest_text = std::fs::read_to_string(output.join("manifest.json")).unwrap();

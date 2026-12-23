@@ -225,16 +225,14 @@ pub fn apply_project_scope(
     }
 }
 
-/// Every project's `(slug, human_key)` in the snapshot, read before scoping
-/// deletes the unselected ones, so their paths can still be redacted from
-/// the rows that remain.
+/// Every project in the snapshot, in the order of their ids. An export reads
+/// them before scoping deletes the unselected ones, so their paths can still be
+/// redacted from the rows that remain, and again for their published names.
 ///
 /// # Errors
 ///
 /// - [`ShareError::Sqlite`] on any SQLite error.
-pub fn project_paths_before_scope(
-    snapshot_path: &Path,
-) -> Result<Vec<(String, String)>, ShareError> {
+pub fn snapshot_projects(snapshot_path: &Path) -> Result<Vec<ProjectRecord>, ShareError> {
     let snapshot_path = crate::require_real_share_sqlite_path(snapshot_path)?;
     let path_str = snapshot_path.display().to_string();
     let conn = Conn::open_file(&path_str).map_err(|e| ShareError::Sqlite {
@@ -243,10 +241,7 @@ pub fn project_paths_before_scope(
     if !table_exists(&conn, "projects")? {
         return Ok(Vec::new());
     }
-    Ok(load_scope_projects(&conn)?
-        .into_iter()
-        .map(|project| (project.slug, project.human_key))
-        .collect())
+    load_scope_projects(&conn)
 }
 
 fn load_scope_projects(conn: &Conn) -> Result<Vec<ProjectRecord>, ShareError> {

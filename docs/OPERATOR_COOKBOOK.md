@@ -862,9 +862,12 @@ signature only shows that the bundle matches the key it carries.
 | Project paths and recognized credentials in text | Redacted | Redacted | Yes |
 
 Credentials are found by pattern, and the contents of an attached file are not
-scanned, so review a `standard` export before you publish it. Every preset keeps
-the project's slug, which is usually its path with hyphens
-(`home-alice-clients-acme`), so directory names can still be read from it.
+scanned, so review a `standard` export before you publish it. A project's slug is
+usually its path with hyphens (`home-alice-clients-acme`), so `standard` and
+`strict` publish only the last directory of it (`acme`). A second project with
+the same last directory becomes `acme-2`. `am share update` keeps these names,
+but a bundle made by v0.3.41 or earlier gets the short ones at its next update,
+and links into its pages by project name change.
 `archive` is for your own backups.
 
 `am share static-export --output DIR --project "$PROJECT"` writes plain web

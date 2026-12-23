@@ -2,7 +2,7 @@
 //!
 //! Mirrors the Python `share.py` bundle pipeline.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -88,18 +88,26 @@ impl Default for BundleExportConfig {
     }
 }
 
-/// An attachment path as a published bundle may record it: relative archive
-/// paths as they are, an absolute host path as its file name only.
-fn publishable_attachment_path(path: &str) -> String {
+/// An attachment path as a published bundle may record it: an absolute host
+/// path as its file name only, and a path in the archive without the project's
+/// slug unless that is one of `slugs`, those the bundle publishes. The scrub
+/// shortens a slug that spells out the project's path.
+fn publishable_attachment_path(path: &str, slugs: &HashSet<String>) -> String {
     let as_path = Path::new(path);
     if as_path.is_absolute() {
-        as_path.file_name().map_or_else(
+        return as_path.file_name().map_or_else(
             || "attachment".to_string(),
             |name| name.to_string_lossy().into_owned(),
-        )
-    } else {
-        path.to_string()
+        );
     }
+    if let Some((slug, in_project)) = path
+        .strip_prefix("projects/")
+        .and_then(|in_archive| in_archive.split_once('/'))
+        && !slugs.contains(slug)
+    {
+        return in_project.to_string();
+    }
+    path.to_string()
 }
 
 fn rewrite_original_path(obj: &mut serde_json::Map<String, Value>, original_path: &Option<String>) {
@@ -174,6 +182,14 @@ pub fn bundle_attachments(
             message: format!("messages table not accessible: {e}"),
         })?;
 
+    let published_slugs: HashSet<String> = conn
+        .query_sync("SELECT slug FROM projects", &[])
+        .map_err(|e| ShareError::Sqlite {
+            message: format!("SELECT projects.slug failed: {e}"),
+        })?
+        .iter()
+        .filter_map(|row| row.get_named("slug").ok())
+        .collect();
     let attachments_dir = output_dir.join("attachments");
     let mut stats = AttachmentStats {
         inline: 0,
@@ -235,7 +251,9 @@ pub fn bundle_attachments(
                 // (allowed with ALLOW_ABSOLUTE_ATTACHMENT_PATHS) would publish
                 // the host's directory layout, so only its file name is kept.
                 // `orig_path_str` still locates the file.
-                let published_path = original_path.as_deref().map(publishable_attachment_path);
+                let published_path = original_path
+                    .as_deref()
+                    .map(|path| publishable_attachment_path(path, &published_slugs));
 
                 let media_type = obj
                     .get("media_type")
@@ -2362,11 +2380,22 @@ mod tests {
         );
         assert!(att.contains("merger-notes.txt"), "{att}");
 
-        // Relative archive paths are recorded as they are.
-        assert_eq!(
-            publishable_attachment_path("attachments/ab/x.webp"),
-            "attachments/ab/x.webp"
-        );
+        // Archive paths are recorded as they are, unless they name a slug that
+        // the scrub has shortened.
+        let slugs = HashSet::from(["acme".to_string()]);
+        for (path, published) in [
+            ("attachments/ab/x.webp", "attachments/ab/x.webp"),
+            (
+                "projects/acme/attachments/x.webp",
+                "projects/acme/attachments/x.webp",
+            ),
+            (
+                "projects/home-alice-clients-acme/attachments/x.webp",
+                "attachments/x.webp",
+            ),
+        ] {
+            assert_eq!(publishable_attachment_path(path, &slugs), published);
+        }
     }
 
     #[test]

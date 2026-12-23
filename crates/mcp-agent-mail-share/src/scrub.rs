@@ -16,10 +16,13 @@ use crate::{ScrubPreset, ShareError};
 
 type Conn = DbConn;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 struct ProjectPathRedaction {
     original: String,
     replacement: String,
+    /// Set for a slug, which is not replaced from the middle of a word: the
+    /// project `/a/b` does not change `extra-bold`.
+    slug: Option<Regex>,
 }
 
 /// Keys to remove from attachment metadata dicts during scrubbing.
@@ -422,30 +425,21 @@ pub fn scrub_snapshot_redacting(
         }
 
         let project_path_redactions = if cfg.redact_project_paths {
-            let mut redactions = redact_project_paths(&conn)?;
-            for (slug, human_key) in scoped_out_projects {
-                if let Some(redaction) = project_path_redaction_for(slug, human_key)
-                    && !redactions.iter().any(|r| r.original == redaction.original)
-                {
-                    redactions.push(redaction);
-                }
-            }
-            redactions.sort_by_key(|redaction| std::cmp::Reverse(redaction.original.len()));
-            redactions
+            redact_project_paths(&conn, scoped_out_projects)?
         } else {
             Vec::new()
         };
         if !project_path_redactions.is_empty() {
-            redact_project_paths_in_text_column(
-                &conn,
+            for column in [
                 RedactTextColumn::AgentTaskDescription,
-                &project_path_redactions,
-            )?;
-            redact_project_paths_in_text_column(
-                &conn,
                 RedactTextColumn::SiblingSuggestionRationale,
-                &project_path_redactions,
-            )?;
+                // These cannot hold a path, but they can hold a slug.
+                RedactTextColumn::MessageThreadId,
+                RedactTextColumn::MessageTopic,
+                RedactTextColumn::MessageRecipients,
+            ] {
+                redact_project_paths_in_text_column(&conn, column, &project_path_redactions)?;
+            }
         }
 
         // Iterate messages and scrub in chunks to avoid OOM
@@ -1182,10 +1176,71 @@ pub(crate) fn redacted_project_human_key(slug: &str) -> String {
     }
 }
 
-pub(crate) fn redact_scope_project_human_keys(scope: &mut crate::scope::ProjectScopeResult) {
+/// Name the projects in `scope`, which was read before the scrub, as the
+/// scrubbed snapshot names them.
+pub(crate) fn publish_scope_projects(
+    snapshot_path: &Path,
+    scope: &mut crate::scope::ProjectScopeResult,
+) -> Result<(), ShareError> {
+    let published = crate::scope::snapshot_projects(snapshot_path)?;
     for project in &mut scope.projects {
+        if let Some(record) = published.iter().find(|record| record.id == project.id) {
+            for identifier in &mut scope.identifiers {
+                if identifier.trim().eq_ignore_ascii_case(&project.slug) {
+                    identifier.clone_from(&record.slug);
+                }
+            }
+            project.slug.clone_from(&record.slug);
+        }
         project.human_key = redacted_project_human_key(&project.slug);
     }
+    Ok(())
+}
+
+/// The part of a slug that a shared copy may show. By default a slug is the
+/// whole path with hyphens (`home-alice-clients-acme`), which names the very
+/// directories that the path redaction hides, so only the last one is kept.
+/// `None` if the slug does not start with the project's parent directories.
+fn slug_without_parent_directories(slug: &str, human_key: &str) -> Option<String> {
+    let path = human_key.trim().trim_end_matches(['/', '\\']);
+    let (parents, _) = path.rsplit_once(['/', '\\'])?;
+    if !parents.contains(|c: char| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let rest = slug.strip_prefix(&mcp_agent_mail_core::identity::slugify(parents))?;
+    if rest.is_empty() {
+        // The last directory has no letter or digit that a slug can show.
+        return Some("project".to_string());
+    }
+    rest.strip_prefix('-')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// The slug that a shared copy uses for each of `projects` (`(slug,
+/// human_key)` in the order of their ids). Projects that would get the same one
+/// are numbered in that order, so a later project does not rename an earlier
+/// one, and `am share update` keeps the names that are already published.
+fn published_slugs(projects: &[(String, String)]) -> Vec<String> {
+    let mut taken: HashSet<String> = projects
+        .iter()
+        .map(|(slug, _)| slug.to_ascii_lowercase())
+        .collect();
+    projects
+        .iter()
+        .map(|(slug, human_key)| {
+            let Some(name) = slug_without_parent_directories(slug, human_key) else {
+                return slug.clone();
+            };
+            let mut published = name.clone();
+            let mut copies = 1;
+            while !taken.insert(published.to_ascii_lowercase()) {
+                copies += 1;
+                published = format!("{name}-{copies}");
+            }
+            published
+        })
+        .collect()
 }
 
 pub(crate) fn redact_manifest_project_identifier(identifier: &str) -> String {
@@ -1215,13 +1270,37 @@ fn project_path_redaction_for(slug: &str, human_key: &str) -> Option<ProjectPath
     Some(ProjectPathRedaction {
         original: original.to_string(),
         replacement,
+        slug: None,
     })
 }
 
-fn redact_project_paths_in_text(input: &str, redactions: &[ProjectPathRedaction]) -> String {
+fn project_slug_redaction(slug: &str, published: &str) -> Result<ProjectPathRedaction, ShareError> {
+    let pattern = format!(r"(?i)(^|[^\p{{L}}\p{{N}}]){}", regex::escape(slug));
+    Ok(ProjectPathRedaction {
+        original: slug.to_string(),
+        replacement: published.to_string(),
+        slug: Some(
+            Regex::new(&pattern).map_err(|error| ShareError::Validation {
+                message: format!("a project slug cannot be redacted: {error}"),
+            })?,
+        ),
+    })
+}
+
+fn redact_project_paths_in_text<'a>(
+    input: &str,
+    redactions: impl IntoIterator<Item = &'a ProjectPathRedaction>,
+) -> String {
     let mut out = input.to_string();
     for redaction in redactions {
-        out = out.replace(&redaction.original, &redaction.replacement);
+        out = match &redaction.slug {
+            None => out.replace(&redaction.original, &redaction.replacement),
+            Some(slug) => slug
+                .replace_all(&out, |found: &regex::Captures<'_>| {
+                    format!("{}{}", &found[1], redaction.replacement)
+                })
+                .into_owned(),
+        };
     }
     out
 }
@@ -1244,10 +1323,20 @@ fn redact_project_paths_in_value(
         Value::Object(obj) => {
             let mut redacted = serde_json::Map::new();
             for (key, val) in obj {
-                redacted.insert(
-                    key.clone(),
-                    redact_project_paths_in_value(val, depth + 1, redactions),
-                );
+                let val = match val {
+                    // The bundler still has to find the file in the archive by
+                    // its slug, and leaves that out of what it publishes.
+                    Value::String(path) if matches!(key.as_str(), "path" | "original_path") => {
+                        Value::String(redact_project_paths_in_text(
+                            path,
+                            redactions
+                                .iter()
+                                .filter(|redaction| redaction.slug.is_none()),
+                        ))
+                    }
+                    _ => redact_project_paths_in_value(val, depth + 1, redactions),
+                };
+                redacted.insert(key.clone(), val);
             }
             Value::Object(redacted)
         }
@@ -1261,6 +1350,8 @@ enum RedactTextColumn {
     SiblingSuggestionRationale,
     MessageThreadId,
     MessageTopic,
+    /// JSON, in which a project's shared mailbox is `project:<slug>`.
+    MessageRecipients,
 }
 
 impl RedactTextColumn {
@@ -1268,7 +1359,7 @@ impl RedactTextColumn {
         match self {
             Self::AgentTaskDescription => "agents",
             Self::SiblingSuggestionRationale => "project_sibling_suggestions",
-            Self::MessageThreadId | Self::MessageTopic => "messages",
+            Self::MessageThreadId | Self::MessageTopic | Self::MessageRecipients => "messages",
         }
     }
 
@@ -1278,6 +1369,7 @@ impl RedactTextColumn {
             Self::SiblingSuggestionRationale => "rationale",
             Self::MessageThreadId => "thread_id",
             Self::MessageTopic => "topic",
+            Self::MessageRecipients => "recipients_json",
         }
     }
 
@@ -1289,6 +1381,7 @@ impl RedactTextColumn {
             }
             Self::MessageThreadId => "SELECT id, thread_id FROM messages ORDER BY id ASC",
             Self::MessageTopic => "SELECT id, topic FROM messages ORDER BY id ASC",
+            Self::MessageRecipients => "SELECT id, recipients_json FROM messages ORDER BY id ASC",
         }
     }
 
@@ -1300,6 +1393,7 @@ impl RedactTextColumn {
             }
             Self::MessageThreadId => "UPDATE messages SET thread_id = ? WHERE id = ?",
             Self::MessageTopic => "UPDATE messages SET topic = ? WHERE id = ?",
+            Self::MessageRecipients => "UPDATE messages SET recipients_json = ? WHERE id = ?",
         }
     }
 }
@@ -1386,9 +1480,14 @@ fn scrub_secrets_in_text_column(conn: &Conn, target: RedactTextColumn) -> Result
     Ok(replaced)
 }
 
-fn redact_project_paths(conn: &Conn) -> Result<Vec<ProjectPathRedaction>, ShareError> {
+/// Give the snapshot's projects their published names. Returns what to replace
+/// in the text around them, longest first, including `scoped_out_projects`.
+fn redact_project_paths(
+    conn: &Conn,
+    scoped_out_projects: &[(String, String)],
+) -> Result<Vec<ProjectPathRedaction>, ShareError> {
     if !column_exists(conn, "projects", "human_key")? {
-        return Ok(Vec::new());
+        return project_redactions(scoped_out_projects, &published_slugs(scoped_out_projects));
     }
 
     let has_slug = column_exists(conn, "projects", "slug")?;
@@ -1418,12 +1517,21 @@ fn redact_project_paths(conn: &Conn) -> Result<Vec<ProjectPathRedaction>, ShareE
         })
         .collect();
 
-    let mut redactions = Vec::new();
-    for (id, slug, human_key) in projects {
-        let redacted = redacted_project_human_key(&slug);
-        if let Some(redaction) = project_path_redaction_for(&slug, &human_key) {
-            redactions.push(redaction);
+    let mut names: Vec<(String, String)> = projects
+        .iter()
+        .map(|(_, slug, human_key)| (slug.clone(), human_key.clone()))
+        .collect();
+    for scoped_out in scoped_out_projects {
+        if !names
+            .iter()
+            .any(|(_, human_key)| human_key.trim() == scoped_out.1.trim())
+        {
+            names.push(scoped_out.clone());
         }
+    }
+    let published = published_slugs(&names);
+    for ((id, slug, human_key), name) in projects.into_iter().zip(&published) {
+        let redacted = redacted_project_human_key(name);
         if human_key != redacted {
             exec_count(
                 conn,
@@ -1431,9 +1539,29 @@ fn redact_project_paths(conn: &Conn) -> Result<Vec<ProjectPathRedaction>, ShareE
                 &[SqlValue::Text(redacted), SqlValue::BigInt(id)],
             )?;
         }
+        if has_slug && slug != *name {
+            exec_count(
+                conn,
+                "UPDATE projects SET slug = ? WHERE id = ?",
+                &[SqlValue::Text(name.clone()), SqlValue::BigInt(id)],
+            )?;
+        }
+    }
+    project_redactions(&names, &published)
+}
+
+fn project_redactions(
+    projects: &[(String, String)],
+    published: &[String],
+) -> Result<Vec<ProjectPathRedaction>, ShareError> {
+    let mut redactions = Vec::new();
+    for ((slug, human_key), name) in projects.iter().zip(published) {
+        redactions.extend(project_path_redaction_for(name, human_key));
+        if slug != name {
+            redactions.push(project_slug_redaction(slug, name)?);
+        }
     }
     redactions.sort_by_key(|redaction| std::cmp::Reverse(redaction.original.len()));
-
     Ok(redactions)
 }
 
@@ -3546,6 +3674,108 @@ mod tests {
         // Without the scoped-out list the path survives (the old behaviour).
         let kept = body_after(&[]);
         assert!(kept.contains("/home/alice/clients/acme-merger"), "{kept}");
+    }
+
+    #[test]
+    fn published_slugs_keep_only_the_last_directory() {
+        let projects = [
+            ("home-alice-clients-acme", "/home/alice/clients/acme"),
+            ("home-alice-work-acme", "/home/alice/work/Acme/"),
+            ("acme-2", "acme-2"),
+            ("c-users-alice-repo", r"C:\Users\Alice\Repo"),
+            ("opt", "/opt"),
+            ("chosen", "/home/alice/other"),
+            ("home-alice", "/home/alice/日本"),
+        ]
+        .map(|(slug, human_key)| (slug.to_string(), human_key.to_string()));
+        let names = published_slugs(&projects);
+        assert_eq!(
+            names,
+            [
+                "acme", "acme-3", "acme-2", "repo", "opt", "chosen", "project"
+            ]
+        );
+
+        // A project that is added later takes no published name away.
+        let mut later = projects.to_vec();
+        later.push(("srv-acme".to_string(), "/srv/acme".to_string()));
+        assert_eq!(published_slugs(&later)[..7], names);
+        assert_eq!(published_slugs(&later)[7], "acme-4");
+    }
+
+    #[test]
+    fn sharing_presets_publish_no_parent_directory_as_part_of_a_slug() {
+        for preset in [
+            ScrubPreset::Standard,
+            ScrubPreset::Strict,
+            ScrubPreset::Archive,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = create_fixture_db(dir.path());
+            let conn = Conn::open_file(db.display().to_string()).unwrap();
+            conn.execute_raw(
+                "UPDATE projects SET slug = 'home-alice-clients-acme', \
+                 human_key = '/home/alice/clients/acme' WHERE id = 1; \
+                 INSERT INTO projects VALUES \
+                 (2, 'home-alice-work-acme', '/home/alice/work/acme', ''); \
+                 UPDATE agents SET task_description = 'Builds home-alice-work-acme'; \
+                 UPDATE messages SET thread_id = 'home-alice-clients-acme-kickoff', \
+                 subject = 'For project:home-alice-clients-acme', \
+                 body_md = 'HOME-ALICE-CLIENTS-ACME replaces home-alice-old-plan \
+                 in _home-alice-clients-acme_v2', \
+                 recipients_json = '{\"to\":[\"project:home-alice-clients-acme\"],\"cc\":[],\"bcc\":[]}', \
+                 attachments = '[{\"type\":\"file\",\
+                 \"path\":\"projects/home-alice-clients-acme/attachments/a.webp\",\
+                 \"note\":\"from home-alice-clients-acme\"}]'",
+            )
+            .unwrap();
+
+            scrub_snapshot_redacting(
+                &db,
+                preset,
+                &[(
+                    "home-alice-old-plan".to_string(),
+                    "/home/alice/old/plan".to_string(),
+                )],
+            )
+            .unwrap();
+
+            let text = |sql: &str| {
+                conn.query_sync(sql, &[])
+                    .unwrap()
+                    .iter()
+                    .map(|row| row.get_named::<String>("v").unwrap())
+                    .collect::<Vec<_>>()
+            };
+            let slugs = text("SELECT slug AS v FROM projects ORDER BY id");
+            let thread = text("SELECT thread_id AS v FROM messages");
+            let attachments = text("SELECT attachments AS v FROM messages").concat();
+            if preset == ScrubPreset::Archive {
+                assert_eq!(slugs, ["home-alice-clients-acme", "home-alice-work-acme"]);
+                assert_eq!(thread, ["home-alice-clients-acme-kickoff"]);
+                continue;
+            }
+            assert_eq!(slugs, ["acme", "acme-2"], "{preset}");
+            assert_eq!(thread, ["acme-kickoff"], "{preset}");
+            let rest = text(
+                "SELECT human_key AS v FROM projects UNION ALL \
+                 SELECT task_description FROM agents UNION ALL \
+                 SELECT subject || ' ' || body_md || ' ' || recipients_json FROM messages",
+            )
+            .join("\n");
+            assert!(!rest.to_lowercase().contains("alice"), "{preset}: {rest}");
+            assert!(rest.contains("For project:acme"), "{preset}: {rest}");
+            if preset == ScrubPreset::Standard {
+                assert!(rest.contains("acme replaces plan in _acme_v2"), "{rest}");
+                assert!(rest.contains(r#"{"to":["project:acme"],"#), "{rest}");
+                // The bundler reads the file from here and publishes less.
+                assert!(
+                    attachments.contains("projects/home-alice-clients-acme/attachments/a.webp"),
+                    "{attachments}"
+                );
+                assert!(attachments.contains("from acme"), "{attachments}");
+            }
+        }
     }
 
     #[test]
