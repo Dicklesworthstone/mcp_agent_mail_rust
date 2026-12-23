@@ -3313,6 +3313,9 @@ pub struct DbPool {
     journal_size_limit_state: Arc<AtomicU64>,
     run_migrations: bool,
     skip_startup_init: bool,
+    /// The database is a private copy that its maker has already checked; see
+    /// [`DbPool::with_checked_private_copy`].
+    checked_private_copy: bool,
     open_mode: DbPoolOpenMode,
     /// Shared, process-wide monotonic message-id allocator for this database
     /// (mcp_agent_mail#176). File-backed pools resolve by normalized SQLite
@@ -3841,6 +3844,7 @@ impl DbPool {
             journal_size_limit_state,
             run_migrations: config.run_migrations,
             skip_startup_init,
+            checked_private_copy: false,
             open_mode: DbPoolOpenMode::Recovering,
             message_id_state,
             search_identity_path: None,
@@ -3901,6 +3905,7 @@ impl DbPool {
             journal_size_limit_state,
             run_migrations: config.run_migrations,
             skip_startup_init,
+            checked_private_copy: false,
             open_mode: if query_only {
                 DbPoolOpenMode::QueryOnlyStrict
             } else {
@@ -3949,6 +3954,20 @@ impl DbPool {
     #[must_use]
     pub fn with_search_identity_path(mut self, path: &str) -> Self {
         self.search_identity_path = Some(path.to_string());
+        self
+    }
+
+    /// Say that this pool's database is a private copy which the caller made
+    /// and checked just now, with [`copy_sqlite_family_for_read_pool`] or an
+    /// engine `VACUUM INTO`.
+    ///
+    /// The first checkout normally copies the database once more and checks
+    /// that copy, so that a damaged live mailbox is recovered before anything
+    /// writes to it. For a private file that repeats the check just done, and
+    /// takes six seconds at 128 MiB (GH#435).
+    #[must_use]
+    pub const fn with_checked_private_copy(mut self) -> Self {
+        self.checked_private_copy = true;
         self
     }
 
@@ -4367,9 +4386,29 @@ impl DbPool {
             .wal_reset_gate()
             .wait_while_closed(cx);
         let mut attempt = 0;
+        let mut retried_after_file_setup = false;
         loop {
-            let out = self.acquire_once(cx).await;
+            let mut set_up_file = false;
+            let out = self.acquire_once(cx, &mut set_up_file).await;
             match &out {
+                // The deadline is for a free slot. This checkout had its slot
+                // and spent the time on the file's one-time check, which takes
+                // seconds on a large mailbox (GH#435). That work stands; only
+                // the connection at its end was refused as late, and the next
+                // one opens at once.
+                Outcome::Err(SqlError::Pool(error))
+                    if set_up_file
+                        && !retried_after_file_setup
+                        && error.kind == sqlmodel_core::error::PoolErrorKind::Timeout =>
+                {
+                    retried_after_file_setup = true;
+                    tracing::info!(
+                        path = %self.sqlite_path,
+                        detail = %error.message,
+                        "the database's one-time setup outlasted the pool timeout; \
+                         opening the connection now"
+                    );
+                }
                 Outcome::Err(error)
                     if attempt < CHECKOUT_VALIDATION_RETRIES && {
                         let msg = error.to_string();
@@ -4405,8 +4444,14 @@ impl DbPool {
     }
 
     /// Single acquire attempt: creates and initializes a new connection if needed.
+    /// Sets `set_up_file` when this attempt completed the file's one-time
+    /// initialization, whatever became of its connection.
     #[allow(clippy::too_many_lines)]
-    async fn acquire_once(&self, cx: &Cx) -> Outcome<PooledConnection<DbConn>, SqlError> {
+    async fn acquire_once(
+        &self,
+        cx: &Cx,
+        set_up_file: &mut bool,
+    ) -> Outcome<PooledConnection<DbConn>, SqlError> {
         let start = Instant::now();
         if let Err(error) = verify_frozen_storage_root_with_descriptor(
             &self.storage_root,
@@ -4431,6 +4476,7 @@ impl DbPool {
         let init_sql = self.init_sql.clone();
         let run_migrations = self.run_migrations;
         let skip_startup_init = self.skip_startup_init;
+        let checked_private_copy = self.checked_private_copy;
         let open_mode = self.open_mode;
         let cx2 = cx.clone();
         let initializing_pool = Arc::clone(&self.pool);
@@ -4551,6 +4597,7 @@ impl DbPool {
                                     sqlite_authority.as_deref(),
                                     Some(&storage_root_authority),
                                     initializing_owner.as_ref(),
+                                    checked_private_copy,
                                 )
                                 .await;
                                 match init_out {
@@ -4729,6 +4776,9 @@ impl DbPool {
                 }
             })
             .await;
+        *set_up_file = setup
+            .get()
+            .is_some_and(|timing| timing.file_init.get().is_some());
 
         if let Outcome::Err(SqlError::Pool(error)) = &mut out
             && error.kind == sqlmodel_core::error::PoolErrorKind::Timeout
@@ -11365,6 +11415,7 @@ async fn initialize_sqlite_file_once(
         None,
         None,
         None,
+        false,
     )
     .await
 }
@@ -11378,6 +11429,7 @@ async fn initialize_sqlite_file_once_with_authorities(
     sqlite_authority: Option<&FrozenDirectoryAuthority>,
     storage_root_authority: Option<&FrozenDirectoryAuthority>,
     initializing_owner: Option<&InitializingPoolOwner>,
+    checked_private_copy: bool,
 ) -> Outcome<(), SqlError> {
     let path = Path::new(sqlite_path);
     if sqlite_path != ":memory:" {
@@ -11452,7 +11504,7 @@ async fn initialize_sqlite_file_once_with_authorities(
     // is unhealthy, complete the admission-controlled recovery before either
     // migrations or pooled connections open the live path. Missing files are
     // normal fresh-start authority and remain the init path's responsibility.
-    if sqlite_path != ":memory:" && path.exists() {
+    if sqlite_path != ":memory:" && !checked_private_copy && path.exists() {
         match sqlite_file_is_healthy_without_family_cleanup(path) {
             Ok(true) => {}
             Ok(false) => {
@@ -14923,6 +14975,63 @@ struct HealthProbeContention {
 #[must_use]
 pub fn is_health_probe_contention(error: &SqlError) -> bool {
     matches!(error, SqlError::Io(io) if io.get_ref().is_some_and(<dyn std::error::Error + Send + Sync>::is::<HealthProbeContention>))
+}
+
+/// The engine's record that its one-time repair pass is done for a database.
+const FSQLITE_MIGRATION_RECORD_SUFFIX: &str = ".fsqlite-migration-state";
+const FSQLITE_MIGRATION_RECORD_MAX_BYTES: u64 = 4096;
+
+/// A private copy of the live family at `source` for a command-scoped read
+/// pool: one self-contained file that canonical SQLite has checked.
+///
+/// `VACUUM INTO` through FrankenSQLite rebuilds every row and index and then
+/// checks the result. That takes nine seconds on a 128 MiB mailbox, where a
+/// copy of the pages takes about one (GH#435). `None` means there is no such
+/// copy: the family is missing, writers kept changing it, or its pages are not
+/// clean. The caller then exports through the engine.
+#[must_use]
+pub fn copy_sqlite_family_for_read_pool(source: &Path) -> Option<SqliteHealthProbeSource> {
+    let copy = || -> Result<Option<SqliteHealthProbeSource>, SqlError> {
+        let Some(staged) = stage_sqlite_family_for_health_probe(source)? else {
+            return Ok(None);
+        };
+        crate::neutralize_private_salvage_artifact(
+            staged.path(),
+            sqlite_path_as_utf8(staged.path())?,
+        )
+        .map_err(|error| SqlError::Custom(error.to_string()))?;
+        if !sqlite_file_is_healthy_canonical(staged.path())? {
+            return Ok(None);
+        }
+        // The copy has the source's pages, so the engine's one-time pass over
+        // them is as done as it is there. Without the record the engine would
+        // repeat its full integrity check when the pool first opens the copy.
+        if let Ok(record) = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
+            &sqlite_sidecar_path(source, FSQLITE_MIGRATION_RECORD_SUFFIX),
+            FSQLITE_MIGRATION_RECORD_MAX_BYTES,
+        ) {
+            use std::io::Write as _;
+            mcp_agent_mail_core::disk::create_new_private_file_no_follow(&sqlite_sidecar_path(
+                staged.path(),
+                FSQLITE_MIGRATION_RECORD_SUFFIX,
+            ))
+            .and_then(|mut file| file.write_all(&record))
+            .map_err(SqlError::Io)?;
+        }
+        Ok(Some(staged))
+    };
+    let copied = copy();
+    if !matches!(copied, Ok(Some(_))) {
+        tracing::debug!(
+            source = %source.display(),
+            reason = copied.as_ref().err().map_or_else(
+                || "the family is missing or its copy did not pass quick_check".to_string(),
+                ToString::to_string,
+            ),
+            "no page copy for this read; exporting through the engine"
+        );
+    }
+    copied.ok().flatten()
 }
 
 #[allow(clippy::result_large_err)]
@@ -18470,6 +18579,12 @@ pub trait SyncQuery {
     /// read-only handle).
     #[allow(clippy::result_large_err)]
     fn execute_raw(&self, sql: &str) -> Result<(), SqlError>;
+
+    /// The database whose writer line a write on this connection joins (see
+    /// `turn_queue::sqlite_writer`), if it writes beside the server.
+    fn database_path(&self) -> Option<&str> {
+        None
+    }
 }
 
 impl SyncQuery for DbConn {
@@ -18479,6 +18594,10 @@ impl SyncQuery for DbConn {
 
     fn execute_raw(&self, sql: &str) -> Result<(), SqlError> {
         Self::execute_raw(self, sql)
+    }
+
+    fn database_path(&self) -> Option<&str> {
+        Some(self.path())
     }
 }
 
@@ -27680,6 +27799,71 @@ mod tests {
         });
     }
 
+    /// Run `checkout` while another owner holds the pool's one-time
+    /// initializer for `hold` and then gives it up unfinished, so that the
+    /// checkout does the file's setup itself, past its own deadline.
+    fn behind_a_held_initializer<T>(
+        pool: &DbPool,
+        hold: Duration,
+        checkout: impl FnOnce() -> T,
+    ) -> T {
+        let gate = sqlite_init_gate(pool.sqlite_identity.as_deref(), &pool.storage_root);
+        assert_eq!(
+            gate.claim_or_wait(Duration::ZERO),
+            SqliteInitGateClaim::Initialize
+        );
+        std::thread::scope(|scope| {
+            let owner = SqliteInitGateCompletion {
+                gate: &gate,
+                success: false,
+            };
+            scope.spawn(move || {
+                let started = Instant::now();
+                while owner.gate.waiter_count() == 0 {
+                    assert!(started.elapsed() < Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                std::thread::sleep(hold);
+                drop(owner);
+            });
+            checkout()
+        })
+    }
+
+    /// GH#435: on a large mailbox the file's one-time check outlasts the
+    /// deadline for a free slot. The checkout that did that work must get its
+    /// connection; it used to end with "no connections available".
+    #[test]
+    fn a_checkout_that_set_up_the_file_past_its_deadline_gets_its_connection() {
+        let temp = tempfile::tempdir().unwrap();
+        let deadline = Duration::from_millis(1_500);
+        let pool = DbPool::new(&DbPoolConfig {
+            database_url: sqlite_url_from_path(&temp.path().join("private.sqlite3")),
+            storage_root: Some(temp.path().join("archive")),
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            acquire_timeout_ms: 1_500,
+            ..Default::default()
+        })
+        .unwrap();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let cx = Cx::for_testing();
+        let started = Instant::now();
+        let conn = behind_a_held_initializer(&pool, deadline + Duration::from_millis(100), || {
+            runtime.block_on(pool.acquire(&cx)).into_result()
+        })
+        .expect("the setup is done, so the connection opens");
+        assert!(started.elapsed() > deadline, "the setup outlasted the wait");
+        let rows = conn
+            .query_sync("SELECT COUNT(*) AS projects FROM projects", &[])
+            .unwrap();
+        assert_eq!(rows[0].get_named::<i64>("projects").unwrap(), 0);
+        assert_eq!(pool.pool_stats().total_connections, 1);
+    }
+
     #[test]
     fn checkout_timeout_distinguishes_connection_setup_from_a_held_slot() {
         let temp = tempfile::tempdir().unwrap();
@@ -27693,17 +27877,16 @@ mod tests {
             ..Default::default()
         };
         let pool = DbPool::new(&config).unwrap();
-        let gate = sqlite_init_gate(pool.sqlite_identity.as_deref(), &pool.storage_root);
-        assert_eq!(
-            gate.claim_or_wait(Duration::ZERO),
-            SqliteInitGateClaim::Initialize
-        );
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .unwrap();
         let cx = Cx::for_testing();
+        // One attempt: `acquire` itself tries again after its own file setup.
         let timeout_detail = |pool: &DbPool| {
-            let result = runtime.block_on(pool.acquire(&cx)).map(drop);
+            let mut set_up_file = false;
+            let result = runtime
+                .block_on(pool.acquire_once(&cx, &mut set_up_file))
+                .map(drop);
             let Outcome::Err(SqlError::Pool(error)) = result else {
                 panic!("expected a pool timeout, got {result:?}");
             };
@@ -27713,22 +27896,8 @@ mod tests {
 
         // Hold the actual initializer past this checkout's deadline, then
         // let the waiting connection run normal file creation and migrations.
-        let detail = std::thread::scope(|scope| {
-            let owner = SqliteInitGateCompletion {
-                gate: &gate,
-                success: false,
-            };
-            scope.spawn(move || {
-                let started = Instant::now();
-                while owner.gate.waiter_count() == 0 {
-                    assert!(started.elapsed() < Duration::from_secs(2));
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                std::thread::sleep(Duration::from_millis(300));
-                drop(owner);
-            });
-            timeout_detail(&pool)
-        });
+        let detail =
+            behind_a_held_initializer(&pool, Duration::from_millis(300), || timeout_detail(&pool));
         assert!(detail.contains("file connection setup started"), "{detail}");
         assert!(detail.contains("init gate "), "{detail}");
         assert!(detail.contains("file initialization "), "{detail}");
@@ -37440,6 +37609,85 @@ mod tests {
             health_probe_stagings_for_test(&path),
             before + 2,
             "AM_HEALTH_VERDICT_REUSE_SECS=0 must stage every probe"
+        );
+    }
+
+    /// GH#435: a CLI read works on a private copy of the mailbox's pages. The
+    /// copy must hold what a live writer has committed so far, WAL included,
+    /// and its pool must not copy and check it all over again.
+    #[test]
+    fn a_read_pool_copy_holds_every_commit_and_is_not_checked_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "live.db");
+        let writer = DbConn::open_file(path.to_string_lossy().as_ref()).expect("open writer");
+        writer.execute_raw("PRAGMA journal_mode = WAL").unwrap();
+        writer.execute_raw("INSERT INTO t(x) VALUES (2)").unwrap();
+        assert!(
+            std::fs::metadata(sqlite_sidecar_path(&path, "-wal")).is_ok_and(|wal| wal.len() > 32),
+            "the last commit is still in the WAL"
+        );
+
+        let copy = copy_sqlite_family_for_read_pool(&path).expect("copy a quiet live family");
+        for suffix in ["-journal", "-wal", "-wal-cert", "-wal-cert-head"] {
+            assert!(
+                !path_is_occupied(&sqlite_sidecar_path(copy.path(), suffix)),
+                "the copy is one self-contained file, without {suffix}"
+            );
+        }
+        assert!(
+            sqlite_sidecar_path(copy.path(), FSQLITE_MIGRATION_RECORD_SUFFIX).is_file(),
+            "the engine's one-time check is on record for the copied pages"
+        );
+        writer
+            .execute_raw("INSERT INTO t(x) VALUES (3)")
+            .expect("the writer goes on undisturbed");
+
+        let pool = DbPool::new(&DbPoolConfig {
+            database_url: sqlite_url_from_path(copy.path()),
+            storage_root: Some(dir.path().join("archive")),
+            run_migrations: false,
+            min_connections: 0,
+            max_connections: 1,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .unwrap()
+        .with_checked_private_copy();
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let conn = runtime
+            .block_on(pool.acquire(&Cx::for_testing()))
+            .into_result()
+            .expect("open the copy");
+        let values = |conn: &DbConn| -> Vec<i64> {
+            conn.query_sync("SELECT x FROM t ORDER BY x", &[])
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("x").unwrap())
+                .collect()
+        };
+        assert_eq!(values(&conn), [1, 2]);
+        assert_eq!(values(&writer), [1, 2, 3]);
+        assert_eq!(health_probe_stagings_for_test(copy.path()), 0);
+    }
+
+    #[test]
+    fn a_damaged_family_gets_no_read_pool_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(copy_sqlite_family_for_read_pool(&dir.path().join("missing.db")).is_none());
+
+        // Page 2 is the only page of table `t`.
+        let path = seed_healthy_probe_db(dir.path(), "damaged.db");
+        let intact = copy_sqlite_family_for_read_pool(&path).expect("copy the intact family");
+        let mut bytes = std::fs::read(intact.path()).unwrap();
+        assert!(bytes.len() >= 8_192);
+        bytes[4_096..4_196].fill(0xff);
+        let damaged = dir.path().join("damaged-copy.db");
+        std::fs::write(&damaged, bytes).unwrap();
+        assert!(
+            copy_sqlite_family_for_read_pool(&damaged).is_none(),
+            "a damaged page must send the caller to the engine's own export"
         );
     }
 
