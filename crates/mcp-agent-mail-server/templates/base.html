@@ -1065,6 +1065,51 @@
           background-position: 100% 50%;
         }
       }
+
+      .header-crumbs > nav {
+        flex-wrap: nowrap;
+        white-space: nowrap;
+      }
+
+      .header-crumbs > nav > :is(a, span) {
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+
+      .header-crumbs > nav > svg {
+        flex-shrink: 0;
+      }
+
+      /* A path or a subject can be one long word. */
+      #main-content :is(h1, p) {
+        overflow-wrap: anywhere;
+      }
+
+      @media (min-width: 640px) {
+        .header-crumbs > nav > :first-child {
+          flex-shrink: 0;
+        }
+      }
+
+      @media (max-width: 639px) {
+        /* The header has room for icons; the words stay for screen readers. */
+        .header-actions :is(a, button) > span {
+          position: absolute;
+          width: 1px;
+          height: 1px;
+          overflow: hidden;
+          clip-path: inset(50%);
+          white-space: nowrap;
+        }
+
+        .header-actions :is(a, button) {
+          padding-inline: 0.625rem;
+        }
+
+        .header-actions button:disabled {
+          display: none;
+        }
+      }
     </style>
 
     {% block head %}{% endblock %}
@@ -2241,23 +2286,24 @@
       <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div class="flex items-center justify-between h-16">
           <!-- Logo and Brand -->
-          <div class="flex items-center gap-8">
-            <a href="/mail" class="flex items-center gap-3 group">
+          <div class="flex items-center gap-3 sm:gap-8 min-w-0">
+            <a href="/mail" class="flex items-center gap-3 group shrink-0">
               <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-primary-500 to-primary-700 flex items-center justify-center shadow-medium group-hover:shadow-glow transition-all duration-300">
                 <i data-lucide="mail" class="w-5 h-5 text-white"></i>
               </div>
-              <span class="text-xl font-bold bg-gradient-to-r from-primary-600 to-primary-800 dark:from-primary-400 dark:to-primary-600 bg-clip-text text-transparent">
+              <span class="sr-only sm:not-sr-only text-xl font-bold bg-gradient-to-r from-primary-600 to-primary-800 dark:from-primary-400 dark:to-primary-600 bg-clip-text text-transparent">
                 Agent Mail
               </span>
             </a>
 
-            <!-- Breadcrumbs -->
-            {% block breadcrumbs %}{% endblock %}
+            <!-- Breadcrumbs shrink, the actions beside them do not: a project
+                 is named by its whole path. -->
+            <div class="header-crumbs min-w-0">{% block breadcrumbs %}{% endblock %}</div>
           </div>
 
           <!-- Right side actions -->
-          <div class="flex items-center gap-3">
-            {% block header_actions %}{% endblock %}
+          <div class="flex items-center gap-1 sm:gap-3 pl-3 shrink-0">
+            <div class="header-actions">{% block header_actions %}{% endblock %}</div>
 
             <!-- Help Button -->
             <button onclick="window.restartTutorial()"

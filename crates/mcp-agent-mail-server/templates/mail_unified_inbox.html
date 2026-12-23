@@ -32,10 +32,10 @@
   </div>
 
   <!-- Gmail-style Search Header -->
-  <div class="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-6 py-4 flex items-center gap-4 sticky top-16 shadow-sm transition-all duration-300"
+  <div class="bg-white dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 px-4 sm:px-6 py-4 flex flex-wrap sm:flex-nowrap items-center gap-2 sm:gap-4 sticky top-16 shadow-sm transition-all duration-300"
        :class="isFullscreen ? 'z-50' : 'z-10'">
     <!-- Search Bar -->
-    <div class="flex-1 relative group">
+    <div class="flex-1 basis-full sm:basis-0 relative group">
       <div class="absolute inset-y-0 left-0 pl-4 flex items-center pointer-events-none">
         <i data-lucide="search" class="w-5 h-5 text-slate-400 group-focus-within:text-primary-500 transition-colors"></i>
       </div>
