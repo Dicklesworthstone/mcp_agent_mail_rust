@@ -154,6 +154,8 @@ pub struct HealthSignals {
     pub wbq_queue_p95_us: u64,
     pub wbq_over_80_for_s: u64,
     pub commit_depth_pct: u64,
+    /// Commit queue wait beyond the coalescer's batching rest. A request that
+    /// waits out that rest and no longer has met no pressure.
     pub commit_queue_p95_us: u64,
     pub commit_over_80_for_s: u64,
     pub disk_pressure_level: u64,
@@ -238,7 +240,7 @@ impl HealthSignals {
         let commit_queue_p95_us = if snap.storage.commit_pending_requests == 0 {
             0
         } else {
-            snap.storage.commit_queue_latency_recent_us.p95
+            snap.storage.commit_queue_overdue_recent_us.p95
         };
         let (disk_pressure_level, disk_pressure_stale) = fresh_pressure_level(
             snap.system.disk_pressure_level,
@@ -426,7 +428,7 @@ impl HealthSignals {
                 red::COMMIT_DEPTH_PCT,
             ),
             (
-                "commit queue wait p95",
+                "commit queue wait beyond batching p95",
                 self.commit_queue_p95_us,
                 "us",
                 yellow::QUEUE_WAIT_P95_US,
@@ -1303,6 +1305,7 @@ mod tests {
                     p99: 0,
                 },
                 commit_queue_latency_recent_us: RecentHistogramSnapshot::default(),
+                commit_queue_overdue_recent_us: RecentHistogramSnapshot::default(),
                 needs_reindex_total: 0,
                 archive_lock_wait_us: HistogramSnapshot {
                     count: 0,
@@ -1421,7 +1424,7 @@ mod tests {
             p95: 49_000,
             p99: 49_000,
         };
-        snap.storage.commit_queue_latency_recent_us = RecentHistogramSnapshot {
+        snap.storage.commit_queue_overdue_recent_us = RecentHistogramSnapshot {
             window_secs: RECENT_WINDOW_SECS,
             count: 1,
             max: 49_000,
@@ -1506,7 +1509,7 @@ mod tests {
             p95: red::QUEUE_WAIT_P95_US,
             p99: red::QUEUE_WAIT_P95_US,
         };
-        snap.storage.commit_queue_latency_recent_us =
+        snap.storage.commit_queue_overdue_recent_us =
             snap.storage.wbq_queue_latency_recent_us.clone();
 
         let signals = HealthSignals::from_snapshot(&snap, now_us);
@@ -1612,14 +1615,14 @@ mod tests {
         // green — pending flipping 0 -> 1 must not resurrect the lifetime p95.
         snap.storage.commit_pending_requests = 1;
         snap.storage.commit_soft_cap = 8192;
-        assert_eq!(snap.storage.commit_queue_latency_recent_us.count, 0);
+        assert_eq!(snap.storage.commit_queue_overdue_recent_us.count, 0);
         let signals = HealthSignals::from_snapshot(&snap, now_us);
         assert_eq!(signals.commit_queue_p95_us, 0);
         assert_eq!(signals.classify(), HealthLevel::Green);
 
         // Leg 3: a genuinely slow *recent* p95 above the threshold still
         // produces red while a commit is pending.
-        snap.storage.commit_queue_latency_recent_us = RecentHistogramSnapshot {
+        snap.storage.commit_queue_overdue_recent_us = RecentHistogramSnapshot {
             window_secs: RECENT_WINDOW_SECS,
             count: 2,
             max: slow,
@@ -1630,6 +1633,40 @@ mod tests {
         let signals = HealthSignals::from_snapshot(&snap, now_us);
         assert_eq!(signals.commit_queue_p95_us, slow);
         assert_eq!(signals.classify(), HealthLevel::Red);
+    }
+
+    /// The coalescer rests a second before it commits, to batch requests. That
+    /// rest alone is four times the red threshold, so a healthy server called
+    /// itself red whenever a commit was pending, and with shedding enabled it
+    /// refused searches.
+    #[test]
+    fn the_coalescers_batching_rest_is_not_pressure() {
+        let metrics = GlobalMetrics::default();
+        let record = |rest_us: u64, overdue_us: u64| {
+            metrics
+                .storage
+                .commit_queue_latency_us
+                .record(rest_us + overdue_us);
+            metrics.storage.commit_queue_overdue_us.record(overdue_us);
+        };
+        metrics.storage.commit_soft_cap.set(8192);
+        metrics.storage.commit_pending_requests.set(1);
+        for _ in 0..20 {
+            record(1_000_000, 30_000);
+        }
+        let healthy = HealthSignals::from_snapshot(&metrics.snapshot(), 1_000_000_000);
+        assert_eq!(healthy.classify(), HealthLevel::Green);
+
+        for _ in 0..20 {
+            record(1_000_000, red::QUEUE_WAIT_P95_US);
+        }
+        let late = HealthSignals::from_snapshot(&metrics.snapshot(), 1_000_000_000);
+        assert_eq!(late.commit_queue_p95_us, red::QUEUE_WAIT_P95_US);
+        assert_eq!(late.classify(), HealthLevel::Red);
+        assert!(
+            late.pressure_detail(&metrics.snapshot().system, &crate::Config::default())
+                .contains("commit queue wait beyond batching p95=250000us")
+        );
     }
 
     #[test]

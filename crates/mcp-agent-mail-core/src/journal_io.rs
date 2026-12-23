@@ -11,10 +11,14 @@
 //! authority. Callers must serialize appenders, sync the file, sync the directory,
 //! and recheck bindings before issuing a durable receipt. Nothing is deleted.
 
+#[cfg(unix)]
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::sync::{Mutex, PoisonError};
 
 /// Access to one journal entry. No mode truncates existing contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,9 +135,40 @@ impl JournalDirectory {
         #[cfg(unix)]
         {
             self.directory.sync_all()?;
-            self.root.sync_all()?;
+            self.sync_name()?;
         }
         self.validate_binding()
+    }
+
+    /// Flush this directory's own name in its parent, once per process.
+    ///
+    /// Until then a crash can lose a new directory with everything in it. No
+    /// write inside the directory undoes that flush, and callers hold a lock
+    /// that every receipt of the mailbox waits for (br-kp1in.13).
+    #[cfg(unix)]
+    fn sync_name(&self) -> io::Result<()> {
+        use std::os::unix::fs::MetadataExt as _;
+        static SYNCED: Mutex<BTreeSet<([u64; 4], std::time::SystemTime)>> =
+            Mutex::new(BTreeSet::new());
+        let synced = || SYNCED.lock().unwrap_or_else(PoisonError::into_inner);
+
+        let (root, directory) = (self.root.metadata()?, self.directory.metadata()?);
+        // A recreated directory can get the inode of the one before it, but
+        // not its creation time. Without one, flush every time.
+        let name = directory.created().ok().map(|created| {
+            let inodes = [root.dev(), root.ino(), directory.dev(), directory.ino()];
+            (inodes, created)
+        });
+        if name.as_ref().is_some_and(|name| synced().contains(name)) {
+            return Ok(());
+        }
+        #[cfg(test)]
+        NAME_SYNCS.with(|count| count.set(count.get() + 1));
+        self.root.sync_all()?;
+        if let Some(name) = name {
+            synced().insert(name);
+        }
+        Ok(())
     }
 
     /// Durably publish immutable bytes for a caller-owned record ID. The caller
@@ -284,6 +319,11 @@ impl JournalDirectory {
             .map_err(|error| binding_error(&error))?;
         require_same_file(&self.directory, &directory)
     }
+}
+
+#[cfg(all(test, unix))]
+thread_local! {
+    static NAME_SYNCS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 fn binding_error(error: &io::Error) -> io::Error {
@@ -562,6 +602,27 @@ mod tests {
             io::ErrorKind::NotFound
         );
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_name_is_flushed_once_until_the_directory_is_recreated() {
+        let root = tempfile::tempdir().unwrap();
+        let flushes_for_a_write = |create: bool| {
+            NAME_SYNCS.with(|count| count.set(0));
+            JournalDirectory::open(root.path(), DIRECTORY, create)
+                .unwrap()
+                .atomic_write("entry", |file| file.write_all(b"x"))
+                .unwrap();
+            NAME_SYNCS.with(std::cell::Cell::get)
+        };
+        assert_eq!(flushes_for_a_write(true), 1);
+        assert_eq!(flushes_for_a_write(true), 0);
+        assert_eq!(flushes_for_a_write(false), 0);
+
+        std::fs::rename(root.path().join(DIRECTORY), root.path().join("moved")).unwrap();
+        assert_eq!(flushes_for_a_write(true), 1);
+        assert_eq!(flushes_for_a_write(true), 0);
     }
 
     #[test]

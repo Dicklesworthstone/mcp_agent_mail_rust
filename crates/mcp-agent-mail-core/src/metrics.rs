@@ -1349,6 +1349,10 @@ pub struct StorageMetrics {
     pub commit_peak_pending_requests: GaugeU64,
     pub commit_over_80_since_us: GaugeU64,
     pub commit_queue_latency_us: Log2Histogram,
+    /// The part of each commit queue wait beyond the rest the coalescer takes
+    /// on purpose to batch requests (one second by default). The rest is not
+    /// pressure; what comes on top of it is.
+    pub commit_queue_overdue_us: Log2Histogram,
 
     /// Count of DB rows missing corresponding archive files (set at startup).
     pub needs_reindex_total: Counter,
@@ -1420,6 +1424,9 @@ pub struct StorageMetricsSnapshot {
     /// Trailing-window commit queue-wait view (see
     /// `wbq_queue_latency_recent_us`; GH#272).
     pub commit_queue_latency_recent_us: RecentHistogramSnapshot,
+    /// Trailing-window view of the commit queue wait beyond the coalescer's
+    /// batching rest.
+    pub commit_queue_overdue_recent_us: RecentHistogramSnapshot,
 
     pub needs_reindex_total: u64,
 
@@ -2517,6 +2524,7 @@ impl Default for StorageMetrics {
             commit_peak_pending_requests: GaugeU64::new(),
             commit_over_80_since_us: GaugeU64::new(),
             commit_queue_latency_us: Log2Histogram::new(),
+            commit_queue_overdue_us: Log2Histogram::new(),
 
             needs_reindex_total: Counter::new(),
 
@@ -2572,6 +2580,7 @@ impl StorageMetrics {
             commit_over_80_since_us: self.commit_over_80_since_us.load(),
             commit_queue_latency_us: self.commit_queue_latency_us.snapshot(),
             commit_queue_latency_recent_us: self.commit_queue_latency_us.recent_snapshot(),
+            commit_queue_overdue_recent_us: self.commit_queue_overdue_us.recent_snapshot(),
 
             needs_reindex_total: self.needs_reindex_total.load(),
 

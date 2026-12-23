@@ -1728,6 +1728,7 @@ mod tests {
                 commit_over_80_since_us: 0,
                 commit_queue_latency_us: make_histogram(300, 1500, 4000),
                 commit_queue_latency_recent_us: RecentHistogramSnapshot::default(),
+                commit_queue_overdue_recent_us: RecentHistogramSnapshot::default(),
 
                 needs_reindex_total: 0,
 
