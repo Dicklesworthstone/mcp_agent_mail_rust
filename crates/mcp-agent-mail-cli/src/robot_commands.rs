@@ -8127,9 +8127,9 @@ fn recipient_kind_guidance(kind: &str) -> mcp_agent_mail_db::search_planner::Zer
 /// Facet counts over one page of search hits.
 #[derive(Default)]
 struct SearchFacetCounts {
-    threads: std::collections::HashMap<String, usize>,
-    agents: std::collections::HashMap<String, usize>,
-    importance: std::collections::HashMap<String, usize>,
+    threads: BTreeMap<String, usize>,
+    agents: BTreeMap<String, usize>,
+    importance: BTreeMap<String, usize>,
 }
 
 impl SearchFacetCounts {
@@ -8141,9 +8141,9 @@ impl SearchFacetCounts {
         *self.importance.entry(importance.to_string()).or_insert(0) += 1;
     }
 
-    /// `(by_thread, by_agent, by_importance)`, each by count descending.
+    /// `(by_thread, by_agent, by_importance)`, each by count descending, then by name.
     fn into_entries(self) -> (Vec<FacetEntry>, Vec<FacetEntry>, Vec<FacetEntry>) {
-        let sorted = |counts: std::collections::HashMap<String, usize>| {
+        let sorted = |counts: BTreeMap<String, usize>| {
             let mut entries: Vec<FacetEntry> = counts
                 .into_iter()
                 .map(|(value, count)| FacetEntry { value, count })
@@ -25486,7 +25486,7 @@ mod tests {
             .iter()
             .map(|entry| (entry.value.as_str(), entry.count))
             .collect();
-        assert!(importance.contains(&("high", 1)) && importance.contains(&("normal", 1)));
+        assert_eq!(importance, [("high", 1), ("normal", 1)]);
 
         // An unscored response cannot report relevance nobody computed.
         assert!(
