@@ -45,7 +45,7 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Condvar, Mutex, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
 /// How long a blocked writer waits between "promotion still active" warnings.
@@ -53,6 +53,10 @@ const WRITER_WAIT_WARN_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Maximum interval between caller liveness checks while admission is parked.
 const CANCELLATION_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// How long [`try_begin_write_activity`] retries a held admission mutex. Its
+/// holders only update counters, so this runs out only when one is stuck.
+const ADMISSION_MUTEX_WAIT: Duration = Duration::from_millis(100);
 
 /// Default bound on how long corruption recovery waits for promotion ownership
 /// and for in-flight writers to drain before failing closed and deferring.
@@ -229,15 +233,25 @@ fn report_writer_resume(waited: Duration) {
 /// A nested repair must use this API or reuse its caller's live lease: waiting
 /// for promotion while holding another writer lease prevents that promotion
 /// from draining the caller. `None` requires deferral without mutation; it is
-/// not permission to continue unguarded. A contended admission mutex also
-/// returns `None`. Initialization and guard destruction retain their ordinary
+/// not permission to continue unguarded. Another thread updating the counters
+/// is no refusal: agents would see it as a busy mailbox. A mutex still held
+/// after 100 ms is. Initialization and guard destruction retain their ordinary
 /// synchronization; this does not put a deadline on the admitted operation.
 #[must_use]
 pub fn try_begin_write_activity() -> Option<WriteActivityGuard> {
-    let mut state = match barrier().state.try_lock() {
-        Ok(state) => state,
-        Err(std::sync::TryLockError::WouldBlock) => return None,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
+    let mut held_since = None;
+    let mut state = loop {
+        match barrier().state.try_lock() {
+            Ok(state) => break state,
+            Err(TryLockError::Poisoned(error)) => break error.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                let since = *held_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= ADMISSION_MUTEX_WAIT {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_micros(50));
+            }
+        }
     };
     if state.promotion_active {
         return None;
@@ -1445,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn try_writer_never_waits_for_the_admission_mutex() {
+    fn try_writer_gives_up_on_a_stuck_admission_mutex() {
         if run_in_isolated_process() {
             return;
         }
@@ -1456,6 +1470,32 @@ mod tests {
         let admitted = try_begin_write_activity().expect("admission after contention");
         assert_eq!(active_writer_count(), 1);
         drop(admitted);
+    }
+
+    #[test]
+    fn writers_starting_at_the_same_instant_are_all_admitted() {
+        if run_in_isolated_process() {
+            return;
+        }
+        let start = std::sync::Barrier::new(8);
+        let refused: usize = std::thread::scope(|scope| {
+            let writers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        (0..20_000)
+                            .filter(|_| try_begin_write_activity().is_none())
+                            .count()
+                    })
+                })
+                .collect();
+            writers
+                .into_iter()
+                .map(|writer| writer.join().unwrap())
+                .sum()
+        });
+        assert_eq!(refused, 0, "no promotion was active");
+        assert_eq!(active_writer_count(), 0);
     }
 
     #[test]
