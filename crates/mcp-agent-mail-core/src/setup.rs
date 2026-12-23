@@ -807,9 +807,50 @@ pub fn resolve_token(explicit: Option<&str>, env_file: &Path) -> Result<String, 
 /// intentionally does not implement `Debug`: its contents include a credential.
 pub struct ResolvedSetupToken {
     token: String,
+    file: EnvFileForSave,
+}
+
+/// One generation of an env file, held from the decision until its replacement.
+struct EnvFileForSave {
     path: PathBuf,
     authority: Option<SetupDirectoryAuthority>,
     snapshot: Option<SetupFileSnapshot>,
+}
+
+impl EnvFileForSave {
+    /// Read the file as it is now, without creating anything.
+    fn open(env_file: &Path) -> Result<Self, SetupError> {
+        let path = std::path::absolute(env_file)?;
+        validate_setup_file_target(&path, "token env file")?;
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let authority = if check_setup_real_directory(parent, "token env file", false)? {
+            Some(open_setup_directory_authority(parent)?)
+        } else {
+            None
+        };
+        let snapshot = read_setup_file_with_authority(&path, "token env file", authority.as_ref())?;
+        if snapshot.as_ref().is_some_and(|snapshot| {
+            u64::try_from(snapshot.content.len()).unwrap_or(u64::MAX)
+                > crate::config::ENV_AUTHORITY_FILE_MAX_BYTES
+        }) {
+            return Err(invalid_setup_path(
+                "token env file",
+                &path,
+                "exceeds the environment authority size limit",
+            ));
+        }
+        Ok(Self {
+            path,
+            authority,
+            snapshot,
+        })
+    }
+
+    fn text(&self) -> Option<&str> {
+        self.snapshot
+            .as_ref()
+            .map(|snapshot| snapshot.content.as_str())
+    }
 }
 
 impl ResolvedSetupToken {
@@ -825,33 +866,12 @@ pub fn resolve_token_for_save(
     explicit: Option<&str>,
     env_file: &Path,
 ) -> Result<ResolvedSetupToken, SetupError> {
-    let path = std::path::absolute(env_file)?;
-    validate_setup_file_target(&path, "token env file")?;
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let authority = if check_setup_real_directory(parent, "token env file", false)? {
-        Some(open_setup_directory_authority(parent)?)
-    } else {
-        None
-    };
-    let snapshot = read_setup_file_with_authority(&path, "token env file", authority.as_ref())?;
-    if snapshot.as_ref().is_some_and(|snapshot| {
-        u64::try_from(snapshot.content.len()).unwrap_or(u64::MAX)
-            > crate::config::ENV_AUTHORITY_FILE_MAX_BYTES
-    }) {
-        return Err(invalid_setup_path(
-            "token env file",
-            &path,
-            "exceeds the environment authority size limit",
-        ));
-    }
+    let file = EnvFileForSave::open(env_file)?;
     let token = if let Some(token) = explicit.filter(|token| !token.is_empty()) {
         token.to_owned()
     } else if let Some(token) = read_configured_bearer_token_file()? {
         token
-    } else if let Some(token) = snapshot
-        .as_ref()
-        .and_then(|snapshot| token_from_env_text(&snapshot.content))
-    {
+    } else if let Some(token) = file.text().and_then(token_from_env_text) {
         token
     } else if let Some(token) =
         utf8_env_value_for_setup("HTTP_BEARER_TOKEN")?.filter(|token| !token.is_empty())
@@ -860,12 +880,7 @@ pub fn resolve_token_for_save(
     } else {
         generate_token()?
     };
-    Ok(ResolvedSetupToken {
-        token,
-        path,
-        authority,
-        snapshot,
-    })
+    Ok(ResolvedSetupToken { token, file })
 }
 
 /// Resolve an existing bearer token without generating or writing a replacement.
@@ -919,28 +934,70 @@ fn token_from_env_text(content: &str) -> Option<String> {
 /// Save only if the token authority still matches the resolution generation.
 /// On drift the caller must resolve again and rebuild its client config plan.
 pub fn save_token_to_env_file(resolved: &ResolvedSetupToken) -> Result<(), SetupError> {
-    let env_path = &resolved.path;
-    let token = resolved.token();
-    if token.contains(['\n', '\r', '\0']) {
-        return Err(SetupError::Other(
-            "Token must not contain newlines or NUL bytes".into(),
-        ));
+    save_env_assignments(&resolved.file, &[("HTTP_BEARER_TOKEN", resolved.token())])
+}
+
+/// Make `env_file` select the mailbox with this database and archive.
+///
+/// `may_replace` is given the `DATABASE_URL` and `STORAGE_ROOT` the file has
+/// now, read from the same file generation that the save then replaces. The
+/// file stays as it is when `may_replace` says no; the result says which.
+pub fn save_mailbox_to_env_file(
+    env_file: &Path,
+    database_url: &str,
+    storage_root: &str,
+    may_replace: impl FnOnce(Option<&str>, Option<&str>) -> bool,
+) -> Result<bool, SetupError> {
+    let file = EnvFileForSave::open(env_file)?;
+    let values = crate::config::parse_dotenv_contents(file.text().unwrap_or_default());
+    let current = |key: &str| values.get(key).map(String::as_str);
+    if !may_replace(current("DATABASE_URL"), current("STORAGE_ROOT")) {
+        return Ok(false);
     }
-    // Keep generated tokens readable while preserving literal punctuation,
+    save_env_assignments(
+        &file,
+        &[
+            ("DATABASE_URL", database_url),
+            ("STORAGE_ROOT", storage_root),
+        ],
+    )?;
+    Ok(true)
+}
+
+/// Write one env-file value so that it reads back unchanged.
+fn serialize_env_value(value: &str) -> String {
+    // Keep generated tokens and plain paths readable while preserving literal punctuation,
     // whitespace, quotes, and backslashes from an authoritative token file.
     // Adjacent single/double-quoted segments are understood by both the runtime
     // dotenv parser and shells, without expanding dollar signs or backticks.
-    let serialized_token = if token
+    if value
         .chars()
-        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':'))
     {
-        token.to_owned()
+        value.to_owned()
     } else {
-        format!("'{}'", token.replace('\'', "'\"'\"'"))
-    };
+        format!("'{}'", value.replace('\'', "'\"'\"'"))
+    }
+}
+
+/// Replace or append `KEY=value` lines, keeping every other line, only if the
+/// file is still the generation that `file` holds.
+fn save_env_assignments(
+    file: &EnvFileForSave,
+    assignments: &[(&str, &str)],
+) -> Result<(), SetupError> {
+    let env_path = &file.path;
+    if let Some((key, _)) = assignments
+        .iter()
+        .find(|(_, value)| value.contains(['\n', '\r', '\0']))
+    {
+        return Err(SetupError::Other(format!(
+            "{key} must not contain newlines or NUL bytes"
+        )));
+    }
     let verify = |authority: Option<&SetupDirectoryAuthority>| {
         let observed = read_setup_file_with_authority(env_path, "token env file", authority)?;
-        let matches = match (&resolved.snapshot, &observed) {
+        let matches = match (&file.snapshot, &observed) {
             (None, None) => true,
             (Some(expected), Some(observed)) => setup_snapshots_match(expected, observed),
             _ => false,
@@ -955,47 +1012,39 @@ pub fn save_token_to_env_file(resolved: &ResolvedSetupToken) -> Result<(), Setup
             ))
         }
     };
-    verify(resolved.authority.as_ref())?;
-    with_secret_config_git_protection_bound(env_path, resolved.authority.as_ref(), |authority| {
+    verify(file.authority.as_ref())?;
+    with_secret_config_git_protection_bound(env_path, file.authority.as_ref(), |authority| {
         verify(Some(authority))?;
         validate_setup_file_target(env_path, "token env file")?;
 
         // Keep token reads under the same no-follow, regular-file-only contract as
         // setup config reads. An `exists()` + `read_to_string()` pair leaves a
         // symlink/FIFO substitution window between validation and the read.
-        let existing_file = &resolved.snapshot;
-        let existing_content = existing_file
-            .as_ref()
-            .map(|snapshot| snapshot.content.as_str());
-
-        let content = existing_content.map_or_else(
-            || format!("HTTP_BEARER_TOKEN={serialized_token}\n"),
-            |existing| {
-                let mut found = false;
-                let updated: Vec<String> = existing
-                    .lines()
-                    .map(|line| {
-                        let assignment = line.trim_start();
-                        let assignment = assignment.strip_prefix("export ").unwrap_or(assignment);
-                        if assignment
-                            .split_once('=')
-                            .is_some_and(|(key, _)| key.trim() == "HTTP_BEARER_TOKEN")
-                        {
-                            found = true;
-                            format!("HTTP_BEARER_TOKEN={serialized_token}")
-                        } else {
-                            line.to_string()
-                        }
-                    })
-                    .collect();
-                if found {
-                    updated.join("\n") + "\n"
-                } else {
-                    let sep = if existing.ends_with('\n') { "" } else { "\n" };
-                    format!("{existing}{sep}HTTP_BEARER_TOKEN={serialized_token}\n")
+        let mut lines: Vec<String> = file
+            .text()
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for (key, value) in assignments {
+            let assigned = format!("{key}={}", serialize_env_value(value));
+            let mut found = false;
+            for line in &mut lines {
+                let assignment = line.trim_start();
+                let assignment = assignment.strip_prefix("export ").unwrap_or(assignment);
+                if assignment
+                    .split_once('=')
+                    .is_some_and(|(name, _)| name.trim() == *key)
+                {
+                    found = true;
+                    line.clone_from(&assigned);
                 }
-            },
-        );
+            }
+            if !found {
+                lines.push(assigned);
+            }
+        }
+        let content = lines.join("\n") + "\n";
 
         // Always replace the destination atomically, even when its bytes already
         // match. Content equality says nothing about the credential file's mode
@@ -1006,7 +1055,7 @@ pub fn save_token_to_env_file(resolved: &ResolvedSetupToken) -> Result<(), Setup
             content.as_bytes(),
             0o600,
             "token env file",
-            existing_file.as_ref(),
+            file.snapshot.as_ref(),
             false,
             Some(authority),
         )
@@ -13468,6 +13517,57 @@ mod tests {
                 "HTTP_BEARER_TOKEN=operator-token\n"
             );
         }
+    }
+
+    #[test]
+    fn mailbox_save_keeps_other_settings_and_reads_back() {
+        let tmp = setup_real_tempdir();
+        let path = tmp.path().join("config.env");
+        std::fs::write(
+            &path,
+            "# mine\nexport STORAGE_ROOT=/old\nHTTP_BEARER_TOKEN=secret\n",
+        )
+        .unwrap();
+        let database = "sqlite:////new home/storage.sqlite3";
+        let saved = save_mailbox_to_env_file(&path, database, "/new/archive", |url, root| {
+            assert_eq!((url, root), (None, Some("/old")));
+            true
+        })
+        .unwrap();
+        assert!(saved);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "# mine\nSTORAGE_ROOT=/new/archive\nHTTP_BEARER_TOKEN=secret\nDATABASE_URL='{database}'\n"
+            )
+        );
+        let values = crate::config::parse_dotenv_contents(&text);
+        assert_eq!(values["DATABASE_URL"], database);
+        assert_eq!(values["STORAGE_ROOT"], "/new/archive");
+
+        let refused = save_mailbox_to_env_file(&path, "sqlite:////x", "/x", |url, root| {
+            assert_eq!((url, root), (Some(database), Some("/new/archive")));
+            false
+        })
+        .unwrap();
+        assert!(!refused);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn mailbox_save_refuses_a_file_changed_during_the_decision() {
+        let tmp = setup_real_tempdir();
+        let path = tmp.path().join("config.env");
+        std::fs::write(&path, "HTTP_BEARER_TOKEN=old\n").unwrap();
+        let newer = "DATABASE_URL=sqlite:////someone-elses.sqlite3\n";
+        let error = save_mailbox_to_env_file(&path, "sqlite:////mine", "/mine", |_, _| {
+            std::fs::write(&path, newer).unwrap();
+            true
+        })
+        .unwrap_err();
+        assert!(error.to_string().contains("changed since"), "{error}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 
     #[test]
