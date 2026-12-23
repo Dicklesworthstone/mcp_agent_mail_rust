@@ -743,6 +743,10 @@ pub struct UndoSummary {
 /// privilege-escalation vector for any attacker who could plant
 /// (or commit) `.doctor/runs/<id>/` files in a victim's repo.
 ///
+/// A run whose manifest verifies was made by this installation's `am doctor
+/// fix`, which may write anywhere in the repository it runs in. Such a run is
+/// restored there too.
+///
 /// Tests that need a custom scope (the per-fixer test harnesses
 /// pass `td.path()`) should call `run_undo_with_scopes`.
 pub fn run_undo(
@@ -840,6 +844,7 @@ fn run_undo_inner(
         run_id: run_id.to_string(),
         ..Default::default()
     };
+    let mut write_scopes = write_scopes.to_vec();
 
     // B3 (br-bvq1x.2.3) + br-q7f2b: resolve the run's chain-of-custody
     // verdict BEFORE replaying anything. The replay-time defenses
@@ -872,7 +877,12 @@ fn run_undo_inner(
         };
         let allow_unverified = super::manifest::allow_unverified_from_env();
         match &verdict {
-            super::manifest::ManifestVerdict::Verified => {}
+            super::manifest::ManifestVerdict::Verified => {
+                // The seal's key lies outside any repository, so nobody can
+                // plant such a run. It may take back whatever the fix was
+                // allowed to change in this repository.
+                write_scopes.push(target.to_path_buf());
+            }
             super::manifest::ManifestVerdict::Absent => {
                 eprintln!(
                     "warning: doctor run {run_id} has no chain-of-custody manifest; \
@@ -946,7 +956,7 @@ fn run_undo_inner(
 
         let target_file = logged_target_path(target, &action.path)?;
         // Round-6 Gemini F1 (P0): scope check.
-        if let Err(e) = enforce_scope(write_scopes, &target_file) {
+        if let Err(e) = enforce_scope(&write_scopes, &target_file) {
             if strict {
                 return Err(e);
             }
@@ -1304,14 +1314,14 @@ fn run_undo_inner(
                 // of the rename. `action.path` was already checked
                 // via target_file above; `rename_to` is the
                 // additional surface and must also be in scope.
-                if let Err(e) = enforce_scope(write_scopes, &from_after) {
+                if let Err(e) = enforce_scope(&write_scopes, &from_after) {
                     if strict {
                         return Err(e);
                     }
                     summary.failures.push(format!("{e}"));
                     continue;
                 }
-                if let Err(e) = enforce_scope(write_scopes, &restore_to) {
+                if let Err(e) = enforce_scope(&write_scopes, &restore_to) {
                     if strict {
                         return Err(e);
                     }
@@ -3744,6 +3754,46 @@ mod tests {
             "outside new\n",
             "out-of-scope target must not be restored"
         );
+    }
+
+    /// `am doctor fix` may change any file in the repository it runs in, such
+    /// as a mailbox database kept there. Undo refused to take that back. A
+    /// run without a seal may be planted and stays bound to the known places.
+    #[test]
+    fn undo_takes_back_a_sealed_run_anywhere_in_its_repository() {
+        let attempt = |sealed: bool| {
+            let td = TempDir::new().unwrap();
+            let elsewhere = TempDir::new().unwrap();
+            let target = td.path().join("storage.sqlite3");
+            fs::write(&target, b"original\n").unwrap();
+            let run_id = "2026-12-23T04-00-00Z__sealed";
+            let ctx = make_ctx(&td, run_id);
+            mutate(
+                &ctx,
+                &target,
+                Op::WriteFile {
+                    content: b"new\n".to_vec(),
+                    mode: 0o644,
+                },
+            )
+            .unwrap();
+            drop(ctx);
+            if sealed {
+                let run_dir = doctor_root(td.path()).join("runs").join(run_id);
+                crate::doctor::manifest::seal_run_manifest_with_key(
+                    &run_dir,
+                    run_id,
+                    UNDO_TEST_KEY,
+                )
+                .unwrap();
+            }
+            let scopes = [elsewhere.path().to_path_buf()];
+            let key = sealed.then_some(UNDO_TEST_KEY);
+            let undone = run_undo_inner(td.path(), run_id, false, true, &scopes, key).is_ok();
+            (undone, fs::read_to_string(&target).unwrap())
+        };
+        assert_eq!(attempt(true), (true, "original\n".to_string()));
+        assert_eq!(attempt(false), (false, "new\n".to_string()));
     }
 
     /// B3 item (3): a present-but-unverifiable chain-of-custody manifest
