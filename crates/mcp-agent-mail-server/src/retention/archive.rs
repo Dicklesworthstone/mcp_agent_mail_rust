@@ -238,7 +238,7 @@ fn retention_pool_config(config: &Config) -> DbPoolConfig {
     pool_config.min_connections = 1;
     pool_config.max_connections = 1;
     pool_config.warmup_connections = 0;
-    // Startup already ran readiness_check with migrations before workers.
+    // The serving path migrates; this pool never stands in for it.
     pool_config.run_migrations = false;
     pool_config
 }

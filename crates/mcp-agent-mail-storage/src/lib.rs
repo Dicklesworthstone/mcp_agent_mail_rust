@@ -7251,6 +7251,8 @@ struct RepoCommitMetrics {
     adaptive_flush_enabled: AtomicU64,
     adaptive_flush_target_ms: AtomicU64,
     adaptive_flush_effective_ms: AtomicU64,
+    /// Longest rest the coalescer may take here to batch requests.
+    batching_rest_ms: AtomicU64,
 }
 
 impl Default for RepoCommitMetrics {
@@ -7268,7 +7270,36 @@ impl Default for RepoCommitMetrics {
             adaptive_flush_enabled: AtomicU64::new(0),
             adaptive_flush_target_ms: AtomicU64::new(DEFAULT_ARCHIVE_BATCH_MS),
             adaptive_flush_effective_ms: AtomicU64::new(DEFAULT_ARCHIVE_BATCH_MS),
+            batching_rest_ms: AtomicU64::new(DEFAULT_ARCHIVE_BATCH_MS),
         }
+    }
+}
+
+impl RepoCommitMetrics {
+    /// The part of a wait that the batching rest does not explain.
+    fn overdue_us(&self, wait_us: u64) -> u64 {
+        let rest_us = self
+            .batching_rest_ms
+            .load(Ordering::Relaxed)
+            .saturating_mul(1_000);
+        wait_us.saturating_sub(rest_us)
+    }
+
+    /// Record how long a request has waited, now that its commit is done.
+    fn record_commit_wait(&self, enqueued_at: Instant) {
+        let latency_us = u64::try_from(enqueued_at.elapsed().as_micros().min(u128::from(u64::MAX)))
+            .unwrap_or(u64::MAX);
+        let metrics = mcp_agent_mail_core::global_metrics();
+        metrics.storage.commit_queue_latency_us.record(latency_us);
+        metrics
+            .storage
+            .commit_queue_overdue_us
+            .record(self.overdue_us(latency_us));
+        self.max_archive_lag_us
+            .fetch_max(latency_us, Ordering::Relaxed);
+        self.commit_latency_us_sum
+            .fetch_add(latency_us, Ordering::Relaxed);
+        self.commit_latency_us_count.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -7473,6 +7504,9 @@ struct CoalescerAdaptiveFlushDecision {
     enabled: bool,
     target_interval: Duration,
     effective_interval: Duration,
+    /// The longest effective interval this configuration allows. Adaptive
+    /// flushing shortens the current one as requests arrive.
+    longest_interval: Duration,
 }
 
 #[inline]
@@ -7542,6 +7576,11 @@ fn coalescer_adaptive_flush_decision(
         } else {
             static_interval
         },
+        longest_interval: if adaptive_enabled {
+            max_interval
+        } else {
+            static_interval
+        },
     }
 }
 
@@ -7555,6 +7594,10 @@ fn record_coalescer_adaptive_decision(rq: &RepoQueue, decision: CoalescerAdaptiv
     );
     rq.metrics.adaptive_flush_effective_ms.store(
         duration_millis_u64(decision.effective_interval),
+        Ordering::Relaxed,
+    );
+    rq.metrics.batching_rest_ms.store(
+        duration_millis_u64(decision.longest_interval),
         Ordering::Relaxed,
     );
 }
@@ -8694,23 +8737,7 @@ fn self_process_repo(
 
             if outcome.committed_requests == chunk_len {
                 for req in chunk.iter() {
-                    let latency_us = u64::try_from(
-                        req.enqueued_at
-                            .elapsed()
-                            .as_micros()
-                            .min(u128::from(u64::MAX)),
-                    )
-                    .unwrap_or(u64::MAX);
-                    metrics.storage.commit_queue_latency_us.record(latency_us);
-                    rq.metrics
-                        .max_archive_lag_us
-                        .fetch_max(latency_us, Ordering::Relaxed);
-                    rq.metrics
-                        .commit_latency_us_sum
-                        .fetch_add(latency_us, Ordering::Relaxed);
-                    rq.metrics
-                        .commit_latency_us_count
-                        .fetch_add(1, Ordering::Relaxed);
+                    rq.metrics.record_commit_wait(req.enqueued_at);
                 }
             }
 
@@ -8801,24 +8828,7 @@ fn self_process_repo(
                 .drained_total
                 .fetch_add(outcome.committed_requests, Ordering::Relaxed);
 
-            let latency_us = u64::try_from(
-                work.earliest_enqueued_at
-                    .elapsed()
-                    .as_micros()
-                    .min(u128::from(u64::MAX)),
-            )
-            .unwrap_or(u64::MAX);
-            metrics.storage.commit_queue_latency_us.record(latency_us);
-            rq.metrics
-                .max_archive_lag_us
-                .fetch_max(latency_us, Ordering::Relaxed);
-            rq.metrics
-                .commit_latency_us_sum
-                .fetch_add(latency_us, Ordering::Relaxed);
-            rq.metrics
-                .commit_latency_us_count
-                .fetch_add(1, Ordering::Relaxed);
-
+            rq.metrics.record_commit_wait(work.earliest_enqueued_at);
             coalescer_update_pending(pending_requests, outcome.committed_requests);
         }
         if outcome.committed_commits > 0 {
@@ -14110,6 +14120,14 @@ const fn message_file_stamp(_metadata: &fs::Metadata) -> Option<MessageFileStamp
 /// canonical paths, and any candidate colliding paths are unchanged. A full walk
 /// revalidates at startup, on untracked lock acquisition, every
 /// [`CANONICAL_ID_INDEX_REVALIDATE_INTERVAL`], or on any stamp mismatch.
+///
+/// The limit of that trust: lock continuity counts holders in this process
+/// only. If something else adds a message to an old month, or gives an old file
+/// a new id, a batch that uses this id is refused only after the next full walk.
+/// Mailbox ownership keeps cooperating writers out, and the ids come from the
+/// owner's database. A file already known to hold an id of the batch is checked
+/// every time. `am doctor check` names two files with one id
+/// (`duplicate_canonical_id`).
 #[derive(Debug, Default)]
 struct CanonicalIdCache {
     files: HashMap<PathBuf, CanonicalIdCacheEntry>,
@@ -14452,10 +14470,9 @@ fn collect_canonical_message_id_index_with_window(
                 } else {
                     parsed += 1;
                     let parsed_at_ns = unix_time_ns(SystemTime::now());
-                    let (frontmatter, _body) = match read_message_file_inner(&file_path, true) {
-                        Ok(message) => message,
+                    let id = match canonical_message_id_in_file(&file_path) {
+                        Ok(id) => id,
                         Err(error) => {
-                            // A failed read is not evidence that the id is free.
                             cache.files.remove(&file_path);
                             return Err(error);
                         }
@@ -14470,9 +14487,6 @@ fn collect_canonical_message_id_index_with_window(
                             ),
                         });
                     }
-                    // Legacy messages without a positive integer id remain
-                    // readable; their destination bytes are checked separately.
-                    let id = frontmatter.get("id").and_then(serde_json::Value::as_i64);
                     if let Some(stamp) = stamp {
                         cache.files.insert(
                             file_path.clone(),
@@ -14516,6 +14530,36 @@ fn collect_canonical_message_id_index_with_window(
     cache.last_full_walk_at = Some(Instant::now());
     cache.expected_next_lock_generation = active_lock_gen.map(|g| g.saturating_add(1));
     Ok((index, parsed))
+}
+
+/// The id an existing canonical message file holds.
+///
+/// Legacy messages without an integer id remain readable; their destination
+/// bytes are checked separately. A file with damaged contents still holds the
+/// id in its name. Without one, a failed read is not evidence that the id is
+/// free, so publication is refused.
+fn canonical_message_id_in_file(path: &Path) -> Result<Option<i64>> {
+    use mcp_agent_mail_db::id_floor::{message_id_in_file_name, note_damaged_message_file};
+
+    let named = message_id_in_file_name(path);
+    let damage = match read_message_file_inner(path, true) {
+        Ok((frontmatter, _body)) => {
+            if !frontmatter.is_null() || named.is_none() {
+                return Ok(frontmatter.get("id").and_then(serde_json::Value::as_i64));
+            }
+            StorageError::InvalidPath("missing canonical message frontmatter".to_string())
+        }
+        // `InvalidData`: not UTF-8, or larger than any message.
+        Err(StorageError::Io(error)) if error.kind() != std::io::ErrorKind::InvalidData => {
+            return Err(StorageError::Io(error));
+        }
+        Err(damage) => damage,
+    };
+    let Some(id) = named else {
+        return Err(damage);
+    };
+    note_damaged_message_file(path, &damage);
+    Ok(Some(id))
 }
 
 /// A missing immutable copy may be created. Every existing copy must be a
@@ -21706,6 +21750,31 @@ mod tests {
         assert_eq!(decision.effective_interval, MIN_COALESCER_FLUSH_INTERVAL);
     }
 
+    #[test]
+    fn only_the_wait_beyond_the_batching_rest_counts_as_overdue() {
+        let decide = |adaptive| {
+            coalescer_adaptive_flush_decision(
+                adaptive,
+                Duration::from_millis(1_000),
+                Duration::from_millis(2_000),
+                8,
+                4,
+                512,
+                4,
+                mcp_agent_mail_core::disk::DiskPressure::Ok.as_u64(),
+            )
+        };
+        let rq = test_repo_queue();
+        record_coalescer_adaptive_decision(&rq, decide(false));
+        assert_eq!(rq.metrics.overdue_us(400_000), 0);
+        assert_eq!(rq.metrics.overdue_us(1_030_000), 30_000);
+
+        // The request may have waited while the queue still allowed a long rest.
+        record_coalescer_adaptive_decision(&rq, decide(true));
+        assert_eq!(rq.metrics.overdue_us(1_900_000), 0);
+        assert_eq!(rq.metrics.overdue_us(2_250_000), 250_000);
+    }
+
     fn test_repo_queue() -> RepoQueue {
         RepoQueue::default()
     }
@@ -25888,6 +25957,178 @@ mod tests {
         );
     }
 
+    /// br-kp1in.147: changes that nobody announced to the single-writer index.
+    /// The reference is the id in each file's own bytes, read without the cache.
+    #[test]
+    fn canonical_id_index_agrees_with_the_files_after_unannounced_changes() {
+        type Ids = BTreeMap<i64, BTreeSet<PathBuf>>;
+        let tmp = TempDir::new().unwrap();
+        let config = test_config(tmp.path());
+        let archive = ensure_archive(&config, "challenge").unwrap();
+        let project_root = archive_project_root_checked(&archive).unwrap();
+        let root = project_root.join("messages");
+        let old_month = |id: i64| root.join(format!("2025/{:02}", (id - 1001) % 12 + 1));
+        let old_file = |id: i64| old_month(id).join(format!("2025-01-01T00-00-00Z__old__{id}.md"));
+        let add_old_file = |id: i64| {
+            fs::create_dir_all(old_month(id)).unwrap();
+            let content = format!("---json\n{{\"id\": {id}}}\n---\n\nold {id}");
+            fs::write(old_file(id), content).unwrap();
+        };
+        let ids_on_disk = || {
+            let mut ids = Ids::new();
+            for month in (1001..=1012).map(old_month).chain([root.join("2026/01")]) {
+                for entry in fs::read_dir(month).unwrap() {
+                    let path = entry.unwrap().path();
+                    let text = fs::read_to_string(&path).unwrap();
+                    let envelope = text.strip_prefix("---json\n").unwrap();
+                    let envelope = envelope.split("\n---\n").next().unwrap();
+                    let envelope: serde_json::Value = serde_json::from_str(envelope).unwrap();
+                    let id = envelope["id"].as_i64().unwrap();
+                    ids.entry(id).or_default().insert(path);
+                }
+            }
+            ids
+        };
+        let indexed_ids = || {
+            let cache = canonical_id_cache_for(&root);
+            let cache = cache.lock().unwrap();
+            cache
+                .by_id
+                .iter()
+                .map(|(id, paths)| (*id, paths.clone()))
+                .collect::<Ids>()
+        };
+        let publish_body = |id: i64, day: u32, body: &str| {
+            let message = serde_json::json!({
+                "id": id,
+                "subject": format!("Message {id}"),
+                "created_ts": format!("2026-01-{day:02}T10:00:00Z"),
+                "project": "challenge",
+            });
+            write_message_bundle(
+                &archive,
+                &config,
+                &message,
+                body,
+                "SenderAgent",
+                &["RecipientAgent".to_string()],
+                &[],
+                None,
+            )
+        };
+        let publish = |id: i64, day: u32| {
+            publish_body(id, day, "body").unwrap_or_else(|error| panic!("id {id}: {error}"));
+            assert_eq!(indexed_ids(), ids_on_disk(), "after id {id}");
+        };
+        let refuse = |id: i64, day: u32| {
+            let before = ids_on_disk();
+            let error = publish_body(id, day, "body")
+                .expect_err("this id is taken")
+                .to_string();
+            assert!(
+                error.contains(&format!("canonical message id {id} already exists")),
+                "{error}"
+            );
+            assert_eq!(ids_on_disk(), before, "a refusal leaves no copy");
+        };
+        // Longer than one tick of the filesystem's clock.
+        let let_the_clock_tick = || std::thread::sleep(Duration::from_millis(20));
+        // Another id of the same length, with the old modification time.
+        let rewrite_id = |path: &Path, from: i64, to: i64| {
+            let_the_clock_tick();
+            let before = fs::metadata(path).unwrap();
+            let text = fs::read_to_string(path).unwrap();
+            let changed = text.replacen(&from.to_string(), &to.to_string(), 1);
+            assert_ne!(changed, text);
+            fs::write(path, changed).unwrap();
+            let times = fs::FileTimes::new().set_modified(before.modified().unwrap());
+            let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+            file.set_times(times).unwrap();
+            let after = file.metadata().unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        };
+        let lock_generations = || {
+            let mut counters = FILE_LOCK_GENERATIONS.lock().unwrap();
+            Arc::clone(
+                counters
+                    .entry(project_root.join(".archive.lock"))
+                    .or_default(),
+            )
+        };
+
+        (1001..=1036).for_each(add_old_file);
+        for (id, day) in [(2001, 1), (2002, 2), (2003, 3), (2004, 4), (2005, 5)] {
+            publish(id, day);
+        }
+        refuse(1036, 6);
+
+        // A recent file.
+        let recent = ids_on_disk()[&2005].first().unwrap().clone();
+        rewrite_id(&recent, 2005, 2905);
+        refuse(2905, 6);
+
+        // An old file known to hold an id of the batch: rewritten, or gone.
+        rewrite_id(&old_file(1001), 1001, 1901);
+        publish(1001, 7);
+        refuse(1901, 8);
+        fs::remove_file(old_file(1002)).unwrap();
+        publish(1002, 8);
+
+        // An old file nobody asks for is found by the periodic full walk. Until
+        // then the index is in use: publishing lists no directory.
+        rewrite_id(&old_file(1003), 1003, 1903);
+        reset_canonical_id_check_fs_counts();
+        publish_body(2006, 9, "body").unwrap();
+        assert_eq!(canonical_id_check_fs_counts().0, 0);
+        canonical_id_cache_for(&root)
+            .lock()
+            .unwrap()
+            .last_full_walk_at = Instant::now().checked_sub(CANONICAL_ID_INDEX_REVALIDATE_INTERVAL);
+        refuse(1903, 10);
+
+        // An untracked lock holder, a lost lock counter and one that wraps.
+        add_old_file(1950);
+        FileLock::new(project_root.join(".archive.lock"))
+            .acquire()
+            .unwrap();
+        refuse(1950, 10);
+        add_old_file(1951);
+        lock_generations().store(0, Ordering::Release);
+        refuse(1951, 10);
+        lock_generations().store(u64::MAX - 1, Ordering::Release);
+        for (id, day) in [(2007, 11), (2008, 12), (2009, 13)] {
+            publish(id, day);
+        }
+        refuse(2008, 14);
+
+        // A second name for a message.
+        let_the_clock_tick();
+        fs::hard_link(old_file(1004), root.join("2026/01/alias.md")).unwrap();
+        refuse(1004, 14);
+        publish(2010, 14);
+        #[cfg(unix)]
+        {
+            let_the_clock_tick();
+            let link = root.join("2026/01/link.md");
+            std::os::unix::fs::symlink(old_file(1005), &link).unwrap();
+            publish_body(2011, 15, "body").expect_err("a link is no message file");
+            fs::remove_file(link).unwrap();
+            publish(2011, 15);
+        }
+
+        // The same message again is a retry; other bytes under its id are not.
+        let before = ids_on_disk();
+        publish(2010, 14);
+        publish_body(2010, 14, "other").expect_err("the message is immutable");
+        assert_eq!(ids_on_disk(), before);
+        assert!(
+            fs::read_to_string(before[&2010].first().unwrap())
+                .unwrap()
+                .contains("\n---\n\nbody")
+        );
+    }
+
     #[test]
     fn canonical_id_check_per_batch_fs_work_is_bounded_at_100_vs_10k_files_and_full_walk_fails_bound()
      {
@@ -26802,6 +27043,59 @@ mod tests {
             assert!(!paths.outbox.exists());
             assert!(paths.inbox.iter().all(|path| !path.exists()));
             assert_eq!(fs::read_to_string(&damaged).unwrap(), damaged_content);
+        }
+    }
+
+    #[test]
+    fn a_damaged_message_file_keeps_its_id_and_does_not_block_its_project() {
+        for contents in [
+            &b""[..],
+            b"---json\n{\"id\": 902, \"subj",
+            b"---json\n{damaged\n---\n\nevidence",
+            b"---json\n{\"id\": 902}\n---\n\n\xff\xfe",
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let config = test_config(tmp.path());
+            let archive = ensure_archive(&config, "proj").unwrap();
+            let damaged = archive
+                .root
+                .join("messages/2025/12/2025-12-30T10-00-00Z__lost__902.md");
+            fs::create_dir_all(damaged.parent().unwrap()).unwrap();
+            fs::write(&damaged, contents).unwrap();
+            let publish = |id: i64| {
+                let message = serde_json::json!({
+                    "id": id,
+                    "subject": "Mail goes on",
+                    "created_ts": "2026-01-15T10:00:00Z",
+                    "project": "proj",
+                });
+                let recipients = vec!["RecipientAgent".to_string()];
+                let (paths, _, _) =
+                    message_paths_for_bundle(&archive, &message, "SenderAgent", &recipients)
+                        .unwrap();
+                write_message_bundle(
+                    &archive,
+                    &config,
+                    &message,
+                    "new body",
+                    "SenderAgent",
+                    &recipients,
+                    &[],
+                    None,
+                )
+                .map(|()| paths.canonical)
+            };
+
+            let (message, _) = read_message_file(&publish(903).unwrap()).unwrap();
+            assert_eq!(message["id"], 903);
+            let error = publish(902).expect_err("the damaged file holds this id");
+            assert!(
+                error
+                    .to_string()
+                    .contains("canonical message id 902 already exists"),
+                "{contents:?}: {error}"
+            );
+            assert_eq!(fs::read(&damaged).unwrap(), contents);
         }
     }
 
@@ -40580,6 +40874,13 @@ mod tests {
             stats.commits_total >= 1,
             "repo should have commits >= 1, got {}",
             stats.commits_total
+        );
+        let storage = &mcp_agent_mail_core::global_metrics().storage;
+        let waits = storage.commit_queue_latency_us.snapshot();
+        let overdue = storage.commit_queue_overdue_us.snapshot();
+        assert!(
+            overdue.count >= 1 && overdue.max < waits.max,
+            "each wait is recorded with its overdue part: {waits:?} {overdue:?}"
         );
     }
 

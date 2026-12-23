@@ -315,7 +315,7 @@ fn cleanup_pool_config(config: &Config) -> DbPoolConfig {
     pool_config.min_connections = 1;
     pool_config.max_connections = 1;
     pool_config.warmup_connections = 0;
-    // Both HTTP readiness and stdio initialization finish migrations first.
+    // The serving path migrates; this pool never stands in for it.
     pool_config.run_migrations = false;
     pool_config
 }

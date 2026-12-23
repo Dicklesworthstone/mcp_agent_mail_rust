@@ -126,7 +126,13 @@ fn archive_contact_after_commit(
     }
     pool.verify_sqlite_authority("contact recovery publication")?;
     let root = pool.validated_storage_root("contact recovery publication")?;
-    crate::recovery_state::persist_contact(conn, root, from_agent_id, to_agent_id)
+    crate::recovery_state::persist_contact_with_waiting(
+        conn,
+        pool.sqlite_path(),
+        root,
+        from_agent_id,
+        to_agent_id,
+    )
 }
 
 fn archive_product_after_commit(
@@ -466,6 +472,19 @@ impl<'conn> TrackedConnection<'conn> {
                 "busy_timeout_restore_failed"
             );
         }
+    }
+
+    /// Whether the next writer in line will publish what this one has just
+    /// committed. Its commit follows at once and one checkpoint covers both, so
+    /// this one need not keep the whole line waiting for a checkpoint of its
+    /// own: under 60 agents, COMMIT and checkpoint took 40% of every turn.
+    ///
+    /// Other connections and canonical SQLite see the commit either way, through
+    /// the WAL. A busy checkpoint has always left publication to a later one.
+    fn next_writer_publishes(&self) -> bool {
+        self.writer_turn()
+            .as_ref()
+            .is_some_and(crate::turn_queue::Turn::pass_on)
     }
 
     fn release_writer_turn(&self) {
@@ -1613,9 +1632,9 @@ const REQUIRED_ATC_AUXILIARY_TABLES: &[(&str, &[&str])] = &[
 
 /// Retirement-aware owner for one pooled FrankenSQLite checkout.
 ///
-/// A contended fail-fast post-commit checkpoint leaves the durable commit on
-/// the connection worker until that worker closes. The flag lets the tracked
-/// transaction request retirement without taking ownership away from its
+/// A connection that could not end its transaction, or could not get its
+/// settings back, must not serve anybody else. The flag lets the tracked
+/// transaction request its retirement without taking ownership away from the
 /// caller. Reads can also retire a handle whose pager snapshot cannot advance
 /// on a new transaction. Detaching closes only this checkout; pool waiters
 /// recheck capacity on their bounded 100ms acquisition loop.
@@ -2304,7 +2323,7 @@ fn reset_over_limit_wal(cx: &Cx, conn: &crate::DbConn, gate: &crate::pool::WalRe
 async fn commit_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbError> {
     match map_sql_outcome(tracked.execute(cx, "COMMIT", &[]).await) {
         Outcome::Ok(_) => {
-            if tracked.inner.path() != ":memory:" {
+            if tracked.inner.path() != ":memory:" && !tracked.next_writer_publishes() {
                 let mut retire = false;
                 match tracked.inner.execute_raw("PRAGMA busy_timeout = 0;") {
                     Ok(()) => match tracked
@@ -2329,8 +2348,14 @@ async fn commit_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbEr
                             // The truncate published this commit too.
                         }
                         Ok(rows) => {
-                            retire = true;
+                            // Somebody else is reading or writing. The commit
+                            // is in the WAL, where every connection finds it,
+                            // and a later commit publishes it. Closing this
+                            // connection would publish nothing; it only cost
+                            // the next caller an opening, six times a second
+                            // under 60 agents (br-v0ucm).
                             let progress = wal_checkpoint_progress(&rows);
+                            retire = progress.is_none();
                             tracing::debug!(
                                 db_path = %tracked.inner.path(),
                                 checkpoint_busy = ?progress.map(|value| value.busy),
@@ -2376,6 +2401,8 @@ async fn commit_tx(cx: &Cx, tracked: &TrackedConnection<'_>) -> Outcome<(), DbEr
             // Only now: a checkpoint that overlaps the next writer's
             // transaction lengthens the latency tail of both (br-qbhs0).
             tracked.release_writer_turn();
+            // Still shortened if the next writer publishes.
+            tracked.restore_busy_timeout();
             Outcome::Ok(())
         }
         Outcome::Err(error) => Outcome::Err(error),
@@ -2526,8 +2553,9 @@ async fn durability_probe_query(
 ///
 /// This avoids false positives where the writer connection can still observe
 /// transient state that is not yet durable/visible from independent handles.
-/// One handle serves every statement: each fresh open rescans the whole WAL
-/// (br-v0ucm), so a probe must not open more than it needs.
+/// One handle serves every statement: each fresh open reads the whole schema
+/// again (br-v0ucm), so a probe must not open more than it needs. A handle
+/// that answered is kept for [`kept_checker_confirms_message`].
 ///
 /// Transient `SQLITE_BUSY` / `database is locked` errors are retried up to
 /// [`DURABILITY_PROBE_MAX_RETRIES`] times with exponential backoff so that a
@@ -2569,9 +2597,13 @@ async fn durability_probe_queries(
                 "durability probe connection init failed: {e}"
             )));
         }
-        let probe_tracked = TrackedConnection::new(&probe_conn, database_scope);
+        let probe_tracked = TrackedConnection::new(&probe_conn, Arc::clone(&database_scope));
         let out = run_probe_statements(cx, &probe_tracked, statements).await;
-        crate::close_db_conn(probe_conn, "durability_probe_query connection");
+        if matches!(out, Outcome::Ok(_)) {
+            database_scope.visibility_checkers().keep(probe_conn);
+        } else {
+            crate::close_db_conn(probe_conn, "durability_probe_query connection");
+        }
 
         match &out {
             Outcome::Err(e)
@@ -2693,11 +2725,13 @@ fn normalize_expected_recipients(recipients: &[(i64, &str)]) -> Vec<(i64, String
     pairs
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MessageVisibilityProbeMode {
-    FreshHandle,
+#[derive(Clone, Copy)]
+enum MessageVisibilityProbeMode<'conn> {
+    /// See [`kept_checker_confirms_message`].
+    Kept(&'conn TrackedConnection<'conn>),
+    Fresh,
     #[cfg(test)]
-    PooledHandle,
+    Pooled,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -2710,14 +2744,15 @@ async fn message_visibility_probe_queries(
     cx: &Cx,
     pool: &DbPool,
     statements: &[(&str, &[Value])],
-    mode: MessageVisibilityProbeMode,
+    mode: MessageVisibilityProbeMode<'_>,
 ) -> Outcome<Vec<Vec<SqlRow>>, DbError> {
     match mode {
-        MessageVisibilityProbeMode::FreshHandle => {
-            durability_probe_queries(cx, pool, statements).await
+        MessageVisibilityProbeMode::Kept(tracked) => {
+            run_probe_statements(cx, tracked, statements).await
         }
+        MessageVisibilityProbeMode::Fresh => durability_probe_queries(cx, pool, statements).await,
         #[cfg(test)]
-        MessageVisibilityProbeMode::PooledHandle => {
+        MessageVisibilityProbeMode::Pooled => {
             let conn = match acquire_conn(cx, pool).await {
                 Outcome::Ok(c) => c,
                 Outcome::Err(e) => return Outcome::Err(e),
@@ -2829,7 +2864,7 @@ async fn verify_message_recipients_visible_with_probe_mode(
     project_id: i64,
     message_id: i64,
     expected_recipients: &[(i64, &str)],
-    probe_mode: MessageVisibilityProbeMode,
+    probe_mode: MessageVisibilityProbeMode<'_>,
 ) -> Outcome<(), DbError> {
     let message_params = [Value::BigInt(message_id), Value::BigInt(project_id)];
     let recipient_sql = "SELECT agent_id, kind FROM message_recipients WHERE message_id = ? ORDER BY agent_id, kind";
@@ -2875,6 +2910,54 @@ async fn verify_message_recipients_visible_with_probe_mode(
     Outcome::Ok(())
 }
 
+/// Whether an idle checking connection already sees the whole message.
+///
+/// It never wrote, so it cannot see a writer's unfinished state, and it reads
+/// newly added WAL frames from the file and verifies their checksums as a
+/// fresh open does. Rows that did not exist before cannot come from pages it
+/// read earlier either, so its yes is worth a fresh connection's yes.
+///
+/// Anything else it says decides nothing: the caller then asks a connection
+/// opened for this message, and this one is closed. A database recovered in
+/// the meantime also needs a fresh look.
+async fn kept_checker_confirms_message(
+    cx: &Cx,
+    pool: &DbPool,
+    project_id: i64,
+    message_id: i64,
+    expected_recipients: &[(i64, &str)],
+) -> bool {
+    let database_scope = pool.message_id_allocator();
+    let Some(checker) = database_scope.visibility_checkers().take() else {
+        return false;
+    };
+    let checker = crate::guard_db_conn(checker, "visibility checker that did not confirm");
+    if pool.validated_sqlite_path("durability probe").is_err() {
+        return false;
+    }
+    let confirmed = {
+        let tracked = TrackedConnection::new(&checker, Arc::clone(&database_scope));
+        matches!(
+            verify_message_recipients_visible_with_probe_mode(
+                cx,
+                pool,
+                project_id,
+                message_id,
+                expected_recipients,
+                MessageVisibilityProbeMode::Kept(&tracked),
+            )
+            .await,
+            Outcome::Ok(())
+        )
+    } && !database_scope.is_retired();
+    if confirmed {
+        database_scope
+            .visibility_checkers()
+            .keep(checker.into_inner());
+    }
+    confirmed
+}
+
 /// Verify message + recipient rows are query-visible after commit.
 ///
 /// This guards against ghost success where the API returns success but
@@ -2891,13 +2974,16 @@ async fn verify_message_recipients_visible_after_commit(
         seen.borrow_mut()
             .push(pool.message_id_allocator().message_write_is_locked());
     });
+    if kept_checker_confirms_message(cx, pool, project_id, message_id, expected_recipients).await {
+        return Outcome::Ok(());
+    }
     let fresh_result = verify_message_recipients_visible_with_probe_mode(
         cx,
         pool,
         project_id,
         message_id,
         expected_recipients,
-        MessageVisibilityProbeMode::FreshHandle,
+        MessageVisibilityProbeMode::Fresh,
     )
     .await;
     let Outcome::Err(fresh_error) = &fresh_result else {
@@ -9953,32 +10039,6 @@ async fn elect_message_id_in_tx(
         ));
     };
 
-    // Ensure the durable allocator row exists, seeded once per database
-    // lifetime from the live MAX(id) and the archive scan. The statement is
-    // idempotent under the writer reservation.
-    let seed_floor = max_id.max(archive_seed).max(0);
-    let inserted = try_in_tx!(
-        cx,
-        tracked,
-        map_sql_outcome(
-            traw_execute(
-                cx,
-                tracked,
-                "INSERT INTO sqlite_sequence (name, seq) \
-                 SELECT 'messages', ?1 \
-                 WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'messages')",
-                &[Value::BigInt(seed_floor)],
-            )
-            .await
-        )
-    );
-    if inserted > 1 {
-        rollback_tx(cx, tracked).await;
-        return Outcome::Err(DbError::Internal(format!(
-            "message id election: allocator seed matched {inserted} rows"
-        )));
-    }
-
     let seq_rows = try_in_tx!(
         cx,
         tracked,
@@ -9986,20 +10046,49 @@ async fn elect_message_id_in_tx(
             traw_query(
                 cx,
                 tracked,
-                "SELECT COALESCE(MAX(seq), 0) AS seq \
+                "SELECT COALESCE(MAX(seq), 0) AS seq, COUNT(*) AS allocators \
                  FROM sqlite_sequence WHERE name = 'messages'",
                 &[],
             )
             .await
         )
     );
-    let Some(durable_seq) = seq_rows.first().and_then(row_first_i64) else {
+    let Some((durable_seq, allocators)) = seq_rows
+        .first()
+        .and_then(|row| Some((row_first_i64(row)?, row.get(1).and_then(value_as_i64)?)))
+    else {
         rollback_tx(cx, tracked).await;
         return Outcome::Err(DbError::Internal(
             "message id election: allocator sequence aggregate returned no decodable row"
                 .to_string(),
         ));
     };
+    if allocators == 0 {
+        // Create the durable allocator row, once per database lifetime. The
+        // update below gives it its value. The statement is idempotent under
+        // the writer reservation.
+        let inserted = try_in_tx!(
+            cx,
+            tracked,
+            map_sql_outcome(
+                traw_execute(
+                    cx,
+                    tracked,
+                    "INSERT INTO sqlite_sequence (name, seq) \
+                     SELECT 'messages', ?1 \
+                     WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'messages')",
+                    &[Value::BigInt(max_id.max(archive_seed).max(0))],
+                )
+                .await
+            )
+        );
+        if inserted > 1 {
+            rollback_tx(cx, tracked).await;
+            return Outcome::Err(DbError::Internal(format!(
+                "message id election: allocator seed matched {inserted} rows"
+            )));
+        }
+    }
 
     let Some(elected) = durable_seq
         .max(max_id)
@@ -11209,55 +11298,45 @@ async fn ensure_message_participants_active_in_tx(
 /// inherit the earlier advisory decision, and a revoked/expired approval must
 /// not authorize a new message. `auto` keeps its existing tool-layer heuristics.
 /// Self messages and the opt-in shared project mailbox retain their semantics.
+///
+/// `participants` are the recipients' rows as this transaction read them.
 async fn ensure_local_message_contacts_in_tx(
     cx: &Cx,
     tracked: &TrackedConnection<'_>,
     project_id: i64,
     sender_id: i64,
     recipients: &[(i64, &str)],
+    participants: &HashMap<i64, AgentLifecycle>,
     host_time: Option<i64>,
 ) -> Outcome<(), DbError> {
     let admitted_at = host_time.unwrap_or_else(now_micros);
     let mut needs_approval = Vec::new();
-    for chunk in recipients.chunks(MAX_IN_CLAUSE_ITEMS) {
-        let sql = format!(
-            "SELECT id, contact_policy FROM agents WHERE project_id = ? AND id IN ({})",
-            placeholders(chunk.len())
-        );
-        let mut params = vec![Value::BigInt(project_id)];
-        params.extend(chunk.iter().map(|(id, _)| Value::BigInt(*id)));
-        let rows = match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(error) => return Outcome::Err(error),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-        };
-        if rows.len() != chunk.len() {
+    for &(recipient_id, _) in recipients {
+        let Some(recipient) = participants
+            .get(&recipient_id)
+            .filter(|recipient| recipient.project_id == Some(project_id))
+        else {
             return Outcome::Err(DbError::invalid(
                 "project_key",
                 "recipient project changed before message admission",
             ));
+        };
+        let Some(policy) = recipient.contact_policy.as_deref() else {
+            return Outcome::Err(DbError::Schema(format!(
+                "missing contact policy for agent {recipient_id}"
+            )));
+        };
+        if recipient_id == sender_id {
+            continue;
         }
-        for row in rows {
-            let decode = || -> std::result::Result<_, SqlError> {
-                Ok((row.get_as::<i64>(0)?, row.get_as::<String>(1)?))
-            };
-            let (recipient_id, policy) = match decode() {
-                Ok(recipient) => recipient,
-                Err(error) => return Outcome::Err(map_sql_error(&error)),
-            };
-            if recipient_id == sender_id {
-                continue;
-            }
-            if policy.eq_ignore_ascii_case("block_all") {
-                return Outcome::Err(DbError::invalid(
-                    "local_contact_blocked",
-                    "Recipient is not accepting messages.",
-                ));
-            }
-            if policy.eq_ignore_ascii_case("contacts_only") {
-                needs_approval.push(recipient_id);
-            }
+        if policy.eq_ignore_ascii_case("block_all") {
+            return Outcome::Err(DbError::invalid(
+                "local_contact_blocked",
+                "Recipient is not accepting messages.",
+            ));
+        }
+        if policy.eq_ignore_ascii_case("contacts_only") {
+            needs_approval.push(recipient_id);
         }
     }
     if needs_approval.is_empty() {
@@ -11438,6 +11517,8 @@ async fn ensure_cross_project_message_contacts_in_tx(
 
 struct AgentLifecycle {
     name: Option<String>,
+    project_id: Option<i64>,
+    contact_policy: Option<String>,
     retired_at: Option<i64>,
     deregistered_at: Option<i64>,
 }
@@ -11454,7 +11535,8 @@ async fn ensure_agents_active_in_tx(
     let mut states = HashMap::with_capacity(agent_ids.len());
     for chunk in agent_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
         let mut sql = format!(
-            "SELECT a.id, a.name, a.retired_at, d.deregistered_at, d.agent_id \
+            "SELECT a.id, a.name, a.retired_at, d.deregistered_at, d.agent_id, \
+             a.project_id, a.contact_policy \
              FROM agents a \
              LEFT JOIN agent_deregistrations d ON d.agent_id = a.id \
              WHERE a.id IN ({})",
@@ -11475,10 +11557,11 @@ async fn ensure_agents_active_in_tx(
             let Some(agent_id) = row.get(0).and_then(value_as_i64) else {
                 continue;
             };
-            let name = match row.get(1) {
-                Some(Value::Text(name)) => Some(name.clone()),
+            let text = |index: usize| match row.get(index) {
+                Some(Value::Text(text)) => Some(text.clone()),
                 _ => None,
             };
+            let name = text(1);
             let retired_at = match decode_lifecycle_timestamp(row.get(2), "agents.retired_at", true)
             {
                 Ok(timestamp) => timestamp,
@@ -11506,6 +11589,8 @@ async fn ensure_agents_active_in_tx(
                 agent_id,
                 AgentLifecycle {
                     name,
+                    project_id: row.get(5).and_then(value_as_i64),
+                    contact_policy: text(6),
                     retired_at,
                     deregistered_at,
                 },
@@ -11768,6 +11853,7 @@ async fn create_message_with_recipients_tx(
                     project_id,
                     sender_id,
                     recipients,
+                    &participants,
                     pool.mailbox_clock().map(|_| now),
                 )
                 .await
@@ -22091,6 +22177,76 @@ async fn list_unreleased_file_reservations_once(
 // AgentLink Queries
 // =============================================================================
 
+/// Contact links are authorization state: both ends must still be active, each
+/// in its own project, in the transaction that changes the link.
+async fn ensure_contact_ends_active_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    from_project_id: i64,
+    from_agent_id: i64,
+    to_project_id: i64,
+    to_agent_id: i64,
+) -> Outcome<(), DbError> {
+    if from_project_id == to_project_id {
+        let ends = [from_agent_id, to_agent_id];
+        return ensure_agents_active_in_tx(cx, tracked, &ends, Some(from_project_id))
+            .await
+            .map(|_| ());
+    }
+    match ensure_agents_active_in_tx(cx, tracked, &[from_agent_id], Some(from_project_id)).await {
+        Outcome::Ok(_) => {
+            ensure_agents_active_in_tx(cx, tracked, &[to_agent_id], Some(to_project_id))
+                .await
+                .map(|_| ())
+        }
+        refused => refused.map(|_| ()),
+    }
+}
+
+/// The directed link between two agents, by explicit columns to avoid
+/// `SELECT *` decoding issues.
+async fn contact_link_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    from_project_id: i64,
+    from_agent_id: i64,
+    to_project_id: i64,
+    to_agent_id: i64,
+) -> Outcome<Option<AgentLinkRow>, DbError> {
+    let sql = format!(
+        "{AGENT_LINK_SELECT_COLUMNS_SQL} \
+         WHERE a_project_id = ? AND a_agent_id = ? AND b_project_id = ? AND b_agent_id = ? \
+         LIMIT 1"
+    );
+    let params = [
+        Value::BigInt(from_project_id),
+        Value::BigInt(from_agent_id),
+        Value::BigInt(to_project_id),
+        Value::BigInt(to_agent_id),
+    ];
+    match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
+        Outcome::Ok(rows) => match rows.first().map(decode_agent_link_row).transpose() {
+            Ok(link) => Outcome::Ok(link),
+            Err(error) => Outcome::Err(error),
+        },
+        Outcome::Err(error) => Outcome::Err(error),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
+}
+
+/// What [`request_and_approve_contact`] did.
+#[derive(Debug, Clone)]
+pub struct AutomaticContact {
+    /// The link as the request alone would have left it. A new link has no
+    /// `id` here.
+    pub requested: AgentLinkRow,
+    /// The link now: approved, or blocked just as its recipient left it.
+    pub link: AgentLinkRow,
+    /// Changed rows: none for a blocked link.
+    pub updated: usize,
+}
+
 /// Request contact (create pending link)
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn request_contact(
@@ -22127,12 +22283,15 @@ pub async fn request_contact(
         try_in_tx!(
             cx,
             &tracked,
-            ensure_agents_active_in_tx(cx, &tracked, &[from_agent_id], Some(from_project_id)).await
-        );
-        try_in_tx!(
-            cx,
-            &tracked,
-            ensure_agents_active_in_tx(cx, &tracked, &[to_agent_id], Some(to_project_id)).await
+            ensure_contact_ends_active_in_tx(
+                cx,
+                &tracked,
+                from_project_id,
+                from_agent_id,
+                to_project_id,
+                to_agent_id,
+            )
+            .await
         );
 
         // FrankenConnection does not consistently support `ON CONFLICT ... DO UPDATE`.
@@ -22210,34 +22369,22 @@ pub async fn request_contact(
             }
         }
 
-        // Fetch the upserted row using explicit columns to avoid SELECT * decoding issues.
-        let fetch_sql = format!(
-            "{AGENT_LINK_SELECT_COLUMNS_SQL} \
-             WHERE a_project_id = ? AND a_agent_id = ? AND b_project_id = ? AND b_agent_id = ? \
-             LIMIT 1"
-        );
-        let fetch_params = [
-            Value::BigInt(from_project_id),
-            Value::BigInt(from_agent_id),
-            Value::BigInt(to_project_id),
-            Value::BigInt(to_agent_id),
-        ];
-
-        let rows = try_in_tx!(
+        let link = try_in_tx!(
             cx,
             &tracked,
-            map_sql_outcome(traw_query(cx, &tracked, &fetch_sql, &fetch_params).await)
+            contact_link_in_tx(
+                cx,
+                &tracked,
+                from_project_id,
+                from_agent_id,
+                to_project_id,
+                to_agent_id,
+            )
+            .await
         );
-        let Some(row) = rows.first() else {
+        let Some(decoded) = link else {
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(DbError::not_found("AgentLink", "inserted/refreshed row"));
-        };
-        let decoded = match decode_agent_link_row(row) {
-            Ok(link) => link,
-            Err(e) => {
-                rollback_tx(cx, &tracked).await;
-                return Outcome::Err(e);
-            }
         };
         try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
         if let Err(error) = archive_contact_after_commit(pool, &conn, from_agent_id, to_agent_id) {
@@ -22248,8 +22395,171 @@ pub async fn request_contact(
     .await
 }
 
+/// Request contact and approve it at once on the recipient's behalf, without
+/// lifting a block of the recipient's.
+///
+/// It leaves what [`request_contact`] followed by an approval leaves, in one
+/// transaction. So the recipient's block comes either before it and stays, or
+/// after it and wins, and a crowd of agents writing to each other for the first
+/// time takes one turn at the database writer per introduction, not two.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+pub async fn request_and_approve_contact(
+    cx: &Cx,
+    pool: &DbPool,
+    from_project_id: i64,
+    from_agent_id: i64,
+    to_project_id: i64,
+    to_agent_id: i64,
+    reason: &str,
+    ttl_seconds: i64,
+) -> Outcome<AutomaticContact, DbError> {
+    let now = now_micros();
+    let expires_ts =
+        (ttl_seconds > 0).then(|| now.saturating_add(ttl_seconds.saturating_mul(1_000_000)));
+
+    run_with_mvcc_retry(cx, "request_and_approve_contact", || async {
+        let conn = match acquire_conn(cx, pool).await {
+            Outcome::Ok(c) => c,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        let _recovery_write =
+            match recovery_state_write_activity(pool, "request_and_approve_contact") {
+                Ok(guard) => guard,
+                Err(error) => return Outcome::Err(error),
+            };
+
+        let tracked = tracked(&*conn);
+        try_in_tx!(cx, &tracked, begin_immediate_tx(cx, &tracked).await);
+        try_in_tx!(
+            cx,
+            &tracked,
+            ensure_contact_ends_active_in_tx(
+                cx,
+                &tracked,
+                from_project_id,
+                from_agent_id,
+                to_project_id,
+                to_agent_id,
+            )
+            .await
+        );
+        let existing = try_in_tx!(
+            cx,
+            &tracked,
+            contact_link_in_tx(
+                cx,
+                &tracked,
+                from_project_id,
+                from_agent_id,
+                to_project_id,
+                to_agent_id,
+            )
+            .await
+        );
+        if let Some(blocked) = existing
+            .as_ref()
+            .filter(|link| link.status.eq_ignore_ascii_case("blocked"))
+        {
+            try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
+            if let Err(error) =
+                archive_contact_after_commit(pool, &conn, from_agent_id, to_agent_id)
+            {
+                return Outcome::Err(error);
+            }
+            return Outcome::Ok(AutomaticContact {
+                requested: blocked.clone(),
+                link: blocked.clone(),
+                updated: 0,
+            });
+        }
+
+        let requested = match existing {
+            // As in `request_contact`: an approval still in force needs no new
+            // request (br-xhfoz).
+            Some(link)
+                if link.status == "approved" && link.expires_ts.is_none_or(|end| end > now) =>
+            {
+                link
+            }
+            Some(link) => AgentLinkRow {
+                status: "pending".to_string(),
+                reason: reason.to_string(),
+                updated_ts: now,
+                expires_ts,
+                ..link
+            },
+            None => AgentLinkRow {
+                id: None,
+                a_project_id: from_project_id,
+                a_agent_id: from_agent_id,
+                b_project_id: to_project_id,
+                b_agent_id: to_agent_id,
+                status: "pending".to_string(),
+                reason: reason.to_string(),
+                created_ts: now,
+                updated_ts: now,
+                expires_ts,
+            },
+        };
+        let link = AgentLinkRow {
+            status: "approved".to_string(),
+            updated_ts: now,
+            expires_ts,
+            ..requested.clone()
+        };
+        let expires = link.expires_ts.map_or(Value::Null, Value::BigInt);
+        let (sql, params) = link.id.map_or_else(
+            || {
+                (
+                    "INSERT INTO agent_links \
+                     (a_project_id, a_agent_id, b_project_id, b_agent_id, status, reason, created_ts, updated_ts, expires_ts) \
+                     VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?)",
+                    vec![
+                        Value::BigInt(from_project_id),
+                        Value::BigInt(from_agent_id),
+                        Value::BigInt(to_project_id),
+                        Value::BigInt(to_agent_id),
+                        Value::Text(link.reason.clone()),
+                        Value::BigInt(link.created_ts),
+                        Value::BigInt(link.updated_ts),
+                        expires.clone(),
+                    ],
+                )
+            },
+            |id| {
+                (
+                    "UPDATE agent_links SET status = 'approved', reason = ?, updated_ts = ?, expires_ts = ? WHERE id = ?",
+                    vec![
+                        Value::Text(link.reason.clone()),
+                        Value::BigInt(link.updated_ts),
+                        expires.clone(),
+                        Value::BigInt(id),
+                    ],
+                )
+            },
+        );
+        let updated = try_in_tx!(
+            cx,
+            &tracked,
+            map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
+        );
+        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
+        if let Err(error) = archive_contact_after_commit(pool, &conn, from_agent_id, to_agent_id) {
+            return Outcome::Err(error);
+        }
+        Outcome::Ok(AutomaticContact {
+            requested,
+            link,
+            updated: usize::try_from(updated).unwrap_or(usize::MAX),
+        })
+    })
+    .await
+}
+
 /// Respond to contact request
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn respond_contact(
     cx: &Cx,
     pool: &DbPool,
@@ -22259,65 +22569,6 @@ pub async fn respond_contact(
     to_agent_id: i64,
     accept: bool,
     ttl_seconds: i64,
-) -> Outcome<(usize, AgentLinkRow), DbError> {
-    respond_contact_with_mode(
-        cx,
-        pool,
-        from_project_id,
-        from_agent_id,
-        to_project_id,
-        to_agent_id,
-        accept,
-        ttl_seconds,
-        ContactResponseMode::Explicit,
-    )
-    .await
-}
-
-/// Automatically approve an existing request without lifting a recipient's
-/// block. The returned row is authoritative: a preserved block has zero
-/// updated rows and retains all of its original metadata.
-#[allow(clippy::too_many_arguments)]
-pub async fn approve_contact_unless_blocked(
-    cx: &Cx,
-    pool: &DbPool,
-    from_project_id: i64,
-    from_agent_id: i64,
-    to_project_id: i64,
-    to_agent_id: i64,
-    ttl_seconds: i64,
-) -> Outcome<(usize, AgentLinkRow), DbError> {
-    respond_contact_with_mode(
-        cx,
-        pool,
-        from_project_id,
-        from_agent_id,
-        to_project_id,
-        to_agent_id,
-        true,
-        ttl_seconds,
-        ContactResponseMode::Automatic,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-enum ContactResponseMode {
-    Explicit,
-    Automatic,
-}
-
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn respond_contact_with_mode(
-    cx: &Cx,
-    pool: &DbPool,
-    from_project_id: i64,
-    from_agent_id: i64,
-    to_project_id: i64,
-    to_agent_id: i64,
-    accept: bool,
-    ttl_seconds: i64,
-    mode: ContactResponseMode,
 ) -> Outcome<(usize, AgentLinkRow), DbError> {
     let now = now_micros();
     let status = if accept { "approved" } else { "blocked" };
@@ -22344,44 +22595,35 @@ async fn respond_contact_with_mode(
         try_in_tx!(
             cx,
             &tracked,
-            ensure_agents_active_in_tx(cx, &tracked, &[from_agent_id], Some(from_project_id)).await
+            ensure_contact_ends_active_in_tx(
+                cx,
+                &tracked,
+                from_project_id,
+                from_agent_id,
+                to_project_id,
+                to_agent_id,
+            )
+            .await
         );
-        try_in_tx!(
+        let existing = try_in_tx!(
             cx,
             &tracked,
-            ensure_agents_active_in_tx(cx, &tracked, &[to_agent_id], Some(to_project_id)).await
+            contact_link_in_tx(
+                cx,
+                &tracked,
+                from_project_id,
+                from_agent_id,
+                to_project_id,
+                to_agent_id,
+            )
+            .await
         );
-
-        let existing_sql = format!(
-            "{AGENT_LINK_SELECT_COLUMNS_SQL} \
-             WHERE a_project_id = ? AND a_agent_id = ? AND b_project_id = ? AND b_agent_id = ? \
-             LIMIT 1"
-        );
-        let existing_params = [
-            Value::BigInt(from_project_id),
-            Value::BigInt(from_agent_id),
-            Value::BigInt(to_project_id),
-            Value::BigInt(to_agent_id),
-        ];
-
-        let existing_rows = try_in_tx!(
-            cx,
-            &tracked,
-            map_sql_outcome(traw_query(cx, &tracked, &existing_sql, &existing_params).await)
-        );
-        let Some(existing_row) = existing_rows.first() else {
+        let Some(mut row) = existing else {
             rollback_tx(cx, &tracked).await;
             return Outcome::Err(DbError::not_found(
                 "AgentLink",
                 format!("{from_project_id}:{from_agent_id}->{to_project_id}:{to_agent_id}"),
             ));
-        };
-        let mut row = match decode_agent_link_row(existing_row) {
-            Ok(link) => link,
-            Err(e) => {
-                rollback_tx(cx, &tracked).await;
-                return Outcome::Err(e);
-            }
         };
         let Some(link_id) = row.id else {
             rollback_tx(cx, &tracked).await;
@@ -22390,21 +22632,6 @@ async fn respond_contact_with_mode(
                 "existing agent_link row has NULL id",
             ));
         };
-        // The macro's earlier request result cannot authorize this update:
-        // the recipient may have blocked the link while approval was queued.
-        // Recheck inside every transaction attempt, after endpoint validation.
-        // An explicit recipient decision retains its ability to lift a block.
-        if matches!(mode, ContactResponseMode::Automatic)
-            && row.status.eq_ignore_ascii_case("blocked")
-        {
-            try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
-            if let Err(error) =
-                archive_contact_after_commit(pool, &conn, from_agent_id, to_agent_id)
-            {
-                return Outcome::Err(error);
-            }
-            return Outcome::Ok((0, row));
-        }
         row.status = status.to_string();
         row.updated_ts = now;
         row.expires_ts = expires;
@@ -47669,7 +47896,7 @@ mod tests {
                 1,
                 1,
                 &[(2, "to")],
-                MessageVisibilityProbeMode::PooledHandle,
+                MessageVisibilityProbeMode::Pooled,
             )
             .await
             .into_result()
@@ -47677,10 +47904,39 @@ mod tests {
         });
     }
 
-    /// br-v0ucm: every fresh FrankenSQLite open rescans the whole WAL, so the
-    /// post-commit visibility check must answer both of its questions (message
-    /// row, recipient rows) from ONE fresh handle, and still refuse a message
-    /// whose recipient rows are missing.
+    /// Message 1 was delivered to agent 2; message 2 has no recipient rows.
+    fn seed_visibility_probe_mailbox(db_path: &std::path::Path) -> crate::DbConnGuard {
+        let conn = crate::guard_db_conn(
+            crate::DbConn::open_file(db_path.display().to_string())
+                .expect("open base schema connection"),
+            "visibility probe mailbox",
+        );
+        conn.execute_raw(crate::schema::PRAGMA_DB_INIT_SQL)
+            .expect("apply init PRAGMAs");
+        conn.execute_raw(&crate::schema::init_schema_sql_base())
+            .expect("initialize base schema");
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) \
+             VALUES (1, 'probe-project', '/tmp/am-message-fresh-visibility', 0); \
+             INSERT INTO agents \
+             (id, project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy) \
+             VALUES (1, 1, 'BlueLake', 'codex-cli', 'gpt-5', 'sender', 0, 0, 'auto', 'auto'), \
+                    (2, 1, 'GreenStone', 'codex-cli', 'gpt-5', 'recipient', 0, 0, 'auto', 'auto'); \
+             INSERT INTO messages \
+             (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments) \
+             VALUES (1, 1, 1, 'T', 'delivered', 'body', 'normal', 0, 0, '[]'), \
+                    (2, 1, 1, 'T', 'no recipient rows', 'body', 'normal', 0, 0, '[]'); \
+             INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) \
+             VALUES (1, 2, 'to', NULL, NULL);",
+        )
+        .expect("seed messages");
+        conn
+    }
+
+    /// br-v0ucm: every fresh FrankenSQLite open reads the whole schema again,
+    /// so the post-commit visibility check must answer both of its questions
+    /// (message row, recipient rows) from ONE handle, opened only when no kept
+    /// one can confirm, and still refuse a message whose rows are missing.
     #[test]
     fn message_visibility_probe_opens_one_fresh_handle_per_verification() {
         use asupersync::runtime::RuntimeBuilder;
@@ -47692,31 +47948,7 @@ mod tests {
         let cx = asupersync::Cx::for_testing();
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("message_visibility_probe_fresh.db");
-        let init_conn = crate::DbConn::open_file(db_path.display().to_string())
-            .expect("open base schema connection");
-        init_conn
-            .execute_raw(crate::schema::PRAGMA_DB_INIT_SQL)
-            .expect("apply init PRAGMAs");
-        init_conn
-            .execute_raw(&crate::schema::init_schema_sql_base())
-            .expect("initialize base schema");
-        init_conn
-            .execute_raw(
-                "INSERT INTO projects (id, slug, human_key, created_at) \
-                 VALUES (1, 'probe-project', '/tmp/am-message-fresh-visibility', 0); \
-                 INSERT INTO agents \
-                 (id, project_id, name, program, model, task_description, inception_ts, last_active_ts, attachments_policy, contact_policy) \
-                 VALUES (1, 1, 'BlueLake', 'codex-cli', 'gpt-5', 'sender', 0, 0, 'auto', 'auto'), \
-                        (2, 1, 'GreenStone', 'codex-cli', 'gpt-5', 'recipient', 0, 0, 'auto', 'auto'); \
-                 INSERT INTO messages \
-                 (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments) \
-                 VALUES (1, 1, 1, 'T', 'delivered', 'body', 'normal', 0, 0, '[]'), \
-                        (2, 1, 1, 'T', 'no recipient rows', 'body', 'normal', 0, 0, '[]'); \
-                 INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) \
-                 VALUES (1, 2, 'to', NULL, NULL);",
-            )
-            .expect("seed messages");
-        drop(init_conn);
+        let writer = seed_visibility_probe_mailbox(&db_path);
         let pool = crate::create_pool(&crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
             min_connections: 1,
@@ -47748,6 +47980,110 @@ mod tests {
                 "unexpected error: {err}"
             );
             assert_eq!(opens() - before, 1);
+
+            // The handle that answered is kept. It confirms a message that was
+            // committed after it was opened, and never an unfinished one.
+            let deliver = |id: i64| {
+                writer
+                    .execute_raw(&format!(
+                        "INSERT INTO messages \
+                         (id, project_id, sender_id, thread_id, subject, body_md, importance, ack_required, created_ts, attachments) \
+                         VALUES ({id}, 1, 1, 'T', 'later', 'body', 'normal', 0, 0, '[]'); \
+                         INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) \
+                         VALUES ({id}, 2, 'to', NULL, NULL);"
+                    ))
+                    .expect("write a later message");
+            };
+            deliver(3);
+            let before = opens();
+            verify_message_recipients_visible_after_commit(&cx, &pool, 1, 3, &[(2, "to")])
+                .await
+                .into_result()
+                .expect("a kept handle sees a later commit");
+            assert_eq!(opens() - before, 0, "a kept handle needs no opening");
+
+            writer.execute_raw("BEGIN IMMEDIATE").expect("begin");
+            deliver(4);
+            let before = opens();
+            let err =
+                verify_message_recipients_visible_after_commit(&cx, &pool, 1, 4, &[(2, "to")])
+                    .await
+                    .into_result()
+                    .expect_err("an unfinished message must be refused");
+            assert!(
+                err.to_string()
+                    .contains("message row not visible after commit"),
+                "unexpected error: {err}"
+            );
+            assert_eq!(opens() - before, 1, "only a fresh handle may refuse");
+
+            writer.execute_raw("COMMIT").expect("commit");
+            let before = opens();
+            verify_message_recipients_visible_after_commit(&cx, &pool, 1, 4, &[(2, "to")])
+                .await
+                .into_result()
+                .expect("the message is visible once committed");
+            assert_eq!(opens() - before, 0);
+        });
+    }
+
+    /// A kept handle still has the old file open when another database takes
+    /// its place. The old file holds the message, the database does not.
+    #[test]
+    fn a_kept_checker_never_vouches_for_a_replaced_database() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let cx = asupersync::Cx::for_testing();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let [live, old, new] = ["live", "old", "new"].map(|name| {
+            let path = dir.path().join(name);
+            std::fs::create_dir(&path).expect("create directory");
+            path
+        });
+        let replacement = seed_visibility_probe_mailbox(&new.join("mail.db"));
+        replacement
+            .execute_raw("DELETE FROM message_recipients; DELETE FROM messages;")
+            .expect("empty the replacement");
+        drop(replacement);
+        drop(seed_visibility_probe_mailbox(&live.join("mail.db")));
+        let pool = crate::create_pool(&crate::pool::DbPoolConfig {
+            database_url: format!("sqlite:///{}", live.join("mail.db").display()),
+            min_connections: 1,
+            max_connections: 1,
+            run_migrations: false,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("create pool");
+
+        rt.block_on(async {
+            verify_message_recipients_visible_after_commit(&cx, &pool, 1, 1, &[(2, "to")])
+                .await
+                .into_result()
+                .expect("delivered message is visible");
+            let database_scope = pool.message_id_allocator();
+            assert_eq!(database_scope.visibility_checkers().idle_count(), 1);
+
+            for (from, to) in [(&live, &old), (&new, &live)] {
+                for entry in std::fs::read_dir(from).expect("list database files") {
+                    let entry = entry.expect("database file");
+                    std::fs::rename(entry.path(), to.join(entry.file_name()))
+                        .expect("move database file");
+                }
+            }
+            let err =
+                verify_message_recipients_visible_after_commit(&cx, &pool, 1, 1, &[(2, "to")])
+                    .await
+                    .into_result()
+                    .expect_err("the replacement does not hold the message");
+            assert!(
+                err.to_string()
+                    .contains("message row not visible after commit"),
+                "unexpected error: {err}"
+            );
         });
     }
 
@@ -48299,6 +48635,204 @@ mod tests {
         sender.join().unwrap();
         assert_eq!(observed.recv().unwrap(), (true, true, 1));
         assert_eq!(queue.waiters(), 0);
+    }
+
+    /// With another writer in line a commit leaves the checkpoint to that one.
+    /// Every other reader sees it all the same, and the last in line publishes
+    /// what the others left.
+    #[test]
+    fn a_commit_left_for_the_next_writer_to_publish_is_visible_at_once() {
+        use crate::turn_queue::Place;
+        use std::time::{Duration, Instant};
+
+        const LEFT: &str = "left-for-the-next";
+        const LAST: &str = "last-in-line";
+
+        let (cx, pool, dir) = setup_test_pool("passed-on-checkpoint.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        // The first checkout creates the mailbox tables.
+        drop(
+            runtime
+                .block_on(acquire_conn(&cx, &pool))
+                .into_result()
+                .unwrap(),
+        );
+        let path = pool.sqlite_path().to_string();
+        let connection = crate::guard_db_conn(
+            crate::DbConn::open_file(&path).unwrap(),
+            "passed-on checkpoint fixture",
+        );
+        // An idle pooled connection is older than the commit it has to see.
+        let earlier = crate::guard_db_conn(
+            crate::DbConn::open_file(&path).unwrap(),
+            "earlier reader fixture",
+        );
+        let count =
+            |slug: &str| format!("SELECT COUNT(*) AS n FROM projects WHERE slug = '{slug}'");
+        let seen = |rows: std::result::Result<Vec<SqlRow>, SqlError>| {
+            rows.unwrap()[0].get_named::<i64>("n").unwrap()
+        };
+        assert_eq!(seen(earlier.query_sync(&count(LEFT), &[])), 0);
+        // What a copy of the main file holds without its WAL is published.
+        let published = |slug: &str, copy: &str| {
+            let copy = dir.path().join(copy);
+            std::fs::copy(&path, &copy).unwrap();
+            let main_only =
+                crate::CanonicalDbConn::open_file(copy.to_string_lossy().as_ref()).unwrap();
+            seen(main_only.query_sync(&count(slug), &[]))
+        };
+        let write = |slug: &str, waited: Duration| {
+            let tracked = TrackedConnection::new(&connection, pool.message_id_allocator());
+            runtime
+                .block_on(begin_immediate_tx(&cx, &tracked))
+                .into_result()
+                .unwrap();
+            *tracked.writer_waited.lock().unwrap() = waited;
+            tracked.shorten_busy_timeout().unwrap();
+            connection
+                .execute_raw(&format!(
+                    "INSERT INTO projects (slug, human_key, created_at) \
+                     VALUES ('{slug}', '/tmp/{slug}', 1)"
+                ))
+                .unwrap();
+            tracked
+        };
+
+        connection
+            .execute_raw(&format!(
+                "PRAGMA busy_timeout = {}",
+                mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS
+            ))
+            .unwrap();
+        let tracked = write(LEFT, Duration::from_secs(5));
+        let queue = crate::turn_queue::sqlite_writer(&path).unwrap();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let in_line = Arc::clone(&queue);
+        let next = std::thread::spawn(move || {
+            let Ok(turn) = in_line.wait(Place::Back, Duration::from_secs(20), &|| {
+                Ok::<(), std::convert::Infallible>(())
+            });
+            released.recv_timeout(Duration::from_secs(20)).unwrap();
+            turn.is_some()
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while queue.waiters() == 0 {
+            assert!(Instant::now() < deadline, "the next writer joins the line");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        runtime
+            .block_on(commit_tx(&cx, &tracked))
+            .into_result()
+            .unwrap();
+        assert!(tracked.writer_turn().is_none(), "the turn is passed on");
+        assert_eq!(
+            connection
+                .query_sync("PRAGMA busy_timeout", &[])
+                .unwrap()
+                .first()
+                .and_then(row_first_i64),
+            i64::try_from(mcp_agent_mail_core::config::DB_RUNTIME_BUSY_TIMEOUT_MS).ok(),
+            "the pool gets the connection back with its full timeout"
+        );
+        assert_eq!(published(LEFT, "left.db"), 0, "nobody has published it");
+        assert_eq!(seen(earlier.query_sync(&count(LEFT), &[])), 1);
+        let fresh = crate::guard_db_conn(
+            crate::DbConn::open_file(&path).unwrap(),
+            "fresh reader fixture",
+        );
+        assert_eq!(seen(fresh.query_sync(&count(LEFT), &[])), 1);
+        let canonical = crate::CanonicalDbConn::open_file(&path).unwrap();
+        assert_eq!(seen(canonical.query_sync(&count(LEFT), &[])), 1);
+        drop((canonical, fresh, earlier));
+
+        release.send(()).unwrap();
+        assert!(next.join().unwrap(), "the next writer got its turn");
+        let tracked = write(LAST, Duration::ZERO);
+        runtime
+            .block_on(commit_tx(&cx, &tracked))
+            .into_result()
+            .unwrap();
+        for slug in [LEFT, LAST] {
+            assert_eq!(published(slug, &format!("{slug}.db")), 1, "{slug}");
+        }
+    }
+
+    /// A reader on another connection holds a commit's checkpoint back. The
+    /// commit is visible all the same, so its connection goes back to the pool.
+    #[test]
+    fn a_commit_whose_checkpoint_is_refused_keeps_its_connection() {
+        let (cx, pool, dir) = setup_test_pool("refused-checkpoint.db");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .unwrap();
+        let conn = runtime
+            .block_on(acquire_conn(&cx, &pool))
+            .into_result()
+            .unwrap();
+        let path = pool.sqlite_path().to_string();
+        let write = |slug: &str| {
+            let transaction = tracked(&*conn);
+            runtime
+                .block_on(begin_immediate_tx(&cx, &transaction))
+                .into_result()
+                .unwrap();
+            conn.execute_raw(&format!(
+                "INSERT INTO projects (slug, human_key, created_at) \
+                 VALUES ('{slug}', '/tmp/{slug}', 1)"
+            ))
+            .unwrap();
+            runtime
+                .block_on(commit_tx(&cx, &transaction))
+                .into_result()
+                .unwrap();
+        };
+        let count =
+            |slug: &str| format!("SELECT COUNT(*) AS n FROM projects WHERE slug = '{slug}'");
+        let seen = |rows: std::result::Result<Vec<SqlRow>, SqlError>| {
+            rows.unwrap()[0].get_named::<i64>("n").unwrap()
+        };
+        // What a copy of the main file holds without its WAL is published.
+        let published = |slug: &str, copy: &str| {
+            let copy = dir.path().join(copy);
+            std::fs::copy(&path, &copy).unwrap();
+            let main_only =
+                crate::CanonicalDbConn::open_file(copy.to_string_lossy().as_ref()).unwrap();
+            seen(main_only.query_sync(&count(slug), &[]))
+        };
+
+        write("before");
+        assert_eq!(published("before", "before.db"), 1);
+        let reader = crate::guard_db_conn(
+            crate::DbConn::open_file(&path).unwrap(),
+            "refusing reader fixture",
+        );
+        reader.execute_raw("BEGIN").unwrap();
+        assert_eq!(seen(reader.query_sync(&count("before"), &[])), 1);
+
+        write("meanwhile");
+        assert_eq!(
+            published("meanwhile", "meanwhile.db"),
+            0,
+            "the reader holds the checkpoint back"
+        );
+        assert!(!conn.retire_on_drop.load(Ordering::Acquire));
+        let fresh = crate::guard_db_conn(
+            crate::DbConn::open_file(&path).unwrap(),
+            "fresh reader fixture",
+        );
+        assert_eq!(seen(fresh.query_sync(&count("meanwhile"), &[])), 1);
+        let canonical = crate::CanonicalDbConn::open_file(&path).unwrap();
+        assert_eq!(seen(canonical.query_sync(&count("meanwhile"), &[])), 1);
+        drop((canonical, fresh));
+
+        reader.execute_raw("ROLLBACK").unwrap();
+        write("after");
+        for slug in ["meanwhile", "after"] {
+            assert_eq!(published(slug, &format!("{slug}-late.db")), 1, "{slug}");
+        }
+        assert!(!conn.retire_on_drop.load(Ordering::Acquire));
     }
 
     #[test]
@@ -50115,9 +50649,9 @@ mod tests {
                             ));
                         }
                         assert!(matches!(
-                            approve_contact_unless_blocked(
+                            request_and_approve_contact(
                                 &cx, &pool, from_project_id, from_agent_id,
-                                to_project_id, to_agent_id, 7200,
+                                to_project_id, to_agent_id, "changed authorization", 7200,
                             ).await,
                             Outcome::Err(DbError::InvalidArgument { field, .. })
                                 if field == expected_field
@@ -50181,6 +50715,155 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The one transaction of an automatic introduction leaves the link that a
+    /// request and its approval leave in two, whatever was there before.
+    #[test]
+    fn an_automatic_introduction_equals_a_request_and_its_approval() {
+        const HOUR: i64 = 3600;
+
+        let (_cx, pool, _dir) = setup_test_pool("contact-one-transaction.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project = ensure_project(&cx, &pool, "/tmp/contact-one-transaction")
+                .await
+                .into_result()
+                .expect("project")
+                .id
+                .unwrap();
+            let mut agents = Vec::new();
+            for name in ["BlueLake", "GreenStone", "RedFox"] {
+                let agent =
+                    register_agent(&cx, &pool, project, name, "test", "test", None, None, None)
+                        .await
+                        .into_result()
+                        .expect("agent");
+                agents.push(agent.id.unwrap());
+            }
+            let [requester, stepwise, at_once] = agents[..] else {
+                unreachable!("three agents")
+            };
+            // Everything but the row's identity and the clock's reading.
+            let shape = |link: &AgentLinkRow| {
+                (
+                    link.status.clone(),
+                    link.reason.clone(),
+                    link.expires_ts.map(|end| end - link.updated_ts),
+                )
+            };
+            let statement = |sql: String| {
+                let conn = crate::guard_db_conn(
+                    crate::DbConn::open_file(pool.sqlite_path()).unwrap(),
+                    "contact fixture",
+                );
+                conn.execute_raw(&sql).unwrap();
+            };
+
+            for before in ["absent", "pending", "in force", "expired", "blocked"] {
+                statement("DELETE FROM agent_links".to_string());
+                for target in [stepwise, at_once] {
+                    if before == "absent" {
+                        continue;
+                    }
+                    request_contact(
+                        &cx, &pool, project, requester, project, target, "earlier", HOUR,
+                    )
+                    .await
+                    .into_result()
+                    .expect("earlier request");
+                    if before != "pending" {
+                        let accept = before != "blocked";
+                        respond_contact(
+                            &cx,
+                            &pool,
+                            project,
+                            requester,
+                            project,
+                            target,
+                            accept,
+                            2 * HOUR,
+                        )
+                        .await
+                        .into_result()
+                        .expect("earlier decision");
+                    }
+                }
+                if before == "expired" {
+                    statement("UPDATE agent_links SET expires_ts = 1".to_string());
+                }
+
+                let asked = request_contact(
+                    &cx,
+                    &pool,
+                    project,
+                    requester,
+                    project,
+                    stepwise,
+                    "now",
+                    3 * HOUR,
+                )
+                .await
+                .into_result()
+                .expect("request");
+                let (updated, expected) = if before == "blocked" {
+                    (0, asked.clone())
+                } else {
+                    respond_contact(
+                        &cx,
+                        &pool,
+                        project,
+                        requester,
+                        project,
+                        stepwise,
+                        true,
+                        3 * HOUR,
+                    )
+                    .await
+                    .into_result()
+                    .expect("approval")
+                };
+                let both = request_and_approve_contact(
+                    &cx,
+                    &pool,
+                    project,
+                    requester,
+                    project,
+                    at_once,
+                    "now",
+                    3 * HOUR,
+                )
+                .await
+                .into_result()
+                .expect("automatic introduction");
+
+                assert_eq!(shape(&both.requested), shape(&asked), "{before}: request");
+                assert_eq!(shape(&both.link), shape(&expected), "{before}: link");
+                assert_eq!(both.updated, updated, "{before}: changed rows");
+                // The answer is what the database holds.
+                let (links, _) = list_contacts(&cx, &pool, project, requester)
+                    .await
+                    .into_result()
+                    .expect("links");
+                let stored = links
+                    .iter()
+                    .find(|link| link.b_agent_id == at_once)
+                    .expect("stored link");
+                let answered = AgentLinkRow {
+                    id: stored.id,
+                    ..both.link.clone()
+                };
+                assert_eq!(
+                    serde_json::to_value(stored).unwrap(),
+                    serde_json::to_value(&answered).unwrap(),
+                    "{before}: stored"
+                );
+                assert_eq!(links.len(), 2, "{before}: one link per direction and pair");
+            }
+        });
     }
 
     #[test]
@@ -50294,13 +50977,14 @@ mod tests {
                     .await
                     .into_result()
                     .expect("hold sole checkout");
-                let mut waiting = std::pin::pin!(approve_contact_unless_blocked(
+                let mut waiting = std::pin::pin!(request_and_approve_contact(
                     &cx,
                     &pool,
                     from_project_id,
                     from_agent_id,
                     to_project_id,
                     to_agent_id,
+                    "queued behind the block",
                     7200,
                 ));
                 {
@@ -50322,17 +51006,21 @@ mod tests {
                 .expect("recipient blocks after the request snapshot");
                 assert_eq!(blocked.status, "blocked");
                 drop(held);
-                let (updated, observed) =
+                let observed =
                     asupersync::time::timeout(cx.now(), std::time::Duration::from_secs(5), waiting)
                         .await
                         .expect("automatic approval watchdog")
                         .into_result()
                         .expect("automatic approval returns the preserved block");
-                assert_eq!(updated, 0);
+                assert_eq!(observed.updated, 0);
                 assert_eq!(
-                    serde_json::to_value(&observed).unwrap(),
+                    serde_json::to_value(&observed.link).unwrap(),
                     serde_json::to_value(&blocked).unwrap(),
                     "automatic approval must not refresh any blocked row field"
+                );
+                assert_eq!(
+                    serde_json::to_value(&observed.requested).unwrap(),
+                    serde_json::to_value(&blocked).unwrap()
                 );
                 let history = list_contacts(&cx, &pool, from_project_id, from_agent_id)
                     .await
@@ -55516,10 +56204,9 @@ mod tests {
 
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("mark_all_together.db");
-        let storage = dir.path().join("storage");
         let pool = crate::create_pool(&crate::pool::DbPoolConfig {
             database_url: format!("sqlite:///{}", db_path.display()),
-            storage_root: Some(storage.clone()),
+            storage_root: Some(dir.path().join("storage")),
             min_connections: 1,
             max_connections: AGENTS.len(),
             run_migrations: true,
@@ -55573,8 +56260,7 @@ mod tests {
                     let started = std::time::Instant::now();
                     crate::sync::mark_inbox_read_batch_sync_if_live(
                         &cx,
-                        pool.sqlite_path(),
-                        &storage,
+                        &pool,
                         agent,
                         &unread,
                         &[],

@@ -466,7 +466,7 @@ fn pool_config(config: &Config) -> DbPoolConfig {
     selected.min_connections = 1;
     selected.max_connections = 1;
     selected.warmup_connections = 0;
-    // Every serving path performs startup migrations before starting workers.
+    // The serving path migrates; this pool never stands in for it.
     selected.run_migrations = false;
     selected
 }

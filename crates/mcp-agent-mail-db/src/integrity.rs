@@ -425,8 +425,8 @@ pub fn integrity_details_are_suspect(details: &[String]) -> bool {
 ///
 /// Returns `Some(index_names)` only when at least one row is index-class
 /// damage (`wrong # of entries in index <name>` or `row <N> missing from
-/// index <name>`, or FrankenSQLite's exact index key-order complaint) and
-/// every other row is either the `*** in database ... ***`
+/// index <name>`, or FrankenSQLite's exact complaint about an index's key
+/// order or free list) and every other row is either the `*** in database ... ***`
 /// section header or a benign finding (freelist/sidecar slack, per
 /// [`integrity_details_are_suspect`]'s classes). Any other row — page-level
 /// damage, fragmentation accounting, b-tree errors — disqualifies the fast
@@ -500,10 +500,45 @@ fn index_damage_index_name(detail: &str) -> Option<&str> {
     let franken = trimmed
         .strip_prefix("database disk image is malformed: ")
         .unwrap_or(trimmed);
-    let name = franken
-        .strip_prefix("index `")?
-        .strip_suffix("` entries are out of order for their declared key directions")?;
+    let named = franken.strip_prefix("index `")?;
+    let name = named
+        .strip_suffix("` entries are out of order for their declared key directions")
+        .or_else(|| stale_free_list_index_name(named))?;
     (!name.is_empty() && !name.contains('`') && !name.chars().any(char::is_control)).then_some(name)
+}
+
+/// The name in FrankenSQLite's complete report of an index page whose free
+/// list is invalid, without the leading ``index ` ``.
+///
+/// Releasing many reservations on v0.3.41 could leave such a page: its free
+/// list pointed into its own cells (GH#439). The table and every index entry
+/// are intact, so rebuilding the index is the whole repair.
+///
+/// The page follows the name as `: page 5` or ` root page 5`. The full check
+/// gives the way to it from the root: ` root -> child[3] -> right_child: page 5`.
+fn stale_free_list_index_name(named: &str) -> Option<&str> {
+    fn is_number(text: &str) -> bool {
+        !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    fn is_step(step: &str) -> bool {
+        step == "right_child"
+            || step
+                .strip_prefix("child[")
+                .and_then(|rest| rest.strip_suffix(']'))
+                .is_some_and(is_number)
+    }
+
+    let (place, block) = named.split_once(" freeblocks invalid: invalid freeblock: offset=")?;
+    let (offset, sizes) = block.split_once(" size=")?;
+    let (size, usable_size) = sizes.split_once(" usable_size=")?;
+    let (place, page) = place.rsplit_once("page ")?;
+    let (name, way) = place.split_once('`')?;
+    let is_known_place = matches!(way, ": " | " root " | " root: ")
+        || way
+            .strip_prefix(" root -> ")
+            .and_then(|rest| rest.strip_suffix(": "))
+            .is_some_and(|steps| steps.split(" -> ").all(is_step));
+    (is_known_place && [page, offset, size, usable_size].into_iter().all(is_number)).then_some(name)
 }
 
 /// GH#293: index names when every integrity-check row is a collated-index
@@ -2644,6 +2679,59 @@ mod tests {
             mixed.push("Page 3: b-tree page is malformed".to_string());
             assert!(index_only_corruption_index_names(&mixed).is_none());
             assert_eq!(classify_check_details(&mixed).structural_errors, 1);
+        }
+    }
+
+    #[test]
+    fn index_only_classifier_accepts_a_stale_free_list_on_an_index_page() {
+        // GH#439: the first report is from a mailbox that v0.3.41 damaged.
+        const NAME: &str = "idx_file_reservations_released_expires_id";
+        const BLOCK: &str = "invalid freeblock: offset=2721 size=0 usable_size=4096";
+        for detail in [
+            format!(
+                "database disk image is malformed: index `{NAME}`: page 51 freeblocks invalid: {BLOCK}"
+            ),
+            format!("index `{NAME}` root page 51 freeblocks invalid: {BLOCK}"),
+            // The full check, which decides about the repair.
+            format!(
+                "database disk image is malformed: index `{NAME}` root: page 51 freeblocks invalid: {BLOCK}"
+            ),
+            format!(
+                "index `{NAME}` root -> child[12] -> right_child: page 51 freeblocks invalid: {BLOCK}"
+            ),
+        ] {
+            let details = vec![detail];
+            assert_eq!(
+                index_only_corruption_index_names(&details),
+                Some(vec![NAME.to_string()])
+            );
+            let classification = classify_check_details(&details);
+            assert_eq!(classification.index_errors, 1);
+            assert_eq!(classification.structural_errors, 0);
+        }
+        for detail in [
+            // Damage in the table itself: rebuilding its indexes does not help.
+            format!("table `messages`: page 51 freeblocks invalid: {BLOCK}"),
+            format!("index ``: page 51 freeblocks invalid: {BLOCK}"),
+            format!("index `a`b`: page 51 freeblocks invalid: {BLOCK}"),
+            format!("table `messages` root: page 51 freeblocks invalid: {BLOCK}"),
+            format!("index `idx` root -> cell[3]: page 51 freeblocks invalid: {BLOCK}"),
+            format!("index `idx` root -> child[]: page 51 freeblocks invalid: {BLOCK}"),
+            format!("index `idx`: page x freeblocks invalid: {BLOCK}"),
+            format!("index `idx`: page 51 cell pointers invalid: {BLOCK}"),
+            format!("index `idx`: page 51 freeblocks invalid: {BLOCK}; page 3 is corrupt"),
+            "index `idx`: page 51 freeblocks invalid: freeblock loop at offset 2721".to_string(),
+        ] {
+            let details = vec![detail];
+            assert!(
+                index_only_corruption_index_names(&details).is_none(),
+                "must not authorize REINDEX for {details:?}"
+            );
+            assert_eq!(
+                classify_check_details(&details).structural_errors,
+                1,
+                "{details:?}"
+            );
         }
     }
 

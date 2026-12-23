@@ -30,6 +30,9 @@ const CANCELLATION_POLL: Duration = Duration::from_millis(25);
 /// free. With 2 s here, acknowledgements under 60 agents took up to 24 s.
 pub const SQLITE_WRITER_WAIT: Duration = Duration::from_secs(8);
 
+/// Most turns in a row that may leave a chore to the next, see [`Turn::pass_on`].
+const MAX_PASSED_ON: u32 = 15;
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Resource {
     SqliteWriter,
@@ -49,6 +52,8 @@ struct Line {
     next_ticket: u64,
     holder: Option<u64>,
     waiting: VecDeque<(u64, Thread)>,
+    /// How many holders in a row have passed on their chore.
+    passed_on: u32,
 }
 
 /// One waiting line. A release hands the turn straight to the next waiter, so
@@ -63,6 +68,21 @@ pub struct TurnQueue {
 pub struct Turn {
     queue: Arc<TurnQueue>,
     ticket: u64,
+}
+
+impl Turn {
+    /// Leave a chore that one holder can do for several to the next in line.
+    ///
+    /// `false` means do it now: nobody is waiting, or enough holders in a row
+    /// have left it.
+    pub fn pass_on(&self) -> bool {
+        let mut line = self.queue.line();
+        let pass = !line.waiting.is_empty() && line.passed_on < MAX_PASSED_ON;
+        line.passed_on = if pass { line.passed_on + 1 } else { 0 };
+        // The next holder's chore must find this count.
+        drop(line);
+        pass
+    }
 }
 
 impl Drop for Turn {
@@ -514,6 +534,33 @@ mod tests {
         drop(held);
         let Ok(next) = queue.wait(Place::Back, Duration::ZERO, &live);
         assert!(next.is_some());
+    }
+
+    #[test]
+    fn a_chore_is_passed_on_while_somebody_waits_but_not_forever() {
+        let queue = Arc::new(TurnQueue::default());
+        let Ok(first) = queue.wait(Place::Back, LONG, &live);
+        let first = first.unwrap();
+        assert!(!first.pass_on(), "nobody else could do it");
+
+        let in_line = Arc::clone(&queue);
+        let second = std::thread::spawn(move || {
+            let Ok(turn) = in_line.wait(Place::Back, LONG, &live);
+            turn.unwrap().pass_on()
+        });
+        until("a second member", || queue.waiters() == 1);
+        for round in ["first", "second"] {
+            for passed in 0..MAX_PASSED_ON {
+                assert!(first.pass_on(), "{round} round, passed on {passed} times");
+            }
+            assert!(!first.pass_on(), "{round} round: it is due");
+        }
+        // The count belongs to the line, not to one turn.
+        assert!(first.pass_on());
+        assert_eq!(queue.line().passed_on, 1);
+        drop(first);
+        assert!(!second.join().unwrap(), "the last in line does it");
+        assert_eq!(queue.line().passed_on, 0);
     }
 
     #[test]

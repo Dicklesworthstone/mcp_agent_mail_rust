@@ -381,39 +381,62 @@ pub async fn request_contact(
     model: Option<String>,
     task_description: Option<String>,
 ) -> McpResult<String> {
-    request_contact_with_intro(
+    let ends = resolve_contact_ends(
         ctx,
         project_key,
         from_agent,
         to_agent,
         to_project,
-        reason,
         ttl_seconds,
         register_if_missing,
         program,
         model,
         task_description,
-        ContactIntro::PendingRequest,
     )
-    .await
+    .await?;
+    let link_out = mcp_agent_mail_db::queries::request_contact(
+        ctx.cx(),
+        &ends.pool,
+        ends.project.id.unwrap_or(0),
+        ends.from.id.unwrap_or(0),
+        ends.target_project.id.unwrap_or(0),
+        ends.to.id.unwrap_or(0),
+        reason.as_deref().unwrap_or(""),
+        ends.ttl_seconds,
+    )
+    .await;
+    ends.log_failure(&link_out, "request_contact query failed");
+    let link_row = db_outcome_to_mcp_result(link_out)?;
+
+    // Only send intro mail if the target's policy allows it and the link
+    // awaits a decision: a re-request against a blocked link is silent, and
+    // one against an approval still in force leaves it approved (br-xhfoz),
+    // so there is nothing for the target to act on.
+    if ends.to.contact_policy != "block_all" && link_row.status == "pending" {
+        let (from, to) = (&ends.from.name, &ends.to.name);
+        ends.send_notice(
+            ctx,
+            &format!("Contact request from {from}"),
+            &format!("{from} requests permission to contact {to}."),
+            true,
+            "request_contact intro-message insert failed",
+        )
+        .await?;
+    }
+
+    serde_json::to_string(&ends.link_state(&link_row))
+        .map_err(|e| McpError::internal_error(format!("JSON serialization error: {e}")))
 }
 
-/// How the target learns about a contact request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContactIntro {
-    /// The target must decide: send the ack-required "Contact request from X"
-    /// intro it can act on.
-    PendingRequest,
-    /// The caller approves the link itself right after this call
-    /// (`macro_contact_handshake(auto_accept=true)`) and sends its own
-    /// non-actionable notice once the approval is in place, so no
-    /// pending-looking intro is created here (GH#313).
-    Deferred,
-}
-
-/// [`request_contact`] with an explicit intro policy.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(crate) async fn request_contact_with_intro(
+/// Request contact and approve it on the recipient's behalf
+/// (`macro_contact_handshake(auto_accept=true)`). Only the recipient's own
+/// decision may lift a block, so a blocked link has no response here.
+///
+/// GH#313: the target gets a notice of the approval instead of the
+/// ack-required "Contact request from X" intro, which would look actionable
+/// although the link is already approved.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn request_and_approve_contact(
     ctx: &McpContext,
     project_key: String,
     from_agent: String,
@@ -425,8 +448,74 @@ pub(crate) async fn request_contact_with_intro(
     program: Option<String>,
     model: Option<String>,
     task_description: Option<String>,
-    intro: ContactIntro,
-) -> McpResult<String> {
+) -> McpResult<(ContactLinkState, Option<RespondContactResponse>)> {
+    let ends = resolve_contact_ends(
+        ctx,
+        project_key,
+        from_agent,
+        to_agent,
+        to_project,
+        ttl_seconds,
+        register_if_missing,
+        program,
+        model,
+        task_description,
+    )
+    .await?;
+    // The recipient decides this directed link: act as that identity only if
+    // this session may.
+    crate::session_identity::authorize_actor(ctx, &ends.to, false, "respond to contact requests")?;
+    let contact_out = mcp_agent_mail_db::queries::request_and_approve_contact(
+        ctx.cx(),
+        &ends.pool,
+        ends.project.id.unwrap_or(0),
+        ends.from.id.unwrap_or(0),
+        ends.target_project.id.unwrap_or(0),
+        ends.to.id.unwrap_or(0),
+        reason.as_deref().unwrap_or(""),
+        ends.ttl_seconds,
+    )
+    .await;
+    ends.log_failure(&contact_out, "request_and_approve_contact query failed");
+    let contact = db_outcome_to_mcp_result(contact_out)?;
+    let request = ends.link_state(&contact.requested);
+    if !contact.link.status.eq_ignore_ascii_case("approved") {
+        return Ok((request, None));
+    }
+    ends.send_approved_notice(ctx).await?;
+    let response = RespondContactResponse {
+        from: ends.from.name.clone(),
+        to: ends.to.name.clone(),
+        approved: true,
+        expires_ts: contact.link.expires_ts.map(micros_to_iso),
+        updated: contact.updated,
+    };
+    Ok((request, Some(response)))
+}
+
+/// Both ends of a contact link that one of them asks for, resolved and checked.
+struct ContactEnds {
+    pool: crate::tool_util::WriteDbPool,
+    project: mcp_agent_mail_db::ProjectRow,
+    from: mcp_agent_mail_db::AgentRow,
+    target_project: mcp_agent_mail_db::ProjectRow,
+    to: mcp_agent_mail_db::AgentRow,
+    ttl_seconds: i64,
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+async fn resolve_contact_ends(
+    ctx: &McpContext,
+    project_key: String,
+    from_agent: String,
+    to_agent: String,
+    to_project: Option<String>,
+    ttl_seconds: Option<i64>,
+    register_if_missing: Option<bool>,
+    program: Option<String>,
+    model: Option<String>,
+    task_description: Option<String>,
+) -> McpResult<ContactEnds> {
     let register_if_missing = register_if_missing.unwrap_or(true);
 
     // A caller that explicitly forbids implicit registration needs a typed
@@ -485,8 +574,6 @@ pub(crate) async fn request_contact_with_intro(
     require_active_contact_participant(&from_row, "requester")?;
     require_active_contact_participant(&to_row, "target")?;
     require_distinct_contact_participants(&from_row, &to_row, &project.human_key)?;
-    let from_agent_name = from_row.name.clone();
-    let target_agent_name = to_row.name.clone();
 
     // Clamp caller-supplied TTL to [60s, 1 year], matching file_reservation_paths,
     // acquire_build_slot, macro_file_reservation_cycle, and macro_contact_handshake.
@@ -504,67 +591,99 @@ pub(crate) async fn request_contact_with_intro(
         }
         _ => 604_800, // 7 days default
     };
-    let link_out = mcp_agent_mail_db::queries::request_contact(
-        ctx.cx(),
-        &pool,
-        project_id,
-        from_row.id.unwrap_or(0),
-        target_project_id,
-        to_row.id.unwrap_or(0),
-        reason.as_deref().unwrap_or(""),
-        ttl,
-    )
-    .await;
-    if let Outcome::Err(ref err) = link_out {
-        tracing::error!(
-            from_agent = %from_agent_name,
-            from_project_id = project_id,
-            to_agent = %target_agent_name,
-            to_project_id = target_project_id,
-            error = %err,
-            "request_contact query failed"
-        );
+    Ok(ContactEnds {
+        pool,
+        project,
+        from: from_row,
+        target_project: target_project_row,
+        to: to_row,
+        ttl_seconds: ttl,
+    })
+}
+
+impl ContactEnds {
+    fn log_failure<T>(&self, outcome: &Outcome<T, mcp_agent_mail_db::DbError>, label: &str) {
+        if let Outcome::Err(err) = outcome {
+            tracing::error!(
+                from_agent = %self.from.name,
+                from_project_id = self.from.project_id,
+                to_agent = %self.to.name,
+                to_project_id = self.to.project_id,
+                error = %err,
+                "{label}"
+            );
+        }
     }
-    let link_row = db_outcome_to_mcp_result(link_out)?;
 
-    // Only send intro mail if the target's policy allows it and the link
-    // awaits a decision: a re-request against a blocked link is silent, and
-    // one against an approval still in force leaves it approved (br-xhfoz),
-    // so there is nothing for the target to act on.
-    let should_send_intro = intro == ContactIntro::PendingRequest
-        && to_row.contact_policy != "block_all"
-        && link_row.status == "pending";
+    fn link_state(&self, link: &mcp_agent_mail_db::AgentLinkRow) -> ContactLinkState {
+        ContactLinkState {
+            from: self.from.name.clone(),
+            from_project: self.project.human_key.clone(),
+            to: self.to.name.clone(),
+            to_project: self.target_project.human_key.clone(),
+            status: link.status.clone(),
+            expires_ts: link.expires_ts.map(micros_to_iso),
+        }
+    }
 
-    if should_send_intro {
-        let subject = format!("Contact request from {from_agent_name}");
-        let body_md =
-            format!("{from_agent_name} requests permission to contact {target_agent_name}.");
+    async fn send_notice(
+        &self,
+        ctx: &McpContext,
+        subject: &str,
+        body_md: &str,
+        ack_required: bool,
+        failure_label: &'static str,
+    ) -> McpResult<()> {
         send_contact_notice(
             ctx,
-            &pool,
-            &from_row,
-            &to_row,
-            &project,
-            &target_project_row,
-            &subject,
-            &body_md,
-            true,
-            "request_contact intro-message insert failed",
+            &self.pool,
+            &self.from,
+            &self.to,
+            &self.project,
+            &self.target_project,
+            subject,
+            body_md,
+            ack_required,
+            failure_label,
         )
-        .await?;
+        .await
     }
 
-    let response = ContactLinkState {
-        from: from_agent_name,
-        from_project: project.human_key,
-        to: target_agent_name,
-        to_project: target_project_row.human_key,
-        status: link_row.status,
-        expires_ts: link_row.expires_ts.map(micros_to_iso),
-    };
-
-    serde_json::to_string(&response)
-        .map_err(|e| McpError::internal_error(format!("JSON serialization error: {e}")))
+    /// Tell the target that a request was approved on the requester's behalf,
+    /// naming the exact approved link tuple.
+    ///
+    /// GH#313: the ack-required "Contact request from X" intro looked pending
+    /// after the link was already approved, and answering it with the
+    /// requester's home project instead of the approved tuple returned
+    /// `NOT_FOUND`. The notice is informational (`ack_required=false`) and
+    /// spells out the tuple so a client can revoke the link without inferring
+    /// projects from reply routing.
+    async fn send_approved_notice(&self, ctx: &McpContext) -> McpResult<()> {
+        // Mirror the pending intro: a target that accepts no mail gets none.
+        if self.to.contact_policy == "block_all" {
+            return Ok(());
+        }
+        let from = &self.from.name;
+        let to = &self.to.name;
+        let from_project = &self.project.human_key;
+        let to_project = &self.target_project.human_key;
+        let subject = format!("Contact approved: {from} -> {to}");
+        let body_md = format!(
+            "{from} requested permission to contact {to}; the request was approved on {from}'s \
+             behalf (auto_accept), so no action is required.\n\n\
+             Approved link: {from} (project {from_project}) -> {to} (project {to_project}).\n\n\
+             To revoke it, call respond_contact(project_key='{to_project}', to_agent='{to}', \
+             from_agent='{from}', from_project='{from_project}', accept=false)."
+        );
+        self.send_notice(
+            ctx,
+            &subject,
+            &body_md,
+            false,
+            "contact approved notice insert failed",
+        )
+        .await
+    }
 }
 
 /// Persist, index, and archive a system notice from `from_row` to `to_row`
@@ -649,74 +768,6 @@ async fn send_contact_notice(
     Ok(())
 }
 
-/// Tell the target that a request was approved on the requester's behalf
-/// (`macro_contact_handshake(auto_accept=true)`), naming the exact approved
-/// link tuple.
-///
-/// GH#313: the ack-required "Contact request from X" intro looked pending
-/// after the link was already approved, and answering it with the requester's
-/// home project instead of the approved tuple returned `NOT_FOUND`. The notice
-/// is informational (`ack_required=false`) and spells out the tuple so a
-/// client can revoke the link without inferring projects from reply routing.
-pub(crate) async fn send_contact_approved_notice(
-    ctx: &McpContext,
-    source_project_key: &str,
-    from_agent: &str,
-    target_project_key: &str,
-    target_agent: &str,
-) -> McpResult<()> {
-    let pool = get_db_pool_for_request(ctx)?;
-    let source_project = resolve_project(ctx, &pool, source_project_key).await?;
-    let target_project = resolve_project(ctx, &pool, target_project_key).await?;
-    let from_row = resolve_agent(
-        ctx,
-        &pool,
-        source_project.id.unwrap_or(0),
-        from_agent,
-        &source_project.slug,
-        &source_project.human_key,
-    )
-    .await?;
-    let to_row = resolve_agent(
-        ctx,
-        &pool,
-        target_project.id.unwrap_or(0),
-        target_agent,
-        &target_project.slug,
-        &target_project.human_key,
-    )
-    .await?;
-    // Mirror the pending intro: a target that accepts no mail gets none.
-    if to_row.contact_policy == "block_all" {
-        return Ok(());
-    }
-    let from = &from_row.name;
-    let to = &to_row.name;
-    let from_project = &source_project.human_key;
-    let to_project = &target_project.human_key;
-    let subject = format!("Contact approved: {from} -> {to}");
-    let body_md = format!(
-        "{from} requested permission to contact {to}; the request was approved on {from}'s \
-         behalf (auto_accept), so no action is required.\n\n\
-         Approved link: {from} (project {from_project}) -> {to} (project {to_project}).\n\n\
-         To revoke it, call respond_contact(project_key='{to_project}', to_agent='{to}', \
-         from_agent='{from}', from_project='{from_project}', accept=false)."
-    );
-    send_contact_notice(
-        ctx,
-        &pool,
-        &from_row,
-        &to_row,
-        &source_project,
-        &target_project,
-        &subject,
-        &body_md,
-        false,
-        "contact approved notice insert failed",
-    )
-    .await
-}
-
 /// Approve or deny a contact request.
 ///
 /// # Parameters
@@ -729,6 +780,7 @@ pub(crate) async fn send_contact_approved_notice(
 ///
 /// # Conformance
 /// Python-parity.
+#[allow(clippy::too_many_lines)]
 #[tool(description = "Approve or deny a contact request.")]
 pub async fn respond_contact(
     ctx: &McpContext,
@@ -739,60 +791,6 @@ pub async fn respond_contact(
     accept: bool,
     ttl_seconds: Option<i64>,
 ) -> McpResult<String> {
-    respond_contact_with_mode(
-        ctx,
-        project_key,
-        to_agent,
-        from_agent,
-        from_project,
-        ContactResponseMode::Explicit { accept },
-        ttl_seconds,
-    )
-    .await
-}
-
-/// The handshake has already requested contact, but only the recipient's
-/// explicit decision may lift a block committed before automatic approval.
-pub(crate) async fn approve_contact_unless_blocked(
-    ctx: &McpContext,
-    project_key: String,
-    to_agent: String,
-    from_agent: String,
-    from_project: Option<String>,
-    ttl_seconds: Option<i64>,
-) -> McpResult<String> {
-    respond_contact_with_mode(
-        ctx,
-        project_key,
-        to_agent,
-        from_agent,
-        from_project,
-        ContactResponseMode::Automatic,
-        ttl_seconds,
-    )
-    .await
-}
-
-#[derive(Clone, Copy)]
-enum ContactResponseMode {
-    Explicit { accept: bool },
-    Automatic,
-}
-
-#[allow(clippy::too_many_lines)]
-async fn respond_contact_with_mode(
-    ctx: &McpContext,
-    project_key: String,
-    to_agent: String,
-    from_agent: String,
-    from_project: Option<String>,
-    mode: ContactResponseMode,
-    ttl_seconds: Option<i64>,
-) -> McpResult<String> {
-    let accept = match mode {
-        ContactResponseMode::Explicit { accept } => accept,
-        ContactResponseMode::Automatic => true,
-    };
     // Normalize names
     let to_agent = mcp_agent_mail_core::models::normalize_agent_name(&to_agent).unwrap_or(to_agent);
     let from_agent =
@@ -849,33 +847,17 @@ async fn respond_contact_with_mode(
         }
         _ => 2_592_000, // 30 days default
     };
-    let respond_out = match mode {
-        ContactResponseMode::Explicit { accept } => {
-            mcp_agent_mail_db::queries::respond_contact(
-                ctx.cx(),
-                &pool,
-                source_project_id,
-                from_row.id.unwrap_or(0),
-                project_id,
-                to_row.id.unwrap_or(0),
-                accept,
-                ttl,
-            )
-            .await
-        }
-        ContactResponseMode::Automatic => {
-            mcp_agent_mail_db::queries::approve_contact_unless_blocked(
-                ctx.cx(),
-                &pool,
-                source_project_id,
-                from_row.id.unwrap_or(0),
-                project_id,
-                to_row.id.unwrap_or(0),
-                ttl,
-            )
-            .await
-        }
-    };
+    let respond_out = mcp_agent_mail_db::queries::respond_contact(
+        ctx.cx(),
+        &pool,
+        source_project_id,
+        from_row.id.unwrap_or(0),
+        project_id,
+        to_row.id.unwrap_or(0),
+        accept,
+        ttl,
+    )
+    .await;
     if let Outcome::Err(ref err) = respond_out {
         tracing::error!(
             from_agent = %from_agent,

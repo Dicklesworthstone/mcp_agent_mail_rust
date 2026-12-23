@@ -24,12 +24,20 @@ pub enum SqliteInitGateClaim {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SqliteInitGateState {
     NotStarted,
-    Running,
-    Done,
+    Running {
+        migrates: bool,
+    },
+    /// Without migrations the file is open, but neither brought to this
+    /// version's schema nor bound to its archive checkpoint.
+    Done {
+        migrated: bool,
+    },
 }
 
 pub struct SqliteInitGate {
     state: Mutex<SqliteInitGateState>,
+    /// Why the last initializer that runs migrations failed.
+    failure: Mutex<Option<String>>,
     cv: Condvar,
     #[cfg(test)]
     waiters: std::sync::atomic::AtomicUsize,
@@ -39,6 +47,7 @@ impl SqliteInitGate {
     pub(crate) const fn new() -> Self {
         Self {
             state: Mutex::new(SqliteInitGateState::NotStarted),
+            failure: Mutex::new(None),
             cv: Condvar::new(),
             #[cfg(test)]
             waiters: std::sync::atomic::AtomicUsize::new(0),
@@ -47,6 +56,9 @@ impl SqliteInitGate {
 
     /// Claim initialization, or wait within one budget while the caller lives.
     ///
+    /// A caller that `migrates` is not served by an initializer that did not:
+    /// it claims the finished gate again and does the rest of the work.
+    ///
     /// The callback runs outside the state mutex before each claim/readiness
     /// check and after at most one bounded condvar wait. An error or panic
     /// leaves a foreign initializer untouched. No callback runs after claiming
@@ -54,6 +66,7 @@ impl SqliteInitGate {
     /// before performing further fallible work or cancellation checks.
     pub(crate) fn claim_or_wait_with<E>(
         &self,
+        migrates: bool,
         budget: Duration,
         mut check_live: impl FnMut() -> Result<(), E>,
     ) -> Result<SqliteInitGateClaim, E> {
@@ -62,12 +75,14 @@ impl SqliteInitGate {
             check_live()?;
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             match *state {
-                SqliteInitGateState::Done => return Ok(SqliteInitGateClaim::Ready),
-                SqliteInitGateState::NotStarted => {
-                    *state = SqliteInitGateState::Running;
+                SqliteInitGateState::Done { migrated } if migrated || !migrates => {
+                    return Ok(SqliteInitGateClaim::Ready);
+                }
+                SqliteInitGateState::NotStarted | SqliteInitGateState::Done { .. } => {
+                    *state = SqliteInitGateState::Running { migrates };
                     return Ok(SqliteInitGateClaim::Initialize);
                 }
-                SqliteInitGateState::Running => {
+                SqliteInitGateState::Running { .. } => {
                     let remaining = deadline.saturating_duration_since(Instant::now());
                     if remaining.is_zero() {
                         return Ok(SqliteInitGateClaim::TimedOut);
@@ -92,13 +107,29 @@ impl SqliteInitGate {
     /// Publish the initializer's outcome and wake every bounded waiter.
     pub(crate) fn complete(&self, success: bool) {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let migrated = *state == SqliteInitGateState::Running { migrates: true };
+        if success && migrated {
+            *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
         *state = if success {
-            SqliteInitGateState::Done
+            SqliteInitGateState::Done { migrated }
         } else {
             SqliteInitGateState::NotStarted
         };
         drop(state);
         self.cv.notify_all();
+    }
+
+    /// Keep the reason of a failed initializer that runs migrations, for health.
+    pub(crate) fn record_failure(&self, error: String) {
+        *self.failure.lock().unwrap_or_else(PoisonError::into_inner) = Some(error);
+    }
+
+    pub(crate) fn failure(&self) -> Option<String> {
+        self.failure
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     #[cfg(test)]
@@ -110,7 +141,7 @@ impl SqliteInitGate {
     // same implementation without adding an uncancellable production caller.
     #[cfg(test)]
     pub(crate) fn claim_or_wait(&self, budget: Duration) -> SqliteInitGateClaim {
-        match self.claim_or_wait_with(budget, || Ok::<(), std::convert::Infallible>(())) {
+        match self.claim_or_wait_with(true, budget, || Ok::<(), std::convert::Infallible>(())) {
             Ok(claim) => claim,
             Err(never) => match never {},
         }
@@ -161,6 +192,47 @@ mod tests {
             gate.claim_or_wait(Duration::ZERO),
             SqliteInitGateClaim::Ready
         ));
+    }
+
+    #[test]
+    fn finishing_without_migrations_is_ready_only_for_openers_without_them() {
+        let gate = SqliteInitGate::new();
+        let claim = |migrates| {
+            gate.claim_or_wait_with(migrates, Duration::ZERO, || Ok::<(), ()>(()))
+                .unwrap()
+        };
+        assert_eq!(claim(true), SqliteInitGateClaim::Initialize);
+        gate.record_failure("planted failure".to_string());
+        gate.complete(false);
+
+        assert_eq!(claim(false), SqliteInitGateClaim::Initialize);
+        assert_eq!(
+            claim(true),
+            SqliteInitGateClaim::TimedOut,
+            "one initializer at a time"
+        );
+        gate.complete(true);
+        assert_eq!(claim(false), SqliteInitGateClaim::Ready);
+        assert_eq!(
+            gate.failure().as_deref(),
+            Some("planted failure"),
+            "the failed start is still open"
+        );
+
+        assert_eq!(
+            claim(true),
+            SqliteInitGateClaim::Initialize,
+            "the migrations are still to be run"
+        );
+        gate.complete(true);
+        assert_eq!(gate.failure(), None);
+        for migrates in [true, false] {
+            assert_eq!(
+                claim(migrates),
+                SqliteInitGateClaim::Ready,
+                "a migrated mailbox serves everyone"
+            );
+        }
     }
 
     #[test]
@@ -221,7 +293,7 @@ mod tests {
         let (done_tx, done_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
             let mut checks = 0;
-            let result = worker_gate.claim_or_wait_with(Duration::from_secs(30), || {
+            let result = worker_gate.claim_or_wait_with(true, Duration::from_secs(30), || {
                 assert!(
                     worker_gate.state.try_lock().is_ok(),
                     "liveness holds the gate mutex"
@@ -241,7 +313,8 @@ mod tests {
         let parked = parked_rx.recv_timeout(Duration::from_secs(2));
         cancelled.store(true, Ordering::Release);
         let completed = done_rx.recv_timeout(Duration::from_secs(2));
-        let owner_retained = *gate.state.lock().unwrap() == SqliteInitGateState::Running;
+        let owner_retained =
+            *gate.state.lock().unwrap() == SqliteInitGateState::Running { migrates: true };
         let waiters = gate.waiter_count();
         drop(owner);
         worker.join().expect("cancelled initialization waiter");
@@ -259,7 +332,7 @@ mod tests {
     fn cancellation_before_claim_never_owns_or_reopens_the_gate() {
         let gate = SqliteInitGate::new();
         assert_eq!(
-            gate.claim_or_wait_with(Duration::ZERO, || Err("cancelled")),
+            gate.claim_or_wait_with(true, Duration::ZERO, || Err("cancelled")),
             Err("cancelled")
         );
         assert_eq!(
@@ -268,7 +341,7 @@ mod tests {
         );
         gate.complete(true);
         assert_eq!(
-            gate.claim_or_wait_with(Duration::ZERO, || Err("cancelled")),
+            gate.claim_or_wait_with(true, Duration::ZERO, || Err("cancelled")),
             Err("cancelled")
         );
         assert_eq!(
@@ -287,7 +360,7 @@ mod tests {
         for panic_at in [1, 2] {
             let mut checks = 0;
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                gate.claim_or_wait_with(Duration::from_secs(5), || {
+                gate.claim_or_wait_with(true, Duration::from_secs(5), || {
                     assert!(
                         gate.state.try_lock().is_ok(),
                         "liveness holds the gate mutex"
@@ -299,7 +372,7 @@ mod tests {
             }));
             assert!(result.is_err());
             assert!(!gate.state.is_poisoned());
-            assert!(*gate.state.lock().unwrap() == SqliteInitGateState::Running);
+            assert!(*gate.state.lock().unwrap() == SqliteInitGateState::Running { migrates: true });
             assert_eq!(gate.waiter_count(), 0);
         }
         gate.complete(true);
@@ -320,7 +393,7 @@ mod tests {
         let (checking_tx, checking_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let worker = std::thread::spawn(move || {
-            worker_gate.claim_or_wait_with(Duration::from_secs(5), || {
+            worker_gate.claim_or_wait_with(true, Duration::from_secs(5), || {
                 checking_tx.send(()).unwrap();
                 release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
                 Err("cancelled at completion")
@@ -357,7 +430,7 @@ mod tests {
         });
         let started = Instant::now();
         let mut checks = 0;
-        let result = gate.claim_or_wait_with(Duration::from_millis(60), || {
+        let result = gate.claim_or_wait_with(true, Duration::from_millis(60), || {
             checks += 1;
             Ok::<(), ()>(())
         });
@@ -371,7 +444,7 @@ mod tests {
             elapsed < Duration::from_secs(1),
             "notifications reset the original budget"
         );
-        assert!(*gate.state.lock().unwrap() == SqliteInitGateState::Running);
+        assert!(*gate.state.lock().unwrap() == SqliteInitGateState::Running { migrates: true });
         assert_eq!(gate.waiter_count(), 0);
         gate.complete(false);
     }

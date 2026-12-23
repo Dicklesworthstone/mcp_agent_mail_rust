@@ -177,6 +177,16 @@ pub fn atc_tick_report(now_micros: i64) -> Option<AtcTickReport> {
     admit_report(&epoch, report, now_micros)
 }
 
+/// Let a notice that the operator's switch stopped in the queue be proposed again.
+#[allow(clippy::redundant_pub_crate)]
+pub(crate) fn withdraw_stopped_notification(effect: &AtcEffectPlan) {
+    delivery_state()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .admission
+        .withdraw(&effect.semantics.cooldown_key);
+}
+
 fn admit_report(epoch: &Arc<()>, report: AtcTickReport, now_micros: i64) -> Option<AtcTickReport> {
     admit_report_with_activity(epoch, report, now_micros, engine::atc_agent_last_activity)
 }
@@ -213,6 +223,7 @@ fn admit_report_with_activity(
                 .or_insert_with(|| last_activity(&effect.agent));
         }
     }
+    let stopped = engine::atc_kill_switch_active();
     // Match reset's hydration -> delivery order. Keep population authority
     // stable from revalidation through admission; a refresh alone can revoke
     // targets even when no newer tick has reached the delivery boundary.
@@ -239,6 +250,9 @@ fn admit_report_with_activity(
     }
     let before = state.admission.stats();
     state.admission.begin_tick(now_micros);
+    if stopped {
+        state.admission.hold_tick();
+    }
     let generated = report.effects.len();
     {
         let DeliveryState {
@@ -1219,6 +1233,62 @@ mod admission_boundary_tests {
         assert_eq!(admission.stats().deferred, 1);
         assert!(cursor.is_none());
         reset_global_atc_state_for_test(&config);
+    }
+
+    #[test]
+    fn a_notice_stopped_by_the_operator_is_admitted_again_when_atc_may_act() {
+        let _guard = GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mailbox = tempfile::tempdir().expect("private mailbox");
+        reset_global_atc_state_for_test(&mcp_agent_mail_core::Config {
+            storage_root: mailbox.path().to_path_buf(),
+            ..enabled_config()
+        });
+        let epoch = capture_delivery_epoch().unwrap();
+        let propose = |now: i64| {
+            let mut report = staged_report(now);
+            let notice = &mut report.effects[0];
+            notice.kind = "send_advisory".into();
+            notice.message = Some("resolve conflict".into());
+            notice.semantics.family = "deadlock_remediation".into();
+            notice.semantics.cooldown_key = "deadlock_remediation:project:BlueFox".into();
+            notice.semantics.cooldown_micros = 300_000_000;
+            notice.semantics.high_risk_intervention = false;
+            report.actions = vec![AtcTickAction::SendAdvisory {
+                agent: "BlueFox".into(),
+                message: "resolve conflict".into(),
+            }];
+            admit_report(&epoch, report, now)
+                .expect("current report")
+                .effects
+        };
+        let queued = propose(200_000_000);
+        assert_eq!(queued.len(), 1);
+        assert!(
+            propose(201_000_000).is_empty(),
+            "an admitted notice rests for its cooldown"
+        );
+
+        // The switch catches the notice in the executor's queue. Later rounds
+        // find the switch on.
+        engine::activate_kill_switch("test").expect("throw the switch");
+        withdraw_stopped_notification(&queued[0]);
+        for now in [202_000_000, 203_000_000] {
+            assert!(propose(now).is_empty(), "nothing is admitted while stopped");
+        }
+        let stats = atc_delivery_stats();
+        assert_eq!((stats.admitted, stats.duplicate, stats.deferred), (1, 1, 2));
+        assert_eq!(stats.tracked_keys, 0, "waiting spends no cooldown");
+
+        engine::deactivate_kill_switch().expect("take the switch away");
+        assert_eq!(
+            propose(204_000_000).len(),
+            1,
+            "the notice goes out with the first round that may act"
+        );
+        assert!(propose(205_000_000).is_empty(), "and goes out once");
+        reset_global_atc_state_for_test(&enabled_config());
     }
 
     #[test]

@@ -72333,13 +72333,10 @@ startup_timeout_sec = 42
         );
     }
 
-    /// br-mdfpz: seed a real-schema mailbox DB whose archive identity matches
-    /// (so archive drift is not authoritative), then corrupt ONLY the
-    /// `idx_agents_project_name` index b-tree by flipping one payload byte in
-    /// an index cell — the table b-trees stay intact, `foreign_key_check`
-    /// stays clean, and a full `integrity_check` reports only
-    /// index-class rows (`row N missing from index ...`).
-    fn seed_index_only_corrupt_mailbox(db_path: &Path) {
+    /// A real-schema mailbox DB with 50 agents whose archive identity matches
+    /// (so archive drift is not authoritative). `damage` gets the only page of
+    /// `idx_agents_project_name`; the table b-trees stay intact.
+    fn seed_mailbox_with_damaged_name_index(db_path: &Path, damage: impl FnOnce(&mut [u8])) {
         let db_path_text = db_path.display().to_string();
         init_schema_sqlite_canonical(&db_path_text).expect("init schema");
         {
@@ -72386,18 +72383,39 @@ startup_timeout_sec = 42
             usize::from(raw_page_size)
         };
         let page_start = (root_page - 1) * page_size;
-        let page = &bytes[page_start..page_start + page_size];
-        let needle = b"ReindexAgent";
-        let hit = page
-            .windows(needle.len())
-            .skip(16)
-            .position(|window| window == needle)
-            .expect("index page must contain an agent-name key")
-            + 16;
-        // Flip one key byte inside the index cell: the table row's key no
-        // longer matches its index entry, and nothing else in the file changes.
-        bytes[page_start + hit + 7] ^= 0x01;
+        damage(&mut bytes[page_start..page_start + page_size]);
         std::fs::write(db_path, &bytes).expect("write corrupted index page");
+    }
+
+    /// br-mdfpz: one flipped payload byte in an index cell. `foreign_key_check`
+    /// stays clean, and a full `integrity_check` reports only index-class rows
+    /// (`row N missing from index ...`).
+    fn seed_index_only_corrupt_mailbox(db_path: &Path) {
+        seed_mailbox_with_damaged_name_index(db_path, |page| {
+            let needle = b"ReindexAgent";
+            let hit = page
+                .windows(needle.len())
+                .skip(16)
+                .position(|window| window == needle)
+                .expect("index page must contain an agent-name key")
+                + 16;
+            // Flip one key byte inside the index cell: the table row's key no
+            // longer matches its index entry, and nothing else in the file changes.
+            page[hit + 7] ^= 0x01;
+        });
+    }
+
+    /// GH#439: the page's free list starts below its cells. Only the engine
+    /// that owns the mailbox names the index in its report.
+    fn seed_stale_index_free_list_mailbox(db_path: &Path) {
+        seed_mailbox_with_damaged_name_index(db_path, |page| {
+            let first_cell = u16::from_be_bytes([page[5], page[6]]);
+            page[1..3].copy_from_slice(&(first_cell - 4).to_be_bytes());
+        });
+        let owner = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
+            .expect("admit the damaged fixture through FrankenSQLite");
+        mcp_agent_mail_db::close_db_conn(owner, "settle stale free-list fixture");
+        assert!(sqlite_family_is_franken_admitted(db_path));
     }
 
     #[test]
@@ -72522,6 +72540,51 @@ startup_timeout_sec = 42
             !backups.is_empty(),
             "REINDEX fast path must capture a pre-reindex backup"
         );
+    }
+
+    #[test]
+    fn doctor_repair_rebuilds_a_damaged_index_and_keeps_rows_the_archive_lacks() {
+        let _guard = stdio_capture_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().expect("tempdir");
+        seed_archive_mailbox_project(dir.path());
+        let db_path = dir.path().join("storage.sqlite3");
+        let db_url = format!("sqlite:///{}", db_path.display());
+        let backup_dir = dir.path().join("backups");
+        // The archive knows none of its 50 agents.
+        seed_stale_index_free_list_mailbox(&db_path);
+        let damaged = sqlite_family_bytes_for_cli_open_test(&db_path);
+
+        let repair = |dry_run| {
+            let capture = ftui_runtime::StdioCapture::install().expect("capture");
+            handle_doctor_repair_with(&db_url, dir.path(), &backup_dir, dry_run, true)
+                .expect("repair");
+            capture.drain_to_string()
+        };
+        let plan = repair(true);
+        assert!(
+            plan.contains("Would rebuild damaged indexes in place"),
+            "{plan}"
+        );
+        assert!(!plan.contains("archive reconstruction"), "{plan}");
+        assert_eq!(sqlite_family_bytes_for_cli_open_test(&db_path), damaged);
+
+        let output = repair(false);
+        assert!(
+            output.contains("Rebuilt damaged indexes in place"),
+            "{output}"
+        );
+        assert!(!output.contains("archive reconstruction"), "{output}");
+        let conn = open_db_sync_with_database_url(&db_url).expect("reopen repaired db");
+        let rows = conn
+            .query_sync(
+                "SELECT COUNT(*) AS c FROM agents INDEXED BY idx_agents_project_name \
+                 WHERE project_id = 1",
+                &[],
+            )
+            .expect("count agents through the rebuilt index");
+        assert_eq!(rows[0].get_named::<i64>("c").expect("count"), 50);
     }
 
     #[test]
@@ -87161,6 +87224,8 @@ startup_timeout_sec = 42
             "2026-03-22T00:00:00Z",
             "archive-only inbox body",
         );
+        let generation = || std::fs::read(storage_root.join("recovery-state/active.json")).ok();
+        let generation_before = generation();
 
         let capture = ftui_runtime::StdioCapture::install().expect("install stdio capture");
         let result = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
@@ -87201,6 +87266,11 @@ startup_timeout_sec = 42
             sqlite_message_count(&db_path),
             0,
             "local mail inbox should not mutate the live sqlite index"
+        );
+        assert_eq!(
+            generation(),
+            generation_before,
+            "reading a rebuilt copy must not retire the live database"
         );
     }
 
@@ -100074,7 +100144,7 @@ fn handle_doctor_repair_with_options(
     // reports the same plan a real run would take.
     let original_db_path = reconstruct_db_path.clone();
     let mut database_url = database_url.to_string();
-    let _dry_run_probe_dir: Option<tempfile::TempDir> = if dry_run
+    let dry_run_probe_dir: Option<tempfile::TempDir> = if dry_run
         && reconstruct_db_path.as_os_str() != ":memory:"
         && reconstruct_db_path.exists()
     {
@@ -100159,6 +100229,35 @@ fn handle_doctor_repair_with_options(
         )?
     {
         ftui_runtime::ftui_println!("  Forensics: {}", bundle_dir.display());
+    }
+
+    // Rebuilding a damaged index loses nothing, while the archive can lag the
+    // database, so this comes before any reconstruction, as it does when a
+    // server starts (br-mdfpz). A dry run rebuilds its private copy.
+    if dry_run_probe_dir.is_some()
+        && sqlite_family_is_franken_admitted(&original_db_path)
+        && let Ok(conn) =
+            mcp_agent_mail_db::DbConn::open_file(reconstruct_db_path.display().to_string())
+    {
+        // The two engines describe the same damage differently, and namespace
+        // files decide which one is asked. Opening the copy gives it its own,
+        // so the plan comes from the engine that a real run would ask.
+        mcp_agent_mail_db::close_db_conn(conn, "doctor repair dry-run probe admission");
+    }
+    let reindex_backup_dir = dry_run_probe_dir.as_ref().map_or_else(
+        || backup_dir.to_path_buf(),
+        |probe_dir| probe_dir.path().join("backups"),
+    );
+    if let Some(summary) =
+        doctor_attempt_index_only_reindex(&reconstruct_db_path, &reindex_backup_dir)
+    {
+        if dry_run {
+            // The rest names a backup of the private copy.
+            let plan = summary.split(';').next().unwrap_or_default();
+            ftui_runtime::ftui_println!("  Would rebuild damaged indexes in place: {plan}");
+        } else {
+            ftui_runtime::ftui_println!("  Rebuilt damaged indexes in place: {summary}");
+        }
     }
 
     let archive_projects_dir = storage_root.join("projects");

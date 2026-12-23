@@ -836,81 +836,56 @@ pub async fn macro_contact_handshake(
     };
 
     // NOTE: Removed manual same-project fast path that bypassed side effects.
-    // We now always delegate to request_contact/respond_contact to ensure
-    // consistent behavior, normalization, and archive writes.
-    //
-    // GH#313: when this macro approves the request itself, the target must
-    // not receive the ack-required "Contact request from X" intro — it would
-    // look actionable after the link is already approved. The pending intro
-    // is deferred and replaced by a non-actionable approval notice below.
-    let intro = if should_auto_accept {
-        crate::contacts::ContactIntro::Deferred
+    // We now always delegate to the contact tools to ensure consistent
+    // behavior, normalization, and archive writes.
+    let target_project_arg = target_resolution
+        .explicit_project
+        .then_some(target_project_key.clone());
+    let (request_val, response_val) = if should_auto_accept {
+        #[cfg(test)]
+        contact_handshake_tests::pause_before_approval(&source_project_key);
+        let (request, response) = crate::contacts::request_and_approve_contact(
+            ctx,
+            source_project_key.clone(),
+            from_agent.clone(),
+            target_agent_name.clone(),
+            target_project_arg,
+            reason.clone(),
+            Some(ttl),
+            register_if_missing,
+            program.clone(),
+            model.clone(),
+            task_description.clone(),
+        )
+        .await?;
+        let value = serde_json::to_value(request)
+            .and_then(|request| Ok((request, response.map(serde_json::to_value).transpose()?)));
+        value.map_err(|e| McpError::internal_error(format!("JSON serialization error: {e}")))?
     } else {
-        crate::contacts::ContactIntro::PendingRequest
+        let request_json = crate::contacts::request_contact(
+            ctx,
+            source_project_key.clone(),
+            from_agent.clone(),
+            target_agent_name.clone(),
+            target_project_arg,
+            reason.clone(),
+            Some(ttl),
+            register_if_missing,
+            program.clone(),
+            model.clone(),
+            task_description.clone(),
+        )
+        .await?;
+        (parse_json(request_json, "request")?, None)
     };
-    let request_json = crate::contacts::request_contact_with_intro(
-        ctx,
-        source_project_key.clone(),
-        from_agent.clone(),
-        target_agent_name.clone(),
-        target_resolution
-            .explicit_project
-            .then_some(target_project_key.clone()),
-        reason.clone(),
-        Some(ttl),
-        register_if_missing,
-        program.clone(),
-        model.clone(),
-        task_description.clone(),
-        intro,
-    )
-    .await?;
-    let request_val: Value = parse_json(request_json, "request")?;
-    #[cfg(test)]
-    contact_handshake_tests::pause_after_request(&source_project_key);
-    // `request_contact` leaves a blocked link blocked. auto_accept approves a
-    // request on the target's behalf; it must not turn the target's explicit
-    // block back into an approval (that would let the blocked requester
-    // deliver into the target's project, GH#335 review).
-    let mut link_blocked = request_val
+    // A request leaves a blocked link blocked. auto_accept approves a request
+    // on the target's behalf; it must not turn the target's explicit block back
+    // into an approval (that would let the blocked requester deliver into the
+    // target's project, GH#335 review).
+    let link_blocked = request_val
         .get("status")
         .and_then(Value::as_str)
         .is_some_and(|status| status.eq_ignore_ascii_case("blocked"));
-
-    let response_val = if should_auto_accept && !link_blocked {
-        let respond_json = crate::contacts::approve_contact_unless_blocked(
-            ctx,
-            target_project_key.clone(),
-            target_agent_name.clone(),
-            from_agent.clone(),
-            if is_cross_project {
-                Some(source_project_key.clone())
-            } else {
-                None
-            },
-            Some(ttl),
-        )
-        .await?;
-        let response_val: Value = parse_json(respond_json, "response")?;
-        if response_val.get("approved").and_then(Value::as_bool) == Some(true) {
-            crate::contacts::send_contact_approved_notice(
-                ctx,
-                &source_project_key,
-                &from_agent,
-                &target_project_key,
-                &target_agent_name,
-            )
-            .await?;
-            Some(response_val)
-        } else {
-            // The recipient's block won after the request snapshot. Preserve
-            // the same silent blocked outcome as a block observed up front.
-            link_blocked = true;
-            None
-        }
-    } else {
-        None
-    };
 
     let thread_id_for_log = thread_id.clone();
     let mut welcome_skipped_reason = None;

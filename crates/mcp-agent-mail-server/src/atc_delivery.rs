@@ -91,6 +91,19 @@ impl NotificationAdmission {
         self.cooldowns.retain(|_, until| *until > now_micros);
     }
 
+    /// An operator has stopped ATC. This tick's conflicts wait for a later one
+    /// and spend no cooldown.
+    pub(crate) const fn hold_tick(&mut self) {
+        self.remaining = 0;
+    }
+
+    /// An admitted notice was stopped before it was sent. The engine forgets a
+    /// conflict about when the notice's cooldown ends, so resting for a cooldown
+    /// it never used would lose the notice.
+    pub(crate) fn withdraw(&mut self, key: &str) {
+        self.cooldowns.remove(key);
+    }
+
     pub(crate) fn admit(&mut self, notification: Notification<'_>, now_micros: i64) -> Admission {
         if matches!(
             notification.class,

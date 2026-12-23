@@ -1,5 +1,5 @@
-//! Real handshake interleaving: the recipient blocks after the macro has read
-//! its pending request but before the automatic approval transaction begins.
+//! Real handshake interleaving: the recipient blocks a pending link after the
+//! macro has checked both agents but before its one transaction begins.
 
 use asupersync::Cx;
 use asupersync::runtime::RuntimeBuilder;
@@ -12,18 +12,18 @@ use std::sync::{Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-struct RequestPause {
+struct ApprovalPause {
     project: String,
     entered: mpsc::Sender<()>,
     resume: mpsc::Receiver<()>,
 }
 
-static REQUEST_PAUSE: Mutex<Option<RequestPause>> = Mutex::new(None);
+static APPROVAL_PAUSE: Mutex<Option<ApprovalPause>> = Mutex::new(None);
 
 /// Compiled only into unit tests. Other requests never consume this gate.
-pub(super) fn pause_after_request(project: &str) {
+pub(super) fn pause_before_approval(project: &str) {
     let pause = {
-        let mut slot = REQUEST_PAUSE
+        let mut slot = APPROVAL_PAUSE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot.as_ref().is_some_and(|pause| pause.project == project) {
@@ -36,7 +36,7 @@ pub(super) fn pause_after_request(project: &str) {
         pause
             .entered
             .send(())
-            .expect("report real request completion");
+            .expect("report the handshake about to decide");
         pause
             .resume
             .recv_timeout(Duration::from_secs(10))
@@ -62,14 +62,14 @@ impl PausedHandshake {
             worker: None,
         };
         {
-            let mut slot = REQUEST_PAUSE
+            let mut slot = APPROVAL_PAUSE
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             assert!(
                 slot.is_none(),
                 "another request already owns the pause gate"
             );
-            *slot = Some(RequestPause {
+            *slot = Some(ApprovalPause {
                 project: source.clone(),
                 entered: entered_tx,
                 resume: resume_rx,
@@ -87,14 +87,14 @@ impl PausedHandshake {
         owner
     }
 
-    fn wait_for_request(&self) {
+    fn wait_for_decision(&self) {
         self.entered
             .recv_timeout(Duration::from_secs(10))
-            .expect("macro read pending request");
+            .expect("macro is about to decide");
     }
 
     fn release(&mut self) {
-        let mut slot = REQUEST_PAUSE
+        let mut slot = APPROVAL_PAUSE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if slot
@@ -244,7 +244,7 @@ fn archive_files(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 
 #[test]
 #[allow(clippy::too_many_lines)]
-fn recipient_block_between_request_and_auto_approval_is_preserved() {
+fn recipient_block_during_an_automatic_handshake_is_preserved() {
     for cross_project in [false, true] {
         let dir = tempfile::tempdir().expect("isolated mailbox");
         let database_url = format!("sqlite://{}", dir.path().join("mail.sqlite3").display());
@@ -275,25 +275,29 @@ fn recipient_block_between_request_and_auto_approval_is_preserved() {
                     let source = register_actor(&ctx, source.to_str().unwrap(), "BlueLake").await;
                     let target =
                         register_actor(&ctx, target.to_str().unwrap(), "GreenCastle").await;
-                    crate::contacts::request_contact_with_intro(
-                        &ctx,
-                        target.clone(),
-                        "GreenCastle".to_string(),
-                        "BlueLake".to_string(),
-                        Some(source.clone()),
-                        Some("independent reverse link".to_string()),
-                        Some(1800),
-                        Some(false),
-                        None,
-                        None,
-                        None,
-                        crate::contacts::ContactIntro::Deferred,
-                    )
-                    .await
-                    .expect("seed the reverse direction without mail");
+                    for (from_project, from, to_project, to) in [
+                        (&target, "GreenCastle", &source, "BlueLake"),
+                        (&source, "BlueLake", &target, "GreenCastle"),
+                    ] {
+                        crate::contacts::request_contact(
+                            &ctx,
+                            from_project.clone(),
+                            from.to_string(),
+                            to.to_string(),
+                            Some(to_project.clone()),
+                            Some("earlier request".to_string()),
+                            Some(1800),
+                            Some(false),
+                            None,
+                            None,
+                            None,
+                        )
+                        .await
+                        .expect("seed a pending link in each direction");
+                    }
 
                     let pending = PausedHandshake::start(source.clone(), target.clone());
-                    pending.wait_for_request();
+                    pending.wait_for_decision();
                     crate::contacts::respond_contact(
                         &ctx,
                         target.clone(),
@@ -304,7 +308,7 @@ fn recipient_block_between_request_and_auto_approval_is_preserved() {
                         None,
                     )
                     .await
-                    .expect("recipient blocks after macro read pending");
+                    .expect("recipient blocks while the handshake waits");
                     mcp_agent_mail_storage::wbq_flush();
                     let blocked = state(&ctx, &source).await;
                     assert_eq!(blocked["outgoing"][0]["status"], "blocked");
@@ -313,10 +317,7 @@ fn recipient_block_between_request_and_auto_approval_is_preserved() {
 
                     let response = pending.finish().expect("macro reports the winning block");
                     let response: Value = serde_json::from_str(&response).unwrap();
-                    assert_eq!(
-                        response["request"]["status"], "pending",
-                        "the raced snapshot"
-                    );
+                    assert_eq!(response["request"]["status"], "blocked");
                     assert!(response["response"].is_null());
                     assert!(response["welcome_message"].is_null());
                     assert_eq!(

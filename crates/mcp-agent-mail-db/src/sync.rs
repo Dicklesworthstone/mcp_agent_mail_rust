@@ -2201,11 +2201,11 @@ impl InboxReceipts {
 /// The caller holds write admission for the whole call, and so does every
 /// request whose receipts are taken along.
 fn record_inbox_read(
-    sqlite_path: &str,
-    storage_root: &std::path::Path,
+    pool: &crate::DbPool,
     receipts: InboxReceipts,
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
 ) -> Result<Option<MarkMessagesReadBatch>, ReceiptWriteError> {
+    let (sqlite_path, storage_root) = (pool.sqlite_path(), pool.storage_root());
     let publishers = crate::turn_queue::recovery_state(storage_root);
     let line = SharedLine::of(&INBOX_READS, sqlite_path, storage_root);
     let limit = crate::recovery_state::LOCK_TIMEOUT;
@@ -2219,7 +2219,11 @@ fn record_inbox_read(
     };
     // Declared after `turn`, so these are settled before the next one starts.
     let taken = line.take(turn.as_ref(), MAX_INBOX_READS_PER_TRANSACTION - 1);
-    let conn = open_sync_conn(sqlite_path)?;
+    let database_scope = pool.message_id_allocator();
+    let conn = match database_scope.receipt_writers().take() {
+        Some(conn) => conn,
+        None => open_sync_conn(sqlite_path)?,
+    };
     let result = record_inbox_reads(
         &conn,
         storage_root,
@@ -2229,7 +2233,12 @@ fn record_inbox_read(
         deadline,
         checkpoint,
     );
-    crate::close_db_conn(conn, "mark_inbox_read_batch_sync connection");
+    // What went wrong may be this connection's fault; the next one gets a new one.
+    if result.is_ok() {
+        database_scope.receipt_writers().keep(conn);
+    } else {
+        crate::close_db_conn(conn, "mark_inbox_read_batch_sync connection");
+    }
     result
 }
 
@@ -2300,8 +2309,7 @@ fn record_inbox_reads(
 /// Requests that arrive together share the transaction; see [`INBOX_READS`].
 pub fn mark_inbox_read_batch_sync_if_live(
     cx: &asupersync::Cx,
-    sqlite_path: &str,
-    storage_root: &std::path::Path,
+    pool: &crate::DbPool,
     agent_id: i64,
     direct_ids: &[i64],
     shared_ids: &[i64],
@@ -2314,9 +2322,9 @@ pub fn mark_inbox_read_batch_sync_if_live(
             return Ok(None);
         }
         let receipts = InboxReceipts::new(agent_id, direct_ids, shared_ids);
-        if sqlite_path == ":memory:" {
+        if pool.sqlite_path() == ":memory:" {
             // Nobody else can see this database, and it has no archive.
-            let conn = open_sync_conn(sqlite_path)?;
+            let conn = open_sync_conn(":memory:")?;
             let result = record_inbox_receipts_sync_conn(&conn, &[&receipts], None, &checkpoint);
             crate::close_db_conn(conn, "mark_inbox_read_batch_sync connection");
             return result.map(|batches| batches.into_iter().next().flatten());
@@ -2326,7 +2334,7 @@ pub fn mark_inbox_read_batch_sync_if_live(
                 "inbox read receipt is blocked by recovery admission; retry".into(),
             )
         })?;
-        record_inbox_read(sqlite_path, storage_root, receipts, &checkpoint)
+        record_inbox_read(pool, receipts, &checkpoint)
     })())
 }
 
@@ -7407,10 +7415,23 @@ mod tests {
             .collect()
     }
 
+    fn fixture_pool(path: &str, root: &std::path::Path) -> crate::DbPool {
+        crate::create_pool(&crate::pool::DbPoolConfig {
+            database_url: format!("sqlite:///{path}"),
+            storage_root: Some(root.to_path_buf()),
+            min_connections: 1,
+            max_connections: 1,
+            run_migrations: false,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
     /// Record an inbox read of `ids` for every agent, each on its own thread
-    /// and connection as the server does it. All of them queue up behind one
-    /// publisher before the first can start. While they wait, the request of
-    /// the agent in `cancelled` ends.
+    /// as the server does it. All of them queue up behind one publisher before
+    /// the first can start. While they wait, the request of the agent in
+    /// `cancelled` ends.
     fn read_inboxes_together(
         path: &str,
         root: &std::path::Path,
@@ -7418,8 +7439,10 @@ mod tests {
         ids: [i64; 2],
         cancelled: Option<i64>,
     ) -> Vec<asupersync::Outcome<Option<MarkMessagesReadBatch>, DbError>> {
-        let publishers = crate::turn_queue::recovery_state(root);
-        let line = SharedLine::of(&INBOX_READS, path, root);
+        let pool = fixture_pool(path, root);
+        let pool = &pool;
+        let publishers = crate::turn_queue::recovery_state(pool.storage_root());
+        let line = SharedLine::of(&INBOX_READS, pool.sqlite_path(), pool.storage_root());
         let wait_for_waiting = |count: usize| {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
             while publishers.waiters() != count || line.waiters() != count {
@@ -7442,7 +7465,7 @@ mod tests {
             for &agent in agents {
                 readers.push(scope.spawn(move || {
                     let cx = asupersync::Cx::for_testing();
-                    mark_inbox_read_batch_sync_if_live(&cx, path, root, agent, &ids, &[], &|| {
+                    mark_inbox_read_batch_sync_if_live(&cx, pool, agent, &ids, &[], &|| {
                         cancelled != Some(agent)
                             || !requests_end.load(std::sync::atomic::Ordering::Acquire)
                     })
@@ -7502,6 +7525,45 @@ mod tests {
         })
         .unwrap();
         assert_eq!(archived, stored);
+    }
+
+    #[test]
+    fn the_next_inbox_read_reuses_the_connection_unless_the_last_one_failed() {
+        write_failure_fixture(|conn, project, _, first, second| {
+            let root = tempfile::tempdir().unwrap();
+            crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
+            let ids = [first, second];
+            let agents = insert_readers(conn, project, ids, 3);
+            let pool = fixture_pool(conn.path(), root.path());
+            let database_scope = pool.message_id_allocator();
+            let cx = asupersync::Cx::for_testing();
+            let mut recorded = Vec::new();
+            let mut read = |agent: i64| {
+                let outcome =
+                    mark_inbox_read_batch_sync_if_live(&cx, &pool, agent, &ids, &[], &|| true);
+                let asupersync::Outcome::Ok(Some(batch)) = outcome else {
+                    panic!("agent {agent}: {outcome:?}");
+                };
+                recorded.push((agent, batch.read_ts));
+                database_scope.receipt_writers().idle_count()
+            };
+            assert_eq!(read(agents[0]), 1, "the first one leaves its connection");
+            assert_eq!(read(agents[1]), 1);
+
+            // This request ends once its connection is in use.
+            let ended =
+                mark_inbox_read_batch_sync_if_live(&cx, &pool, agents[2], &ids, &[], &|| {
+                    database_scope.receipt_writers().idle_count() == 1
+                });
+            assert!(
+                matches!(ended, asupersync::Outcome::Cancelled(_)),
+                "{ended:?}"
+            );
+            assert_eq!(database_scope.receipt_writers().idle_count(), 0);
+            assert_no_fixture_reads(conn, agents[2]);
+            assert_eq!(read(agents[2]), 1);
+            assert_recorded_reads(conn, root.path(), ids, &recorded);
+        });
     }
 
     #[test]
@@ -7622,11 +7684,12 @@ mod tests {
         });
     }
 
-    /// Which receipts a [`RefusingConn`] cannot read.
+    /// Which rows a [`RefusingConn`] cannot read.
     #[derive(Clone, Copy)]
     enum Refuse {
         Nothing,
         ReceiptsOf(i64),
+        LinkTo(i64),
         Everything,
     }
 
@@ -7646,6 +7709,9 @@ mod tests {
                 Refuse::ReceiptsOf(agent) => {
                     sql.contains("r.agent_id = ?") && params.first() == Some(&Value::BigInt(agent))
                 }
+                Refuse::LinkTo(agent) => {
+                    sql.contains("b_agent_id = ?") && params.last() == Some(&Value::BigInt(agent))
+                }
                 Refuse::Everything => true,
             };
             if refused {
@@ -7662,14 +7728,14 @@ mod tests {
         }
     }
 
-    /// Publish the committed receipts of every agent, each from its own thread
+    /// Publish something committed for every agent, each from its own thread
     /// and connection. The first one gets the first turn, with the others
     /// already waiting behind it.
-    fn publish_receipts_together(
+    fn publish_together(
         path: &str,
         root: &std::path::Path,
-        ids: [i64; 2],
         requests: &[(i64, Refuse)],
+        publish: impl Fn(&RefusingConn, i64) -> Result<(), DbError> + Copy + Send,
     ) -> Vec<Result<(), DbError>> {
         let publishers = crate::turn_queue::recovery_state(root);
         let turn = publishers
@@ -7682,10 +7748,8 @@ mod tests {
                 threads.push(scope.spawn(move || {
                     let conn = open_sync_conn(path).unwrap();
                     let conn = RefusingConn { conn, refuse };
-                    let result = crate::recovery_state::persist_receipts_with_waiting(
-                        &conn, path, root, agent, &ids,
-                    );
-                    crate::close_db_conn(conn.conn, "shared receipt publication test");
+                    let result = publish(&conn, agent);
+                    crate::close_db_conn(conn.conn, "shared publication test");
                     result
                 }));
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
@@ -7703,6 +7767,17 @@ mod tests {
                 .into_iter()
                 .map(|thread| thread.join().unwrap())
                 .collect()
+        })
+    }
+
+    fn publish_receipts_together(
+        path: &str,
+        root: &std::path::Path,
+        ids: [i64; 2],
+        requests: &[(i64, Refuse)],
+    ) -> Vec<Result<(), DbError>> {
+        publish_together(path, root, requests, |conn, agent| {
+            crate::recovery_state::persist_receipts_with_waiting(conn, path, root, agent, &ids)
         })
     }
 
@@ -7765,6 +7840,96 @@ mod tests {
             }
             crate::recovery_state::persist_receipts(conn, root.path(), agents[1], &ids).unwrap();
             assert_recorded_reads(conn, root.path(), ids, &committed);
+        });
+    }
+
+    #[test]
+    fn waiting_contact_publications_are_done_by_the_first() {
+        write_failure_fixture(|conn, project, from, first, second| {
+            let root = tempfile::tempdir().unwrap();
+            crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
+            let agents = insert_readers(conn, project, [first, second], 4);
+            for agent in &agents {
+                conn.execute_raw(&format!(
+                    "INSERT INTO agent_links (a_project_id, a_agent_id, b_project_id, b_agent_id, \
+                     status, reason, created_ts, updated_ts) \
+                     VALUES ({project}, {from}, {project}, {agent}, 'pending', 'hello', 100, 100)"
+                ))
+                .unwrap();
+            }
+            let decide = |status: &str, updated_ts: i64| {
+                conn.execute_raw(&format!(
+                    "UPDATE agent_links SET status = '{status}', updated_ts = {updated_ts}"
+                ))
+                .unwrap();
+            };
+            let (path, archive) = (conn.path(), root.path());
+            let publish = |requests: &[(i64, Refuse)]| {
+                publish_together(path, archive, requests, |conn, to| {
+                    crate::recovery_state::persist_contact_with_waiting(
+                        conn, path, archive, from, to,
+                    )
+                })
+            };
+            // The latest decision that the archive holds about each agent. Its
+            // names and times must be those of the database.
+            let assert_archived = |status: &str, updated_ts: i64| {
+                let mut archived = std::collections::BTreeMap::new();
+                crate::recovery_state::visit_records(root.path(), |record| {
+                    if let crate::recovery_state::RecoveryRecord::Contact(contact) = record {
+                        archived.insert(contact.to.id, contact);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(archived.keys().copied().collect::<Vec<_>>(), agents);
+                for (index, contact) in archived.values().enumerate() {
+                    assert_eq!(contact.from.name, "Recipient");
+                    assert_eq!(contact.to.name, format!("Reader{index}"));
+                    assert_eq!(contact.from.project, contact.to.project);
+                    assert_eq!(
+                        (contact.status.as_str(), contact.reason.as_str()),
+                        (status, "hello")
+                    );
+                    assert_eq!((contact.created_ts, contact.updated_ts), (100, updated_ts));
+                }
+                let witness = crate::recovery_state::read_revision_witness(root.path()).unwrap();
+                assert!(witness.is_some(), "the publication sealed its revision");
+            };
+
+            // The others cannot read anything, so their decisions can only come
+            // from the first.
+            decide("approved", 101);
+            let mut requests: Vec<_> = agents
+                .iter()
+                .map(|agent| (*agent, Refuse::Everything))
+                .collect();
+            requests[0].1 = Refuse::Nothing;
+            for result in publish(&requests) {
+                result.unwrap();
+            }
+            assert_archived("approved", 101);
+
+            // When the first fails on one of them, each publishes its own.
+            decide("blocked", 102);
+            for request in &mut requests {
+                request.1 = Refuse::Nothing;
+            }
+            requests[0].1 = Refuse::LinkTo(agents[1]);
+            for result in publish(&requests) {
+                result.unwrap();
+            }
+            assert_archived("blocked", 102);
+
+            // An error reaches only the request it belongs to.
+            decide("approved", 103);
+            requests[1].1 = Refuse::Everything;
+            let results = publish(&requests);
+            for (index, result) in results.iter().enumerate() {
+                assert_eq!(result.is_err(), index == 1, "{index}: {result:?}");
+            }
+            crate::recovery_state::persist_contact(conn, root.path(), from, agents[1]).unwrap();
+            assert_archived("approved", 103);
         });
     }
 

@@ -18,11 +18,12 @@
 //! Safe to call on every startup — when the DB is already at or ahead of
 //! the archive it's a no-op.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use asupersync::runtime::JoinError;
 use asupersync::sync::{LockError, Mutex as AsyncMutex, OnceCell, OwnedMutexGuard};
@@ -35,8 +36,8 @@ use crate::error::{DbError, DbResult};
 
 /// Maximum prefix read from any canonical message while locating its JSON
 /// frontmatter. Message bodies can be arbitrarily large and are irrelevant to
-/// id allocation, so the scanner fails closed when the closing frontmatter
-/// marker is not present within this bound.
+/// id allocation, so a file whose closing frontmatter marker is not within
+/// this bound counts as damaged.
 const MAX_FRONTMATTER_PREFIX_BYTES: u64 = 256 * 1024;
 
 /// Scan the archive at `storage_root` for the maximum message id found
@@ -48,20 +49,51 @@ const MAX_FRONTMATTER_PREFIX_BYTES: u64 = 256 * 1024;
 /// JSON frontmatter is parsed (not the body). This is deliberately
 /// the same shape `archive_anomaly::collect_project_canonical_messages`
 /// uses so the two scanners agree on what counts as "in the archive".
+///
+/// A file with damaged contents counts with the id in its name, see
+/// [`message_id_in_file_name`].
+///
 /// # Errors
 ///
-/// Returns an error for every directory-walk, file-read, UTF-8, frontmatter,
-/// JSON, or message-id failure encountered in the canonical archive layout.
+/// Returns an error for every directory-walk or file-read failure in the
+/// canonical archive layout, and for a damaged file whose name carries no id.
 /// An incomplete scan is never safe to publish as an authoritative zero floor.
 pub fn max_message_id_in_archive(storage_root: &Path) -> DbResult<Option<i64>> {
     #[cfg(unix)]
-    {
-        scan_until_settled(storage_root, &mut |_, _| {})
-    }
+    let result = scan_until_settled(storage_root, &mut |_, _| {});
     #[cfg(not(unix))]
-    {
-        scan_archive_by_path(storage_root)
+    let result = scan_archive_by_path(storage_root);
+    remember_scan_refusal(storage_root, &result);
+    result
+}
+
+/// Why the last scan of an archive was refused, by resolved storage root.
+static SCAN_REFUSALS: LazyLock<Mutex<BTreeMap<PathBuf, String>>> =
+    LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+fn remember_scan_refusal<T>(storage_root: &Path, result: &DbResult<T>) {
+    let root = storage_root
+        .canonicalize()
+        .unwrap_or_else(|_| storage_root.to_path_buf());
+    let mut refusals = SCAN_REFUSALS.lock().unwrap_or_else(PoisonError::into_inner);
+    match result {
+        Ok(_) => refusals.remove(&root),
+        Err(error) => refusals.insert(root, error.to_string()),
+    };
+}
+
+/// Why this process cannot tell which message ids the archive already holds.
+/// Until a later scan succeeds, every new message is refused.
+#[must_use]
+pub fn archive_scan_refusal(storage_root: &Path) -> Option<String> {
+    let refusals = SCAN_REFUSALS.lock().unwrap_or_else(PoisonError::into_inner);
+    if refusals.is_empty() {
+        return None;
     }
+    let root = storage_root
+        .canonicalize()
+        .unwrap_or_else(|_| storage_root.to_path_buf());
+    refusals.get(&root).cloned()
 }
 
 /// Complete scans tried before a concurrent append fails the seed.
@@ -112,7 +144,9 @@ fn retry_on_archive_append<T>(mut scan: impl FnMut() -> DbResult<T>) -> DbResult
 pub(crate) fn scan_startup_archive(
     storage_root: &Path,
 ) -> DbResult<(crate::reconstruct::ArchiveMessageInventory, Option<i64>)> {
-    scan_startup_archive_with_hook(storage_root, &mut |_, _| {})
+    let result = scan_startup_archive_with_hook(storage_root, &mut |_, _| {});
+    remember_scan_refusal(storage_root, &result);
+    result
 }
 
 #[cfg(unix)]
@@ -122,7 +156,6 @@ fn scan_startup_archive_with_hook(
 ) -> DbResult<(crate::reconstruct::ArchiveMessageInventory, Option<i64>)> {
     use crate::reconstruct::{ArchiveMessageInventory, MAX_ARCHIVE_ARTIFACT_BYTES};
     use descriptor_scan::Phase;
-    use std::collections::BTreeSet;
 
     retry_on_archive_append(|| {
         // An unsuccessful attempt must leave no counts, IDs or project
@@ -134,13 +167,12 @@ fn scan_startup_archive_with_hook(
             hook(path, phase);
             match phase {
                 Phase::Project => inventory.record_project(path),
-                Phase::Message { id, bytes } => {
+                Phase::Message { id, bytes } if bytes <= MAX_ARCHIVE_ARTIFACT_BYTES => {
                     inventory.canonical_message_files += 1;
-                    if bytes > MAX_ARCHIVE_ARTIFACT_BYTES {
-                        inventory.parse_errors += 1;
-                    } else {
-                        inventory.record_message_id(id, &mut seen, &mut duplicates);
-                    }
+                    inventory.record_message_id(id, &mut seen, &mut duplicates);
+                }
+                Phase::Message { .. } | Phase::DamagedMessage => {
+                    inventory.record_message_file(path, &mut seen, &mut duplicates);
                 }
                 Phase::Classified | Phase::Opened | Phase::Scanned => {}
             }
@@ -167,7 +199,10 @@ mod descriptor_scan {
 
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 
-    use super::{DbResult, Path, PathBuf, archive_scan_error, read_message_id_from_frontmatter};
+    use super::{
+        DbResult, Path, PathBuf, archive_scan_error, message_id_in_archive_file,
+        note_damaged_message_file,
+    };
 
     const READ_FLAGS: OFlags = OFlags::RDONLY
         .union(OFlags::NOFOLLOW)
@@ -190,6 +225,7 @@ mod descriptor_scan {
         Scanned,
         Project,
         Message { id: i64, bytes: u64 },
+        DamagedMessage,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -371,11 +407,16 @@ mod descriptor_scan {
             return Ok(None);
         };
         let result = if is_message {
-            let id = read_message_id_from_frontmatter(&child.path, &child.file)?;
+            let (id, damage) = message_id_in_archive_file(&child.path, &child.file)?;
             hook(&child.path, Phase::Scanned);
             validate_generation(&child)?;
-            let bytes = u64::try_from(child.stat.st_size).unwrap_or(u64::MAX);
-            hook(&child.path, Phase::Message { id, bytes });
+            if let Some(damage) = damage {
+                note_damaged_message_file(&child.path, &damage);
+                hook(&child.path, Phase::DamagedMessage);
+            } else {
+                let bytes = u64::try_from(child.stat.st_size).unwrap_or(u64::MAX);
+                hook(&child.path, Phase::Message { id, bytes });
+            }
             Some(id)
         } else {
             if level == Level::Projects {
@@ -751,7 +792,14 @@ fn scan_messages_dir_max_id(dir: &Path) -> DbResult<Option<i64>> {
                         "expected a regular file",
                     ));
                 }
-                let id = extract_message_id_from_frontmatter(&path)?;
+                let opened = mcp_agent_mail_core::disk::open_regular_file_no_follow(&path)
+                    .map_err(|error| {
+                        archive_scan_error(&path, "open canonical message without following", error)
+                    })?;
+                let (id, damage) = message_id_in_archive_file(&path, &opened)?;
+                if let Some(damage) = damage {
+                    note_damaged_message_file(&path, &damage);
+                }
                 max_id = Some(match max_id {
                     Some(current) => current.max(id),
                     None => id,
@@ -762,15 +810,109 @@ fn scan_messages_dir_max_id(dir: &Path) -> DbResult<Option<i64>> {
     Ok(max_id)
 }
 
-#[cfg(any(not(unix), test))]
+/// The id in a canonical message file name, `{created}__{subject}__{id}.md`.
+///
+/// Every writer puts the envelope's id there, so the name still tells which id
+/// the archive holds when the contents are cut short. Any other name says
+/// nothing about the id.
+#[must_use]
+pub fn message_id_in_file_name(path: &Path) -> Option<i64> {
+    let name = path.file_name()?.to_str()?;
+    let (rest, id) = name.strip_suffix(".md")?.rsplit_once("__")?;
+    let (created, subject) = rest.split_once("__")?;
+    chrono::NaiveDateTime::parse_from_str(created, "%Y-%m-%dT%H-%M-%SZ").ok()?;
+    if subject.is_empty() || id.starts_with('0') || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok()
+}
+
+/// Paths kept in [`DAMAGED_MESSAGE_FILES`]. One is enough to turn the health
+/// report yellow; the rest only make its count exact.
+const DAMAGED_MESSAGE_FILES_KEPT: usize = 256;
+
+/// Damaged message files met by this process.
+static DAMAGED_MESSAGE_FILES: LazyLock<Mutex<BTreeSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+/// Remember, for the health report, a canonical message file whose contents
+/// cannot be parsed and which counts with the id in its name.
+pub fn note_damaged_message_file(path: &Path, damage: &impl std::fmt::Display) {
+    let first = {
+        let mut files = DAMAGED_MESSAGE_FILES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        files.len() < DAMAGED_MESSAGE_FILES_KEPT && files.insert(path.to_path_buf())
+    };
+    if first {
+        tracing::warn!(
+            path = %path.display(),
+            damage = %damage,
+            "a message file in the archive is damaged; its id stays reserved and mail continues"
+        );
+    }
+}
+
+/// The noted files below `storage_root` that are still damaged. A file that
+/// was put back or removed is forgotten here.
+#[must_use]
+pub fn damaged_message_files(storage_root: &Path) -> Vec<PathBuf> {
+    let noted = DAMAGED_MESSAGE_FILES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    if noted.is_empty() {
+        return Vec::new();
+    }
+    let resolved = storage_root.canonicalize();
+    let (damaged, healed): (Vec<_>, Vec<_>) = noted
+        .into_iter()
+        .filter(|path| {
+            path.starts_with(storage_root)
+                || resolved.as_ref().is_ok_and(|root| path.starts_with(root))
+        })
+        .partition(|path| {
+            std::fs::symlink_metadata(path).is_ok()
+                && extract_message_id_from_frontmatter(path).is_err()
+        });
+    if !healed.is_empty() {
+        let mut files = DAMAGED_MESSAGE_FILES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        for path in healed {
+            files.remove(&path);
+        }
+    }
+    damaged
+}
+
 fn extract_message_id_from_frontmatter(path: &Path) -> DbResult<i64> {
     let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path).map_err(|error| {
         archive_scan_error(path, "open canonical message without following", error)
     })?;
-    read_message_id_from_frontmatter(path, &file)
+    read_message_id_from_frontmatter(path, &file)?
 }
 
-fn read_message_id_from_frontmatter(path: &Path, file: &std::fs::File) -> DbResult<i64> {
+/// The id a canonical message file holds, plus the damage when only its name
+/// still tells. Refusing the scan instead would stop mail in every project
+/// because of one file.
+fn message_id_in_archive_file(
+    path: &Path,
+    file: &std::fs::File,
+) -> DbResult<(i64, Option<DbError>)> {
+    let damage = match read_message_id_from_frontmatter(path, file)? {
+        Ok(id) => return Ok((id, None)),
+        Err(damage) => damage,
+    };
+    match message_id_in_file_name(path) {
+        Some(id) => Ok((id, Some(damage))),
+        None => Err(damage),
+    }
+}
+
+/// The outer error means the file could not be read, the inner one that it was
+/// read and holds no usable envelope.
+fn read_message_id_from_frontmatter(path: &Path, file: &std::fs::File) -> DbResult<DbResult<i64>> {
     let mut prefix = Vec::with_capacity(8 * 1024);
     let mut reader = BufReader::new(file).take(MAX_FRONTMATTER_PREFIX_BYTES + 1);
     let frontmatter_end = loop {
@@ -779,32 +921,36 @@ fn read_message_id_from_frontmatter(path: &Path, file: &std::fs::File) -> DbResu
             .read_until(b'\n', &mut prefix)
             .map_err(|error| archive_scan_error(path, "read canonical frontmatter", error))?;
         if prefix.len() as u64 > MAX_FRONTMATTER_PREFIX_BYTES {
-            return Err(archive_scan_error(
+            return Ok(Err(archive_scan_error(
                 path,
                 "parse canonical message",
                 format!("frontmatter exceeds the {MAX_FRONTMATTER_PREFIX_BYTES}-byte scan bound"),
-            ));
+            )));
         }
         if bytes_read == 0 {
-            return Err(archive_scan_error(
+            return Ok(Err(archive_scan_error(
                 path,
                 "parse canonical message",
                 "missing canonical ---json frontmatter or closing marker",
-            ));
+            )));
         }
         let line = &prefix[bytes_before_line..];
         if bytes_before_line == 0 && line != b"---json\n" && line != b"---json\r\n" {
-            return Err(archive_scan_error(
+            return Ok(Err(archive_scan_error(
                 path,
                 "parse canonical message",
                 "missing canonical ---json frontmatter header",
-            ));
+            )));
         }
         if bytes_before_line > 0 && (line == b"---\n" || line == b"---\r\n" || line == b"---") {
             break prefix.len();
         }
     };
-    let content = std::str::from_utf8(&prefix[..frontmatter_end]).map_err(|error| {
+    Ok(message_id_in_frontmatter(path, &prefix[..frontmatter_end]))
+}
+
+fn message_id_in_frontmatter(path: &Path, frontmatter: &[u8]) -> DbResult<i64> {
+    let content = std::str::from_utf8(frontmatter).map_err(|error| {
         archive_scan_error(path, "decode canonical frontmatter as UTF-8", error)
     })?;
 
@@ -1173,6 +1319,12 @@ pub struct MessageIdAllocator {
     /// generation. Retained connections must not coordinate their cleanup
     /// with a replacement generation after recovery retires this allocator.
     wal_reset_gate: crate::pool::WalResetGate,
+    /// Connections that only ever look for committed rows. A look takes about
+    /// a millisecond, so more than a few at once are rare.
+    visibility_checkers: KeptConnections,
+    /// Connections that record inbox reads. Whoever holds the publication
+    /// turn records them for everybody, so one is enough.
+    receipt_writers: KeptConnections,
 }
 
 impl std::fmt::Debug for MessageIdAllocator {
@@ -1182,6 +1334,69 @@ impl std::fmt::Debug for MessageIdAllocator {
             .field("retired", &self.is_retired())
             .field("archive_floor", &self.archive_floor.get().copied())
             .finish_non_exhaustive()
+    }
+}
+
+/// Connections that stay open between two uses of the same kind.
+///
+/// Opening one reads and parses the whole schema, about 50 ms of processor
+/// time. One opening per message and one per inbox read kept two processor
+/// cores busy under 60 agents (br-v0ucm).
+pub(crate) struct KeptConnections {
+    /// `None` once a recovery may replace the file they have open.
+    idle: Mutex<Option<Vec<crate::DbConn>>>,
+    most: usize,
+}
+
+impl KeptConnections {
+    const fn new(most: usize) -> Self {
+        Self {
+            idle: Mutex::new(Some(Vec::new())),
+            most,
+        }
+    }
+
+    fn idle(&self) -> MutexGuard<'_, Option<Vec<crate::DbConn>>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn take(&self) -> Option<crate::DbConn> {
+        self.idle().as_mut().and_then(Vec::pop)
+    }
+
+    /// Keep `conn` for the next use. It is closed instead if enough are idle,
+    /// or if its database was retired while it was in use.
+    pub(crate) fn keep(&self, conn: crate::DbConn) {
+        let mut idle = self.idle();
+        if let Some(kept) = idle.as_mut().filter(|kept| kept.len() < self.most) {
+            kept.push(conn);
+            return;
+        }
+        drop(idle);
+        Self::close(conn);
+    }
+
+    /// Close them all, now or when they come back.
+    fn retire(&self) {
+        let idle = self.idle().take();
+        idle.into_iter().flatten().for_each(Self::close);
+    }
+
+    fn close(conn: crate::DbConn) {
+        if let Err(error) = conn.close_without_checkpoint_sync() {
+            tracing::warn!(error = %error, "failed to close a kept database connection");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn idle_count(&self) -> usize {
+        self.idle().as_ref().map_or(0, Vec::len)
+    }
+}
+
+impl Drop for KeptConnections {
+    fn drop(&mut self) {
+        self.retire();
     }
 }
 
@@ -1267,11 +1482,21 @@ impl MessageIdAllocator {
             message_write_lock: Arc::new(AsyncMutex::new(())),
             message_write_activity: ObservedLock::new(LockLevel::DbMessageWriteSerializer),
             wal_reset_gate: crate::pool::WalResetGate::new(),
+            visibility_checkers: KeptConnections::new(4),
+            receipt_writers: KeptConnections::new(1),
         }
     }
 
     pub(crate) const fn wal_reset_gate(&self) -> &crate::pool::WalResetGate {
         &self.wal_reset_gate
+    }
+
+    pub(crate) const fn visibility_checkers(&self) -> &KeptConnections {
+        &self.visibility_checkers
+    }
+
+    pub(crate) const fn receipt_writers(&self) -> &KeptConnections {
+        &self.receipt_writers
     }
 
     /// Serialize id election and the message insert transaction (br-5e8ew).
@@ -1328,7 +1553,10 @@ impl MessageIdAllocator {
     /// every surviving wrapper then observes the terminal state rather than
     /// silently joining the replacement generation.
     pub(crate) fn retire(&self) -> bool {
-        !self.retired.swap(true, Ordering::AcqRel)
+        let first = !self.retired.swap(true, Ordering::AcqRel);
+        self.visibility_checkers.retire();
+        self.receipt_writers.retire();
+        first
     }
 
     #[must_use]
@@ -2557,6 +2785,30 @@ mod tests {
     }
 
     #[test]
+    fn a_retired_allocator_keeps_no_connection() {
+        let alloc = MessageIdAllocator::new();
+        for (kept, most) in [
+            (alloc.visibility_checkers(), 4),
+            (alloc.receipt_writers(), 1),
+        ] {
+            assert!(kept.take().is_none());
+            for _ in 0..=most {
+                kept.keep(crate::DbConn::open_memory().expect("open memory database"));
+            }
+            assert_eq!(kept.idle_count(), most);
+        }
+
+        // One is in use while a recovery retires the database.
+        let in_use = alloc.visibility_checkers().take().expect("an idle checker");
+        assert!(alloc.retire());
+        alloc.visibility_checkers().keep(in_use);
+        for kept in [alloc.visibility_checkers(), alloc.receipt_writers()] {
+            assert_eq!(kept.idle_count(), 0);
+            assert!(kept.take().is_none());
+        }
+    }
+
+    #[test]
     fn archive_seed_clamps_negative_scan_results_to_zero() {
         let alloc = MessageIdAllocator::new();
         let cx = Cx::for_testing();
@@ -2583,10 +2835,81 @@ mod tests {
         };
         assert!(error.to_string().contains("frontmatter"));
         assert!(alloc.needs_archive_seed());
+        let refusal = archive_scan_refusal(dir.path()).expect("the refusal is remembered");
+        assert!(refusal.contains("01__40.md"), "{refusal}");
 
         fs::write(&path, "---json\n{\"id\":40}\n---\n").unwrap();
         assert_eq!(expect_seeded(seed_from_archive(&alloc, dir.path())), 40);
         assert!(!alloc.needs_archive_seed());
+        assert_eq!(archive_scan_refusal(dir.path()), None);
+    }
+
+    #[test]
+    fn a_damaged_message_file_still_reserves_the_id_in_its_name() {
+        const FIRST: &str = "2026-12-01T10-00-00Z__first__40.md";
+        const LAST: &str = "2026-12-01T10-00-01Z__last__97.md";
+        for contents in [
+            "",
+            "---json\n{\"id\": 97, \"subj",
+            "---json\n{broken\n---\n",
+            "---json\n{\"subject\": \"no id\"}\n---\n",
+            "no envelope at all",
+        ] {
+            let dir = tempdir().unwrap();
+            let root = dir.path();
+            write_canonical_message(root, "a", "2026", "12", FIRST, 40);
+            write_canonical_message(root, "b", "2026", "12", LAST, 97);
+            let damaged = root.join("projects/b/messages/2026/12").join(LAST);
+            let intact = fs::read(&damaged).unwrap();
+            fs::write(&damaged, contents).unwrap();
+
+            let alloc = MessageIdAllocator::new();
+            let seed = expect_seeded(seed_from_archive(&alloc, root));
+            assert_eq!(seed, 97, "{contents:?}");
+            assert_eq!(
+                damaged_message_files(root),
+                std::slice::from_ref(&damaged),
+                "{contents:?}"
+            );
+            #[cfg(unix)]
+            {
+                // Recovery decisions keep reading contents only.
+                let (inventory, floor) = scan_startup_archive(root).unwrap();
+                assert_eq!(floor, Some(97), "{contents:?}");
+                assert_eq!(inventory.latest_message_id, Some(40), "{contents:?}");
+                assert_eq!(
+                    inventory,
+                    crate::reconstruct::scan_archive_message_inventory(root),
+                    "{contents:?}"
+                );
+            }
+
+            fs::write(&damaged, &intact).unwrap();
+            assert!(damaged_message_files(root).is_empty(), "{contents:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_complete_message_file_name_carries_an_id() {
+        let id = |name: &str| message_id_in_file_name(Path::new(name));
+        assert_eq!(id("2026-12-01T10-00-00Z__hello__40.md"), Some(40));
+        assert_eq!(id("2026-12-01T10-00-00Z__a__b__40.md"), Some(40));
+        for name in [
+            "40.md",
+            "01__40.md",
+            // A message without an id whose subject is a number.
+            "2026-12-01T10-00-00Z__40.md",
+            "2026-13-01T10-00-00Z__hello__40.md",
+            "2026-12-01T10-00-00Z____40.md",
+            "2026-12-01T10-00-00Z__hello__.md",
+            "2026-12-01T10-00-00Z__hello__0.md",
+            "2026-12-01T10-00-00Z__hello__040.md",
+            "2026-12-01T10-00-00Z__hello__-4.md",
+            "2026-12-01T10-00-00Z__hello__9223372036854775808.md",
+            "2026-12-01T10-00-00Z__hello__40.txt",
+        ] {
+            assert_eq!(id(name), None, "{name}");
+        }
     }
 
     #[cfg(unix)]

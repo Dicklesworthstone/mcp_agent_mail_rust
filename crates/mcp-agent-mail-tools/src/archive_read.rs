@@ -811,16 +811,19 @@ fn live_read_is_sufficient(
     if live_primary_identity(&scope.sqlite_path).as_ref() != Some(&primary_before) {
         return Ok(false);
     }
-    let inventory = crate::tool_util::read_archive_inventory(&scope.storage_root);
+    // A damaged message matters here only if the live database lacks it.
+    let Some(inventory) =
+        crate::tool_util::read_archive_inventory(&scope.storage_root).counting_damaged_messages()
+    else {
+        return Ok(false);
+    };
     if cx.is_cancel_requested() {
         return Err(AcquireError::Cancelled);
     }
-    if inventory.parse_errors != 0
-        || !matches!(
-            live_snapshot_requires_archive(&conn, scope, database_url, &inventory),
-            Ok(false)
-        )
-    {
+    if !matches!(
+        live_snapshot_requires_archive(&conn, scope, database_url, &inventory),
+        Ok(false)
+    ) {
         return Ok(false);
     }
     #[cfg(test)]
@@ -2546,6 +2549,31 @@ mod tests {
             *hook.borrow_mut() = Some(Box::new(move || add_second_archive_message(&archive_root)));
         });
         assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        reset_for_test();
+    }
+
+    #[test]
+    fn live_read_decision_accepts_a_damaged_message_the_database_holds() {
+        if isolated_retirement_test() {
+            return;
+        }
+        let (_directory, slot, database_url) = live_read_fixture();
+        let messages = slot
+            .scope
+            .storage_root
+            .join("projects/single-flight-project/messages/2026/07");
+        let damaged = "---json\n{malformed\n---\n\nretained evidence\n";
+        let cx = Cx::for_testing();
+        fs::write(messages.join("2026-07-19T00-00-00Z__hello__1.md"), damaged).unwrap();
+        assert!(live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
+        // A reader that needs the archive itself is still refused.
+        let inventory = crate::tool_util::read_archive_inventory(&slot.scope.storage_root);
+        assert!(matches!(
+            snapshot_required(&slot.scope, &database_url, &inventory),
+            Err(AcquireError::Failed(_))
+        ));
+        fs::write(messages.join("nameless.md"), damaged).unwrap();
         assert!(!live_read_is_sufficient(&slot.scope, &database_url, &cx).unwrap());
         reset_for_test();
     }

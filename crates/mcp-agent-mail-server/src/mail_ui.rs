@@ -6464,8 +6464,7 @@ fn handle_mark_read(
         cx,
         std::future::ready(mcp_agent_mail_db::sync::mark_inbox_read_batch_sync_if_live(
             cx,
-            pool.sqlite_path(),
-            pool.storage_root(),
+            pool,
             aid,
             &unique_message_ids,
             &unique_message_ids,

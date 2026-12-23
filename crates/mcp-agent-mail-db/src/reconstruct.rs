@@ -791,6 +791,12 @@ pub struct ArchiveMessageInventory {
     /// Number of canonical artifacts or directory entries that could not be
     /// read or parsed. A nonzero value means this inventory is incomplete.
     pub parse_errors: usize,
+    /// How many of the `parse_errors` are message files with damaged contents
+    /// whose name still tells their id.
+    pub damaged_message_files: usize,
+    /// The ids in those names, without the ones an intact file holds as well.
+    /// Counted neither in `unique_message_ids` nor in `latest_message_id`.
+    pub damaged_message_ids: BTreeSet<i64>,
 }
 
 impl ArchiveMessageInventory {
@@ -800,6 +806,52 @@ impl ArchiveMessageInventory {
             self.project_identities.insert(identity);
         }
         self.agents += count_project_archive_agents(path, &mut self.parse_errors);
+    }
+
+    /// This inventory with every damaged message counted as present, or `None`
+    /// if anything else could not be read.
+    ///
+    /// Good for one conclusion only: that a database already holds everything
+    /// the archive does. The contents of these messages are gone, so nothing
+    /// may be rebuilt or read from the archive on the strength of it.
+    #[must_use]
+    pub fn counting_damaged_messages(&self) -> Option<Self> {
+        if self.parse_errors != self.damaged_message_files {
+            return None;
+        }
+        let mut counted = self.clone();
+        counted.parse_errors = 0;
+        counted.damaged_message_files = 0;
+        let damaged = std::mem::take(&mut counted.damaged_message_ids);
+        counted.unique_message_ids += damaged.len();
+        counted.latest_message_id = counted.latest_message_id.max(damaged.last().copied());
+        Some(counted)
+    }
+
+    /// Read one canonical message file and count what it holds.
+    pub(crate) fn record_message_file(
+        &mut self,
+        path: &Path,
+        seen_ids: &mut BTreeSet<i64>,
+        duplicate_ids: &mut BTreeSet<i64>,
+    ) {
+        self.canonical_message_files += 1;
+        match read_archive_message_id(path) {
+            Ok(Ok(Some(message_id))) => {
+                self.record_message_id(message_id, seen_ids, duplicate_ids);
+            }
+            Ok(Ok(None)) => {}
+            Err(_) => self.parse_errors += 1,
+            Ok(Err(_)) => {
+                self.parse_errors += 1;
+                if let Some(id) = crate::id_floor::message_id_in_file_name(path) {
+                    self.damaged_message_files += 1;
+                    if !seen_ids.contains(&id) {
+                        self.damaged_message_ids.insert(id);
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn record_message_id(
@@ -812,6 +864,7 @@ impl ArchiveMessageInventory {
             self.latest_message_id
                 .map_or(message_id, |current| current.max(message_id)),
         );
+        self.damaged_message_ids.remove(&message_id);
         if seen_ids.insert(message_id) {
             self.unique_message_ids += 1;
         } else {
@@ -924,8 +977,21 @@ impl ReconstructStats {
     /// recovery; `--yes` is not authorization to discard this state.
     pub fn require_recovery_state(&self) -> DbResult<()> {
         if self.requires_lossy_recovery() {
+            // Name what could not be read, so that it can be put back.
+            let findings = if self.parse_errors == 0 || self.warnings.is_empty() {
+                String::new()
+            } else {
+                let more = self.warnings.len().saturating_sub(5) + self.suppressed_warnings;
+                let more = if more == 0 {
+                    String::new()
+                } else {
+                    format!(" ({more} more)")
+                };
+                let named = self.warnings[..self.warnings.len().min(5)].join("; ");
+                format!(". Found in the archive: {named}{more}")
+            };
             return Err(DbError::Sqlite(format!(
-                "archive recovery requires explicit state-loss acceptance: {:?} salvage (checkpoint={}, publication_complete={}, cursor_reset_floor={:?}) cannot establish continuity of {}; refusing to promote this candidate. Restore a verified backup or inspect `am doctor reconstruct --dry-run`; only an operator may accept these losses with `am doctor reconstruct --allow-state-loss --yes`",
+                "archive recovery requires explicit state-loss acceptance: {:?} salvage (checkpoint={}, publication_complete={}, cursor_reset_floor={:?}) cannot establish continuity of {}; refusing to promote this candidate. Restore a verified backup or inspect `am doctor reconstruct --dry-run`; only an operator may accept these losses with `am doctor reconstruct --allow-state-loss --yes`{findings}",
                 self.salvage,
                 self.recovery_checkpoint_present,
                 self.recovery_checkpoint_complete,
@@ -1812,34 +1878,37 @@ fn scan_project_archive_message_inventory(
                     continue;
                 }
 
-                inventory.canonical_message_files += 1;
-                match scan_archive_message_id(&file_path) {
-                    Ok(Some(message_id)) => {
-                        inventory.record_message_id(message_id, seen_ids, duplicate_ids);
-                    }
-                    Ok(None) => {}
-                    Err(_) => inventory.parse_errors += 1,
-                }
+                inventory.record_message_file(&file_path, seen_ids, duplicate_ids);
             }
         }
     }
 }
 
 fn scan_archive_message_id(file_path: &Path) -> DbResult<Option<i64>> {
-    let Some(content) = read_archive_frontmatter_capped(file_path)
-        .map_err(|e| DbError::Sqlite(format!("read {}: {e}", file_path.display())))?
-    else {
-        return Ok(None);
+    read_archive_message_id(file_path)?
+}
+
+/// The id in a canonical message file, or `None` when it holds none. The outer
+/// error means the file could not be read, the inner one that it was read and
+/// its contents are damaged.
+fn read_archive_message_id(file_path: &Path) -> DbResult<DbResult<Option<i64>>> {
+    let unread = |e| DbError::Sqlite(format!("read {}: {e}", file_path.display()));
+    let content = match read_archive_frontmatter_capped(file_path) {
+        Ok(Some(content)) => content,
+        Ok(None) => return Ok(Ok(None)),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(Err(unread(e))),
+        Err(e) => return Err(unread(e)),
     };
     let Some(frontmatter) = extract_json_frontmatter(&content) else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
-    let msg: serde_json::Value = serde_json::from_str(frontmatter)
-        .map_err(|e| DbError::Sqlite(format!("bad JSON in {}: {e}", file_path.display())))?;
-    Ok(msg
-        .get("id")
-        .and_then(serde_json::Value::as_i64)
-        .filter(|id| *id > 0))
+    Ok(serde_json::from_str::<serde_json::Value>(frontmatter)
+        .map(|msg| {
+            msg.get("id")
+                .and_then(serde_json::Value::as_i64)
+                .filter(|id| *id > 0)
+        })
+        .map_err(|e| DbError::Sqlite(format!("bad JSON in {}: {e}", file_path.display()))))
 }
 
 /// Reconstruct the database from the Git archive at `storage_root`.
@@ -11538,7 +11607,7 @@ mod tests {
             salvaged_placeholder_senders: 0,
             recorded_agents_without_profile: 0,
             parse_errors: 3,
-            warnings: vec![],
+            warnings: (1..=7).map(|n| format!("bad file {n}")).collect(),
             suppressed_warnings: 0,
             duplicate_canonical_id_set: BTreeSet::new(),
             generated_archive_message_ids: HashSet::new(),
@@ -11551,6 +11620,11 @@ mod tests {
         assert!(display.contains("100 messages"));
         assert!(display.contains("3 parse errors"));
         assert!(display.contains("explicit state-loss acceptance"));
+        let refusal = stats.require_recovery_state().unwrap_err().to_string();
+        assert!(
+            refusal.contains("bad file 1; bad file 2; bad file 3; bad file 4; bad file 5 (2 more)"),
+            "{refusal}"
+        );
     }
 
     #[test]
@@ -19126,6 +19200,59 @@ archive body
         let (ids, parse_errors) = scan_archive_message_ids(root);
         assert_eq!(ids, BTreeSet::from([1, 2]));
         assert_eq!(parse_errors, 1);
+    }
+
+    #[test]
+    fn a_damaged_message_stays_an_error_and_can_be_counted_by_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let directory = root.join("projects/alpha/messages/2026/11");
+        std::fs::create_dir_all(&directory).unwrap();
+        let intact = |id: i64| format!("---json\n{{\"id\":{id}}}\n---\nbody");
+        std::fs::write(directory.join("intact.md"), intact(1)).unwrap();
+        let damaged = directory.join("2026-11-01T10-00-01Z__damaged__3.md");
+        for contents in [
+            &b"---json\nnot json\n---\nbody"[..],
+            b"---json\n{\"subject\":\"\xff\"}\n---\nbody",
+        ] {
+            std::fs::write(&damaged, contents).unwrap();
+            let inventory = scan_archive_message_inventory(root);
+            assert_eq!(inventory.canonical_message_files, 2);
+            assert_eq!(inventory.unique_message_ids, 1);
+            assert_eq!(inventory.latest_message_id, Some(1));
+            assert_eq!(inventory.parse_errors, 1, "{contents:?}");
+            assert_eq!(scan_archive_message_ids(root), (BTreeSet::from([1]), 1));
+
+            let counted = inventory.counting_damaged_messages().expect("known damage");
+            assert_eq!(counted.unique_message_ids, 2);
+            assert_eq!(counted.latest_message_id, Some(3));
+            assert_eq!(counted.parse_errors, 0);
+        }
+
+        // A copy that can be read is the same message, not a second one,
+        // whichever of the two files is visited first.
+        let copy = directory.join("copy.md");
+        std::fs::write(&copy, intact(3)).unwrap();
+        for order in [[&damaged, &copy], [&copy, &damaged]] {
+            let mut inventory = ArchiveMessageInventory::default();
+            let (mut seen, mut duplicates) = (BTreeSet::new(), BTreeSet::new());
+            for path in order {
+                inventory.record_message_file(path, &mut seen, &mut duplicates);
+            }
+            assert_eq!(inventory.parse_errors, 1);
+            let counted = inventory.counting_damaged_messages().expect("known damage");
+            assert_eq!(counted.unique_message_ids, 1);
+            assert_eq!(counted.latest_message_id, Some(3));
+        }
+
+        // Anything unread beside it leaves the archive unknown.
+        std::fs::write(directory.join("nameless.md"), "---json\nnot json\n---\n").unwrap();
+        let inventory = scan_archive_message_inventory(root);
+        assert_eq!(
+            (inventory.parse_errors, inventory.damaged_message_files),
+            (2, 1)
+        );
+        assert_eq!(inventory.counting_damaged_messages(), None);
     }
 
     #[test]

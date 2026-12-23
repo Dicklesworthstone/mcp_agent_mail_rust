@@ -51,8 +51,8 @@ const MAX_READ_REVISION_BYTES: u64 = 16 * 1024;
 pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// A hold this long uses up much of every waiter's [`LOCK_TIMEOUT`].
 const LONG_LOCK_HOLD: Duration = Duration::from_secs(1);
-/// Most acknowledgements published in one hold of the lock.
-const MAX_SHARED_RECEIPTS: usize = 32;
+/// Most callers whose committed changes are published in one hold of the lock.
+const MAX_SHARED_PUBLICATIONS: usize = 32;
 const ERROR_PREFIX: &str = "archive recovery state ";
 const MAX_PENDING_STATE_RECORDS: usize = 32;
 const FOREGROUND_RECEIPT_PAGE_RECORDS: usize = 1_000;
@@ -894,7 +894,7 @@ fn with_read_revision<T>(
     generation: &str,
     publish: impl FnOnce(&mut ReadRevision) -> DbResult<T>,
 ) -> DbResult<T> {
-    let publication = begin_read_revision(state, generation)?;
+    let publication = begin_read_revision(state, generation, Unseal::Now)?;
     finish_read_revision(state, conn, root, generation, publication, |revision| {
         Ok((publish(revision)?, PublicationChange::MayHaveChanged))
     })
@@ -916,16 +916,34 @@ impl PublicationChange {
     }
 }
 
+/// When a publication takes back the seal that calls the archive complete.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unseal {
+    /// Before anything else: the database has yet to commit these records.
+    Now,
+    /// With the first record that changes, or when the publication fails. The
+    /// database committed these records earlier, so until then the seal says
+    /// no more than it did while they waited for the lock.
+    OnChange,
+}
+
 struct PendingReadRevision {
     active: Option<Manifest>,
     reconcile_pending: bool,
+    /// Whether `revision` is on disk in place of `previous_completed`.
+    unsealed: bool,
     revision: ReadRevision,
     previous_completed: Option<ReadRevision>,
 }
 
-/// The invalidation is durable before the database can commit. Keep its lock
-/// until completion so another publisher cannot accidentally reseal this gap.
-fn begin_read_revision(state: &LockedState, generation: &str) -> DbResult<PendingReadRevision> {
+/// With [`Unseal::Now`] the invalidation is durable before the database can
+/// commit. Keep its lock until completion so another publisher cannot
+/// accidentally reseal this gap.
+fn begin_read_revision(
+    state: &LockedState,
+    generation: &str,
+    unseal: Unseal,
+) -> DbResult<PendingReadRevision> {
     // Validate existing authority before writing even an invalidation marker.
     // In particular, a malformed manifest must retain its original evidence.
     let active = read_manifest(&state.directory)?;
@@ -968,10 +986,20 @@ fn begin_read_revision(state: &LockedState, generation: &str) -> DbResult<Pendin
         pending_records: Vec::new(),
     };
     ensure_git_pending_journal(state)?;
-    write_revision(state, &revision)?;
+    // Otherwise a checkpoint or its reconciliation is written before records.
+    let complete = !reconcile_pending
+        && previous_completed.is_some()
+        && active
+            .as_ref()
+            .is_some_and(|active| active.generation == generation && active.product_state_complete);
+    let unsealed = unseal == Unseal::Now || !complete;
+    if unsealed {
+        write_revision(state, &revision)?;
+    }
     Ok(PendingReadRevision {
         active,
         reconcile_pending,
+        unsealed,
         revision,
         previous_completed,
     })
@@ -985,9 +1013,36 @@ fn finish_read_revision<T>(
     publication: PendingReadRevision,
     publish: impl FnOnce(&mut ReadRevision) -> DbResult<(T, PublicationChange)>,
 ) -> DbResult<T> {
+    let sealed = (!publication.unsealed).then(|| {
+        (
+            publication.previous_completed.clone(),
+            publication.revision.clone(),
+        )
+    });
+    let finished = complete_read_revision(state, conn, root, generation, publication, publish);
+    if finished.is_err()
+        && let Some((seal, unsealed)) = sealed
+        && read_revision(&state.directory).is_ok_and(|current| current == seal)
+    {
+        // The refused records are still owed. Until they are published, older
+        // ones must not count as current.
+        write_revision(state, &unsealed)?;
+    }
+    finished
+}
+
+fn complete_read_revision<T>(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    generation: &str,
+    publication: PendingReadRevision,
+    publish: impl FnOnce(&mut ReadRevision) -> DbResult<(T, PublicationChange)>,
+) -> DbResult<T> {
     let PendingReadRevision {
         active,
         reconcile_pending,
+        unsealed,
         mut revision,
         previous_completed,
     } = publication;
@@ -1056,12 +1111,15 @@ fn finish_read_revision<T>(
     {
         // The publisher verified its selected records under the state lock.
         // No recovery artifact changed during the temporary invalidation.
-        previous
+        unsealed.then_some(previous)
     } else {
         revision.manifest = Some(manifest);
-        revision
+        Some(revision)
     };
-    write_revision(state, &completed)?;
+    // `None`: the previous seal was never taken back.
+    if let Some(completed) = &completed {
+        write_revision(state, completed)?;
+    }
     // A previous publisher may have left durable Git debt without a wakeup
     // hint in this process. Wake the publisher even when the witness is reused.
     note_pending_archive_paths(root, [format!("{DIRECTORY}/{READ_REVISION_FILE}")]);
@@ -1356,13 +1414,17 @@ const CONTACT_SELECT: &str = "SELECT l.id, l.status, l.reason, l.created_ts, l.u
      JOIN projects bp ON bp.id = b.project_id";
 
 fn contact(row: &Row) -> DbResult<ContactRecord> {
+    contact_between(row, agent(row, "from_")?, agent(row, "to_")?)
+}
+
+fn contact_between(row: &Row, from: AgentIdentity, to: AgentIdentity) -> DbResult<ContactRecord> {
     let status: String = row
         .get_named("status")
         .map_err(|e| state_error("contact", e))?;
     Ok(ContactRecord {
         id: row.get_named("id").map_err(|e| state_error("contact", e))?,
-        from: agent(row, "from_")?,
-        to: agent(row, "to_")?,
+        from,
+        to,
         status: status.trim().to_ascii_lowercase(),
         reason: row
             .get_named("reason")
@@ -1377,6 +1439,42 @@ fn contact(row: &Row) -> DbResult<ContactRecord> {
             .get_named("expires_ts")
             .map_err(|e| state_error("contact", e))?,
     })
+}
+
+/// Read one committed contact decision, by keys only.
+///
+/// For [`CONTACT_SELECT`] the engine reads every link and every agent: 34 ms
+/// with 9,000 links, while all other publishers wait for the lock.
+fn committed_contact(
+    conn: &impl SyncQuery,
+    from_agent_id: i64,
+    to_agent_id: i64,
+) -> DbResult<ContactRecord> {
+    let absent = || state_error("contact publication", "committed contact row is absent");
+    let identity = |id: i64| {
+        let rows = query(
+            conn,
+            "SELECT a.id AS agent_id, a.name AS agent_name, \
+             p.id AS project_id, p.slug AS project_slug, p.human_key AS project_human_key \
+             FROM agents a JOIN projects p ON p.id = a.project_id WHERE a.id = ?",
+            &[Value::BigInt(id)],
+        )?;
+        agent(rows.first().ok_or_else(absent)?, "")
+    };
+    let (from, to) = (identity(from_agent_id)?, identity(to_agent_id)?);
+    let rows = query(
+        conn,
+        "SELECT id, status, reason, created_ts, updated_ts, expires_ts FROM agent_links \
+         WHERE a_project_id = ? AND a_agent_id = ? AND b_project_id = ? AND b_agent_id = ?",
+        &[
+            Value::BigInt(from.project.id),
+            Value::BigInt(from.id),
+            Value::BigInt(to.project.id),
+            Value::BigInt(to.id),
+        ],
+    )?;
+    let row = rows.first().ok_or_else(absent)?;
+    contact_between(row, from, to)
 }
 
 const PRODUCT_SELECT: &str = "SELECT id AS product_id, product_uid, name AS product_name, \
@@ -1966,12 +2064,19 @@ fn git_artifact_parts(path: &str) -> DbResult<(&str, Option<&str>)> {
 }
 
 fn append_git_pending_path(state: &LockedState, path: &str) -> DbResult<()> {
-    append_git_pending_paths(state, &[path.to_string()])
+    append_git_pending_paths(state, &[path.to_string()])?;
+    state
+        .directory
+        .sync()
+        .map_err(|error| state_error("Git pending sync", error))
 }
 
 /// The path debt must reach durable storage before its artifacts can change.
 /// A later publisher in any process can then include every changed key with
 /// the current completed revision, even if the producer exits before enqueue.
+///
+/// This flushes the journal but not its name in the directory: the caller must
+/// sync the directory, for example with a revision, before changing artifacts.
 fn append_git_pending_paths(state: &LockedState, paths: &[String]) -> DbResult<()> {
     ensure_git_pending_journal(state)?;
     let mut lines = Vec::with_capacity(paths.len());
@@ -2026,10 +2131,6 @@ fn append_git_pending_paths(state: &LockedState, paths: &[String]) -> DbResult<(
         .try_for_each(|line| file.write_all(line))
         .and_then(|()| file.sync_all())
         .map_err(|error| state_error("Git pending append", error))?;
-    state
-        .directory
-        .sync()
-        .map_err(|error| state_error("Git pending sync", error))?;
     state
         .directory
         .validate_file(GIT_PENDING_FILE, &file)
@@ -2297,6 +2398,7 @@ impl RecordBatch<'_> {
         // of each, but never permits silently recomputing a seal from whatever
         // subset happened to survive.
         self.revision.pending_records = pending;
+        // This also flushes the directory that names the journal.
         write_revision(self.state, self.revision)?;
         #[cfg(test)]
         {
@@ -3558,7 +3660,8 @@ pub(crate) fn inspect_pending_state_source(
 
 /// Visit committed snapshots without acknowledging or changing their source.
 /// The caller retains the inspected source snapshot for the whole merge. Each
-/// payload is size-checked before loading and only one record is resident.
+/// payload is size-checked before loading, and no more than one page of them
+/// ([`pending_state_page`]) is resident.
 pub(crate) fn visit_pending_state(
     conn: &impl SyncQuery,
     recovery: &PendingStateRecovery,
@@ -3570,13 +3673,18 @@ pub(crate) fn visit_pending_state(
                 continue;
             }
             let mut after = 0;
-            while let Some(pending) = next_pending_state(conn, kind, after)? {
-                let record = pending.record?;
-                // Apply the same semantic and encoded-size admission as the
-                // archive publisher, without assigning or writing a generation.
-                encode_record("salvage", record.clone())?;
-                visit(record)?;
-                after = pending.version;
+            loop {
+                let page = pending_state_page(conn, kind, after)?;
+                if page.is_empty() {
+                    break;
+                }
+                for (version, record) in page {
+                    // Apply the same semantic and encoded-size admission as the
+                    // archive publisher, without assigning or writing a generation.
+                    encode_record("salvage", record.clone())?;
+                    visit(record)?;
+                    after = version;
+                }
             }
         }
         Ok(())
@@ -3632,14 +3740,9 @@ fn next_pending_state(
     next_pending_state_in_scope(conn, kind, after, PendingStateScope::All, None)
 }
 
-fn next_pending_state_in_scope(
-    conn: &impl SyncQuery,
-    kind: PendingStateKind,
-    after: i64,
-    scope: PendingStateScope,
-    through: Option<i64>,
-) -> DbResult<Option<PendingStateRow>> {
-    let text_size = match kind {
+/// The size of a row's texts, for a look at it before they are loaded.
+const fn pending_state_text_size(kind: PendingStateKind) -> &'static str {
+    match kind {
         PendingStateKind::Receipt => {
             "length(CAST(message_subject AS BLOB)) + length(CAST(message_project_slug AS BLOB)) \
              + length(CAST(message_project_human_key AS BLOB)) + length(CAST(agent_name AS BLOB)) \
@@ -3655,7 +3758,96 @@ fn next_pending_state_in_scope(
             "length(CAST(product_uid AS BLOB)) + length(CAST(product_name AS BLOB)) \
              + length(CAST(project_slug AS BLOB)) + length(CAST(project_human_key AS BLOB))"
         }
+    }
+}
+
+/// The next records of `kind` after version `after`, for a replay of them all:
+/// at most [`BATCH_ROWS`], and no more text than a single record may hold.
+///
+/// A start after a crash replays every record still waiting. With queries of
+/// its own for each, 7,300 receipts took 8 seconds before any agent was served.
+fn pending_state_page(
+    conn: &impl SyncQuery,
+    kind: PendingStateKind,
+    after: i64,
+) -> DbResult<Vec<(i64, RecoveryRecord)>> {
+    let table = kind.table();
+    let sizes = query(
+        conn,
+        &format!(
+            "SELECT version, {} AS payload_bytes FROM {table} \
+             WHERE version > ? ORDER BY version LIMIT {BATCH_ROWS}",
+            pending_state_text_size(kind),
+        ),
+        &[Value::BigInt(after)],
+    )?;
+    let ambiguous = || {
+        state_error(
+            "outbox snapshot",
+            "selected version disappeared or is ambiguous",
+        )
     };
+    let mut versions: Vec<i64> = Vec::with_capacity(sizes.len());
+    let mut total = 0;
+    for row in &sizes {
+        let version: i64 = row
+            .get_named("version")
+            .map_err(|error| state_error("outbox version", error))?;
+        if versions.last().is_some_and(|last| version <= *last) {
+            return Err(ambiguous());
+        }
+        let bytes = row
+            .get_named::<i64>("payload_bytes")
+            .ok()
+            .and_then(|bytes| u64::try_from(bytes).ok())
+            .filter(|bytes| *bytes <= MAX_RECORD_BYTES)
+            .ok_or_else(|| state_error("outbox", "record exceeds bounded size limit"))?;
+        if !versions.is_empty() && total + bytes > MAX_RECORD_BYTES {
+            break;
+        }
+        total += bytes;
+        versions.push(version);
+    }
+    let Some(&last) = versions.last() else {
+        return Ok(Vec::new());
+    };
+    // One row more than was measured would show a version that occurs twice.
+    let rows = query(
+        conn,
+        &format!(
+            "SELECT version, {} FROM {table} \
+             WHERE version > ? AND version <= ? ORDER BY version LIMIT {}",
+            pending_state_payload_columns(kind),
+            versions.len() + 1,
+        ),
+        &[Value::BigInt(after), Value::BigInt(last)],
+    )?;
+    if rows.len() != versions.len() {
+        return Err(ambiguous());
+    }
+    versions
+        .into_iter()
+        .zip(&rows)
+        .map(|(version, row)| {
+            let loaded: i64 = row
+                .get_named("version")
+                .map_err(|error| state_error("outbox version", error))?;
+            if loaded != version {
+                return Err(ambiguous());
+            }
+            Ok((version, pending_state_record(kind, row)?))
+        })
+        .collect()
+}
+
+fn next_pending_state_in_scope(
+    conn: &impl SyncQuery,
+    kind: PendingStateKind,
+    after: i64,
+    scope: PendingStateScope,
+    through: Option<i64>,
+) -> DbResult<Option<PendingStateRow>> {
+    let text_size = pending_state_text_size(kind);
     // Inspect the size before materializing user-controlled text. Both reads
     // belong to the caller's snapshot, so replacement cannot mix versions.
     let mut params = vec![Value::BigInt(after)];
@@ -3731,7 +3923,15 @@ fn next_pending_state_in_scope(
     let row = rows
         .first()
         .ok_or_else(|| state_error("outbox snapshot", "selected version disappeared"))?;
-    let record = match kind {
+    Ok(Some(PendingStateRow {
+        version,
+        record: pending_state_record(kind, row),
+    }))
+}
+
+/// Decode a row read with [`pending_state_payload_columns`].
+fn pending_state_record(kind: PendingStateKind, row: &Row) -> DbResult<RecoveryRecord> {
+    match kind {
         PendingStateKind::Receipt => row
             .get_named::<i64>("shared")
             .map_err(|error| state_error("outbox receipt", error))
@@ -3767,8 +3967,7 @@ fn next_pending_state_in_scope(
                     product_link(row).map(RecoveryRecord::ProductLink)
                 }
             }),
-    };
-    Ok(Some(PendingStateRow { version, record }))
+    }
 }
 
 fn retire_pending_state(
@@ -3787,25 +3986,42 @@ fn retire_pending_state(
         Some(line) => line.wait(Place::Back, SQLITE_WRITER_WAIT, &|| Ok::<(), DbError>(()))?,
         None => None,
     };
-    for kind in PendingStateKind::ALL {
-        let versions = completed
-            .iter()
-            .filter(|(completed_kind, _)| *completed_kind == kind)
-            .map(|(_, version)| version.to_string())
-            .collect::<Vec<_>>();
-        if versions.is_empty() {
-            continue;
+    let run = |sql: &str| {
+        conn.execute_raw(sql)
+            .map_err(|error| state_error("outbox completion", error))
+    };
+    // Never a lone statement here: after a page conflict the engine repeats an
+    // autocommit write for its whole busy timeout, and the conflict can last
+    // until another connection commits. In this line no other writer comes, so
+    // everyone waited out their turn. An explicit transaction reports the
+    // conflict instead, and the records stay queued (br-dw0vz).
+    run("BEGIN IMMEDIATE")?;
+    let retired = (|| {
+        for kind in PendingStateKind::ALL {
+            let versions = completed
+                .iter()
+                .filter(|(completed_kind, _)| *completed_kind == kind)
+                .map(|(_, version)| version.to_string())
+                .collect::<Vec<_>>();
+            if versions.is_empty() {
+                continue;
+            }
+            // Only typed, database-issued integers are interpolated here.
+            // Clearing an old version cannot retire a concurrent replacement
+            // of its key.
+            run(&format!(
+                "DELETE FROM {} WHERE version IN ({})",
+                kind.table(),
+                versions.join(","),
+            ))?;
         }
-        // Only typed, database-issued integers are interpolated here. Clearing
-        // an old version cannot retire a concurrent replacement of its key.
-        conn.execute_raw(&format!(
-            "DELETE FROM {} WHERE version IN ({})",
-            kind.table(),
-            versions.join(","),
-        ))
-        .map_err(|error| state_error("outbox completion", error))?;
+        run("COMMIT")
+    })();
+    if retired.is_err() {
+        // A COMMIT that failed may have ended the transaction already.
+        let _ = conn.execute_raw("ROLLBACK");
     }
-    Ok(())
+    retired
 }
 
 /// Reconcile an already-checked-out live connection under recovery admission.
@@ -3932,7 +4148,8 @@ fn try_reconcile_pending_state_in_scope(
     let generation = ensure_generation(conn)?;
     let mut completed = Vec::with_capacity(limit.min(FOREGROUND_RECEIPT_PAGE_RECORDS));
     let mut next_cursor = cursor.clone();
-    let publication = begin_read_revision(&state, &generation)?;
+    let mut unpublished = false;
+    let publication = begin_read_revision(&state, &generation, Unseal::OnChange)?;
     finish_read_revision(&state, conn, root, &generation, publication, |revision| {
         let directory = state.generation(&generation, false)?;
         // Select payloads AFTER checkpoint/reconciliation, under the state
@@ -4006,18 +4223,18 @@ fn try_reconcile_pending_state_in_scope(
                         *next_cursor.after_mut(kind) = pending.version;
                         completed.push((kind, pending.version));
                     }
+                    unpublished = through.is_some_and(|through| {
+                        !finished[PendingStateKind::Receipt.index()]
+                            && next_cursor.receipt_after < through
+                    });
                     Ok(())
                 })
             })?;
-        let change = if wrote_record
-            || report.interrupted
-            || (completed.is_empty() && matches!(scope, PendingStateScope::All))
-        {
-            PublicationChange::MayHaveChanged
-        } else {
-            PublicationChange::Unchanged
-        };
-        Ok(((), change))
+        // A pass that wrote no record left the archive as its seal describes
+        // it, also when its turn ran out before the last one. A new seal would
+        // be a commit without content: after 60 busy agents the worker made
+        // one every 10 to 20 seconds while it cleared receipts already filed.
+        Ok(((), PublicationChange::from_record_writes(wrote_record)))
     })?;
     // The read snapshot has ended and the completed revision is durably sealed.
     // A crash before this acknowledgement only causes idempotent publication.
@@ -4035,7 +4252,13 @@ fn try_reconcile_pending_state_in_scope(
     retire_pending_state(conn, &completed)?;
     *cursor = next_cursor;
     report.published = completed.len();
-    report.more = pending_state_exists_in_scope(conn, scope)?;
+    report.more = match scope {
+        PendingStateScope::All => pending_state_exists_in_scope(conn, scope)?,
+        // This caller answers for the receipts it found. Looking again here
+        // failed a `mark_all_read` that had published all of its own because
+        // another receipt was pending by then.
+        PendingStateScope::ProjectReceipts { .. } => unpublished,
+    };
     Ok(report)
 }
 
@@ -4056,10 +4279,6 @@ pub fn persist_receipts(
 
 /// [`persist_receipts`] for the database at `sqlite_path`, together with other
 /// committed receipts that are waiting for the same lock.
-///
-/// They have all been committed, so whoever holds the lock can reread them.
-/// Each used to take the lock on its own; under 60 agents about eleven of them
-/// were in line at any time (br-kp1in.13).
 pub(crate) fn persist_receipts_with_waiting(
     conn: &impl SyncQuery,
     sqlite_path: &str,
@@ -4072,12 +4291,35 @@ pub(crate) fn persist_receipts_with_waiting(
     if message_ids.is_empty() {
         return Ok(());
     }
-    let publishers = crate::turn_queue::recovery_state(root);
-    let line = SharedLine::of(&WAITING, sqlite_path, root);
     let own = (agent_id, message_ids.to_vec());
+    publish_with_waiting(&WAITING, sqlite_path, root, own, |state, requests| {
+        let receipts: Vec<_> = requests
+            .iter()
+            .map(|(agent_id, ids)| (*agent_id, ids.as_slice()))
+            .collect();
+        publish_committed_receipts(state, conn, root, &receipts)
+    })
+}
+
+/// Publish `own` under the recovery-state lock, together with what other
+/// callers in the same line want published from the same database.
+///
+/// All of it has been committed, so whoever holds the lock can reread it. Each
+/// caller used to take the lock on its own; under 60 agents about eleven
+/// receipts or thirty contact decisions were in line at any time, each keeping
+/// a pooled connection from the other agents (br-kp1in.13).
+fn publish_with_waiting<T>(
+    lines: &SharedLines<T, ()>,
+    sqlite_path: &str,
+    root: &Path,
+    own: T,
+    publish: impl Fn(&LockedState, &[&T]) -> DbResult<()>,
+) -> DbResult<()> {
+    let publishers = crate::turn_queue::recovery_state(root);
+    let line = SharedLine::of(lines, sqlite_path, root);
     let waited = line.wait(&publishers, own, LOCK_TIMEOUT, &|| Ok::<(), DbError>(()))?;
     // `place` stays in scope for as long as this call does its own work.
-    let (_place, turn, deadline) = match waited {
+    let (place, turn, deadline) = match waited {
         SharedTurn::Done(()) => return Ok(()),
         SharedTurn::Own {
             place,
@@ -4085,30 +4327,28 @@ pub(crate) fn persist_receipts_with_waiting(
             deadline,
         } => (place, turn, deadline),
     };
-    let taken = line.take(turn.as_ref(), MAX_SHARED_RECEIPTS - 1);
+    let taken = line.take(turn.as_ref(), MAX_SHARED_PUBLICATIONS - 1);
     let remaining = deadline.saturating_duration_since(Instant::now());
     // Released before `turn`, so the next in line finds the lock free.
     let state =
         LockedState::acquire(root, true, remaining)?.ok_or_else(receipt_publication_busy)?;
     if !taken.is_empty() {
-        let receipts: Vec<_> = std::iter::once((agent_id, message_ids))
-            .chain(taken.works().map(|(agent_id, ids)| (*agent_id, &**ids)))
-            .collect();
-        match publish_committed_receipts(&state, conn, root, &receipts) {
+        let requests: Vec<_> = std::iter::once(place.work()).chain(taken.works()).collect();
+        match publish(&state, &requests) {
             Ok(()) => {
                 taken.settle(std::iter::repeat(()));
                 return Ok(());
             }
             // It may concern only one of them, and must not reach the others.
             Err(error) => tracing::debug!(
-                requests = receipts.len(),
+                requests = requests.len(),
                 %error,
-                "shared receipt publication refused; publishing each request on its own"
+                "shared recovery publication refused; publishing each request on its own"
             ),
         }
     }
     drop(taken);
-    publish_committed_receipts(&state, conn, root, &[(agent_id, message_ids)])
+    publish(&state, &[place.work()])
 }
 
 fn publish_committed_receipts(
@@ -4118,7 +4358,7 @@ fn publish_committed_receipts(
     receipts: &[(i64, &[i64])],
 ) -> DbResult<()> {
     let generation = ensure_generation(conn)?;
-    let publication = begin_read_revision(state, &generation)?;
+    let publication = begin_read_revision(state, &generation, Unseal::OnChange)?;
     finish_read_revision(state, conn, root, &generation, publication, |revision| {
         let change = write_all_receipts(state, conn, root, &generation, revision, receipts)?;
         Ok(((), change))
@@ -4234,7 +4474,7 @@ impl<'a> ReceiptPublication<'a> {
         let Some(state) = LockedState::acquire(self.root, true, Duration::ZERO)? else {
             return Err(crate::sync::ReceiptWriteError::ArchiveBusy);
         };
-        let publication = begin_read_revision(&state, &self.generation)?;
+        let publication = begin_read_revision(&state, &self.generation, Unseal::Now)?;
         if let Err(error) = checkpoint() {
             // Restore authority while both locks are held. An earlier
             // interrupted publication had no complete revision to restore.
@@ -4374,36 +4614,52 @@ pub fn persist_contact(
     to_agent_id: i64,
 ) -> DbResult<()> {
     let state = LockedState::open(root, true)?;
+    publish_committed_contacts(&state, conn, root, &[&(from_agent_id, to_agent_id)])
+}
+
+/// [`persist_contact`] for the database at `sqlite_path`, together with other
+/// committed contact decisions that are waiting for the same lock.
+pub(crate) fn persist_contact_with_waiting(
+    conn: &impl SyncQuery,
+    sqlite_path: &str,
+    root: &Path,
+    from_agent_id: i64,
+    to_agent_id: i64,
+) -> DbResult<()> {
+    static WAITING: LazyLock<SharedLines<(i64, i64), ()>> = LazyLock::new(Mutex::default);
+
+    let own = (from_agent_id, to_agent_id);
+    publish_with_waiting(&WAITING, sqlite_path, root, own, |state, contacts| {
+        publish_committed_contacts(state, conn, root, contacts)
+    })
+}
+
+fn publish_committed_contacts(
+    state: &LockedState,
+    conn: &impl SyncQuery,
+    root: &Path,
+    contacts: &[&(i64, i64)],
+) -> DbResult<()> {
     let generation = ensure_generation(conn)?;
-    with_read_revision(&state, conn, root, &generation, |revision| {
-        checkpoint_locked(&state, conn, root, &generation)?;
+    let publication = begin_read_revision(state, &generation, Unseal::OnChange)?;
+    finish_read_revision(state, conn, root, &generation, publication, |revision| {
         let directory = state.generation(&generation, true)?;
-        crate::sync::with_read_snapshot(conn, || {
-            let rows = query(
-                conn,
-                &format!("{CONTACT_SELECT} WHERE l.a_agent_id = ? AND l.b_agent_id = ?"),
-                &[Value::BigInt(from_agent_id), Value::BigInt(to_agent_id)],
-            )?;
-            if rows.is_empty() {
-                return Err(state_error(
-                    "contact publication",
-                    "committed contact row is absent",
-                ));
-            }
-            for row in &rows {
-                write_record(
-                    &state,
-                    root,
-                    &directory,
-                    &generation,
-                    revision,
-                    RecoveryRecord::Contact(contact(row)?),
-                )?;
-            }
-            Ok(())
-        })
-        .map_err(|error| state_error("contact snapshot", error))?;
-        state.validate()
+        let ((), wrote) =
+            with_record_batch(state, root, &directory, &generation, revision, |batch| {
+                crate::sync::with_read_snapshot(conn, || {
+                    for &&(from_agent_id, to_agent_id) in contacts {
+                        batch.push(RecoveryRecord::Contact(committed_contact(
+                            conn,
+                            from_agent_id,
+                            to_agent_id,
+                        )?))?;
+                    }
+                    Ok(())
+                })
+                .map_err(|error| state_error("contact snapshot", error))
+            })?;
+        state.validate()?;
+        Ok(((), PublicationChange::from_record_writes(wrote)))
     })
 }
 
@@ -4443,7 +4699,7 @@ impl ProductPublication {
         let Some(state) = LockedState::acquire(&self.root, true, Duration::ZERO)? else {
             return Err(receipt_publication_busy());
         };
-        let revision = begin_read_revision(&state, &self.generation)?;
+        let revision = begin_read_revision(&state, &self.generation, Unseal::Now)?;
         Ok(PendingProductPublication {
             root: self.root,
             generation: self.generation,
@@ -5137,6 +5393,78 @@ mod tests {
     }
 
     #[test]
+    fn a_replay_reads_a_long_outbox_in_pages_and_misses_nothing() {
+        use std::cell::Cell;
+
+        struct Counted<'a, C> {
+            conn: &'a C,
+            queries: Cell<usize>,
+        }
+        impl<C: SyncQuery> SyncQuery for Counted<'_, C> {
+            fn query_sync(
+                &self,
+                sql: &str,
+                params: &[Value],
+            ) -> Result<Vec<Row>, sqlmodel_core::Error> {
+                self.queries.set(self.queries.get() + 1);
+                self.conn.query_sync(sql, params)
+            }
+
+            fn execute_raw(&self, _sql: &str) -> Result<(), sqlmodel_core::Error> {
+                panic!("a replay must not change its source")
+            }
+        }
+
+        fn check(conn: &impl SyncQuery) {
+            populate_database(conn);
+            install_pending_state_schema(conn);
+            let rows = (1..=603)
+                .map(|id| {
+                    format!(
+                        "({id}, 29, 0, 111, NULL, 100, 'short', 19, 'recipient-project', \
+                         '/work/recipient', 'RedFox', 19, 'recipient-project', '/work/recipient')"
+                    )
+                })
+                .collect::<Vec<_>>();
+            for some in rows.chunks(100) {
+                conn.execute_raw(&format!(
+                    "INSERT INTO recovery_receipt_outbox (message_id, agent_id, shared, read_ts, \
+                     ack_ts, message_created_ts, message_subject, message_project_id, \
+                     message_project_slug, message_project_human_key, agent_name, project_id, \
+                     project_slug, project_human_key) VALUES {}",
+                    some.join(","),
+                ))
+                .unwrap();
+            }
+            // Three texts of 3 MiB, of which two fill a page.
+            conn.execute_raw(
+                "UPDATE recovery_receipt_outbox SET message_subject = hex(zeroblob(1572864)) \
+                 WHERE message_id > 600",
+            )
+            .unwrap();
+            let recovery = inspect_pending_state_source(conn).unwrap();
+            let source = Counted {
+                conn,
+                queries: Cell::new(0),
+            };
+            let mut seen = Vec::new();
+            visit_pending_state(&source, &recovery, |record| {
+                if let RecoveryRecord::Receipt(receipt) = record {
+                    seen.push(receipt.message_id);
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(seen, (1..=603).collect::<Vec<i64>>());
+            // Four pages of receipts, and a look at each table that ends it.
+            assert_eq!(source.queries.get(), 4 * 2 + 3);
+        }
+
+        check(&crate::CanonicalDbConn::open_memory().unwrap());
+        check(&crate::DbConn::open_memory().unwrap());
+    }
+
+    #[test]
     fn pending_state_replays_retained_snapshots_on_both_database_engines() {
         let canonical_root = tempfile::tempdir().unwrap();
         assert_pending_state_replays_retained_snapshots(
@@ -5293,12 +5621,11 @@ mod tests {
         }
 
         fn execute_raw(&self, sql: &str) -> Result<(), sqlmodel_core::Error> {
-            if sql.starts_with("DELETE FROM recovery_receipt_outbox ")
-                && !self.interleaved.replace(true)
-            {
+            if sql == "BEGIN IMMEDIATE" && !self.interleaved.replace(true) {
                 // Pause the actual SQL acknowledgement after publication has
                 // sealed. Another connection must be able to commit and
-                // publish its newer receipt before this DELETE is allowed.
+                // publish its newer receipt before this transaction may delete
+                // the old one.
                 assert_sealed_inventory(self.root);
                 self.peer
                     .execute_raw("UPDATE message_recipients SET ack_ts=999 WHERE message_id=41")?;
@@ -5395,6 +5722,53 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_retirement_keeps_every_record_and_ends_its_transaction() {
+        fn check(conn: &impl SyncQuery, root: &Path) {
+            prepare_retirement_database(conn, root);
+            let contacts = PendingStateKind::Contact.table();
+            conn.execute_raw("UPDATE message_recipients SET ack_ts=444 WHERE message_id=41")
+                .unwrap();
+            conn.execute_raw("UPDATE agent_links SET status='blocked', updated_ts=7 WHERE id=93")
+                .unwrap();
+            conn.execute_raw(&format!(
+                "CREATE TRIGGER keep_contacts BEFORE DELETE ON {contacts} \
+                 BEGIN SELECT RAISE(ABORT, 'contacts stay'); END"
+            ))
+            .unwrap();
+            let mut cursor = PendingStateCursor::default();
+            let error =
+                try_reconcile_pending_state(conn, root, &mut cursor, 32, &|| true).unwrap_err();
+            assert!(error.to_string().contains("contacts stay"), "{error}");
+            // The receipt went first and must come back with the contact.
+            for kind in [PendingStateKind::Receipt, PendingStateKind::Contact] {
+                assert!(
+                    next_pending_state(conn, kind, 0).unwrap().is_some(),
+                    "{} lost its record",
+                    kind.table()
+                );
+            }
+            conn.execute_raw("BEGIN IMMEDIATE")
+                .expect("the refused retirement must not leave its transaction open");
+            conn.execute_raw("ROLLBACK").unwrap();
+
+            conn.execute_raw("DROP TRIGGER keep_contacts").unwrap();
+            let retried =
+                try_reconcile_pending_state(conn, root, &mut cursor, 32, &|| true).unwrap();
+            assert_eq!((retried.published, retried.more), (2, false));
+            assert!(!pending_state_exists(conn).unwrap());
+        }
+
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("canonical.sqlite3");
+        let conn = crate::CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+        check(&conn, &temporary.path().join("canonical-archive"));
+
+        let path = temporary.path().join("native.sqlite3");
+        let conn = crate::DbConn::open_file(path.to_str().unwrap()).unwrap();
+        check(&conn, &temporary.path().join("native-archive"));
+    }
+
+    #[test]
     fn pending_state_survives_reopen_without_a_publication_intent() {
         let temporary = tempfile::tempdir().unwrap();
         let path = temporary.path().join("outbox.sqlite3");
@@ -5455,6 +5829,52 @@ mod tests {
             query(&conn, "SELECT message_id FROM recovery_receipt_outbox", &[]).unwrap();
         assert_eq!(remaining.len(), 1);
         assert_eq!(remaining[0].get_named::<i64>("message_id").unwrap(), 52);
+    }
+
+    #[test]
+    fn a_replay_that_writes_nothing_keeps_the_seal_even_when_its_turn_runs_out() {
+        fn check(conn: &impl SyncQuery) {
+            let directory = tempfile::tempdir().unwrap();
+            let root = directory.path();
+            populate_database(conn);
+            install_pending_state_schema(conn);
+            ensure_checkpoint(conn, root).unwrap();
+            conn.execute_raw(
+                "UPDATE message_recipients SET ack_ts = 444 WHERE message_id = 41; \
+                 UPDATE project_mailbox_receipts SET ack_ts = 555 WHERE message_id = 52",
+            )
+            .unwrap();
+            // The request files its receipts; clearing the queue is left to
+            // the background worker, whose turns end at any point.
+            persist_receipts(conn, root, 29, &[41, 52]).unwrap();
+            let sealed = read_revision_witness(root).unwrap();
+            assert!(sealed.is_some());
+            for (calls_allowed, published) in [(3, 0), (4, 1)] {
+                let calls = std::cell::Cell::new(0);
+                let report = try_reconcile_pending_state(
+                    conn,
+                    root,
+                    &mut PendingStateCursor::default(),
+                    32,
+                    &|| {
+                        calls.set(calls.get() + 1);
+                        calls.get() <= calls_allowed
+                    },
+                )
+                .unwrap();
+                assert!(report.interrupted && report.more);
+                assert_eq!((report.attempted, report.published), (1, published));
+                assert_eq!(read_revision_witness(root).unwrap(), sealed);
+            }
+            let mut cursor = PendingStateCursor::default();
+            let rest = try_reconcile_pending_state(conn, root, &mut cursor, 32, &|| true).unwrap();
+            assert_eq!((rest.published, rest.more), (1, false));
+            assert_eq!(read_revision_witness(root).unwrap(), sealed);
+            assert_sealed_inventory(root);
+        }
+
+        check(&crate::CanonicalDbConn::open_memory().unwrap());
+        check(&crate::DbConn::open_memory().unwrap());
     }
 
     #[test]
@@ -6189,11 +6609,17 @@ mod tests {
             let before = read_revision_witness(root).unwrap().unwrap();
             let revision_path = root.join(DIRECTORY).join(READ_REVISION_FILE);
             let bytes = std::fs::read(&revision_path).unwrap();
+            let seal = same_file::Handle::from_path(&revision_path).unwrap();
 
             persist_receipts(conn, root, 29, &receipts).unwrap();
             assert_eq!(std::fs::read(&revision_path).unwrap(), bytes);
             persist_project_receipts(conn, root, 19, 29).unwrap();
             assert_eq!(std::fs::read(&revision_path).unwrap(), bytes);
+            assert_eq!(
+                same_file::Handle::from_path(&revision_path).unwrap(),
+                seal,
+                "records that the archive already holds cost no write"
+            );
 
             let publication = ReceiptPublication::prepare(conn, root, 29, &receipts).unwrap();
             let commit = || {
@@ -6636,8 +7062,8 @@ mod tests {
             root: &root,
             interleaved: std::cell::Cell::new(false),
         };
-        let error = persist_project_receipts(&source, &root, 19, 29).unwrap_err();
-        assert!(is_publication_error(&error));
+        persist_project_receipts(&source, &root, 19, 29)
+            .expect("a receipt committed in the meantime is not this caller's to publish");
         assert!(
             source.interleaved.get(),
             "cleanup released the archive lock before SQL retirement"
@@ -7422,7 +7848,9 @@ mod tests {
             RecoveryRecord::Contact(contact)
         };
         let name = record_name(&contact("blocked")).unwrap();
-        let mut revision = begin_read_revision(&state, &generation).unwrap().revision;
+        let mut revision = begin_read_revision(&state, &generation, Unseal::Now)
+            .unwrap()
+            .revision;
 
         let mut publish = |fill: &dyn Fn(&mut RecordBatch<'_>) -> DbResult<()>| {
             with_record_batch(

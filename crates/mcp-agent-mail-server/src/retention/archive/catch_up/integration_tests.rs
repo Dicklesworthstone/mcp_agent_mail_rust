@@ -131,6 +131,21 @@ fn assert_source_untouched(fixture: &Fixture) {
     assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 9);
 }
 
+fn committed_blob(file: &std::path::Path) -> std::process::Output {
+    // cat-file reads HEAD's raw blob, not the index or working tree. Using
+    // the file's directory also covers either supported archive Git layout.
+    Command::new("git")
+        .arg("-C")
+        .arg(file.parent().unwrap())
+        .args(["cat-file", "blob"])
+        .arg(format!(
+            "HEAD:./{}",
+            file.file_name().unwrap().to_string_lossy()
+        ))
+        .output()
+        .expect("Git is required for archive integration tests")
+}
+
 fn assert_committed_bundles(fixture: &Fixture, expected_messages: usize) {
     assert_committed_bundles_in_range(fixture, 9001..=9009, expected_messages);
 }
@@ -171,15 +186,7 @@ fn assert_committed_bundles_in_range(
         assert_eq!(message["bcc"], json!([]));
         assert_eq!(message["ack_required"], json!(true));
         assert!(message.get("reply_to").is_none());
-        // cat-file reads HEAD's raw blob, not the index or working tree. Using
-        // the file's directory also covers either supported archive Git layout.
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(entry.path().parent().unwrap())
-            .args(["cat-file", "blob"])
-            .arg(format!("HEAD:./{}", entry.file_name().to_string_lossy()))
-            .output()
-            .expect("Git is required for archive integration tests");
+        let output = committed_blob(entry.path());
         assert!(
             output.status.success(),
             "{}",
@@ -1133,12 +1140,15 @@ fn gh383_populated_maintenance_paces_cpu_and_reaches_old_orphan() {
                     "populated retention thread exceeded 35% of one core: {cpu_ms} / {wall_ms} ms"
                 );
                 loop {
+                    // A stop between writing and committing leaves the commit
+                    // to the next start, so wait for the commit as well.
                     let copies = walkdir::WalkDir::new(&fixture.config.storage_root)
                         .follow_links(false)
                         .into_iter()
                         .map(Result::unwrap)
                         .filter(|entry| entry.file_type().is_file())
                         .filter(|entry| entry.file_name().to_string_lossy().ends_with("__9128.md"))
+                        .filter(|entry| committed_blob(entry.path()).status.success())
                         .count();
                     if copies == 3 {
                         break;

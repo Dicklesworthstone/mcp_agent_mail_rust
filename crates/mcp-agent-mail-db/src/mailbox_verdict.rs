@@ -1236,6 +1236,11 @@ pub(crate) fn compare_mailbox_archive_inventory(
     db_path: &Path,
     archive_inventory: &crate::reconstruct::ArchiveMessageInventory,
 ) -> MailboxArchiveDriftVerdict {
+    // A damaged message is no drift while the database holds it. If it does
+    // not, what the archive lost is unknown.
+    let parse_errors = archive_inventory.parse_errors;
+    let counted = archive_inventory.counting_damaged_messages();
+    let archive_inventory = counted.as_ref().unwrap_or(archive_inventory);
     let db_inventory = match inspect_mailbox_db_inventory(db_path) {
         Ok(inventory) => inventory,
         Err(error) => {
@@ -1282,7 +1287,7 @@ pub(crate) fn compare_mailbox_archive_inventory(
         || db_latest_id_ahead
         || (!(archive_messages_ahead || archive_latest_id_ahead)
             && (db_projects_ahead || db_agents_ahead));
-    let state = if archive_inventory.parse_errors != 0 {
+    let state = if counted.is_none() || (parse_errors != 0 && archive_ahead) {
         MailboxArchiveDriftState::Unknown
     } else if archive_inventory.projects == 0
         && archive_inventory.agents == 0
@@ -1342,8 +1347,7 @@ pub(crate) fn compare_mailbox_archive_inventory(
                 db_inventory.messages
             ),
             MailboxArchiveDriftState::Unknown => format!(
-                "Archive inventory is incomplete: {} unreadable or malformed artifacts or directory entries; archive/DB drift cannot be established",
-                archive_inventory.parse_errors
+                "Archive inventory is incomplete: {parse_errors} unreadable or malformed artifacts or directory entries; archive/DB drift cannot be established"
             ),
             MailboxArchiveDriftState::Skipped => "Archive drift state unavailable".to_string(),
         },

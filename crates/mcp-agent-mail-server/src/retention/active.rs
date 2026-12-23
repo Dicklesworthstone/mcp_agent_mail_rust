@@ -83,7 +83,8 @@ fn selected_pool(config: &Config) -> DbPoolConfig {
     selected.min_connections = 1;
     selected.max_connections = 1;
     selected.warmup_connections = 0;
-    // The serving path completes migrations before starting maintenance.
+    // The serving path migrates. If its start failed, this pool still opens the
+    // file, but that does not stand in for the start (`SqliteInitGate`).
     selected.run_migrations = false;
     selected
 }

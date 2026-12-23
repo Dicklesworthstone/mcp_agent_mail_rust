@@ -693,6 +693,37 @@ fn health_check_retention_block(
     }))
 }
 
+/// What is wrong with the message files in the archive, or `None`.
+fn message_files_health(storage_root: &Path) -> Option<HealthVerdict> {
+    use mcp_agent_mail_core::HealthLevel;
+    use mcp_agent_mail_db::id_floor;
+
+    if let Some(refusal) = id_floor::archive_scan_refusal(storage_root) {
+        return Some(HealthVerdict::new(
+            HealthLevel::Red,
+            false,
+            format!(
+                "send_message and reply_message are refused: the message ids already used in the \
+                 archive cannot be read ({refusal}); repair that path or move it out of the \
+                 messages directory, the next send checks again"
+            ),
+        ));
+    }
+    let damaged = id_floor::damaged_message_files(storage_root);
+    let first = damaged.first()?;
+    Some(HealthVerdict::new(
+        HealthLevel::Yellow,
+        false,
+        format!(
+            "{} damaged message file(s) in the archive, e.g. {}: mail continues and the ids stay \
+             reserved, but these archive copies are unusable until they are put back from the \
+             archive's Git history or a backup",
+            damaged.len(),
+            first.display()
+        ),
+    ))
+}
+
 /// Retention is operational degradation, never a live-corruption verdict.
 /// Keep an explicit contributor even when the byte inventory could not run.
 fn retention_health_verdict(
@@ -2849,6 +2880,14 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     if mail_refused {
         effective_level = mcp_agent_mail_core::HealthLevel::Red;
     }
+    // The process runs, but its mailbox did not start: `/health` is 503 and
+    // writes are refused for this reason (br-h3h7k).
+    let start_failure =
+        mcp_agent_mail_db::get_cached_pool(&mcp_agent_mail_db::DbPoolConfig::from_config(config))
+            .and_then(|pool| pool.initialization_failure());
+    if start_failure.is_some() {
+        effective_level = mcp_agent_mail_core::HealthLevel::Red;
+    }
     // br-kp1in.17: descriptor exhaustion is what took v0.3.36 daemons down;
     // name the headroom and a rising descriptor floor before it bites.
     let descriptors = mcp_agent_mail_core::fd_metrics_snapshot();
@@ -2862,6 +2901,10 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
     let retention = health_check_retention_block(config);
     let retention_verdict = retention_health_verdict(&retention);
     effective_level = effective_level.max(retention_verdict.level());
+    let message_files = message_files_health(&config.storage_root);
+    if let Some(verdict) = &message_files {
+        effective_level = effective_level.max(verdict.level());
+    }
     let failing_verdicts = verdicts.failing_names();
     // GH#300: name every input behind the effective level so a red or yellow
     // top level that no decomposed verdict explains (live pressure, archive
@@ -2964,6 +3007,20 @@ pub fn health_check(_ctx: &McpContext) -> McpResult<String> {
             name: "executable_deleted".to_string(),
             level: mcp_agent_mail_core::HealthLevel::Yellow.to_string(),
             detail: "the executable owning the mailbox locks was deleted or replaced".to_string(),
+        });
+    }
+    if let Some(verdict) = message_files {
+        health_level_contributors.push(HealthLevelContributor {
+            name: "message_files".to_string(),
+            level: verdict.status,
+            detail: verdict.detail,
+        });
+    }
+    if let Some(error) = start_failure {
+        health_level_contributors.push(HealthLevelContributor {
+            name: "mailbox_start".to_string(),
+            level: mcp_agent_mail_core::HealthLevel::Red.to_string(),
+            detail: format!("the mailbox did not start, so writes are refused: {error}"),
         });
     }
     if mail_refused {
@@ -6990,6 +7047,70 @@ mod tests {
                 .unwrap()
                 .len(),
             bytes
+        );
+    }
+
+    #[test]
+    fn health_check_names_a_damaged_message_file_until_it_is_put_back() {
+        let _guard = HEALTH_CHECK_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let primary = root.join("storage.sqlite3");
+        let conn = DbConn::open_file(primary.to_string_lossy().as_ref()).unwrap();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .unwrap();
+        drop(conn);
+        let month = root.join("projects/demo/messages/2026/12");
+        std::fs::create_dir_all(&month).unwrap();
+        with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", &format!("sqlite:///{}", primary.display())),
+                ("STORAGE_ROOT", &root.display().to_string()),
+            ],
+            || {
+                Config::reset_cached();
+                let report = || {
+                    let ctx = McpContext::new(Cx::for_testing(), 1);
+                    let response = health_check(&ctx).expect("health response");
+                    let value: serde_json::Value = serde_json::from_str(&response).unwrap();
+                    let entry = value["health_level_contributors"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["name"] == "message_files")
+                        .cloned();
+                    (value["health_level"].clone(), entry)
+                };
+                let scan = || mcp_agent_mail_db::id_floor::max_message_id_in_archive(&root);
+                assert_eq!(report().1, None);
+
+                for (name, level) in [
+                    ("2026-12-01T10-00-00Z__hello__7.md", "yellow"),
+                    ("stray.md", "red"),
+                ] {
+                    let file = month.join(name);
+                    std::fs::write(&file, "---json\n{\"id\": 7").unwrap();
+                    assert_eq!(scan().is_err(), level == "red", "{name}");
+                    let (overall, entry) = report();
+                    let entry = entry.unwrap_or_else(|| panic!("{name} is not reported"));
+                    assert_eq!(entry["level"], level, "{entry}");
+                    assert!(
+                        entry["detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains(&file.display().to_string()),
+                        "{entry}"
+                    );
+                    assert_ne!(overall, "green", "{name}");
+
+                    std::fs::write(&file, "---json\n{\"id\": 7}\n---\n").unwrap();
+                    assert_eq!(scan().unwrap(), Some(7), "{name}");
+                    assert_eq!(report().1, None, "{name}");
+                }
+            },
         );
     }
 

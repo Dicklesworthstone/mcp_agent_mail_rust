@@ -5491,11 +5491,10 @@ pub async fn fetch_inbox(
         } else {
             None
         };
-        if let Some(live_sqlite_path) = live_sqlite_path {
+        if live_sqlite_path.is_some() {
             let outcome = mcp_agent_mail_db::sync::mark_inbox_read_batch_sync_if_live(
                 ctx.cx(),
-                live_sqlite_path,
-                read_pool.storage_root(),
+                &read_pool,
                 agent_id,
                 &ids,
                 &shared_ids,

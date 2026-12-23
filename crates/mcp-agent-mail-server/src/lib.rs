@@ -8091,8 +8091,12 @@ fn atc_status_consumes_cooldown(status: &str) -> bool {
                 | "suppressed:agent_capacity"
                 | "suppressed:conflict_capacity"
                 | "suppressed:agent_coverage_unavailable"
+                | ATC_KILL_SWITCH_STATUS
         )
 }
+
+/// An operator stopped ATC after the action was decided and before it began.
+const ATC_KILL_SWITCH_STATUS: &str = "suppressed:kill_switch_active";
 
 const ATC_QUEUE_BACKPRESSURE_STATUS: &str = "throttled:pending_queue_capacity";
 
@@ -9677,6 +9681,48 @@ fn execute_atc_release_effect(
         .map_err(|error| error.to_string())
 }
 
+/// Record and carry out one queued effect, unless an operator has stopped ATC.
+///
+/// One round can queue many effects and spend seconds on their mail, so the
+/// kill switch read at the start of the round says nothing about the later
+/// ones. The file is read again here, before the effect's ledger row and
+/// before its mail or reservation release. Shadow and dry-run effects change
+/// nothing and stay visible as such.
+fn execute_pending_atc_effect(
+    runtime: Option<&Runtime>,
+    executor_mode: AtcExecutorMode,
+    ensured_projects: &mut AtcExecutorProjectCache,
+    experience_pool: Option<&mcp_agent_mail_db::DbPool>,
+    effect: &mut atc::AtcEffectPlan,
+    decision_row: Option<Result<ExperienceRow, String>>,
+    append_attempted: &mut bool,
+) -> String {
+    if matches!(
+        executor_mode,
+        AtcExecutorMode::Canary | AtcExecutorMode::Live
+    ) {
+        atc::refresh_kill_switch();
+        if atc::atc_kill_switch_active() {
+            atc::withdraw_stopped_notification(effect);
+            return ATC_KILL_SWITCH_STATUS.to_string();
+        }
+    }
+    if let Some(pool) = experience_pool
+        && let Some(row) = decision_row
+    {
+        *append_attempted = true;
+        match append_atc_experience_for_effect(pool, effect, row) {
+            Ok(experience) => effect.experience_id = Some(experience.experience_id),
+            Err(error) => tracing::warn!(
+                decision_id = effect.decision_id,
+                %error,
+                "failed to append ATC experience"
+            ),
+        }
+    }
+    execute_atc_effect(runtime, executor_mode, ensured_projects, effect)
+}
+
 fn execute_atc_effect(
     runtime: Option<&Runtime>,
     executor_mode: AtcExecutorMode,
@@ -10117,30 +10163,20 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
                 effect.semantics.cooldown_micros,
                 now_micros,
                 || {
-                    if durable_writes_enabled
-                        && let Some(pool) = atc_db_pool.as_ref()
-                        && let Some(row) = decision_row
-                    {
-                        append_attempted = true;
-                        match append_atc_experience_for_effect(pool, &effect, row) {
-                            Ok(experience) => effect.experience_id = Some(experience.experience_id),
-                            Err(error) => tracing::warn!(
-                                decision_id = effect.decision_id,
-                                %error,
-                                "failed to append ATC experience"
-                            ),
-                        }
-                    }
-                    execute_atc_effect(
+                    execute_pending_atc_effect(
                         executor_runtime.as_ref(),
                         executor_mode,
                         &mut executor_registered_projects,
-                        &effect,
+                        atc_db_pool.as_ref().filter(|_| durable_writes_enabled),
+                        &mut effect,
+                        decision_row,
+                        &mut append_attempted,
                     )
                 },
             );
             // Capture execution result into durable experience store (br-0qt6e.2.2).
             if durable_writes_enabled
+                && status != ATC_KILL_SWITCH_STATUS
                 && (append_attempted || effect.experience_id.is_some())
                 && let Some(pool) = atc_db_pool.as_ref()
             {
@@ -10184,6 +10220,7 @@ fn run_atc_operator_loop(config: mcp_agent_mail_core::Config, stop: Arc<AtomicBo
             }
         }
         if durable_writes_enabled
+            && !atc::atc_kill_switch_active()
             && let Some(pool) = atc_db_pool.as_ref()
             && now_micros >= next_rollup_refresh_micros
         {
@@ -12960,7 +12997,9 @@ impl HttpState {
 
     fn startup_initialization_active(&self, reason: &str) -> bool {
         match reason {
-            "database_initializing" => STARTUP_DATABASE_INITIALIZERS.load(Ordering::Acquire) > 0,
+            "database_initializing" | "database_initialization_failed" => {
+                STARTUP_DATABASE_INITIALIZERS.load(Ordering::Acquire) > 0
+            }
             "database_probe_failed" => {
                 // Initial lexical rebuilding can consume the constrained
                 // CPU/I/O budget before a source proof exists. A timed-out
@@ -13029,8 +13068,14 @@ impl HttpState {
         } else {
             // Health never starts migrations or recovery on a request thread.
             // Startup owns initialization through the existing SqliteInitGate.
-            mcp_agent_mail_db::get_cached_pool(&db_config)
-                .filter(mcp_agent_mail_db::DbPool::is_initialized)
+            match mcp_agent_mail_db::get_cached_pool(&db_config) {
+                Some(pool) if pool.is_initialized() => Some(pool),
+                // Waiting does not end this one: its reason is in health_check.
+                Some(pool) if pool.initialization_failure().is_some() => {
+                    return unavailable("database_initialization_failed");
+                }
+                _ => None,
+            }
         };
         let Some(pool) = pool else {
             return unavailable("database_initializing");
@@ -19008,8 +19053,11 @@ fn readiness_check_with_integrity_and_startup_control(
                 "startup integrity quick-check skipped (schema fingerprint unchanged and cache is fresh)"
             );
         } else {
-            // Note: If we just recovered above, this is redundant but extremely fast and safe.
-            pool.run_startup_integrity_check()
+            // `prepare_http_startup` checked a private copy before anything
+            // opened the live family, and the checkout above has opened it
+            // since. What is left to check is the database as migrations and
+            // repairs left it, which another private copy would only check twice.
+            pool.run_periodic_integrity_check()
                 .map_err(|e| format!("startup integrity check failed: {e}"))?;
             checkpoint()?;
             // The guard's first cycle would repeat this quick-check at once; on
@@ -28045,6 +28093,25 @@ first body
         );
     }
 
+    fn agents_told_about_a_deadlock() -> Vec<String> {
+        crate::tui_screens::with_operator_test_conn(|conn| {
+            conn.query_sync(
+                "SELECT r.name AS name FROM messages m \
+                 JOIN agents s ON s.id = m.sender_id \
+                 JOIN message_recipients mr ON mr.message_id = m.id \
+                 JOIN agents r ON r.id = mr.agent_id \
+                 WHERE s.name = 'AirTrafficControl' \
+                   AND m.subject LIKE '[ATC] deadlock remediation%' \
+                 ORDER BY m.id",
+                &[],
+            )
+            .expect("read delivered notices")
+            .iter()
+            .map(|row| row.get_named::<String>("name").expect("recipient name"))
+            .collect()
+        })
+    }
+
     #[test]
     fn live_deadlock_notice_reaches_agents_that_never_approved_atc() {
         crate::tui_screens::with_operator_test_mailbox(|project_key| {
@@ -28087,23 +28154,95 @@ first body
                 "an agent that blocks everyone blocks ATC too: {refused}"
             );
 
-            let notified: Vec<String> = crate::tui_screens::with_operator_test_conn(|conn| {
-                conn.query_sync(
-                    "SELECT r.name AS name FROM messages m \
-                     JOIN agents s ON s.id = m.sender_id \
-                     JOIN message_recipients mr ON mr.message_id = m.id \
-                     JOIN agents r ON r.id = mr.agent_id \
-                     WHERE s.name = 'AirTrafficControl' \
-                       AND m.subject LIKE '[ATC] deadlock remediation%'",
-                    &[],
-                )
-                .expect("read delivered notices")
-                .iter()
-                .map(|row| row.get_named::<String>("name").expect("recipient name"))
-                .collect()
-            });
-            assert_eq!(notified, ["GreenStone"]);
+            assert_eq!(agents_told_about_a_deadlock(), ["GreenStone"]);
         });
+    }
+
+    #[test]
+    fn a_kill_switch_thrown_mid_round_stops_the_actions_still_queued() {
+        let _guard = atc::GLOBAL_ATC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::tui_screens::with_operator_test_mailbox(|project_key| {
+            crate::tui_screens::seed_operator_test_project(project_key, &["GreenStone", "RedFox"]);
+            let config = mcp_agent_mail_core::Config::get();
+            atc::reset_global_atc_state_for_test(&config);
+            let pool = mcp_agent_mail_db::get_or_create_pool(&DbPoolConfig::from_env())
+                .expect("mailbox pool");
+            let runtime = RuntimeBuilder::current_thread()
+                .build()
+                .expect("ATC executor runtime");
+            let mut ensured_projects = AtcExecutorProjectCache::default();
+            let mut decision = 7_600_u64;
+            let mut run = |mode: AtcExecutorMode, agent: &str| {
+                let mut effect = sample_probe_effect();
+                effect.experience_id = None;
+                effect.kind = "send_advisory".to_string();
+                effect.category = "conflict".to_string();
+                effect.agent = agent.to_string();
+                effect.project_key = Some(project_key.to_string());
+                effect.message = Some("[ATC] Deadlock: GreenStone and RedFox".to_string());
+                effect.semantics =
+                    sample_effect_semantics("deadlock_remediation", agent, Some(project_key));
+                decision += 1;
+                let now = mcp_agent_mail_db::now_micros();
+                let mut row = sample_resolution_experience(now, Some(now), Some(now));
+                row.experience_id = 0;
+                row.decision_id = decision;
+                row.effect_id = decision;
+                row.state = ExperienceState::Executed;
+                row.subsystem = ExperienceSubsystem::Conflict;
+                let mut append_attempted = false;
+                let status = execute_pending_atc_effect(
+                    Some(&runtime),
+                    mode,
+                    &mut ensured_projects,
+                    Some(&pool),
+                    &mut effect,
+                    Some(Ok(row)),
+                    &mut append_attempted,
+                );
+                assert_eq!(append_attempted, effect.experience_id.is_some());
+                status
+            };
+            let ledger_rows = || {
+                block_on(mcp_agent_mail_db::queries::fetch_open_atc_experiences(
+                    &Cx::for_testing(),
+                    &pool,
+                    None,
+                    10,
+                ))
+                .into_result()
+                .expect("read ATC ledger")
+                .len()
+            };
+
+            assert_eq!(run(AtcExecutorMode::Live, "GreenStone"), "executed");
+            assert_eq!(ledger_rows(), 1);
+
+            // Only the file appears. No new round has begun that would read it.
+            std::fs::write(config.storage_root.join(".atc_kill_switch"), "stop")
+                .expect("throw the switch");
+            assert!(!atc::atc_kill_switch_active());
+            for mode in [AtcExecutorMode::Live, AtcExecutorMode::Canary] {
+                assert_eq!(run(mode, "RedFox"), ATC_KILL_SWITCH_STATUS);
+            }
+            assert_eq!(
+                run(AtcExecutorMode::DryRun, "RedFox"),
+                "suppressed:executor_mode_dry_run",
+                "a mode without effects keeps its own status"
+            );
+            assert_eq!(agents_told_about_a_deadlock(), ["GreenStone"]);
+            assert!(
+                !atc_status_consumes_cooldown(ATC_KILL_SWITCH_STATUS),
+                "a stopped notice may go out as soon as ATC may act again"
+            );
+
+            atc::deactivate_kill_switch().expect("take the switch away");
+            assert_eq!(run(AtcExecutorMode::Live, "RedFox"), "executed");
+            assert_eq!(agents_told_about_a_deadlock(), ["GreenStone", "RedFox"]);
+        });
+        atc::reset_global_atc_state_for_test(&mcp_agent_mail_core::Config::default());
     }
 
     #[test]
@@ -37121,6 +37260,48 @@ first body
                         );
                     }
                 }
+            });
+        });
+    }
+
+    #[test]
+    fn health_says_that_the_mailbox_start_failed() {
+        with_serialized_health_route(|| {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let path = temp.path().join("newer.sqlite3");
+            let conn = DbConn::open_file(path.to_str().unwrap()).expect("fixture database");
+            conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+                .expect("valid mail schema");
+            conn.execute_raw("PRAGMA user_version = 999999")
+                .expect("a schema this build refuses to open");
+            mcp_agent_mail_db::close_db_conn(conn, "newer mailbox fixture");
+            let config = mcp_agent_mail_core::Config {
+                database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&path),
+                storage_root: temp.path().join("archive"),
+                database_pool_size: Some(1),
+                database_max_overflow: Some(0),
+                integrity_check_on_startup: false,
+                ..Default::default()
+            };
+            with_health_serving_env(&config, || {
+                let pool = create_pool(&DbPoolConfig::from_env()).expect("lazy pool");
+                let state = build_state(config.clone());
+                let reason = || {
+                    let response =
+                        block_on(state.handle(make_request(Http1Method::Get, "/health", &[])));
+                    assert_eq!(response.status, 503);
+                    let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+                    body["reason"].as_str().expect("reason").to_string()
+                };
+                assert_eq!(reason(), "database_initializing");
+                block_on(pool.acquire(&Cx::for_testing()))
+                    .into_result()
+                    .map(drop)
+                    .expect_err("this build cannot open the mailbox");
+                assert_eq!(reason(), "database_initialization_failed");
+                assert!(!state.startup_initialization_active("database_initialization_failed"));
+                let _starting = StartupDatabaseInitialization::begin();
+                assert!(state.startup_initialization_active("database_initialization_failed"));
             });
         });
     }
