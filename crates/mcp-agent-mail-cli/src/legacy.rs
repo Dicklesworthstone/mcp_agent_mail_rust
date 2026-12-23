@@ -8,15 +8,16 @@
 
 #![forbid(unsafe_code)]
 
-use crate::{CliError, CliResult, SetupCommand, handle_setup, output};
+use crate::{CliError, CliResult, SetupCommand, handle_setup_reporting, output};
 use chrono::Utc;
 use clap::{Args, Subcommand};
 use mcp_agent_mail_core::Config;
-use mcp_agent_mail_core::config::{read_env_authority_text, user_env_authority_candidates};
-use mcp_agent_mail_core::disk::{
-    is_sqlite_memory_database_url, sqlite_file_path_from_database_url,
+use mcp_agent_mail_core::config::{
+    default_storage_root_path, read_env_authority_text, user_env_authority_candidates,
 };
-use mcp_agent_mail_db::schema;
+use mcp_agent_mail_core::disk::{
+    is_sqlite_memory_database_url, sqlite_file_path_from_database_url, sqlite_url_from_path,
+};
 use mcp_agent_mail_db::{CanonicalDbConn, DbConn};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -521,6 +522,10 @@ struct LegacyImportReceipt {
     integrity_check_ok: bool,
     core_table_counts: BTreeMap<String, i64>,
     setup_refresh_ok: bool,
+    /// Whether the next server opens this import. When it does not, a warning
+    /// names the two settings that make it.
+    #[serde(default)]
+    selected_for_server: bool,
     warnings: Vec<String>,
 }
 
@@ -611,7 +616,7 @@ pub fn handle_upgrade(args: UpgradeArgs) -> CliResult<()> {
         report.action = if args.dry_run {
             "dry-run: no legacy install detected; would run setup refresh".to_string()
         } else {
-            run_setup_refresh_once(Some(root.clone()))?;
+            run_setup_refresh_once(Some(root.clone()), SetupRefresh::for_output(fmt))?;
             "no legacy install detected; setup refresh completed".to_string()
         };
         output::emit_output(&report, fmt, || {
@@ -659,7 +664,7 @@ pub fn handle_upgrade(args: UpgradeArgs) -> CliResult<()> {
         }
     }
 
-    let receipt = execute_import(plan, true)?;
+    let receipt = execute_import(plan, Some(SetupRefresh::for_output(fmt)))?;
     report.action = "legacy import completed and setup refresh attempted".to_string();
     report.import_receipt = Some(receipt);
     output::emit_output(&report, fmt, || {
@@ -674,6 +679,7 @@ pub fn handle_upgrade(args: UpgradeArgs) -> CliResult<()> {
                 "- Integrity: {}",
                 if r.integrity_check_ok { "ok" } else { "failed" }
             );
+            print_import_follow_up(r);
         }
     });
     Ok(())
@@ -751,7 +757,7 @@ fn handle_legacy_status(
     let root = resolve_search_root(search_root);
     let storage = match storage_root_override {
         Some(path) => normalize_explicit_legacy_path("STORAGE_ROOT", &path, &root)?,
-        None => resolve_storage_root(&root, None)?.path,
+        None => storage_with_receipts(resolve_storage_root(&root, None)?.path)?,
     };
     let report = collect_status_report(&storage)?;
     let receipts_dir = PathBuf::from(&report.receipts_dir);
@@ -788,6 +794,22 @@ fn handle_legacy_status(
         }
     });
     Ok(())
+}
+
+/// Where the receipts of an import from `source` are.
+///
+/// An import never writes to its source, so they lie in the copy: beside the
+/// source by default, otherwise in the mailbox that `config.env` selects.
+fn storage_with_receipts(source: PathBuf) -> CliResult<PathBuf> {
+    for candidate in [
+        default_copy_target_storage(&source),
+        Config::from_env().storage_root,
+    ] {
+        if collect_status_report(&candidate)?.receipt_count > 0 {
+            return Ok(candidate);
+        }
+    }
+    Ok(source)
 }
 
 fn collect_status_report(storage: &Path) -> CliResult<LegacyStatusReport> {
@@ -873,7 +895,7 @@ fn run_legacy_import(opts: ImportOptions, fmt: output::CliOutputFormat) -> CliRe
         }
     }
 
-    let receipt = execute_import(plan, true)?;
+    let receipt = execute_import(plan, Some(SetupRefresh::for_output(fmt)))?;
     output::emit_output(&receipt, fmt, || {
         ftui_runtime::ftui_println!("Legacy import complete");
         ftui_runtime::ftui_println!("- Created at: {}", receipt.created_at);
@@ -888,14 +910,23 @@ fn run_legacy_import(opts: ImportOptions, fmt: output::CliOutputFormat) -> CliRe
                 "failed"
             }
         );
-        if !receipt.warnings.is_empty() {
-            ftui_runtime::ftui_println!("- Warnings:");
-            for warning in &receipt.warnings {
-                ftui_runtime::ftui_println!("  - {warning}");
-            }
-        }
+        print_import_follow_up(&receipt);
     });
     Ok(())
+}
+
+fn print_import_follow_up(receipt: &LegacyImportReceipt) {
+    if receipt.selected_for_server {
+        ftui_runtime::ftui_println!(
+            "- Server: opens this import from its next start; restart one that is running"
+        );
+    }
+    if !receipt.warnings.is_empty() {
+        ftui_runtime::ftui_println!("- Warnings:");
+        for warning in &receipt.warnings {
+            ftui_runtime::ftui_println!("  - {warning}");
+        }
+    }
 }
 
 fn build_import_plan(opts: &ImportOptions) -> CliResult<ImportPlan> {
@@ -998,6 +1029,10 @@ fn build_import_plan(opts: &ImportOptions) -> CliResult<ImportPlan> {
     );
     operations.push("write JSON receipt under target storage root".to_string());
     operations.push("refresh agent MCP config via setup run".to_string());
+    operations.push(
+        "make the user's config.env select the target mailbox, unless another mailbox is in use"
+            .to_string(),
+    );
 
     Ok(ImportPlan {
         mode,
@@ -1011,7 +1046,30 @@ fn build_import_plan(opts: &ImportOptions) -> CliResult<ImportPlan> {
     })
 }
 
-fn execute_import(plan: ImportPlan, should_refresh_setup: bool) -> CliResult<LegacyImportReceipt> {
+/// How an import refreshes the agents' client configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetupRefresh {
+    /// Refresh it and print the changed files.
+    Print,
+    /// Refresh it; stdout belongs to the machine-readable result.
+    Quiet,
+}
+
+impl SetupRefresh {
+    fn for_output(format: output::CliOutputFormat) -> Self {
+        if format == output::CliOutputFormat::Table {
+            Self::Print
+        } else {
+            Self::Quiet
+        }
+    }
+}
+
+/// Without `refresh`, client configuration and `config.env` stay as they are.
+fn execute_import(
+    plan: ImportPlan,
+    refresh: Option<SetupRefresh>,
+) -> CliResult<LegacyImportReceipt> {
     // Import only locks existing target paths. Source paths stay entirely
     // read-only, including during detection and the SQLite online backup.
     require_unused_import_target(&plan.target_db)?;
@@ -1033,7 +1091,7 @@ fn execute_import(plan: ImportPlan, should_refresh_setup: bool) -> CliResult<Leg
     ensure_target_storage_root_usable(&plan.target_storage_root)?;
 
     let mut workspace = LegacyImportWorkspace::create(&plan.target_db)?;
-    match execute_import_body(&plan, &mut workspace, should_refresh_setup, &now) {
+    match execute_import_body(&plan, &mut workspace, refresh, &now) {
         Ok(receipt) => match write_receipt(&plan.target_storage_root, &receipt, &timestamp) {
             Ok(_) => Ok(receipt),
             Err(err) => Err(handle_failed_import(
@@ -1059,7 +1117,7 @@ fn execute_import(plan: ImportPlan, should_refresh_setup: bool) -> CliResult<Leg
 fn execute_import_body(
     plan: &ImportPlan,
     workspace: &mut LegacyImportWorkspace,
-    should_refresh_setup: bool,
+    refresh: Option<SetupRefresh>,
     now: &chrono::DateTime<Utc>,
 ) -> CliResult<LegacyImportReceipt> {
     let mut warnings = Vec::new();
@@ -1069,6 +1127,7 @@ fn execute_import_body(
 
     workspace.verify_directories()?;
     copy_db_via_sqlite_backup(source_snapshot, &workspace.migration_db)?;
+    warnings.extend(archived_projects_warning(&workspace.migration_db)?);
     let mut archive_exclusions = vec![
         workspace.directory.clone(),
         plan.source_storage_root.join(".mailbox.activity.lock"),
@@ -1127,17 +1186,28 @@ fn execute_import_body(
         workspace.directory.display()
     ));
 
-    let setup_ok = if should_refresh_setup {
-        match run_setup_refresh_once(Some(plan.search_root.clone())) {
-            Ok(()) => true,
-            Err(err) => {
-                warnings.push(format!("setup refresh failed: {err}"));
-                false
-            }
+    let mut setup_ok = true;
+    let mut selected_for_server = false;
+    if let Some(refresh) = refresh {
+        if let Err(err) = run_setup_refresh_once(Some(plan.search_root.clone()), refresh) {
+            warnings.push(format!("setup refresh failed: {err}"));
+            setup_ok = false;
         }
-    } else {
-        true
-    };
+        // The import is complete and valid at this point. Not being able to
+        // select it is something to tell the user, not a reason to fail it.
+        let kept = match select_imported_mailbox(plan) {
+            Ok(kept) => kept,
+            Err(error) => Some(error.to_string()),
+        };
+        selected_for_server = kept.is_none();
+        if let Some(reason) = kept {
+            warnings.push(format!(
+                "the next server does not open this import: {reason}. To use it, start the server with DATABASE_URL={} and STORAGE_ROOT={}, or put both in config.env",
+                sqlite_url_from_path(&plan.target_db),
+                plan.target_storage_root.display()
+            ));
+        }
+    }
     workspace.verify_directories()?;
     workspace
         .publication_witness
@@ -1160,8 +1230,133 @@ fn execute_import_body(
         integrity_check_ok: integrity_ok,
         core_table_counts: core_counts,
         setup_refresh_ok: setup_ok,
+        selected_for_server,
         warnings,
     })
+}
+
+/// Make the next server open a finished import.
+///
+/// A server takes `DATABASE_URL` and `STORAGE_ROOT` from its environment or
+/// from the user's `config.env`, never from a project's `.env`. With neither
+/// set it opens the default mailbox. That is an empty one or, when the Python
+/// archive is in its usual place, that archive: the server then tries to
+/// rebuild a database from it and writes into it.
+///
+/// Returns why the next server opens something else, or `None` when it opens
+/// the import.
+fn select_imported_mailbox(plan: &ImportPlan) -> CliResult<Option<String>> {
+    let env_file = mcp_agent_mail_core::canonical_config_env_path().ok_or_else(|| {
+        CliError::Other("no absolute config.env path could be resolved".to_string())
+    })?;
+    if !env_file.exists() {
+        // Creating config.env hides an older user env file, so the token the
+        // clients use has to move along.
+        let token = Config::from_env().http_bearer_token;
+        mcp_agent_mail_core::setup::resolve_token_for_save(token.as_deref(), &env_file)
+            .and_then(|token| mcp_agent_mail_core::setup::save_token_to_env_file(&token))
+            .map_err(|error| CliError::Other(error.to_string()))?;
+    }
+    let kept = select_mailbox_in_env_file(plan, &env_file, &default_storage_root_path())?;
+    Config::reset_cached();
+    let database = process_env_value_for_legacy("DATABASE_URL")?;
+    let storage = process_env_value_for_legacy("STORAGE_ROOT")?;
+    if database.is_none() && storage.is_none() {
+        return Ok(kept);
+    }
+    // The environment overrides config.env for every server started from here.
+    let selected = SelectedMailbox::from_settings(
+        database.as_deref(),
+        storage.as_deref(),
+        &default_storage_root_path(),
+    )?;
+    Ok((!selected.is_target_of(plan)).then(|| {
+        format!(
+            "DATABASE_URL or STORAGE_ROOT in this environment selects {}, which overrides config.env",
+            selected.database.display()
+        )
+    }))
+}
+
+/// The mailbox that a server opens for one pair of settings.
+struct SelectedMailbox {
+    database: PathBuf,
+    storage_root: PathBuf,
+}
+
+impl SelectedMailbox {
+    fn from_settings(
+        database_url: Option<&str>,
+        storage_root: Option<&str>,
+        default_storage_root: &Path,
+    ) -> CliResult<Self> {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        let storage_root = match storage_root {
+            Some(value) => parse_storage_value(value, &cwd, ResolvedSource::UserEnv)?.path,
+            None => default_storage_root.to_path_buf(),
+        };
+        let database = match database_url {
+            Some(value) => parse_database_value(value, &cwd, ResolvedSource::UserEnv)?.path,
+            None => storage_root.join("storage.sqlite3"),
+        };
+        Ok(Self {
+            database,
+            storage_root,
+        })
+    }
+
+    fn is_target_of(&self, plan: &ImportPlan) -> bool {
+        same_path(&self.database, &plan.target_db)
+            && same_path(&self.storage_root, &plan.target_storage_root)
+    }
+
+    /// Whether this is someone's mail other than the import and its source.
+    fn is_another_mailbox(&self, plan: &ImportPlan) -> bool {
+        let database_in_use = self.database.exists()
+            && !same_path(&self.database, &plan.source_db)
+            && !same_path(&self.database, &plan.target_db);
+        let archive_in_use = self.storage_root.join("projects").is_dir()
+            && !same_path(&self.storage_root, &plan.source_storage_root)
+            && !same_path(&self.storage_root, &plan.target_storage_root);
+        database_in_use || archive_in_use
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    normalize_path_for_overlap(a) == normalize_path_for_overlap(b)
+}
+
+fn select_mailbox_in_env_file(
+    plan: &ImportPlan,
+    env_file: &Path,
+    default_storage_root: &Path,
+) -> CliResult<Option<String>> {
+    let mut kept = None;
+    let saved = mcp_agent_mail_core::setup::save_mailbox_to_env_file(
+        env_file,
+        &sqlite_url_from_path(&plan.target_db),
+        &plan.target_storage_root.display().to_string(),
+        |database_url, storage_root| {
+            kept = match SelectedMailbox::from_settings(
+                database_url,
+                storage_root,
+                default_storage_root,
+            ) {
+                Ok(selected) => selected.is_another_mailbox(plan).then(|| {
+                    format!(
+                        "{} selects the mailbox {}, which is in use",
+                        env_file.display(),
+                        selected.database.display()
+                    )
+                }),
+                Err(error) => Some(format!("{}: {error}", env_file.display())),
+            };
+            kept.is_none()
+        },
+    )
+    .map_err(|error| CliError::Other(error.to_string()))?;
+    debug_assert_eq!(saved, kept.is_none());
+    Ok(kept)
 }
 
 /// A target storage root may contain retained receipts and the mailbox activity
@@ -1273,6 +1468,7 @@ fn handle_failed_import(
         integrity_check_ok: false,
         core_table_counts: BTreeMap::new(),
         setup_refresh_ok: false,
+        selected_for_server: false,
         warnings,
     };
     let receipt_note = match write_receipt(&plan.target_storage_root, &receipt, timestamp) {
@@ -1402,60 +1598,76 @@ fn retain_import_workspace(workspace: &mut LegacyImportWorkspace, storage: &Path
     Ok(())
 }
 
-fn run_setup_refresh_once(project_dir: Option<PathBuf>) -> CliResult<()> {
+fn run_setup_refresh_once(project_dir: Option<PathBuf>, refresh: SetupRefresh) -> CliResult<()> {
     let config = Config::from_env();
     let cwd = project_dir.unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-    handle_setup(SetupCommand::Run {
-        agent: None,
-        dry_run: false,
-        yes: true,
-        token: None,
-        port: Some(config.http_port),
-        host: Some(config.http_host),
-        path: Some(config.http_path),
-        project_dir: Some(cwd),
-        format: None,
-        json: false,
-        no_user_config: false,
-        no_hooks: false,
-    })
+    handle_setup_reporting(
+        SetupCommand::Run {
+            agent: None,
+            dry_run: false,
+            yes: true,
+            token: None,
+            port: Some(config.http_port),
+            host: Some(config.http_host),
+            path: Some(config.http_path),
+            project_dir: Some(cwd),
+            format: None,
+            json: false,
+            no_user_config: false,
+            no_hooks: false,
+        },
+        refresh == SetupRefresh::Print,
+    )
 }
 
 fn migrate_sqlite_db(path: &Path) -> CliResult<Vec<String>> {
-    use asupersync::runtime::RuntimeBuilder;
+    let path = path.display().to_string();
+    let conn = DbConn::open_file(path.clone())
+        .map_err(|e| CliError::Other(format!("cannot open sqlite DB {path}: {e}")))?;
+    // Everything a server start would do. An import that left a pass for the
+    // server reported success for a database that the server then refused.
+    let applied = crate::migrate_mailbox_schema(&conn, &path)?;
+    let _ = conn.execute_raw("PRAGMA journal_mode = WAL;");
+    Ok(applied)
+}
 
-    let conn = DbConn::open_file(path.display().to_string())
+/// Python can archive a project. This server has no such state, so say which
+/// projects come back as ordinary ones. `path` is the copy before migration.
+fn archived_projects_warning(path: &Path) -> CliResult<Option<String>> {
+    let read = |conn: &CanonicalDbConn, sql: &str| {
+        conn.query_sync(sql, &[])
+            .map_err(|e| CliError::Other(format!("cannot read the projects to import: {e}")))
+    };
+    let conn = CanonicalDbConn::open_file(path.display().to_string())
         .map_err(|e| CliError::Other(format!("cannot open sqlite DB {}: {e}", path.display())))?;
-    conn.execute_raw(schema::PRAGMA_DB_INIT_BASE_SQL)
-        .map_err(|e| CliError::Other(format!("failed to apply base init PRAGMAs: {e}")))?;
-
-    let rt = RuntimeBuilder::current_thread()
-        .build()
-        .map_err(|e| CliError::Other(format!("failed to build runtime: {e}")))?;
-    let cx = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
-    match rt.block_on(async { schema::migrate_to_latest_base(&cx, &conn).await }) {
-        asupersync::Outcome::Ok(ids) => {
-            normalize_legacy_agent_lifecycle_timestamps(&conn)?;
-            schema::enforce_runtime_fts_cleanup(&conn)
-                .map_err(|e| CliError::Other(format!("runtime FTS cleanup failed: {e}")))?;
-            let _ = conn.execute_raw("PRAGMA journal_mode = WAL;");
-            Ok(ids)
-        }
-        asupersync::Outcome::Err(e) => Err(CliError::Other(format!("migration failed: {e}"))),
-        asupersync::Outcome::Cancelled(r) => {
-            Err(CliError::Other(format!("migration cancelled: {r:?}")))
-        }
-        asupersync::Outcome::Panicked(p) => {
-            Err(CliError::Other(format!("migration panicked: {p}")))
-        }
+    if read(
+        &conn,
+        "SELECT 1 FROM pragma_table_info('projects') WHERE name = 'archived_at'",
+    )?
+    .is_empty()
+    {
+        return Ok(None);
     }
+    let archived: Vec<String> = read(
+        &conn,
+        "SELECT slug FROM projects WHERE archived_at IS NOT NULL ORDER BY id",
+    )?
+    .iter()
+    .filter_map(|row| row.get_named::<String>("slug").ok())
+    .collect();
+    Ok((!archived.is_empty()).then(|| {
+        format!(
+            "projects archived in Python are ordinary projects here: {}",
+            archived.join(", ")
+        )
+    }))
 }
 
 /// Convert Python DATETIME text in `agents.retired_at` to the Rust runtime's
 /// canonical UTC-microsecond integer. A duplicate-column migration correctly
 /// preserves an existing Python column, but without this value conversion a
 /// fresh Rust process would decode a retired agent as active.
-fn normalize_legacy_agent_lifecycle_timestamps(conn: &DbConn) -> CliResult<()> {
+pub(crate) fn normalize_legacy_agent_lifecycle_timestamps(conn: &DbConn) -> CliResult<()> {
     use mcp_agent_mail_db::sqlmodel_core::Value;
 
     let rows = conn
@@ -3123,6 +3335,7 @@ fn confirm_with_prompt(prompt: &str, default: bool) -> CliResult<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mcp_agent_mail_db::schema;
 
     #[cfg(target_os = "linux")]
     const LEGACY_IMPORT_REOPEN_DB_ENV: &str = "AM_TEST_LEGACY_IMPORT_REOPEN_DB";
@@ -3336,7 +3549,113 @@ mod tests {
             integrity_check_ok: true,
             core_table_counts: counts,
             setup_refresh_ok: true,
+            selected_for_server: true,
             warnings: vec![],
+        }
+    }
+
+    /// A finished import of a Python mailbox whose archive is in its usual
+    /// place, which is also the default archive of a server without settings.
+    fn finished_import_plan(root: &Path) -> ImportPlan {
+        let source_storage = root.join("python-archive");
+        fs::create_dir_all(source_storage.join("projects")).unwrap();
+        fs::write(root.join("python.sqlite3"), b"source").unwrap();
+        fs::write(root.join("import.sqlite3"), b"import").unwrap();
+        ImportPlan {
+            mode: ImportMode::Copy,
+            search_root: root.to_path_buf(),
+            source_db: root.join("python.sqlite3"),
+            source_snapshot: None,
+            source_storage_root: source_storage,
+            target_db: root.join("import.sqlite3"),
+            target_storage_root: root.join("import-archive"),
+            operations: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_finished_import_is_selected_for_the_next_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let plan = finished_import_plan(&root);
+        let env_file = root.join("config.env");
+        let expected = (
+            Some(sqlite_url_from_path(&plan.target_db)),
+            Some(plan.target_storage_root.display().to_string()),
+        );
+        for before in [
+            // Nothing set: the default is the Python archive itself.
+            "HTTP_BEARER_TOKEN=secret\n".to_string(),
+            // The settings of the Python installation.
+            format!(
+                "HTTP_BEARER_TOKEN=secret\nDATABASE_URL=sqlite+aiosqlite:///{}\nSTORAGE_ROOT={}\n",
+                plan.source_db.display(),
+                plan.source_storage_root.display()
+            ),
+            // A mailbox that was never created.
+            format!(
+                "HTTP_BEARER_TOKEN=secret\nSTORAGE_ROOT={}\n",
+                root.join("never-created").display()
+            ),
+        ] {
+            fs::write(&env_file, &before).unwrap();
+            for _ in 0..2 {
+                let kept = select_mailbox_in_env_file(&plan, &env_file, &plan.source_storage_root)
+                    .unwrap();
+                assert_eq!(kept, None, "{before}");
+                let values = parse_env_file_map(&fs::read_to_string(&env_file).unwrap());
+                assert_eq!(
+                    (
+                        values.get("DATABASE_URL").cloned(),
+                        values.get("STORAGE_ROOT").cloned()
+                    ),
+                    expected,
+                    "{before}"
+                );
+                assert_eq!(values["HTTP_BEARER_TOKEN"], "secret");
+            }
+        }
+    }
+
+    #[test]
+    fn an_import_does_not_replace_another_mailbox_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let plan = finished_import_plan(&root);
+        let env_file = root.join("config.env");
+        let other = root.join("other");
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("storage.sqlite3"), b"mail").unwrap();
+        let archive_only = root.join("archive-only");
+        fs::create_dir_all(archive_only.join("projects")).unwrap();
+        for (before, default_storage_root) in [
+            (
+                format!("STORAGE_ROOT={}\n", other.display()),
+                &plan.source_storage_root,
+            ),
+            (
+                format!(
+                    "DATABASE_URL=sqlite:///{}/storage.sqlite3\n",
+                    other.display()
+                ),
+                &plan.source_storage_root,
+            ),
+            (
+                format!("STORAGE_ROOT={}\n", archive_only.display()),
+                &plan.source_storage_root,
+            ),
+            ("HTTP_BEARER_TOKEN=secret\n".to_string(), &other),
+            (
+                "DATABASE_URL=sqlite:///:memory:\n".to_string(),
+                &plan.source_storage_root,
+            ),
+        ] {
+            fs::write(&env_file, &before).unwrap();
+            let kept = select_mailbox_in_env_file(&plan, &env_file, default_storage_root)
+                .unwrap()
+                .unwrap_or_else(|| panic!("must keep the mailbox of {before}"));
+            assert!(kept.contains("config.env"), "{kept}");
+            assert_eq!(fs::read_to_string(&env_file).unwrap(), before);
         }
     }
 
@@ -4895,7 +5214,7 @@ mod tests {
                 hook_seen.store(true, std::sync::atomic::Ordering::Relaxed);
             }));
         });
-        let receipt = execute_import(plan, false).expect("import v20 fixture into a copy");
+        let receipt = execute_import(plan, None).expect("import v20 fixture into a copy");
 
         assert!(publication_seen.load(std::sync::atomic::Ordering::Relaxed));
         assert!(receipt.integrity_check_ok);
@@ -4994,7 +5313,7 @@ mod tests {
         })
         .expect("valid SQLite source with an unconvertible lifecycle value");
 
-        let error = execute_import(plan, false)
+        let error = execute_import(plan, None)
             .expect_err("migration must refuse a timestamp that would reactivate a retired agent")
             .to_string();
         assert!(
@@ -5081,7 +5400,7 @@ mod tests {
                     }
                 }));
             });
-            let error = execute_import(plan, false).unwrap_err();
+            let error = execute_import(plan, None).unwrap_err();
             assert!(
                 error
                     .to_string()
@@ -5472,7 +5791,7 @@ mod tests {
             yes: true,
         };
         let plan = build_import_plan(&opts).expect("build import plan");
-        let err = execute_import(plan, false).expect_err("import must fail on broken symlink");
+        let err = execute_import(plan, None).expect_err("import must fail on broken symlink");
         let message = err.to_string();
         assert!(
             message.contains("legacy import failed"),
@@ -5553,7 +5872,7 @@ mod tests {
         .unwrap();
         fs::write(messages.join("message.md"), b"retry archive payload").unwrap();
         let retry = build_import_plan(&opts).expect("retry plan must build after failed import");
-        let receipt = execute_import(retry, false).expect("corrected import must really succeed");
+        let receipt = execute_import(retry, None).expect("corrected import must really succeed");
         assert_eq!(receipt.outcome, LEGACY_IMPORT_OUTCOME_SUCCEEDED);
         assert!(receipt.integrity_check_ok);
         assert_eq!(
@@ -5714,7 +6033,7 @@ mod tests {
             yes: true,
         })
         .expect("build import plan");
-        let receipt = execute_import(plan, false).expect("import WAL-mode source");
+        let receipt = execute_import(plan, None).expect("import WAL-mode source");
         assert!(receipt.integrity_check_ok);
 
         assert_eq!(

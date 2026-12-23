@@ -2851,7 +2851,7 @@ pub enum DoctorCommand {
     ///   - storage_root_git_index_lock: remove stale .git/index.lock files
     ///   - guard_hooks: install pre-commit guard hooks
     ///   - database_reconstruct / database_repair: recover a missing, corrupt, or inconsistent SQLite DB
-    ///   - server_runtime: stop an unhealthy local Agent Mail server process when health probes fail
+    ///   - server_runtime: stop a local Agent Mail server process whose health probes keep failing for 20 s
     ///   - wal_mode: enable WAL journal mode
     Fix {
         /// Preview fixes without applying them.
@@ -17658,13 +17658,16 @@ impl CanonicalSnapshotSource {
     /// Materialize a private copy the async pool can open without touching
     /// the live inode.
     ///
-    /// GH#297: this must be a schema-preserving image (`VACUUM INTO` through
-    /// the engine that owns the family), not the share-format snapshot. The
-    /// share snapshot rebuilds each table from the export column list, which
-    /// lags the live migrations (`messages.topic`, ...) and drops
+    /// GH#297: this must be a schema-preserving image, not the share-format
+    /// snapshot. The share snapshot rebuilds each table from the export column
+    /// list, which lags the live migrations (`messages.topic`, ...) and drops
     /// `db_identity`; every pool-backed CLI read then failed with
     /// `column not found: m.topic` on a migrated mailbox and could not carry
     /// the mailbox's Search V3 identity.
+    ///
+    /// GH#435: a checked copy of the pages is that image in a fraction of the
+    /// time. When writers leave no quiet moment for one, `VACUUM INTO` through
+    /// the engine that owns the family still makes it.
     fn materialize_for_async_read_pool(self, context: &str) -> CliResult<Self> {
         if matches!(
             self.kind,
@@ -17676,7 +17679,33 @@ impl CanonicalSnapshotSource {
         }
         let reported_path = self.reported_path;
         let actual_path = self.actual_path;
+        if let Some(copy) = mcp_agent_mail_db::pool::copy_sqlite_family_for_read_pool(&actual_path)
+        {
+            return Ok(Self {
+                actual_path: copy.path().to_path_buf(),
+                reported_path,
+                kind: CanonicalSnapshotSourceKind::LiveSnapshot,
+                receipt_state_preserved: true,
+                _snapshot_dir: None,
+                _staged_family: Some(copy),
+            });
+        }
         Self::live_full_sqlite_snapshot(reported_path, &actual_path, context)
+    }
+
+    /// The command-scoped pool on this private snapshot. The runtime factory
+    /// retains pools between requests, outliving the snapshot's directory.
+    fn open_read_pool(&self, storage_root: PathBuf) -> CliResult<mcp_agent_mail_db::DbPool> {
+        let mut pool_cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
+        pool_cfg.database_url = sqlite_url_from_path(self.actual_path());
+        pool_cfg.storage_root = Some(storage_root);
+        let pool = mcp_agent_mail_db::DbPool::new(&pool_cfg)
+            .map_err(|e| CliError::Other(format!("db pool init failed: {e}")))?
+            .with_search_identity_path(&self.reported_path().display().to_string());
+        Ok(match self.kind {
+            CanonicalSnapshotSourceKind::LiveSnapshot => pool.with_checked_private_copy(),
+            _ => pool,
+        })
     }
 }
 
@@ -18100,14 +18129,7 @@ fn open_db_async_canonical_read_with_database_url(
             storage_root_override,
             context,
         )?;
-    let mut pool_cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
-    pool_cfg.database_url = sqlite_url_from_path(source.actual_path());
-    pool_cfg.storage_root = Some(storage_root);
-    // The private snapshot and its pool are command-scoped. The runtime
-    // factory retains pools between requests, outliving this directory owner.
-    let pool = mcp_agent_mail_db::DbPool::new(&pool_cfg)
-        .map_err(|e| CliError::Other(format!("db pool init failed: {e}")))?
-        .with_search_identity_path(&source.reported_path().display().to_string());
+    let pool = source.open_read_pool(storage_root)?;
     Ok(CanonicalReadPool {
         pool,
         _source: source,
@@ -18127,14 +18149,9 @@ fn open_db_sync_async_canonical_read_with_database_url(
             context,
         )?;
     let conn = source.open_read_only(context)?;
-    let mut pool_cfg = mcp_agent_mail_db::DbPoolConfig::from_env();
-    pool_cfg.database_url = sqlite_url_from_path(source.actual_path());
-    pool_cfg.storage_root = Some(storage_root);
     // Keep pooled connections under the same command-scoped owner as `conn`
     // and the snapshot; a process-resident runtime pool would pin its files.
-    let pool = mcp_agent_mail_db::DbPool::new(&pool_cfg)
-        .map_err(|e| CliError::Other(format!("db pool init failed: {e}")))?
-        .with_search_identity_path(&source.reported_path().display().to_string());
+    let pool = source.open_read_pool(storage_root)?;
     Ok(CanonicalReadDbPool {
         conn,
         pool,
@@ -18542,6 +18559,12 @@ fn handle_config(action: ConfigCommand) -> CliResult<()> {
 }
 
 pub(crate) fn handle_setup(action: SetupCommand) -> CliResult<()> {
+    handle_setup_reporting(action, true)
+}
+
+/// `report` is false for a caller whose own result is the only thing that may
+/// go to stdout. Failures come back as errors either way.
+pub(crate) fn handle_setup_reporting(action: SetupCommand, report: bool) -> CliResult<()> {
     use mcp_agent_mail_core::setup;
 
     match action {
@@ -18632,10 +18655,12 @@ pub(crate) fn handle_setup(action: SetupCommand) -> CliResult<()> {
             };
 
             if target_agents.is_empty() {
-                output::emit_empty(
-                    fmt,
-                    "No coding agents detected. Use --agent to specify agents manually.",
-                );
+                if report {
+                    output::emit_empty(
+                        fmt,
+                        "No coding agents detected. Use --agent to specify agents manually.",
+                    );
+                }
                 return Ok(());
             }
 
@@ -18687,7 +18712,7 @@ pub(crate) fn handle_setup(action: SetupCommand) -> CliResult<()> {
                 .count();
             let residual_omp_drift = project_only_omp_setup_drift(&params, dry_run, failed);
 
-            output::emit_output(&results, fmt, || {
+            let print_results = || {
                 render_setup_actions_table(&results, dry_run);
 
                 let total_actions: usize = results.iter().map(|r| r.actions.len()).sum();
@@ -18718,7 +18743,10 @@ pub(crate) fn handle_setup(action: SetupCommand) -> CliResult<()> {
                         residual_omp_drift.len()
                     ));
                 }
-            });
+            };
+            if report {
+                output::emit_output(&results, fmt, print_results);
+            }
             if failed != 0 {
                 Err(CliError::Other(format!(
                     "setup failed for {failed} config action(s)"
@@ -23877,11 +23905,15 @@ fn open_db_sync_for_migrate(database_url: &str) -> CliResult<mcp_agent_mail_db::
     open_sqlite_with_fallback_internal(&path, None, false).map(|(conn, _opened_path)| conn)
 }
 
-fn handle_migrate_with_database_url_locked(database_url: &str) -> CliResult<()> {
+/// Bring the mailbox file `path`, open as `conn`, to the current schema the way
+/// a server's start does: the runtime engine's pass, then the pass that needs
+/// C SQLite. Returns the migrations that were applied.
+fn migrate_mailbox_schema(conn: &mcp_agent_mail_db::DbConn, path: &str) -> CliResult<Vec<String>> {
     use asupersync::runtime::RuntimeBuilder;
     use mcp_agent_mail_db::schema;
 
-    let conn = open_db_sync_for_migrate(database_url)?;
+    const FOLLOW_UP: &str = "runtime canonical follow-up migration";
+
     conn.execute_raw(schema::PRAGMA_DB_INIT_BASE_SQL)
         .map_err(|e| CliError::Other(format!("failed to apply base init PRAGMAs: {e}")))?;
 
@@ -23890,111 +23922,89 @@ fn handle_migrate_with_database_url_locked(database_url: &str) -> CliResult<()> 
         .map_err(|e| CliError::Other(format!("failed to build runtime: {e}")))?;
     let cx = rt.request_cx_with_budget(asupersync::Budget::INFINITE);
 
-    let outcome = rt.block_on(async { schema::migrate_to_latest_base(&cx, &conn).await });
-
-    match outcome {
-        asupersync::Outcome::Ok(_) => {
-            let migrate_cfg = mcp_agent_mail_db::DbPoolConfig {
-                database_url: database_url.to_string(),
-                ..Default::default()
-            };
-            let path = migrate_cfg
-                .sqlite_path()
-                .map_err(|e| CliError::Other(format!("bad database URL: {e}")))?;
-            if path == ":memory:" {
-                match rt.block_on(async {
-                    schema::migrate_runtime_canonical_followup(&cx, &conn).await
-                }) {
-                    asupersync::Outcome::Ok(_) => {}
-                    asupersync::Outcome::Err(e) => {
-                        return Err(CliError::Other(format!(
-                            "runtime canonical follow-up migration failed: {e}"
-                        )));
-                    }
-                    asupersync::Outcome::Cancelled(r) => {
-                        return Err(CliError::Other(format!(
-                            "runtime canonical follow-up migration cancelled: {r:?}"
-                        )));
-                    }
-                    asupersync::Outcome::Panicked(p) => {
-                        return Err(CliError::Other(format!(
-                            "runtime canonical follow-up migration panicked: {p}"
-                        )));
-                    }
-                }
-            } else {
-                let resolved_path = resolve_sqlite_runtime_path(&path);
-                let canonical_conn = mcp_agent_mail_db::CanonicalDbConn::open_file(&resolved_path)
-                    .map_err(|e| {
-                        CliError::Other(format!(
-                            "failed to open DB for runtime canonical follow-up migrations: {e}"
-                        ))
-                    })?;
-                canonical_conn
-                    .execute_raw(schema::PRAGMA_DB_INIT_BASE_SQL)
-                    .map_err(|e| {
-                        CliError::Other(format!("failed to apply canonical follow-up PRAGMAs: {e}"))
-                    })?;
-                match rt.block_on(async {
-                    schema::migrate_runtime_canonical_followup(&cx, &canonical_conn).await
-                }) {
-                    asupersync::Outcome::Ok(_) => {}
-                    asupersync::Outcome::Err(e) => {
-                        return Err(CliError::Other(format!(
-                            "runtime canonical follow-up migration failed: {e}"
-                        )));
-                    }
-                    asupersync::Outcome::Cancelled(r) => {
-                        return Err(CliError::Other(format!(
-                            "runtime canonical follow-up migration cancelled: {r:?}"
-                        )));
-                    }
-                    asupersync::Outcome::Panicked(p) => {
-                        return Err(CliError::Other(format!(
-                            "runtime canonical follow-up migration panicked: {p}"
-                        )));
-                    }
-                }
-                // br-fv0s1: the canonical follow-up transiently re-creates the
-                // legacy atc_* tables in the primary mailbox DB. The next pool
-                // open drops them, but drop them inline here so `am migrate`
-                // leaves the main DB free of atc_* immediately (ATC telemetry
-                // lives in the atc.sqlite3 sidecar — br-bvq1x.11.7). Idempotent.
-                if let Err(e) = mcp_agent_mail_db::pool::drop_legacy_atc_tables(&canonical_conn) {
-                    return Err(CliError::Other(format!(
-                        "dropping transient atc_* tables after migrate failed: {e}"
-                    )));
-                }
-            }
-            schema::enforce_runtime_fts_cleanup(&conn)
-                .map_err(|e| CliError::Other(format!("runtime FTS cleanup failed: {e}")))?;
-            conn.execute_raw(&schema::schema_user_version_sql())
-                .map_err(|e| CliError::Other(format!("failed to set schema user_version: {e}")))?;
-            if let Err(e) = conn.execute_raw("PRAGMA journal_mode = WAL;") {
-                ftui_runtime::ftui_eprintln!(
-                    "Warning: failed to switch journal_mode to WAL after migration: {e}"
-                );
-            }
-            // Enter a real read while this migration still owns a writable
-            // connection. The WAL mode transition alone may leave its shared
-            // index uninitialized; a later read-only client cannot recover it.
-            // This also verifies that the completed mailbox schema is usable
-            // before the command reports success.
-            conn.query_sync("SELECT COUNT(*) AS project_count FROM projects", &[])
-                .map_err(|e| CliError::Other(format!("post-migration mailbox read failed: {e}")))?;
-            // Legacy Python: `migrate` is an explicit schema-create command.
-            ftui_runtime::ftui_println!("✓ Database schema created from model definitions!");
-            ftui_runtime::ftui_println!(
-                "Keep the database and migration backup; run `am doctor check` if problems remain."
-            );
-            Ok(())
-        }
-        asupersync::Outcome::Err(e) => Err(CliError::Other(format!("migrate failed: {e}"))),
-        asupersync::Outcome::Cancelled(r) => {
-            Err(CliError::Other(format!("migrate cancelled: {r:?}")))
-        }
-        asupersync::Outcome::Panicked(p) => Err(CliError::Other(format!("migrate panicked: {p}"))),
+    let mut applied = applied_migrations(
+        "migrate",
+        rt.block_on(async { schema::migrate_to_latest_base(&cx, conn).await }),
+    )?;
+    if path == ":memory:" {
+        applied.extend(applied_migrations(
+            FOLLOW_UP,
+            rt.block_on(async { schema::migrate_runtime_canonical_followup(&cx, conn).await }),
+        )?);
+    } else {
+        let canonical_conn = mcp_agent_mail_db::CanonicalDbConn::open_file(path)
+            .map_err(|e| CliError::Other(format!("failed to open DB for {FOLLOW_UP}s: {e}")))?;
+        canonical_conn
+            .execute_raw(schema::PRAGMA_DB_INIT_BASE_SQL)
+            .map_err(|e| {
+                CliError::Other(format!("failed to apply canonical follow-up PRAGMAs: {e}"))
+            })?;
+        applied.extend(applied_migrations(
+            FOLLOW_UP,
+            rt.block_on(async {
+                schema::migrate_runtime_canonical_followup(&cx, &canonical_conn).await
+            }),
+        )?);
+        // br-fv0s1: the canonical follow-up transiently re-creates the
+        // legacy atc_* tables in the primary mailbox DB. The next pool
+        // open drops them, but drop them inline here so `am migrate`
+        // leaves the main DB free of atc_* immediately (ATC telemetry
+        // lives in the atc.sqlite3 sidecar — br-bvq1x.11.7). Idempotent.
+        mcp_agent_mail_db::pool::drop_legacy_atc_tables(&canonical_conn).map_err(|e| {
+            CliError::Other(format!(
+                "dropping transient atc_* tables after migrate failed: {e}"
+            ))
+        })?;
     }
+    legacy::normalize_legacy_agent_lifecycle_timestamps(conn)?;
+    schema::enforce_runtime_fts_cleanup(conn)
+        .map_err(|e| CliError::Other(format!("runtime FTS cleanup failed: {e}")))?;
+    conn.execute_raw(&schema::schema_user_version_sql())
+        .map_err(|e| CliError::Other(format!("failed to set schema user_version: {e}")))?;
+    Ok(applied)
+}
+
+fn applied_migrations<E: std::fmt::Display>(
+    stage: &str,
+    outcome: asupersync::Outcome<Vec<String>, E>,
+) -> CliResult<Vec<String>> {
+    match outcome {
+        asupersync::Outcome::Ok(applied) => Ok(applied),
+        asupersync::Outcome::Err(e) => Err(CliError::Other(format!("{stage} failed: {e}"))),
+        asupersync::Outcome::Cancelled(r) => {
+            Err(CliError::Other(format!("{stage} cancelled: {r:?}")))
+        }
+        asupersync::Outcome::Panicked(p) => Err(CliError::Other(format!("{stage} panicked: {p}"))),
+    }
+}
+
+fn handle_migrate_with_database_url_locked(database_url: &str) -> CliResult<()> {
+    let conn = open_db_sync_for_migrate(database_url)?;
+    let path = mcp_agent_mail_db::DbPoolConfig {
+        database_url: database_url.to_string(),
+        ..Default::default()
+    }
+    .sqlite_path()
+    .map_err(|e| CliError::Other(format!("bad database URL: {e}")))?;
+    migrate_mailbox_schema(&conn, &resolve_sqlite_runtime_path(&path))?;
+    if let Err(e) = conn.execute_raw("PRAGMA journal_mode = WAL;") {
+        ftui_runtime::ftui_eprintln!(
+            "Warning: failed to switch journal_mode to WAL after migration: {e}"
+        );
+    }
+    // Enter a real read while this migration still owns a writable
+    // connection. The WAL mode transition alone may leave its shared
+    // index uninitialized; a later read-only client cannot recover it.
+    // This also verifies that the completed mailbox schema is usable
+    // before the command reports success.
+    conn.query_sync("SELECT COUNT(*) AS project_count FROM projects", &[])
+        .map_err(|e| CliError::Other(format!("post-migration mailbox read failed: {e}")))?;
+    // Legacy Python: `migrate` is an explicit schema-create command.
+    ftui_runtime::ftui_println!("✓ Database schema created from model definitions!");
+    ftui_runtime::ftui_println!(
+        "Keep the database and migration backup; run `am doctor check` if problems remain."
+    );
+    Ok(())
 }
 
 fn migrate_format_requires_force(format: &mcp_agent_mail_db::migrate::TimestampFormat) -> bool {
@@ -32596,6 +32606,11 @@ fn detect_legacy_python_processes() -> Result<Vec<String>, String> {
 const DOCTOR_SERVER_HIGH_CPU_PERCENT: f32 = 85.0;
 const DOCTOR_RUNTIME_HTTP_TIMEOUT_SECS: u64 = 2;
 const DOCTOR_RUNTIME_JSONRPC_TIMEOUT_SECS: u64 = 3;
+/// How long a listener may stay unhealthy before `doctor fix` stops it. One
+/// that is starting, or busy for a moment, answers within this time.
+const DOCTOR_LISTENER_GRACE: std::time::Duration = std::time::Duration::from_secs(20);
+/// The pause between two probes in that time.
+const DOCTOR_LISTENER_RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum DoctorProbeResult {
@@ -34530,6 +34545,26 @@ fn doctor_server_diagnostics(config: &Config) -> DoctorServerFixDiagnostics {
 
 fn doctor_server_restart_needed(diagnostics: &DoctorServerFixDiagnostics) -> bool {
     diagnostics.restart_recommended
+}
+
+/// Probe an unhealthy listener again until it answers or `grace` has passed.
+///
+/// Every agent on the machine shares that server. Stopping it after one late
+/// or refused answer drops their requests, and agents that did so in turn kept
+/// stopping each other's fresh server before it was ready.
+fn doctor_recheck_listener(
+    first: DoctorServerFixDiagnostics,
+    grace: std::time::Duration,
+    pause: std::time::Duration,
+    mut probe: impl FnMut() -> DoctorServerFixDiagnostics,
+) -> DoctorServerFixDiagnostics {
+    let started = std::time::Instant::now();
+    let mut latest = first;
+    while doctor_server_restart_needed(&latest) && started.elapsed() < grace {
+        std::thread::sleep(pause);
+        latest = probe();
+    }
+    latest
 }
 
 /// Why `doctor fix` must leave the listener alone although it looks unhealthy.
@@ -41143,7 +41178,29 @@ fn handle_doctor_fix(dry_run: bool, yes: bool, json: bool) -> CliResult<()> {
 
     // Fix 7: Stop unresponsive or runaway Agent Mail server processes.
     {
-        let server_diagnostics = doctor_server_diagnostics(&config);
+        let mut server_diagnostics = doctor_server_diagnostics(&config);
+        let outside_scope = if doctor_server_restart_needed(&server_diagnostics) {
+            doctor_listener_outside_scope(&mailbox_target, || {
+                doctor_listener_owns_mailbox(&config, &mailbox_target)
+            })
+        } else {
+            None
+        };
+        if doctor_server_restart_needed(&server_diagnostics) && outside_scope.is_none() && !dry_run
+        {
+            ftui_runtime::ftui_eprintln!(
+                "[wait] Agent Mail on {}:{} looks unhealthy; stopping it only if that lasts {} s",
+                config.http_host,
+                config.http_port,
+                DOCTOR_LISTENER_GRACE.as_secs()
+            );
+            server_diagnostics = doctor_recheck_listener(
+                server_diagnostics,
+                DOCTOR_LISTENER_GRACE,
+                DOCTOR_LISTENER_RECHECK,
+                || doctor_server_diagnostics(&config),
+            );
+        }
         if !doctor_server_restart_needed(&server_diagnostics) {
             results.push(serde_json::json!({
                 "check": "server_runtime",
@@ -41151,9 +41208,7 @@ fn handle_doctor_fix(dry_run: bool, yes: bool, json: bool) -> CliResult<()> {
                 "detail": doctor_server_fix_detail_summary(&server_diagnostics),
             }));
             skipped_count += 1;
-        } else if let Some(reason) = doctor_listener_outside_scope(&mailbox_target, || {
-            doctor_listener_owns_mailbox(&config, &mailbox_target)
-        }) {
+        } else if let Some(reason) = outside_scope {
             results.push(serde_json::json!({
                 "check": "server_runtime",
                 "action": "skip",
@@ -41173,9 +41228,10 @@ fn handle_doctor_fix(dry_run: bool, yes: bool, json: bool) -> CliResult<()> {
                 "check": "server_runtime",
                 "action": "dry_run",
                 "detail": format!(
-                    "Would stop the unhealthy Agent Mail process on {}:{} ({})",
+                    "Would stop the unhealthy Agent Mail process on {}:{} if it stays so for {} s ({})",
                     config.http_host,
                     config.http_port,
+                    DOCTOR_LISTENER_GRACE.as_secs(),
                     doctor_server_fix_detail_summary(&server_diagnostics)
                 ),
             }));
@@ -47201,7 +47257,7 @@ mod mail_server_cli_bridge_tests {
                 5,
             );
             server.join().expect("server thread");
-            let error = result.err().expect("no complete answer arrived");
+            let error = result.expect_err("no complete answer arrived");
             assert!(
                 error.to_string().contains("closed the connection"),
                 "{error}"
@@ -69438,6 +69494,51 @@ startup_timeout_sec = 42
         // Without an explicit scope the repair follows the server's mailbox.
         assert_eq!(left_running(reports("other"), false, false), None);
         assert_eq!(left_running(None, false, false), None);
+    }
+
+    /// One late answer is not a hung server: a listener that answers within
+    /// the grace period is left running, one that never does is not.
+    #[test]
+    fn doctor_stops_a_listener_only_after_it_stayed_unhealthy() {
+        let probed = |unhealthy: bool| {
+            let check = DoctorFixCheck {
+                status: if unhealthy { "fail" } else { "ok" },
+                detail: String::new(),
+            };
+            DoctorServerFixDiagnostics {
+                port_status: mcp_agent_mail_server::startup_checks::PortStatus::AgentMailServer,
+                port_check: check.clone(),
+                http_check: check.clone(),
+                rpc_check: check.clone(),
+                process_check: check.clone(),
+                descriptor_check: check,
+                restart_recommended: unhealthy,
+            }
+        };
+        let pause = std::time::Duration::from_millis(1);
+        let recheck = |grace, answers_after: usize| {
+            let mut probes = 0;
+            let last = doctor_recheck_listener(probed(true), grace, pause, || {
+                probes += 1;
+                probed(probes < answers_after)
+            });
+            (doctor_server_restart_needed(&last), probes)
+        };
+
+        let long = std::time::Duration::from_secs(60);
+        assert_eq!(recheck(long, 1), (false, 1));
+        assert_eq!(recheck(long, 4), (false, 4));
+        let (stop, probes) = recheck(std::time::Duration::from_millis(20), usize::MAX);
+        assert!(stop, "it never answered");
+        assert!(probes > 0);
+
+        // A healthy listener is not probed again.
+        let mut probes = 0;
+        doctor_recheck_listener(probed(false), long, pause, || {
+            probes += 1;
+            probed(true)
+        });
+        assert_eq!(probes, 0);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 # Runbook: Legacy Python -> Rust Import (`am legacy`, `am upgrade`)
 
-Last updated: 2026-02-17
+Last updated: 2026-12-22
 
 ## Goal
 
@@ -21,6 +21,9 @@ Migrate an existing Python-era Agent Mail installation (SQLite DB + Git-backed s
 4. It verifies canonical readability of both source and target, then runs target `PRAGMA integrity_check` and core-table count checks.
 5. It writes a JSON receipt under `<target_storage_root>/legacy_import_receipts/`.
 6. It runs setup refresh (`am setup run --yes`) and records whether refresh succeeded.
+7. It sets `DATABASE_URL` and `STORAGE_ROOT` in the user's `config.env` to the new mailbox, so that the next server opens it. A server never takes these two from a project's `.env`. If `config.env` already selects another mailbox that is in use, that one stays selected; the receipt then has `selected_for_server: false` and a warning with the two values to set.
+
+Messages, recipients with their read and acknowledgement times, agents with their registration tokens, contacts, reservations and reply parents keep their IDs and values. Two things in the Python `projects` table have no counterpart here: `archived_at` (a project archived in Python is an ordinary one afterwards; the receipt names each) and `admin_token_hash`.
 
 ## Path Resolution Precedence
 
@@ -83,29 +86,22 @@ am legacy status --search-root /abs/path/to/project
 am legacy status --search-root /abs/path/to/project --json
 ```
 
+This reads the receipts of the copy beside the source, or those of the mailbox that `config.env` selects. For any other target, pass `--storage-root <target_storage_root>`.
+
 ## Rollback Procedure
 
-The source database and storage root are never changed by import. If target validation fails, retain the target paths for inspection and retry with new target paths after resolving the reported failure.
+The source database and storage root are never changed by import. To go back, stop the Rust server and start the Python server again in its own directory: its `.env` still names the source. Mail sent through the Rust server since the import is only in the target.
 
-1. Find the latest receipt.
-
-```bash
-am legacy status --search-root /abs/path/to/project --json
-```
-
-2. Validate the source directly; it remains the authoritative untouched store.
-
-```bash
-am doctor check --json
-```
+If target validation fails, keep the target paths for inspection and retry with new target paths after resolving the reported failure.
 
 ## Operational Checks After Successful Import
 
 1. `am legacy status --json` shows the new receipt.
 2. `integrity_check_ok` is `true` in receipt.
 3. `setup_refresh_ok` is `true` (or warning documented if false).
-4. Core table counts are non-zero where expected for active installs.
-5. Agent workflow sanity smoke test succeeds:
+4. `selected_for_server` is `true`. Restart a Rust server that was already running.
+5. Core table counts are non-zero where expected for active installs.
+6. Agent workflow sanity smoke test succeeds:
 
 ```bash
 am mail status /abs/path/to/project

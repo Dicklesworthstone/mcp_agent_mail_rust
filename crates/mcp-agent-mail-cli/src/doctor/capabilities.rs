@@ -793,7 +793,7 @@ fn build_fixer_list() -> Vec<Fixer> {
             ops: vec!["AppendFile"], // Records killed PIDs; signal is not a mutate Op
             reversible: false,       // killing a process is not undoable
             idempotent: true,
-            estimated_cost_ms: 5000,
+            estimated_cost_ms: 25000, // it probes for 20 s first
             requires_yes: true,
         },
     ]

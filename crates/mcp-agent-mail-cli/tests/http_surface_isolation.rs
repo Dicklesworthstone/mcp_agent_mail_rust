@@ -617,14 +617,17 @@ fn seed_live_python_mailbox(path: &Path) -> mcp_agent_mail_db::CanonicalDbConn {
              last_active_ts DATETIME NOT NULL,
              attachments_policy VARCHAR(16) NOT NULL DEFAULT 'auto',
              contact_policy VARCHAR(16) NOT NULL DEFAULT 'auto',
+             retired_at DATETIME DEFAULT NULL,
              CONSTRAINT uq_agent_project_name UNIQUE(project_id, name));
          CREATE TABLE messages(id INTEGER PRIMARY KEY,
              project_id INTEGER NOT NULL REFERENCES projects(id),
              sender_id INTEGER NOT NULL REFERENCES agents(id), thread_id VARCHAR(128),
+             reply_to INTEGER REFERENCES messages(id), topic VARCHAR(64),
              subject VARCHAR(512) NOT NULL, body_md TEXT NOT NULL,
              importance VARCHAR(16) NOT NULL DEFAULT 'normal',
              ack_required BOOLEAN NOT NULL DEFAULT 0, created_ts DATETIME NOT NULL,
              attachments JSON NOT NULL DEFAULT '[]');
+         CREATE INDEX ix_messages_reply_to ON messages(reply_to);
          CREATE TABLE message_recipients(
              message_id INTEGER NOT NULL REFERENCES messages(id),
              agent_id INTEGER NOT NULL REFERENCES agents(id),
@@ -647,6 +650,7 @@ fn seed_live_python_mailbox(path: &Path) -> mcp_agent_mail_db::CanonicalDbConn {
              VALUES(1, 1, 1, 'LEG-1', 'legacy one', 'body one', '2026-01-02 03:04:05.000000'),
                    (2, 1, 1, 'LEG-1', 'legacy two', 'body two', '2026-01-02 03:04:06.000000'),
                    (3, 1, 1, 'LEG-1', 'legacy three', 'body three', '2026-01-02 03:04:07.000000');
+         UPDATE messages SET reply_to = 1 WHERE id = 2;
          INSERT INTO message_recipients(message_id, agent_id) VALUES(1, 2), (2, 2), (3, 2);",
     )
     .unwrap();
@@ -772,6 +776,137 @@ fn legacy_import_target_serves_mutates_and_reopens_in_later_processes() {
         })
         .count();
     assert_eq!(archived, 1, "the new message must be in the Git archive");
+}
+
+/// `am migrate --force`, which the installer runs on a Python mailbox, stopped
+/// at the column in which Python 0.3.5 keeps reply parents (v0.3.40, v0.3.41),
+/// and left the database half-migrated. It also left a retired agent's Python
+/// timestamp as text, which reads as an active agent.
+#[cfg(unix)]
+#[test]
+fn am_migrate_brings_a_python_mailbox_over_in_place() {
+    let am_bin = Path::new(env!("CARGO_BIN_EXE_am"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let work = dir.path();
+    let database = work.join("storage.sqlite3");
+    let python = seed_live_python_mailbox(&database);
+    python
+        .execute_raw("UPDATE agents SET retired_at = '2026-01-03 00:00:00.000000' WHERE id = 1")
+        .unwrap();
+    drop(python);
+
+    let output = isolated_command(am_bin, work)
+        .unwrap()
+        .env("DATABASE_URL", format!("sqlite:///{}", database.display()))
+        .env("STORAGE_ROOT", work.join("archive"))
+        .args(["migrate", "--force"])
+        .output()
+        .expect("run am migrate");
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let migrated =
+        mcp_agent_mail_db::CanonicalDbConn::open_file(database.to_str().unwrap()).unwrap();
+    let messages = migrated
+        .query_sync(
+            "SELECT group_concat(id || ':' || COALESCE(archive_metadata_json, 'unknown'), ' ') \
+                 AS parents FROM messages",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        messages[0].get_named::<String>("parents").unwrap(),
+        "1:unknown 2:{\"reply_to\":1} 3:unknown"
+    );
+    let retired = migrated
+        .query_sync(
+            "SELECT group_concat(name || ':' || typeof(retired_at), ' ') AS agents FROM agents",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(
+        retired[0].get_named::<String>("agents").unwrap(),
+        "BlueLake:integer RedFox:null"
+    );
+}
+
+/// `am upgrade` said it succeeded, and the next server then opened another
+/// mailbox: nothing had told it where the import was. With the Python archive
+/// in its usual place it took that archive, the untouched source, for its own:
+/// v0.3.41 built a second mailbox in it, and later code refused to start and
+/// left recovery files there.
+/// The test above names the target for the server, so it could not see this.
+#[cfg(unix)]
+#[test]
+fn am_upgrade_leaves_later_commands_on_the_imported_mail() {
+    let am_bin = Path::new(env!("CARGO_BIN_EXE_am"));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let work = dir.path();
+    let clone = work.join("python-clone");
+    let archive = work.join("home/.mcp_agent_mail_git_mailbox_repo");
+    std::fs::create_dir_all(&clone).unwrap();
+    std::fs::create_dir_all(archive.join("projects/data-legacy")).unwrap();
+    std::fs::write(archive.join("projects/data-legacy/project.json"), "{}\n").unwrap();
+    std::fs::write(
+        clone.join(".env"),
+        "DATABASE_URL=sqlite+aiosqlite:///./storage.sqlite3\nHTTP_PATH=/api/\n",
+    )
+    .unwrap();
+    let source = seed_live_python_mailbox(&clone.join("storage.sqlite3"));
+    // No server runs on this port, so nothing here can reach a real one.
+    let port = pick_free_port().to_string();
+    let am = |arguments: &[&str]| {
+        let output = isolated_command(am_bin, work)
+            .unwrap()
+            .env("HTTP_PORT", &port)
+            .args(arguments)
+            .output()
+            .expect("run am");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            output.status.success(),
+            "{arguments:?}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_str::<serde_json::Value>(&stdout)
+            .unwrap_or_else(|error| panic!("{arguments:?} must print only JSON: {error}\n{stdout}"))
+    };
+    let clone_text = clone.to_str().unwrap();
+
+    let upgraded = am(&["upgrade", "--yes", "--json", "--search-root", clone_text]);
+    let receipt = &upgraded["import_receipt"];
+    assert_eq!(receipt["outcome"], "succeeded", "{upgraded}");
+    assert_eq!(receipt["selected_for_server"], true, "{upgraded}");
+
+    let inbox = am(&[
+        "mail",
+        "inbox",
+        "-p",
+        "/data/legacy",
+        "-a",
+        "RedFox",
+        "--json",
+    ])
+    .to_string();
+    for subject in ["legacy one", "legacy two", "legacy three"] {
+        assert!(inbox.contains(subject), "{subject} is missing: {inbox}");
+    }
+    assert!(
+        !archive.join("storage.sqlite3").exists(),
+        "the Python archive is the untouched source"
+    );
+
+    let status = am(&["legacy", "status", "--json", "--search-root", clone_text]);
+    assert_eq!(status["receipt_count"], 1, "{status}");
+    assert_eq!(
+        status["latest_receipt"]["target_db"], receipt["target_db"],
+        "{status}"
+    );
+    drop(source);
 }
 
 /// GH#184: the full reported wedge sequence, against a real server process.
