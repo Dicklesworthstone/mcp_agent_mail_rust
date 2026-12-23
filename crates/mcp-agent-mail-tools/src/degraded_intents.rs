@@ -57,7 +57,7 @@ const MAX_INTENT_RECORD_BYTES: usize = 16 * 1024 * 1024;
 /// The mailbox has already failed when this fallback is used. Bound contention
 /// on its separate journal lock instead of introducing a second indefinite wait.
 /// This is a lock-wait budget, not a deadline for filesystem I/O or `fsync`.
-const INTENT_LOCK_TIMEOUT: Duration = Duration::from_millis(250);
+const INTENT_LOCK_TIMEOUT: Duration = Duration::from_secs(1);
 const INTENT_LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Subdirectory under `storage_root` holding every degraded-intent log.
@@ -301,8 +301,16 @@ fn acquire_intent_lock(file: &std::fs::File, timeout: Duration) -> std::io::Resu
     }
 }
 
-/// Append a single JSON record under an exclusive advisory lock, with private
-/// permissions and file sync plus retained Unix directory sync.
+#[cfg(test)]
+thread_local! {
+    /// Runs once after the next append has written its record, before the sync.
+    static BEFORE_SYNC: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Append a single JSON record with private permissions, and return once it and
+/// (on Unix) its directory are synced. An exclusive advisory lock orders the
+/// writes; it is not held for the syncs.
 ///
 /// Lock contention is bounded. A timeout or observed authority replacement is
 /// an error, never a receipt claiming that the current journal queued the intent.
@@ -355,9 +363,17 @@ pub fn append_jsonl(
     line.extend_from_slice(&payload);
     line.push(b'\n');
     file.write_all(&line)?;
+    directory.validate_file(lock_file_name, &lock_file)?;
+    // On a slow disk a sync takes longer than others may wait for the lock.
+    // Holding it here made agents that queue an action at the same moment lose
+    // theirs, although each record is synced by its own writer.
+    fs2::FileExt::unlock(&lock_file)?;
+    #[cfg(test)]
+    if let Some(run) = BEFORE_SYNC.take() {
+        run();
+    }
     file.sync_all()?;
     directory.sync()?;
-    directory.validate_file(lock_file_name, &lock_file)?;
     directory.validate_file(file_name, &file)?;
     Ok(path)
 }
@@ -1953,6 +1969,27 @@ mod tests {
             None,
         );
         assert_eq!(read_queued_ack_intents(&config).unwrap(), []);
+    }
+
+    #[test]
+    fn a_slow_sync_does_not_cost_another_agent_its_action() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = test_config(tmp.path());
+        let other = test_config(tmp.path());
+        BEFORE_SYNC.set(Some(Box::new(move || {
+            append_ack_intent(&other, "/p", "GreenLake", 2, "ack", "busy", None)
+                .expect("queued while the first record is still being synced");
+        })));
+        append_ack_intent(&config, "/p", "BlueLake", 1, "ack", "busy", None).unwrap();
+        assert!(BEFORE_SYNC.take().is_none(), "the second append must run");
+        let queued = read_queued_ack_intents(&config).unwrap();
+        assert_eq!(
+            queued
+                .iter()
+                .map(|intent| intent.message_id)
+                .collect::<Vec<_>>(),
+            vec![1, 2]
+        );
     }
 
     #[test]
