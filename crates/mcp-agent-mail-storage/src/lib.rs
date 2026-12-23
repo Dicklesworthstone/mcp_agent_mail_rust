@@ -11258,6 +11258,12 @@ where
         .as_ref()
         .is_some_and(|parent| parent.tree_id() == tree_oid)
     {
+        // A process that stopped right after this commit left the index behind.
+        if read_archive_index_sync_record(repo.path())
+            .is_none_or(|(synced_tree, _)| synced_tree != tree_oid)
+        {
+            note_archive_commit_for_index_sync(repo.path());
+        }
         return Ok(());
     }
     let mut final_message = append_trailers(message);
@@ -47821,6 +47827,11 @@ mod tests {
         )
         .unwrap();
         recovery_state::ensure_checkpoint(&conn, &config.storage_root).unwrap_err();
+        // Only a completed publication leaves a wakeup hint by itself.
+        recovery_state::note_pending_archive_paths(
+            &config.storage_root,
+            ["recovery-state/active.json".to_string()],
+        );
 
         let attempts = 5;
         for failures in 1..=attempts {
