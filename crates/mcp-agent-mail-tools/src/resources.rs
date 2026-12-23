@@ -177,10 +177,7 @@ fn query_resource_db_inventory(
     };
     let (messages, max_message_id) = if present.contains("messages") {
         let rows = conn
-            .query_sync(
-                "SELECT COUNT(*) AS message_count, COALESCE(MAX(id), 0) AS max_id FROM messages",
-                &[],
-            )
+            .query_sync(mcp_agent_mail_db::pool::MESSAGE_COUNT_AND_NEWEST_SQL, &[])
             .map_err(|err| err.to_string())?;
         let Some(row) = rows.first() else {
             return Err("no rows returned from resource message inventory query".to_string());
@@ -4197,11 +4194,14 @@ fn outbox_query(
     // Cross-project mail lives in its destination project while retaining
     // the sender's identity. Scope by that identity's home project, not the
     // message's destination, so an agent can still read its own sent mail.
+    // The sender is looked up by key: joined, with this ORDER BY, the pinned
+    // engine reads every message in the mailbox (br-nk0bk).
     let mut sql = format!(
         "SELECT m.id, m.project_id, m.sender_id, m.thread_id, m.topic, m.subject, {body_select}, \
                 m.importance, m.ack_required, m.created_ts, m.attachments \
-         FROM messages m JOIN agents sender ON sender.id = m.sender_id \
-         WHERE sender.project_id = ? AND m.sender_id = ?"
+         FROM messages m \
+         WHERE (SELECT sender.project_id FROM agents sender WHERE sender.id = m.sender_id) = ? \
+           AND m.sender_id = ?"
     );
     let mut params = vec![
         Value::BigInt(options.project_id),

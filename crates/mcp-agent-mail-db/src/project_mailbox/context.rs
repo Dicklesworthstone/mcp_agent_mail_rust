@@ -55,7 +55,26 @@ pub fn shared_recipient_summaries(
     let db_error = |error: sqlmodel_core::Error| DbError::Sqlite(error.to_string());
     let mut address: Option<Arc<str>> = None;
     for chunk in ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-        let placeholders = vec!["?"; chunk.len()].join(",");
+        // Few messages are shared mail, and the join below reads the whole
+        // mailbox whatever it is asked for (br-nk0bk).
+        let shared = conn
+            .query_sync(
+                &format!(
+                    "SELECT message_id FROM project_mailbox_deliveries WHERE message_id IN ({})",
+                    vec!["?"; chunk.len()].join(",")
+                ),
+                &chunk.iter().copied().map(Value::BigInt).collect::<Vec<_>>(),
+            )
+            .map_err(db_error)?;
+        let params = shared
+            .iter()
+            .map(|row| row.get_as::<i64>(0).map(Value::BigInt))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(db_error)?;
+        if params.is_empty() {
+            continue;
+        }
+        let placeholders = vec!["?"; params.len()].join(",");
         let sql = format!(
             "SELECT d.message_id, d.project_id, m.project_id AS message_project, d.kind, \
                     COUNT(viewer.id) AS eligible, COUNT(pr.ack_ts) AS acked, \
@@ -67,7 +86,6 @@ pub fn shared_recipient_summaries(
              LEFT JOIN project_mailbox_receipts pr ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
              WHERE d.message_id IN ({placeholders}) GROUP BY d.message_id, d.project_id, m.project_id, d.kind"
         );
-        let params = chunk.iter().copied().map(Value::BigInt).collect::<Vec<_>>();
         for row in conn.query_sync(&sql, &params).map_err(db_error)? {
             let kind = row.get_named::<String>("kind").map_err(db_error)?;
             if row.get_named::<i64>("project_id").map_err(db_error)? != project_id

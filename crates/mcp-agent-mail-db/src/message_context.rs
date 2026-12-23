@@ -13,6 +13,9 @@ use crate::{DbError, models::ProjectRow, pool::SyncQuery};
 pub const MAX_CONTEXT_ROWS: usize = 10_000;
 pub const MAX_CONTEXT_MESSAGES: usize = 1_000;
 pub const MAX_CONTEXT_BYTES: usize = 4 * 1024 * 1024;
+/// Ids in one `IN` list; the engine's cost of a list grows with the square of
+/// its length.
+const IDS_PER_READ: usize = 50;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContextProject {
@@ -96,27 +99,27 @@ fn bound_error() -> DbError {
     )
 }
 
+/// Count the rows of `sql` and charge their `bytes` before their text is read.
+///
+/// One size per row, added up here: with bound values the engine answers a
+/// `COUNT(*)` or `SUM(...)` over a key and a second condition by reading the
+/// whole table (br-nk0bk).
 fn preflight(
     conn: &impl SyncQuery,
     sql: &str,
     params: &[Value],
     bytes: &mut i64,
 ) -> Result<usize, DbError> {
-    let rows = query(conn, sql, params)?;
-    let row = rows
-        .first()
-        .ok_or_else(|| DbError::Internal("missing context bounds".into()))?;
-    let count = row.get_named::<i64>("n").map_err(sql_error)?;
-    let size = row.get_named::<i64>("bytes").map_err(sql_error)?;
-    *bytes = bytes.checked_add(size).ok_or_else(bound_error)?;
-    if count < 0
-        || count > i64::try_from(MAX_CONTEXT_ROWS).unwrap_or(i64::MAX)
-        || size < 0
-        || *bytes > i64::try_from(MAX_CONTEXT_BYTES).unwrap_or(i64::MAX)
-    {
+    let sql = format!("{sql} LIMIT {}", MAX_CONTEXT_ROWS + 1);
+    let rows = query(conn, &sql, params)?;
+    if rows.len() > MAX_CONTEXT_ROWS {
         return Err(bound_error());
     }
-    usize::try_from(count).map_err(|_| bound_error())
+    for row in &rows {
+        let size = row.get_named::<i64>("bytes").map_err(sql_error)?;
+        charge(bytes, usize::try_from(size).map_err(|_| bound_error())?)?;
+    }
+    Ok(rows.len())
 }
 
 fn project(
@@ -129,7 +132,7 @@ fn project(
         .ok_or_else(|| DbError::invalid("project", "stored project required"))?;
     preflight(
         conn,
-        "SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(length(CAST(slug AS BLOB)),0) + COALESCE(length(CAST(human_key AS BLOB)),0)),0) AS bytes FROM projects WHERE id=?",
+        "SELECT COALESCE(length(CAST(slug AS BLOB)),0) + COALESCE(length(CAST(human_key AS BLOB)),0) AS bytes FROM projects WHERE id=?",
         &[Value::BigInt(id)],
         bytes,
     )?;
@@ -160,21 +163,152 @@ fn project(
     Ok(found)
 }
 
-fn membership(project_id: i64, thread: &str) -> (String, Vec<Value>) {
-    let mut params = vec![Value::BigInt(project_id)];
-    let clause = if let Ok(id) = thread.parse::<i64>() {
-        params.push(Value::BigInt(id));
-        "m.project_id=? AND (m.id=? OR m.thread_id=?)"
-    } else {
-        "m.project_id=? AND m.thread_id=?"
-    };
-    params.push(Value::Text(thread.to_string()));
-    (clause.to_string(), params)
+/// Charge text that the caller will hold against the context's byte limit.
+fn charge(bytes: &mut i64, size: usize) -> Result<(), DbError> {
+    *bytes = i64::try_from(size)
+        .ok()
+        .and_then(|size| bytes.checked_add(size))
+        .ok_or_else(bound_error)?;
+    if *bytes > i64::try_from(MAX_CONTEXT_BYTES).unwrap_or(i64::MAX) {
+        return Err(bound_error());
+    }
+    Ok(())
+}
+
+fn id_list(ids: impl Iterator<Item = i64>) -> (String, Vec<Value>) {
+    let params: Vec<_> = ids.map(Value::BigInt).collect();
+    (vec!["?"; params.len()].join(","), params)
+}
+
+/// The messages named after the thread, and the root a numeric thread is named
+/// after.
+///
+/// Two reads, and `+` on the project: for an `OR`, for a join, or where it may
+/// pick a project index, the engine reads every message of the project
+/// (br-nk0bk).
+fn membership(project_id: i64, thread: &str) -> Vec<(&'static str, Vec<Value>)> {
+    let project = Value::BigInt(project_id);
+    let name = Value::Text(thread.to_string());
+    let mut parts = vec![(
+        "+m.project_id=? AND m.thread_id=?",
+        vec![project.clone(), name.clone()],
+    )];
+    if let Ok(root) = thread.parse::<i64>() {
+        parts.push((
+            "+m.project_id=? AND m.id=? AND COALESCE(m.thread_id,'')<>?",
+            vec![project, Value::BigInt(root), name],
+        ));
+    }
+    parts
 }
 
 struct Conversation {
     messages: Vec<ContextMessage>,
     participants: Vec<String>,
+}
+
+struct ContextAgent {
+    name: String,
+    program: Option<String>,
+    model: Option<String>,
+}
+
+/// Read the project's own agents among `ids`. Identities of another project
+/// stay unknown.
+fn context_agents(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    ids: &[i64],
+    // Bounds this read only: a name is charged wherever the context repeats it.
+    mut bytes: i64,
+) -> Result<HashMap<i64, ContextAgent>, DbError> {
+    let mut agents = HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(IDS_PER_READ) {
+        let (marks, mut params) = id_list(chunk.iter().copied());
+        params.push(Value::BigInt(project_id));
+        preflight(
+            conn,
+            &format!(
+                "SELECT COALESCE(length(CAST(name AS BLOB)),0)+COALESCE(length(CAST(program AS BLOB)),0)+COALESCE(length(CAST(model AS BLOB)),0) AS bytes FROM agents WHERE id IN ({marks}) AND +project_id=?"
+            ),
+            &params,
+            &mut bytes,
+        )?;
+        for row in query(
+            conn,
+            &format!(
+                "SELECT id,name,program,model FROM agents WHERE id IN ({marks}) AND +project_id=?"
+            ),
+            &params,
+        )? {
+            agents.insert(
+                row.get_named("id").map_err(sql_error)?,
+                ContextAgent {
+                    name: row.get_named("name").map_err(sql_error)?,
+                    program: row.get_named("program").map_err(sql_error)?,
+                    model: row.get_named("model").map_err(sql_error)?,
+                },
+            );
+        }
+    }
+    Ok(agents)
+}
+
+struct ContextRecipient {
+    message_id: i64,
+    agent_id: i64,
+    kind: String,
+    acked: bool,
+    name: String,
+}
+
+fn context_recipients(
+    conn: &impl SyncQuery,
+    messages: &[ContextMessage],
+    bytes: &mut i64,
+) -> Result<Vec<ContextRecipient>, DbError> {
+    let mut recipients = Vec::new();
+    for chunk in messages.chunks(IDS_PER_READ) {
+        let (marks, params) = id_list(chunk.iter().map(|m| m.id));
+        let count = preflight(
+            conn,
+            &format!(
+                "SELECT COALESCE(length(CAST(kind AS BLOB)),0) AS bytes FROM message_recipients WHERE message_id IN ({marks})"
+            ),
+            &params,
+            bytes,
+        )?;
+        let rows = query(
+            conn,
+            &format!(
+                "SELECT message_id,agent_id,kind,ack_ts IS NOT NULL AS acked FROM message_recipients WHERE message_id IN ({marks}) LIMIT 10001"
+            ),
+            &params,
+        )?;
+        if rows.len() != count {
+            return Err(DbError::Internal("context recipient count changed".into()));
+        }
+        if recipients.len() + count > MAX_CONTEXT_ROWS {
+            return Err(bound_error());
+        }
+        for row in rows {
+            let kind = row.get_named::<String>("kind").map_err(sql_error)?;
+            if !matches!(kind.as_str(), "to" | "cc" | "bcc") {
+                return Err(DbError::invalid(
+                    "recipients",
+                    "invalid recipient kind in conversation context",
+                ));
+            }
+            recipients.push(ContextRecipient {
+                message_id: row.get_named("message_id").map_err(sql_error)?,
+                agent_id: row.get_named("agent_id").map_err(sql_error)?,
+                kind,
+                acked: row.get_named::<i64>("acked").map_err(sql_error)? != 0,
+                name: String::new(),
+            });
+        }
+    }
+    Ok(recipients)
 }
 
 fn conversation(
@@ -183,35 +317,37 @@ fn conversation(
     thread: &str,
     bytes: &mut i64,
 ) -> Result<Conversation, DbError> {
-    let (condition, params) = membership(project_id, thread);
-    let count = preflight(
-        conn,
-        &format!(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(length(CAST(m.subject AS BLOB)),0)+COALESCE(length(CAST(m.topic AS BLOB)),0)+COALESCE(length(CAST(m.thread_id AS BLOB)),0)+COALESCE(length(CAST(m.importance AS BLOB)),0)+COALESCE(length(CAST(a.name AS BLOB)),0)+COALESCE(length(CAST(a.program AS BLOB)),0)+COALESCE(length(CAST(a.model AS BLOB)),0)),0) AS bytes FROM messages m LEFT JOIN agents a ON a.id=m.sender_id AND a.project_id=m.project_id WHERE {condition}"
-        ),
-        &params,
-        bytes,
-    )?;
-    if count == 0 {
-        return Err(DbError::not_found("Thread", thread));
-    }
-    let rows = query(
-        conn,
-        &format!(
-            "SELECT m.id,m.project_id,m.sender_id,m.subject,m.topic,m.thread_id,m.importance,m.ack_required,m.created_ts,COALESCE(a.name,'[unknown sender]') AS sender_name,a.program,a.model FROM messages m LEFT JOIN agents a ON a.id=m.sender_id AND a.project_id=m.project_id WHERE {condition} ORDER BY m.created_ts,m.id LIMIT 10001"
-        ),
-        &params,
-    )?;
-    let mut messages = rows
-        .iter()
-        .map(|row| {
-            Ok(ContextMessage {
+    let mut messages = Vec::new();
+    for (condition, params) in membership(project_id, thread) {
+        let count = preflight(
+            conn,
+            &format!(
+                "SELECT COALESCE(length(CAST(m.subject AS BLOB)),0)+COALESCE(length(CAST(m.topic AS BLOB)),0)+COALESCE(length(CAST(m.thread_id AS BLOB)),0)+COALESCE(length(CAST(m.importance AS BLOB)),0) AS bytes FROM messages m WHERE {condition}"
+            ),
+            &params,
+            bytes,
+        )?;
+        let rows = query(
+            conn,
+            &format!(
+                "SELECT m.id,m.project_id,m.sender_id,m.subject,m.topic,m.thread_id,m.importance,m.ack_required,m.created_ts FROM messages m WHERE {condition} LIMIT 10001"
+            ),
+            &params,
+        )?;
+        if rows.len() != count {
+            return Err(DbError::Internal("context message count changed".into()));
+        }
+        if messages.len() + count > MAX_CONTEXT_ROWS {
+            return Err(bound_error());
+        }
+        for row in rows {
+            messages.push(ContextMessage {
                 id: row.get_named("id").map_err(sql_error)?,
                 project_id: row.get_named("project_id").map_err(sql_error)?,
                 sender_id: row.get_named("sender_id").map_err(sql_error)?,
-                from: row.get_named("sender_name").map_err(sql_error)?,
-                from_program: row.get_named("program").map_err(sql_error)?,
-                from_model: row.get_named("model").map_err(sql_error)?,
+                from: String::new(),
+                from_program: None,
+                from_model: None,
                 to: Vec::new(),
                 subject: row.get_named("subject").map_err(sql_error)?,
                 topic: row.get_named("topic").map_err(sql_error)?,
@@ -223,30 +359,62 @@ fn conversation(
                 recipient_count: 0,
                 acked_count: 0,
                 created_ts: row.get_named("created_ts").map_err(sql_error)?,
-            })
-        })
-        .collect::<Result<Vec<_>, DbError>>()?;
-    if messages.len() != count {
-        return Err(DbError::Internal("context message count changed".into()));
+            });
+        }
     }
-    let recipient_count = preflight(
-        conn,
-        &format!(
-            "SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(length(CAST(mr.kind AS BLOB)),0)+CASE WHEN mr.kind='bcc' THEN 0 ELSE COALESCE(length(CAST(a.name AS BLOB)),0) END),0) AS bytes FROM message_recipients mr JOIN messages m ON m.id=mr.message_id LEFT JOIN agents a ON a.id=mr.agent_id AND a.project_id=m.project_id WHERE {condition}"
-        ),
-        &params,
-        bytes,
-    )?;
-    let recipients = query(
-        conn,
-        &format!(
-            "SELECT mr.message_id,mr.agent_id,mr.kind,CASE WHEN mr.ack_ts IS NOT NULL THEN 1 ELSE 0 END AS acked,CASE WHEN mr.kind='bcc' THEN '[redacted]' ELSE COALESCE(NULLIF(a.name,''),'[unknown recipient]') END AS name FROM message_recipients mr JOIN messages m ON m.id=mr.message_id LEFT JOIN agents a ON a.id=mr.agent_id AND a.project_id=m.project_id WHERE {condition} ORDER BY mr.message_id,CASE mr.kind WHEN 'to' THEN 0 WHEN 'cc' THEN 1 WHEN 'bcc' THEN 2 ELSE 3 END,name COLLATE NOCASE,name LIMIT 10001"
-        ),
-        &params,
-    )?;
-    if recipients.len() != recipient_count {
-        return Err(DbError::Internal("context recipient count changed".into()));
+    if messages.is_empty() {
+        return Err(DbError::not_found("Thread", thread));
     }
+    messages.sort_by_key(|m| (m.created_ts, m.id));
+
+    let mut recipients = context_recipients(conn, &messages, bytes)?;
+    // The names of blind-copied agents never leave the database.
+    let ids: HashSet<i64> = recipients
+        .iter()
+        .filter(|recipient| recipient.kind != "bcc")
+        .map(|recipient| recipient.agent_id)
+        .chain(messages.iter().map(|m| m.sender_id))
+        .collect();
+    let ids: Vec<i64> = ids.into_iter().collect();
+    let agents = context_agents(conn, project_id, &ids, *bytes)?;
+    for message in &mut messages {
+        let Some(agent) = agents.get(&message.sender_id) else {
+            message.from = "[unknown sender]".into();
+            continue;
+        };
+        let about = [&agent.program, &agent.model].map(|text| text.as_ref().map_or(0, String::len));
+        charge(bytes, agent.name.len() + about[0] + about[1])?;
+        message.from.clone_from(&agent.name);
+        message.from_program.clone_from(&agent.program);
+        message.from_model.clone_from(&agent.model);
+    }
+    for recipient in &mut recipients {
+        if recipient.kind == "bcc" {
+            recipient.name = "[redacted]".into();
+            continue;
+        }
+        let known = agents
+            .get(&recipient.agent_id)
+            .map(|agent| agent.name.as_str())
+            .filter(|name| !name.is_empty());
+        charge(bytes, known.map_or(0, str::len))?;
+        recipient.name = known.unwrap_or("[unknown recipient]").to_string();
+    }
+    recipients.sort_by_cached_key(|recipient| {
+        let rank = match recipient.kind.as_str() {
+            "to" => 0,
+            "cc" => 1,
+            _ => 2,
+        };
+        let name = &recipient.name;
+        (
+            recipient.message_id,
+            rank,
+            name.to_ascii_lowercase(),
+            name.clone(),
+        )
+    });
+
     let indexes: HashMap<_, _> = messages
         .iter()
         .enumerate()
@@ -263,28 +431,23 @@ fn conversation(
             .or_insert((message.created_ts, message.id));
     }
     let mut primary = HashSet::new();
-    for row in &recipients {
-        let id = row.get_named::<i64>("message_id").map_err(sql_error)?;
+    for recipient in recipients {
+        let ContextRecipient {
+            message_id: id,
+            agent_id,
+            kind,
+            acked,
+            name,
+        } = recipient;
         let index = indexes
             .get(&id)
             .ok_or_else(|| DbError::Internal("foreign context recipient".into()))?;
         let message = &mut messages[*index];
-        let kind = row.get_named::<String>("kind").map_err(sql_error)?;
-        if !matches!(kind.as_str(), "to" | "cc" | "bcc") {
-            return Err(DbError::invalid(
-                "recipients",
-                "invalid recipient kind in conversation context",
-            ));
-        }
-        let name = row.get_named::<String>("name").map_err(sql_error)?;
         message.recipient_count += 1;
-        message.acked_count += usize::from(row.get_named::<i64>("acked").map_err(sql_error)? != 0);
+        message.acked_count += usize::from(acked);
         if kind != "bcc" {
             let participant = if name == "[unknown recipient]" {
-                format!(
-                    "[unknown-agent-{}]",
-                    row.get_named::<i64>("agent_id").map_err(sql_error)?
-                )
+                format!("[unknown-agent-{agent_id}]")
             } else {
                 name.clone()
             };
@@ -300,11 +463,7 @@ fn conversation(
             primary.insert(id);
             message.to.push(name);
         } else if !primary.contains(&id) {
-            message.to.push(if matches!(kind.as_str(), "cc" | "bcc") {
-                format!("{kind}: {name}")
-            } else {
-                name
-            });
+            message.to.push(format!("{kind}: {name}"));
         }
     }
     let mut participants: Vec<_> = participants.into_iter().collect();
@@ -356,7 +515,7 @@ fn bodies(
         let count = preflight(
             conn,
             &format!(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(length(CAST({body} AS BLOB)),0)+COALESCE(length(CAST(attachments AS BLOB)),0)),0) AS bytes FROM messages WHERE id IN ({placeholders})"
+                "SELECT COALESCE(length(CAST({body} AS BLOB)),0)+COALESCE(length(CAST(attachments AS BLOB)),0) AS bytes FROM messages WHERE id IN ({placeholders})"
             ),
             &params,
             bytes,
@@ -447,7 +606,7 @@ pub fn message_context_from_conn(
         let project = project(conn, expected, &mut bytes)?;
         preflight(
             conn,
-            "SELECT COUNT(*) AS n,COALESCE(SUM(COALESCE(length(CAST(thread_id AS BLOB)),0)),0) AS bytes FROM messages WHERE id=? AND project_id=?",
+            "SELECT COALESCE(length(CAST(thread_id AS BLOB)),0) AS bytes FROM messages WHERE id=? AND project_id=?",
             &[Value::BigInt(id), Value::BigInt(project.id)],
             &mut bytes,
         )?;
@@ -620,6 +779,38 @@ mod tests {
         assert_eq!(since.messages[0].id, 104);
         assert!(since.messages[0].body_md.is_none());
         assert_eq!(since.subject, "Root subject");
+    }
+
+    /// br-nk0bk: everything but the messages is read by id, fifty at a time.
+    #[test]
+    fn a_thread_longer_than_one_read_keeps_every_recipient_and_its_root_once() {
+        let (conn, project) = fixture();
+        // A root may also carry its own number as its thread name.
+        conn.execute_raw("UPDATE messages SET thread_id='101' WHERE id=101")
+            .unwrap();
+        for id in 1_000..1_120 {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts,thread_id)
+                    VALUES({id},1,2,'reply','',{},'101');
+                 INSERT INTO message_recipients(message_id,agent_id,kind,ack_ts)
+                    VALUES({id},1,'cc',1),({id},3,'to',NULL),({id},4,'bcc',NULL)",
+                9_000 - id
+            ))
+            .unwrap();
+        }
+        let page = thread_context_from_conn(&conn, &project, "101", 200, None, false, 999).unwrap();
+        let ids: Vec<_> = page.messages.iter().map(|m| m.id).collect();
+        let expected: Vec<_> = (101..=104).chain((1_000..1_120).rev()).collect();
+        assert_eq!(ids, expected);
+        for message in &page.messages[4..] {
+            assert_eq!(
+                (&message.from[..], &message.to[..]),
+                ("Blue", &["Coral".to_string()][..])
+            );
+            assert_eq!((message.recipient_count, message.acked_count), (3, 1));
+            assert_eq!(message.from_program.as_deref(), Some("test"));
+        }
+        assert_eq!(page.participants, ["Amber", "Blue", "Coral"]);
     }
 
     #[test]

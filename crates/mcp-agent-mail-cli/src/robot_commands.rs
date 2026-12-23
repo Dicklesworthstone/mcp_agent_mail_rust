@@ -5482,9 +5482,12 @@ fn build_status_with_phase(
             let thread_id: String = r.get_named("thread_id").unwrap_or_default();
             let msg_count: i64 = r.get_named("msg_count").unwrap_or(0);
             let last_ts: i64 = r.get_named("last_ts").unwrap_or(0);
-            let subject = load_thread_subject(conn, project_id, &thread_id, true)?
+            let members = load_thread_members(conn, project_id, &thread_id)?;
+            let newest = members
+                .last()
                 .ok_or_else(|| CliError::Other(format!("top thread not found: {thread_id}")))?;
-            let participants = load_thread_participants(conn, project_id, &thread_id)?.len();
+            let subject = load_message_subject(conn, newest.id)?;
+            let participants = load_thread_participants(conn, &members)?.len();
             let age_seconds = age_seconds_from_micros(now_us, last_ts);
             Ok(ThreadSummary {
                 id: thread_id,
@@ -7483,63 +7486,60 @@ fn build_thread(
 ) -> Result<ThreadData, CliError> {
     let snapshot = RobotInboxReadSnapshot::begin(conn)?;
     let now_us = mcp_agent_mail_db::now_micros();
-    let thread_subject = load_thread_subject(conn, project_id, thread_id, false)?
+    let members = load_thread_members(conn, project_id, thread_id)?;
+    let oldest = members
+        .first()
         .ok_or_else(|| CliError::InvalidArgument(format!("thread not found: {thread_id}")))?;
-    let participants = load_thread_participants(conn, project_id, thread_id)?;
+    let thread_subject = load_message_subject(conn, oldest.id)?;
+    let participants = load_thread_participants(conn, &members)?;
 
-    let mut conditions = vec!["m.project_id = ?".to_string()];
-    let mut params: Vec<Value> = vec![Value::BigInt(project_id)];
-    append_thread_membership_condition("m", thread_id, &mut conditions, &mut params);
-
-    if let Some(since_str) = since {
-        let since_us = parse_since_micros(since_str)?;
-        conditions.push("m.created_ts > ?".to_string());
-        params.push(Value::BigInt(since_us));
-    }
-
-    let where_clause = conditions.join(" AND ");
+    let since_us = since.map(parse_since_micros).transpose()?;
+    let recent: Vec<i64> = members
+        .iter()
+        .filter(|member| since_us.is_none_or(|since_us| member.created_ts > since_us))
+        .map(|member| member.id)
+        .collect();
     // The newest `--limit` messages are shown; count the rest so a long
     // thread is not mistaken for a complete one.
-    let total: usize = conn
-        .query_sync(
-            &format!("SELECT COUNT(*) AS n FROM messages m WHERE {where_clause}"),
-            &params,
-        )
-        .map_err(|e| CliError::Other(format!("thread count query failed: {e}")))?
-        .first()
-        .and_then(|row| row.get_named::<i64>("n").ok())
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-    let effective_limit = limit.unwrap_or(200);
-    params.push(Value::BigInt(
-        effective_limit.try_into().unwrap_or(i64::MAX),
-    ));
+    let omitted = recent.len().saturating_sub(limit.unwrap_or(200));
+    let shown = &recent[omitted..];
     let body_select = if include_bodies {
         "m.body_md"
     } else {
         "'' AS body_md"
     };
-    let sql = format!(
+    let select = format!(
         "SELECT m.id, m.subject, m.topic, {body_select}, m.importance, m.ack_required, m.created_ts,
-                m.sender_id,
-                COALESCE(a_sender.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name,
-                COUNT(mr.agent_id) AS recipient_count,
-                SUM(CASE WHEN mr.ack_ts IS NOT NULL THEN 1 ELSE 0 END) AS acked_count
-         FROM messages m
-         LEFT JOIN agents a_sender ON a_sender.id = m.sender_id
-         LEFT JOIN message_recipients mr ON mr.message_id = m.id
-         WHERE {where_clause}
-         GROUP BY m.id
-         ORDER BY m.created_ts DESC, m.id DESC
-         LIMIT ?"
+                COALESCE((SELECT a.name FROM agents a WHERE a.id = m.sender_id),
+                         '{UNKNOWN_SENDER_DISPLAY}') AS sender_name
+         FROM messages m WHERE m.id"
     );
-
-    let mut rows = conn
-        .query_sync(&sql, &params)
-        .map_err(|e| CliError::Other(format!("thread query failed: {e}")))?;
+    let failed = |e| CliError::Other(format!("thread query failed: {e}"));
+    let mut rows = query_by_ids(conn, &select, shown)?;
+    let places: HashMap<i64, usize> = shown
+        .iter()
+        .enumerate()
+        .map(|(place, &id)| (id, place))
+        .collect();
+    rows.sort_by_cached_key(|row| {
+        row.get_named::<i64>("id")
+            .ok()
+            .and_then(|id| places.get(&id).copied())
+    });
+    // (recipients, acknowledged) of each message
+    let mut direct: HashMap<i64, (i64, i64)> = HashMap::with_capacity(shown.len());
+    for row in query_by_ids(
+        conn,
+        "SELECT message_id, ack_ts IS NOT NULL AS acked FROM message_recipients WHERE message_id",
+        shown,
+    )? {
+        let counts = direct
+            .entry(row.get_named("message_id").map_err(failed)?)
+            .or_default();
+        counts.0 += 1;
+        counts.1 += row.get_named::<i64>("acked").map_err(failed)?;
+    }
     let shared = shared_context_for_rows(conn, project_id, &rows)?;
-    rows.reverse();
-    let omitted = total.saturating_sub(rows.len());
 
     let mut messages = Vec::new();
     let mut last_ts: i64 = 0;
@@ -7553,8 +7553,7 @@ fn build_thread(
         let ack_required: i64 = row.get_named("ack_required").unwrap_or(0);
         let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
         let sender: String = row.get_named("sender_name").unwrap_or_default();
-        let recipient_count = row.get_named::<i64>("recipient_count").unwrap_or(0);
-        let acked_count = row.get_named::<i64>("acked_count").unwrap_or(0);
+        let (recipient_count, acked_count) = direct.get(&msg_id).copied().unwrap_or_default();
 
         if created_ts > last_ts {
             last_ts = created_ts;
@@ -7611,7 +7610,7 @@ fn build_thread(
     Ok(ThreadData {
         thread_id: thread_id.to_string(),
         subject: thread_subject,
-        message_count: total.max(messages.len()),
+        message_count: recent.len(),
         omitted_older: (omitted > 0).then_some(omitted),
         participants,
         last_activity,
@@ -7732,59 +7731,81 @@ fn build_message_from_server(
     }
 }
 
-fn append_thread_membership_condition(
-    alias: &str,
-    thread_ref: &str,
-    conditions: &mut Vec<String>,
-    params: &mut Vec<Value>,
-) {
-    if let Ok(root_id) = thread_ref.parse::<i64>() {
-        conditions.push(format!("({alias}.id = ? OR {alias}.thread_id = ?)"));
-        params.push(Value::BigInt(root_id));
-    } else {
-        conditions.push(format!("{alias}.thread_id = ?"));
-    }
-    params.push(Value::Text(thread_ref.to_string()));
+/// A message of a thread, as [`load_thread_members`] lists it.
+struct ThreadMember {
+    id: i64,
+    sender_id: i64,
+    created_ts: i64,
 }
 
-fn thread_scope_params(alias: &str, project_id: i64, thread_ref: &str) -> (String, Vec<Value>) {
-    let mut conditions = vec![format!("{alias}.project_id = ?")];
-    let mut params = vec![Value::BigInt(project_id)];
-    append_thread_membership_condition(alias, thread_ref, &mut conditions, &mut params);
-    (conditions.join(" AND "), params)
-}
-
-fn load_thread_subject(
+/// List the messages of a thread, oldest first.
+///
+/// br-nk0bk: the engine reads the whole project for an `OR`, for a join, and
+/// without statistics for any filter that lets it use a project index. `+` and
+/// one `SELECT` for the root keep both reads on their own index.
+fn load_thread_members(
     conn: &DbConn,
     project_id: i64,
     thread_ref: &str,
-    newest_first: bool,
-) -> Result<Option<String>, CliError> {
-    let (thread_where, thread_params) = thread_scope_params("m", project_id, thread_ref);
-    let order_clause = if newest_first {
-        "ORDER BY m.created_ts DESC, m.id DESC"
+) -> Result<Vec<ThreadMember>, CliError> {
+    const SELECT: &str = "SELECT m.id AS id, m.sender_id AS sender_id, m.created_ts AS created_ts \
+         FROM messages m WHERE +m.project_id = ?1 AND";
+    let failed = |e| CliError::Other(format!("thread members query failed: {e}"));
+    let mut params = vec![
+        Value::BigInt(project_id),
+        Value::Text(thread_ref.to_string()),
+    ];
+    let root = if let Ok(root_id) = thread_ref.parse::<i64>() {
+        params.push(Value::BigInt(root_id));
+        format!("UNION {SELECT} m.id = ?3")
     } else {
-        "ORDER BY m.created_ts ASC, m.id ASC"
+        String::new()
     };
+    let sql = format!("{SELECT} m.thread_id = ?2 {root} ORDER BY created_ts, id");
+    conn.query_sync(&sql, &params)
+        .map_err(failed)?
+        .iter()
+        .map(|row| {
+            Ok(ThreadMember {
+                id: row.get_named("id").map_err(failed)?,
+                sender_id: row.get_named("sender_id").map_err(failed)?,
+                created_ts: row.get_named("created_ts").map_err(failed)?,
+            })
+        })
+        .collect()
+}
+
+/// Run `select`, which ends with the column to match, for all of `ids`.
+fn query_by_ids(
+    conn: &DbConn,
+    select: &str,
+    ids: &[i64],
+) -> Result<Vec<sqlmodel_core::Row>, CliError> {
+    // The engine's cost of an `IN` list grows with the square of its length.
+    const IDS_PER_READ: usize = 50;
+    let mut rows = Vec::with_capacity(ids.len());
+    for ids in ids.chunks(IDS_PER_READ) {
+        let marks = vec!["?"; ids.len()].join(",");
+        let ids: Vec<Value> = ids.iter().copied().map(Value::BigInt).collect();
+        rows.extend(
+            conn.query_sync(&format!("{select} IN ({marks})"), &ids)
+                .map_err(|e| CliError::Other(format!("thread lookup failed: {e}")))?,
+        );
+    }
+    Ok(rows)
+}
+
+fn load_message_subject(conn: &DbConn, message_id: i64) -> Result<String, CliError> {
     let rows = conn
         .query_sync(
-            &format!(
-                "SELECT m.subject, m.created_ts, m.id
-                 FROM messages m
-                 WHERE {thread_where}
-                 {order_clause}
-                 LIMIT 1"
-            ),
-            &thread_params,
+            "SELECT subject FROM messages WHERE id = ?",
+            &[Value::BigInt(message_id)],
         )
         .map_err(|e| CliError::Other(format!("thread subject query failed: {e}")))?;
-    match rows.first() {
-        Some(row) => row
-            .get_named::<String>("subject")
-            .map(Some)
-            .map_err(|e| CliError::Other(format!("thread subject decode failed: {e}"))),
-        None => Ok(None),
-    }
+    rows.first()
+        .ok_or_else(|| CliError::Other(format!("message #{message_id} has disappeared")))?
+        .get_named("subject")
+        .map_err(|e| CliError::Other(format!("thread subject decode failed: {e}")))
 }
 
 /// Everyone who sent or received a message of the thread, in order of first
@@ -7794,42 +7815,19 @@ fn load_thread_subject(
 /// statement, the engine reads every delivery in the mailbox (br-nk0bk).
 fn load_thread_participants(
     conn: &DbConn,
-    project_id: i64,
-    thread_ref: &str,
+    members: &[ThreadMember],
 ) -> Result<Vec<String>, CliError> {
-    // The engine's cost of an `IN` list grows with the square of its length.
-    const IDS_PER_READ: usize = 50;
     let failed = |e| CliError::Other(format!("thread participants query failed: {e}"));
-    let read_by_id = |select: &str, ids: &[i64]| -> Result<Vec<_>, CliError> {
-        let mut rows = Vec::with_capacity(ids.len());
-        for ids in ids.chunks(IDS_PER_READ) {
-            let marks = vec!["?"; ids.len()].join(",");
-            let ids: Vec<Value> = ids.iter().copied().map(Value::BigInt).collect();
-            let sql = format!("{select} IN ({marks})");
-            rows.extend(conn.query_sync(&sql, &ids).map_err(failed)?);
-        }
-        Ok(rows)
-    };
-
-    let (thread_where, thread_params) = thread_scope_params("m", project_id, thread_ref);
-    let messages = conn
-        .query_sync(
-            &format!(
-                "SELECT m.id, m.sender_id, m.created_ts FROM messages m
-                 WHERE {thread_where} ORDER BY m.created_ts ASC, m.id ASC"
-            ),
-            &thread_params,
-        )
-        .map_err(failed)?;
-    let mut positions = HashMap::with_capacity(messages.len());
+    let mut positions = HashMap::with_capacity(members.len());
     // (position in the thread, agent, whether as the sender)
-    let mut appearances = Vec::with_capacity(messages.len());
-    for (position, row) in messages.iter().enumerate() {
-        positions.insert(row.get_named::<i64>("id").map_err(failed)?, position);
-        appearances.push((position, row.get_named("sender_id").map_err(failed)?, true));
+    let mut appearances = Vec::with_capacity(members.len());
+    for (position, member) in members.iter().enumerate() {
+        positions.insert(member.id, position);
+        appearances.push((position, member.sender_id, true));
     }
-    let message_ids: Vec<i64> = positions.keys().copied().collect();
-    for row in read_by_id(
+    let message_ids: Vec<i64> = members.iter().map(|member| member.id).collect();
+    for row in query_by_ids(
+        conn,
         "SELECT message_id, agent_id FROM message_recipients WHERE message_id",
         &message_ids,
     )? {
@@ -7841,7 +7839,7 @@ fn load_thread_participants(
     let agent_ids: HashSet<i64> = appearances.iter().map(|&(_, agent, _)| agent).collect();
     let agent_ids: Vec<i64> = agent_ids.into_iter().collect();
     let mut names: HashMap<i64, String> = HashMap::with_capacity(agent_ids.len());
-    for row in read_by_id("SELECT id, name FROM agents WHERE id", &agent_ids)? {
+    for row in query_by_ids(conn, "SELECT id, name FROM agents WHERE id", &agent_ids)? {
         let name = row.get_named("name").map_err(failed)?;
         names.insert(row.get_named("id").map_err(failed)?, name);
     }
@@ -7981,33 +7979,31 @@ fn build_message(
 
     // Thread context
     let (position, total_in_thread, previous, next) = if !thread_ref.is_empty() {
-        let (thread_where, thread_params) = thread_scope_params("m", project_id, &thread_ref);
-        let thread_rows = conn
-            .query_sync(
-                &format!(
-                    "SELECT m.id, m.subject, m.created_ts,
-                            COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender
-                     FROM messages m
-                     LEFT JOIN agents a ON a.id = m.sender_id
-                     WHERE {thread_where}
-                     ORDER BY m.created_ts ASC, m.id ASC"
-                ),
-                &thread_params,
-            )
-            .map_err(|e| CliError::Other(format!("thread context query failed: {e}")))?;
-        let total = thread_rows.len().max(1);
-        let current_index = thread_rows
-            .iter()
-            .position(|thread_row| thread_row.get_named::<i64>("id").ok() == Some(message_id));
-        let position = current_index.map_or(1, |idx| idx + 1);
-        let previous = current_index
-            .and_then(|idx| idx.checked_sub(1))
-            .and_then(|idx| thread_rows.get(idx))
-            .map(format_adjacent_thread_row);
-        let next = current_index
-            .and_then(|idx| thread_rows.get(idx + 1))
-            .map(format_adjacent_thread_row);
-        (position, total, previous, next)
+        let members = load_thread_members(conn, project_id, &thread_ref)?;
+        let current = members.iter().position(|member| member.id == message_id);
+        let adjacent = |index: Option<usize>| -> Result<Option<String>, CliError> {
+            let Some(member) = index.and_then(|index| members.get(index)) else {
+                return Ok(None);
+            };
+            let rows = conn
+                .query_sync(
+                    &format!(
+                        "SELECT m.id, m.subject,
+                                COALESCE((SELECT a.name FROM agents a WHERE a.id = m.sender_id),
+                                         '{UNKNOWN_SENDER_DISPLAY}') AS sender
+                         FROM messages m WHERE m.id = ?"
+                    ),
+                    &[Value::BigInt(member.id)],
+                )
+                .map_err(|e| CliError::Other(format!("thread context query failed: {e}")))?;
+            Ok(rows.first().map(format_adjacent_thread_row))
+        };
+        (
+            current.map_or(1, |index| index + 1),
+            members.len().max(1),
+            adjacent(current.and_then(|index| index.checked_sub(1)))?,
+            adjacent(current.map(|index| index + 1))?,
+        )
     } else {
         (1, 1, None, None)
     };
@@ -28392,7 +28388,10 @@ mod tests {
                 "INSERT INTO messages
                  (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
                  VALUES (?, 1, 1, 'Long', 'LONG', 'normal', 0, ?, 'body', '[]')",
-                &[Value::BigInt(id), Value::BigInt(created_ts + position)],
+                &[
+                    sqlmodel_core::Value::BigInt(id),
+                    sqlmodel_core::Value::BigInt(created_ts + position),
+                ],
             )
             .expect("insert message");
             let extra = match position {
@@ -28403,17 +28402,35 @@ mod tests {
             for agent_id in [2].into_iter().chain(extra) {
                 conn.query_sync(
                     "INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (?, ?, 'to')",
-                    &[Value::BigInt(id), Value::BigInt(agent_id)],
+                    &[
+                        sqlmodel_core::Value::BigInt(id),
+                        sqlmodel_core::Value::BigInt(agent_id),
+                    ],
                 )
                 .expect("insert recipient");
             }
         }
+        // The same thread name in another project is another thread.
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (2, 'other', '/tmp/other', 0);
+             INSERT INTO messages
+                (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
+                VALUES (6000, 2, 3, 'Elsewhere', 'LONG', 'normal', 0, 1, 'body', '[]')",
+        )
+        .expect("insert another project's thread");
+        let members = |project_id, thread: &str| {
+            load_thread_members(&conn, project_id, thread).expect("members")
+        };
+        let ids: Vec<i64> = members(1, "LONG").iter().map(|m| m.id).collect();
+        assert_eq!(ids, (4_881..=5_000).rev().collect::<Vec<_>>());
+        assert_eq!(members(2, "LONG").len(), 1);
+        assert!(members(2, "5000").is_empty(), "the root is in project 1");
         assert_eq!(
-            load_thread_participants(&conn, 1, "LONG").expect("participants"),
+            load_thread_participants(&conn, &members(1, "LONG")).expect("participants"),
             ["Alice", "Bob", "Carol", "[unknown-agent-999]"]
         );
         assert_eq!(
-            load_thread_participants(&conn, 1, "5000").expect("a thread named by its root"),
+            load_thread_participants(&conn, &members(1, "5000")).expect("a root's thread"),
             ["Alice", "Bob", "Carol"]
         );
         assert_eq!(

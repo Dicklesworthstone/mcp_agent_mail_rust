@@ -2306,10 +2306,7 @@ pub mod tool_util {
         };
         let (messages, max_message_id) = if present.contains("messages") {
             let rows = conn
-                .query_sync(
-                    "SELECT COUNT(*) AS message_count, COALESCE(MAX(id), 0) AS max_id FROM messages",
-                    &[],
-                )
+                .query_sync(mcp_agent_mail_db::pool::MESSAGE_COUNT_AND_NEWEST_SQL, &[])
                 .map_err(|err| err.to_string())?;
             let Some(row) = rows.first() else {
                 return Err("no rows returned from read message inventory query".to_string());

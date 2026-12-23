@@ -1071,6 +1071,11 @@ fn priority_inbox_bound_error() -> DbError {
     )
 }
 
+/// Count the rows of `sql` and charge their `bytes` before their text is read.
+///
+/// One size per row, added up here: with bound values the engine answers a
+/// `COUNT(*)` or `SUM(...)` over a key and a second condition by reading the
+/// whole table (br-nk0bk).
 fn priority_inbox_preflight(
     conn: &impl crate::pool::SyncQuery,
     sql: &str,
@@ -1080,23 +1085,17 @@ fn priority_inbox_preflight(
     let rows = conn
         .query_sync(sql, params)
         .map_err(priority_inbox_sql_error)?;
-    let row = rows
-        .first()
-        .ok_or_else(|| DbError::Internal("missing priority inbox bounds".into()))?;
-    let count = row
-        .get_named::<i64>("n")
-        .map_err(priority_inbox_sql_error)?;
-    let size = row
-        .get_named::<i64>("bytes")
-        .map_err(priority_inbox_sql_error)?;
-    *bytes = bytes
-        .checked_add(size)
-        .ok_or_else(priority_inbox_bound_error)?;
-    if count < 0 || size < 0 || *bytes > i64::try_from(MAX_PRIORITY_INBOX_BYTES).unwrap_or(i64::MAX)
-    {
-        return Err(priority_inbox_bound_error());
+    for row in &rows {
+        let size = row
+            .get_named::<i64>("bytes")
+            .map_err(priority_inbox_sql_error)?;
+        *bytes = bytes
+            .checked_add(size)
+            .filter(|_| size >= 0)
+            .filter(|total| *total <= i64::try_from(MAX_PRIORITY_INBOX_BYTES).unwrap_or(i64::MAX))
+            .ok_or_else(priority_inbox_bound_error)?;
     }
-    usize::try_from(count).map_err(|_| priority_inbox_bound_error())
+    Ok(rows.len())
 }
 
 fn priority_inbox_identity(
@@ -1108,7 +1107,7 @@ fn priority_inbox_identity(
     let project_params = [Value::BigInt(project_id)];
     if priority_inbox_preflight(
         conn,
-        "SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(length(CAST(slug AS BLOB)),0) + COALESCE(length(CAST(human_key AS BLOB)),0)),0) AS bytes FROM projects WHERE id = ?",
+        "SELECT COALESCE(length(CAST(slug AS BLOB)),0) + COALESCE(length(CAST(human_key AS BLOB)),0) AS bytes FROM projects WHERE id = ?",
         &project_params,
         bytes,
     )? != 1
@@ -1137,7 +1136,7 @@ fn priority_inbox_identity(
     let agent_params = [Value::BigInt(agent_id), Value::BigInt(project_id)];
     if priority_inbox_preflight(
         conn,
-        "SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(length(CAST(name AS BLOB)),0) + COALESCE(length(CAST(program AS BLOB)),0) + COALESCE(length(CAST(model AS BLOB)),0) + COALESCE(length(CAST(task_description AS BLOB)),0) + COALESCE(length(CAST(attachments_policy AS BLOB)),0) + COALESCE(length(CAST(contact_policy AS BLOB)),0)),0) AS bytes FROM agents WHERE id = ? AND project_id = ?",
+        "SELECT COALESCE(length(CAST(name AS BLOB)),0) + COALESCE(length(CAST(program AS BLOB)),0) + COALESCE(length(CAST(model AS BLOB)),0) + COALESCE(length(CAST(task_description AS BLOB)),0) + COALESCE(length(CAST(attachments_policy AS BLOB)),0) + COALESCE(length(CAST(contact_policy AS BLOB)),0) AS bytes FROM agents WHERE id = ? AND project_id = ?",
         &agent_params,
         bytes,
     )? != 1
@@ -1301,7 +1300,7 @@ fn priority_inbox_hydrate(
         let count = priority_inbox_preflight(
             conn,
             &format!(
-                "SELECT COUNT(*) AS n, COALESCE(SUM(COALESCE(length(CAST(m.subject AS BLOB)),0) + COALESCE(length(CAST(m.thread_id AS BLOB)),0) + COALESCE(length(CAST(m.topic AS BLOB)),0) + COALESCE(length(CAST(m.importance AS BLOB)),0) + COALESCE(length(CAST(m.recipients_json AS BLOB)),0) + COALESCE(length(CAST(m.attachments AS BLOB)),0) + COALESCE(length(CAST({body} AS BLOB)),0) + length(CAST(COALESCE(a.name, ?) AS BLOB))),0) AS bytes FROM messages m LEFT JOIN agents a ON a.id = m.sender_id WHERE m.id IN ({placeholders})"
+                "SELECT COALESCE(length(CAST(m.subject AS BLOB)),0) + COALESCE(length(CAST(m.thread_id AS BLOB)),0) + COALESCE(length(CAST(m.topic AS BLOB)),0) + COALESCE(length(CAST(m.importance AS BLOB)),0) + COALESCE(length(CAST(m.recipients_json AS BLOB)),0) + COALESCE(length(CAST(m.attachments AS BLOB)),0) + COALESCE(length(CAST({body} AS BLOB)),0) + length(CAST(COALESCE((SELECT a.name FROM agents a WHERE a.id = m.sender_id), ?) AS BLOB)) AS bytes FROM messages m WHERE m.id IN ({placeholders})"
             ),
             &params,
             bytes,

@@ -1476,7 +1476,6 @@ const MAX_RELEASE_RESERVATION_FILTER_ITEMS: usize =
 
 static PLACEHOLDER_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 static APPROVED_CONTACT_SQL_CACHE: OnceLock<Vec<String>> = OnceLock::new();
-static RECENT_CONTACT_SQL_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 
 fn build_placeholders(capped: usize) -> String {
     std::iter::repeat_n("?", capped)
@@ -1611,34 +1610,6 @@ const REQUIRED_ATC_AUXILIARY_TABLES: &[(&str, &[&str])] = &[
         ],
     ),
 ];
-
-fn build_recent_contact_union_sql_with_placeholders(placeholders: &str) -> String {
-    format!(
-        "SELECT agent_id FROM ( \
-           SELECT r.agent_id AS agent_id \
-           FROM message_recipients r \
-           JOIN messages m ON m.id = r.message_id \
-           WHERE m.project_id = ? AND m.sender_id = ? AND m.created_ts > ? \
-             AND r.agent_id IN ({placeholders}) \
-           UNION \
-           SELECT m.sender_id AS agent_id \
-           FROM messages m \
-           JOIN message_recipients r ON r.message_id = m.id \
-           WHERE m.project_id = ? AND r.agent_id = ? AND m.created_ts > ? \
-             AND m.sender_id IN ({placeholders}) \
-        ) ORDER BY agent_id"
-    )
-}
-
-fn recent_contact_union_sql(item_count: usize) -> &'static str {
-    let capped = item_count.min(MAX_IN_CLAUSE_ITEMS);
-    let cache = RECENT_CONTACT_SQL_CACHE.get_or_init(|| {
-        (0..=MAX_IN_CLAUSE_ITEMS)
-            .map(|count| build_recent_contact_union_sql_with_placeholders(&placeholders(count)))
-            .collect::<Vec<_>>()
-    });
-    &cache[capped]
-}
 
 /// Retirement-aware owner for one pooled FrankenSQLite checkout.
 ///
@@ -2846,6 +2817,12 @@ fn annotate_message_visibility_error_with_writer_counts(
     }
 }
 
+/// Find a message just written; every send asks this twice.
+///
+/// Not a `COUNT(*)`: with bound values the pinned engine answers an aggregate
+/// over `id = ?` and a second condition by reading the whole table (br-nk0bk).
+const WRITTEN_MESSAGE_SQL: &str = "SELECT 1 FROM messages WHERE id = ? AND project_id = ?";
+
 async fn verify_message_recipients_visible_with_probe_mode(
     cx: &Cx,
     pool: &DbPool,
@@ -2854,15 +2831,14 @@ async fn verify_message_recipients_visible_with_probe_mode(
     expected_recipients: &[(i64, &str)],
     probe_mode: MessageVisibilityProbeMode,
 ) -> Outcome<(), DbError> {
-    let message_count_sql = "SELECT COUNT(*) FROM messages WHERE id = ? AND project_id = ?";
-    let message_count_params = [Value::BigInt(message_id), Value::BigInt(project_id)];
+    let message_params = [Value::BigInt(message_id), Value::BigInt(project_id)];
     let recipient_sql = "SELECT agent_id, kind FROM message_recipients WHERE message_id = ? ORDER BY agent_id, kind";
     let recipient_params = [Value::BigInt(message_id)];
     let mut rows = match message_visibility_probe_queries(
         cx,
         pool,
         &[
-            (message_count_sql, &message_count_params[..]),
+            (WRITTEN_MESSAGE_SQL, &message_params[..]),
             (recipient_sql, &recipient_params[..]),
         ],
         probe_mode,
@@ -2874,14 +2850,10 @@ async fn verify_message_recipients_visible_with_probe_mode(
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     };
-    let message_count_rows = rows.next().unwrap_or_default();
+    let message_rows = rows.next().unwrap_or_default();
     let recipient_rows = rows.next().unwrap_or_default();
 
-    let message_count = message_count_rows
-        .first()
-        .and_then(row_first_i64)
-        .unwrap_or_default();
-    if message_count != 1 {
+    if message_rows.is_empty() {
         return Outcome::Err(DbError::Internal(format!(
             "message row not visible after commit for message_id={message_id} project_id={project_id}"
         )));
@@ -11085,17 +11057,17 @@ async fn create_message_with_recipients_authorized_impl(
     let writer_post_commit_counts = {
         let tracked = tracked(&*conn);
         if let Some(message_id) = row.id {
-            let message_rows = match map_sql_outcome(
+            let message_count = match map_sql_outcome(
                 traw_query(
                     cx,
                     &tracked,
-                    "SELECT COUNT(*) FROM messages WHERE id = ? AND project_id = ?",
+                    WRITTEN_MESSAGE_SQL,
                     &[Value::BigInt(message_id), Value::BigInt(project_id)],
                 )
                 .await,
             ) {
-                Outcome::Ok(rows) => rows,
-                Outcome::Err(_) | Outcome::Cancelled(_) | Outcome::Panicked(_) => Vec::new(),
+                Outcome::Ok(rows) => i64::try_from(rows.len()).ok(),
+                Outcome::Err(_) | Outcome::Cancelled(_) | Outcome::Panicked(_) => None,
             };
             let recipient_rows = match map_sql_outcome(
                 traw_query(
@@ -11110,7 +11082,7 @@ async fn create_message_with_recipients_authorized_impl(
                 Outcome::Err(_) | Outcome::Cancelled(_) | Outcome::Panicked(_) => Vec::new(),
             };
             WriterPostCommitCounts {
-                message_count: message_rows.first().and_then(row_first_i64),
+                message_count,
                 recipient_count: recipient_rows.first().and_then(row_first_i64),
             }
         } else {
@@ -12818,26 +12790,28 @@ pub struct ThreadPreview {
     pub items: Vec<ThreadPreviewItem>,
 }
 
-// Count named replies from the covering conversation index. Only the first
-// five index keys and the optional implicit numeric root enter the merge.
-// Fetch subjects and sender names after selecting that window. All reads
+// Only the first five named replies and the optional implicit numeric root
+// enter the merge; sender names are fetched after selecting that window.
+// `+` keeps each read on its thread or its message: beside an aggregate or a
+// join the engine reads every message of the project (br-nk0bk). All reads
 // belong to one statement snapshot, including the count displayed beside it.
 const THREAD_PREVIEW_SQL: &str = "WITH named_page AS (\
-    SELECT id, created_ts FROM messages \
-    WHERE project_id = ?1 AND thread_id = ?2 AND id <> ?3 \
+    SELECT id, created_ts, subject, sender_id FROM messages \
+    WHERE +project_id = ?1 AND thread_id = ?2 AND id <> ?3 \
     ORDER BY created_ts, id LIMIT 5\
 ), implicit_root AS (\
-    SELECT id, created_ts FROM messages \
-    WHERE id = ?4 AND project_id = ?1 AND id <> ?3 AND COALESCE(TRIM(thread_id), '') = ''\
+    SELECT id, created_ts, subject, sender_id FROM messages \
+    WHERE id = ?4 AND +project_id = ?1 AND id <> ?3 AND COALESCE(TRIM(thread_id), '') = ''\
 ), preview AS (\
-    SELECT id, created_ts FROM named_page UNION ALL SELECT id, created_ts FROM implicit_root \
+    SELECT id, created_ts, subject, sender_id FROM named_page \
+    UNION ALL SELECT id, created_ts, subject, sender_id FROM implicit_root \
     ORDER BY created_ts, id LIMIT 5\
 ) \
-SELECT p.id, m.subject, a.name, \
-       (SELECT COUNT(*) FROM messages WHERE project_id = ?1 AND thread_id = ?2 AND id <> ?3) \
+SELECT p.id, p.subject, (SELECT a.name FROM agents a WHERE a.id = p.sender_id) AS name, \
+       (SELECT COUNT(*) FROM messages WHERE +project_id = ?1 AND thread_id = ?2) \
+       - (SELECT COUNT(*) FROM messages WHERE id = ?3 AND +project_id = ?1 AND thread_id = ?2) \
        + (SELECT COUNT(*) FROM implicit_root) AS other_count \
-FROM preview p JOIN messages m ON m.id = p.id LEFT JOIN agents a ON a.id = m.sender_id \
-ORDER BY p.created_ts, p.id";
+FROM preview p ORDER BY p.created_ts, p.id";
 
 /// Read the related-message links without hydrating any message bodies.
 pub async fn canonical_thread_preview(
@@ -13102,22 +13076,45 @@ async fn list_thread_messages_in_snapshot(
     limit: Option<usize>,
     viewer_id: Option<i64>,
 ) -> Outcome<Vec<ThreadMessageRow>, DbError> {
-    const SEED_THREAD_SQL: &str =
-        "SELECT s.thread_id FROM messages s WHERE s.id = ? AND s.project_id = ?";
-    let mut params: Vec<Value> = vec![Value::BigInt(project_id)];
-
-    let is_root = thread_id.parse::<i64>().is_ok();
+    let mut parts = vec![(
+        "m.thread_id = ?".to_string(),
+        vec![Value::Text(thread_id.to_string())],
+    )];
     if let Ok(root_id) = thread_id.parse::<i64>() {
-        params.push(Value::BigInt(root_id));
-    }
-    params.push(Value::Text(thread_id.to_string()));
-    if let Ok(root_id) = thread_id.parse::<i64>() {
-        params.push(Value::BigInt(root_id));
-        params.push(Value::BigInt(project_id));
+        parts.push(("m.id = ?".to_string(), vec![Value::BigInt(root_id)]));
+        let seed = match map_sql_outcome(
+            traw_query(
+                cx,
+                tracked,
+                "SELECT thread_id FROM messages WHERE id = ? AND project_id = ?",
+                &[Value::BigInt(root_id), Value::BigInt(project_id)],
+            )
+            .await,
+        ) {
+            Outcome::Ok(rows) => rows
+                .first()
+                .map(|row| row.get_as::<Option<String>>(0))
+                .transpose(),
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        match seed {
+            Ok(Some(Some(name))) if name != thread_id => {
+                parts.push(("m.thread_id = ?".to_string(), vec![Value::Text(name)]));
+            }
+            Ok(_) => {}
+            Err(error) => return Outcome::Err(map_sql_error(&error)),
+        }
     }
 
-    let visibility = viewer_id.map_or_else(String::new, |agent_id| {
-        params.extend(std::iter::repeat_n(Value::BigInt(agent_id), 3));
+    // An EXISTS that names the message makes the engine read every message of
+    // the project, so a viewer's parts share one statement.
+    let visibility = if let Some(agent_id) = viewer_id {
+        let (conditions, mut params): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+        params.push(vec![Value::BigInt(project_id)]);
+        params.push(vec![Value::BigInt(agent_id); 3]);
+        parts = vec![(format!("({})", conditions.join(" OR ")), params.concat())];
         format!(
             " AND (m.sender_id = ? \
              OR EXISTS (SELECT 1 FROM message_recipients r \
@@ -13127,167 +13124,71 @@ async fn list_thread_messages_in_snapshot(
                         WHERE d.message_id = m.id AND {}))",
             crate::project_mailbox::visible_to_viewer_sql!()
         )
-    });
-
-    let (sql, reverse_to_chronological) = match (is_root, limit) {
-        (true, Some(lim)) => {
-            let Ok(limit_i64) = i64::try_from(lim) else {
-                return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
-            };
-            params.push(Value::BigInt(limit_i64));
-            (
-                format!(
-                    "SELECT m.id AS id, m.project_id AS project_id, m.sender_id AS sender_id, \
-                            m.thread_id AS thread_id, m.topic AS topic, m.subject AS subject, m.body_md AS body_md, \
-                            m.importance AS importance, m.ack_required AS ack_required, \
-                            m.created_ts AS created_ts, m.recipients_json AS recipients_json, \
-                            m.attachments AS attachments, \
-                            COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
-                     FROM messages m \
-                     LEFT JOIN agents a ON a.id = m.sender_id \
-                     WHERE m.project_id = ? AND (m.id = ? OR m.thread_id = ? OR m.thread_id = ({SEED_THREAD_SQL})){visibility} \
-                     ORDER BY created_ts DESC, id DESC \
-                     LIMIT ?"
-                ),
-                true,
-            )
+    } else {
+        for (_, params) in &mut parts {
+            params.push(Value::BigInt(project_id));
         }
-        (true, None) => (
-            format!(
-                "SELECT m.id AS id, m.project_id AS project_id, m.sender_id AS sender_id, \
-                        m.thread_id AS thread_id, m.topic AS topic, m.subject AS subject, m.body_md AS body_md, \
-                        m.importance AS importance, m.ack_required AS ack_required, \
-                        m.created_ts AS created_ts, m.recipients_json AS recipients_json, \
-                        m.attachments AS attachments, \
-                        COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
-                 FROM messages m \
-                 LEFT JOIN agents a ON a.id = m.sender_id \
-                 WHERE m.project_id = ? AND (m.id = ? OR m.thread_id = ? OR m.thread_id = ({SEED_THREAD_SQL})){visibility} \
-                 ORDER BY created_ts ASC, id ASC"
-            ),
-            false,
-        ),
-        (false, Some(lim)) => {
-            let Ok(limit_i64) = i64::try_from(lim) else {
-                return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
-            };
-            params.push(Value::BigInt(limit_i64));
-            (
-                format!(
-                    "SELECT m.id AS id, m.project_id AS project_id, m.sender_id AS sender_id, \
-                            m.thread_id AS thread_id, m.topic AS topic, m.subject AS subject, m.body_md AS body_md, \
-                            m.importance AS importance, m.ack_required AS ack_required, \
-                            m.created_ts AS created_ts, m.recipients_json AS recipients_json, \
-                            m.attachments AS attachments, \
-                            COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
-                     FROM messages m \
-                     LEFT JOIN agents a ON a.id = m.sender_id \
-                     WHERE m.project_id = ? AND m.thread_id = ?{visibility} \
-                     ORDER BY created_ts DESC, id DESC \
-                     LIMIT ?"
-                ),
-                true,
-            )
-        }
-        (false, None) => (
-            format!(
-                "SELECT m.id AS id, m.project_id AS project_id, m.sender_id AS sender_id, \
-                        m.thread_id AS thread_id, m.topic AS topic, m.subject AS subject, m.body_md AS body_md, \
-                        m.importance AS importance, m.ack_required AS ack_required, \
-                        m.created_ts AS created_ts, m.recipients_json AS recipients_json, \
-                        m.attachments AS attachments, \
-                        COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
-                 FROM messages m \
-                 LEFT JOIN agents a ON a.id = m.sender_id \
-                 WHERE m.project_id = ? AND m.thread_id = ?{visibility} \
-                 ORDER BY created_ts ASC, id ASC"
-            ),
-            false,
-        ),
+        String::new()
+    };
+    let Ok(newest) = limit.map(i64::try_from).transpose() else {
+        return Outcome::Err(DbError::invalid("limit", "limit exceeds i64::MAX"));
     };
 
-    let rows_out = map_sql_outcome(traw_query(cx, tracked, &sql, &params).await);
-    match rows_out {
-        Outcome::Ok(rows) => {
-            let mut out = Vec::with_capacity(rows.len());
-            for row in rows {
-                let id: i64 = match row.get_as(0) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let project_id: i64 = match row.get_as(1) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let sender_id: i64 = match row.get_as(2) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let thread_id: Option<String> = match row.get_as(3) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let topic: Option<String> = match row.get_as(4) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let subject: String = match row.get_as(5) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let body_md: String = match row.get_as(6) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let importance: String = match row.get_as(7) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let ack_required: i64 = match row.get_as(8) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let created_ts: i64 = match row.get_as(9) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let recipients: String = match row.get_as(10) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let attachments: String = match row.get_as(11) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                let from: String = match row.get_as(12) {
-                    Ok(v) => v,
-                    Err(e) => return Outcome::Err(map_sql_error(&e)),
-                };
-                out.push(ThreadMessageRow {
-                    id,
-                    project_id,
-                    sender_id,
-                    thread_id,
-                    topic,
-                    subject,
-                    body_md,
-                    importance,
-                    ack_required,
-                    created_ts,
-                    recipients,
-                    attachments,
-                    from,
-                });
-            }
-            if reverse_to_chronological {
-                out.reverse();
-            }
-            Outcome::Ok(out)
+    let mut out: Vec<ThreadMessageRow> = Vec::new();
+    let mut seen = HashSet::new();
+    for (condition, mut params) in parts {
+        let mut sql = format!(
+            "SELECT m.id AS id, m.project_id AS project_id, m.sender_id AS sender_id, \
+                    m.thread_id AS thread_id, m.topic AS topic, m.subject AS subject, m.body_md AS body_md, \
+                    m.importance AS importance, m.ack_required AS ack_required, \
+                    m.created_ts AS created_ts, m.recipients_json AS recipients_json, \
+                    m.attachments AS attachments, \
+                    COALESCE((SELECT a.name FROM agents a WHERE a.id = m.sender_id), \
+                             '{UNKNOWN_SENDER_DISPLAY}') AS from_name \
+             FROM messages m \
+             WHERE {condition} AND +m.project_id = ?{visibility}"
+        );
+        if let Some(newest) = newest {
+            sql.push_str(" ORDER BY created_ts DESC, id DESC LIMIT ?");
+            params.push(Value::BigInt(newest));
         }
-        Outcome::Err(e) => Outcome::Err(e),
-        Outcome::Cancelled(r) => Outcome::Cancelled(r),
-        Outcome::Panicked(p) => Outcome::Panicked(p),
+        let rows = match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        for row in &rows {
+            match decode_thread_message(row) {
+                Ok(message) if seen.insert(message.id) => out.push(message),
+                Ok(_) => {}
+                Err(error) => return Outcome::Err(map_sql_error(&error)),
+            }
+        }
     }
+    out.sort_unstable_by_key(|message| (message.created_ts, message.id));
+    if let Some(limit) = limit {
+        out.drain(..out.len().saturating_sub(limit));
+    }
+    Outcome::Ok(out)
+}
+
+fn decode_thread_message(row: &SqlRow) -> std::result::Result<ThreadMessageRow, SqlError> {
+    Ok(ThreadMessageRow {
+        id: row.get_as(0)?,
+        project_id: row.get_as(1)?,
+        sender_id: row.get_as(2)?,
+        thread_id: row.get_as(3)?,
+        topic: row.get_as(4)?,
+        subject: row.get_as(5)?,
+        body_md: row.get_as(6)?,
+        importance: row.get_as(7)?,
+        ack_required: row.get_as(8)?,
+        created_ts: row.get_as(9)?,
+        recipients: row.get_as(10)?,
+        attachments: row.get_as(11)?,
+        from: row.get_as(12)?,
+    })
 }
 
 pub async fn list_numeric_thread_roots_with_replies(
@@ -16479,7 +16380,6 @@ struct BulkReadReceipt {
 
 fn decode_bulk_read_receipts(
     rows: &[SqlRow],
-    shared: bool,
 ) -> std::result::Result<Vec<BulkReadReceipt>, DbError> {
     rows.iter()
         .map(|row| {
@@ -16488,7 +16388,7 @@ fn decode_bulk_read_receipts(
                     .get_named("message_id")
                     .map_err(|error| DbError::Sqlite(error.to_string()))?,
                 ack_ts: crate::project_mailbox::receipt_timestamp(row, "ack_ts")?,
-                shared,
+                shared: false,
             })
         })
         .collect()
@@ -16505,58 +16405,66 @@ async fn select_bulk_read_receipts_in_tx(
     // Each lane over-fetches one; merging before truncation gives direct and
     // shared mail one globally oldest-first budget. Shared visibility excludes
     // every direct delivery, including direct messages that are already read.
-    let overfetch = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    // The message is looked up by key: joined, with an ORDER BY, the pinned
+    // engine reads every message in the mailbox (br-nk0bk).
+    let overfetch = limit.saturating_add(1);
     let mut direct_sql = String::from(
-        "SELECT m.id AS message_id, r.ack_ts AS ack_ts FROM message_recipients r \
-         JOIN messages m ON m.id = r.message_id \
-         WHERE r.agent_id = ? AND r.read_ts IS NULL AND m.project_id = ?",
+        "SELECT r.message_id AS message_id, r.ack_ts AS ack_ts FROM message_recipients r \
+         WHERE r.agent_id = ? AND r.read_ts IS NULL \
+           AND (SELECT m.project_id FROM messages m WHERE m.id = r.message_id) = ?",
     );
     let mut direct_params = vec![Value::BigInt(agent_id), Value::BigInt(project_id)];
     if let Some(cutoff) = older_than_us {
-        direct_sql.push_str(" AND m.created_ts <= ?");
+        direct_sql
+            .push_str(" AND (SELECT m.created_ts FROM messages m WHERE m.id = r.message_id) <= ?");
         direct_params.push(Value::BigInt(cutoff));
     }
-    direct_sql.push_str(" ORDER BY m.id LIMIT ?");
-    direct_params.push(Value::BigInt(overfetch));
+    direct_sql.push_str(" ORDER BY r.message_id LIMIT ?");
+    direct_params.push(Value::BigInt(i64::try_from(overfetch).unwrap_or(i64::MAX)));
     let direct_rows = try_in_tx!(
         cx,
         tracked,
         map_sql_outcome(traw_query(cx, tracked, &direct_sql, &direct_params).await)
     );
-    let (shared_sql, shared_params) = crate::project_mailbox::unread_visible_query(
-        agent_id,
+    let read = crate::sync::inbox::CancellableRead::new(tracked.inner, cx);
+    let shared = match read.finish(crate::sync::inbox::oldest_unread_shared(
+        &read,
         project_id,
+        agent_id,
         older_than_us,
         overfetch,
-    );
-    let shared_rows =
-        match map_sql_outcome(traw_query(cx, tracked, &shared_sql, &shared_params).await) {
-            Outcome::Ok(rows) => rows,
-            Outcome::Err(error)
-                if crate::project_mailbox::is_missing_project_mailbox_table_error(
-                    &error.to_string(),
-                ) =>
-            {
-                if let Err(error) = crate::project_mailbox::allow_absent_shared_schema(
-                    tracked.inner,
-                    &error.to_string(),
-                ) {
-                    return Outcome::Err(error);
-                }
-                Vec::new()
+    )) {
+        Outcome::Ok(shared) => shared,
+        Outcome::Err(error)
+            if crate::project_mailbox::is_missing_project_mailbox_table_error(
+                &error.to_string(),
+            ) =>
+        {
+            if let Err(error) = crate::project_mailbox::allow_absent_shared_schema(
+                tracked.inner,
+                &error.to_string(),
+            ) {
+                return Outcome::Err(error);
             }
-            Outcome::Err(error) => return Outcome::Err(error),
-            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-        };
-    let mut receipts = match decode_bulk_read_receipts(&direct_rows, false) {
+            Vec::new()
+        }
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let mut receipts = match decode_bulk_read_receipts(&direct_rows) {
         Ok(receipts) => receipts,
         Err(error) => return Outcome::Err(error),
     };
-    match decode_bulk_read_receipts(&shared_rows, true) {
-        Ok(shared) => receipts.extend(shared),
-        Err(error) => return Outcome::Err(error),
-    }
+    receipts.extend(
+        shared
+            .into_iter()
+            .map(|(message_id, ack_ts)| BulkReadReceipt {
+                message_id,
+                ack_ts,
+                shared: true,
+            }),
+    );
     receipts.sort_unstable_by_key(|receipt| receipt.message_id);
     let more = receipts.len() > limit;
     receipts.truncate(limit);
@@ -20267,12 +20175,14 @@ fn release_reservations_with_replay_cutoffs_and_actor<'a>(
             };
 
             let tracked_conn = tracked(&*conn);
-            // Bulk release scans use IMMEDIATE tx semantics for deterministic
-            // visibility on FrankenSQLite.
+            // Only a selection: the release below checks every row again in
+            // its own write transaction. Taking the writer lock here as well
+            // made a release in a locked database wait two busy timeouts,
+            // longer than its request, so it was not queued (br-x6ufn).
             try_in_tx!(
                 cx,
                 &tracked_conn,
-                begin_immediate_tx(cx, &tracked_conn).await
+                begin_fresh_snapshot_tx(cx, &tracked_conn).await
             );
             if let Some(proof) = actor_proof {
                 try_in_tx!(
@@ -20342,7 +20252,7 @@ fn release_reservations_with_replay_cutoffs_and_actor<'a>(
             };
 
             if reservations.is_empty() {
-                try_in_tx!(cx, &tracked_conn, commit_tx(cx, &tracked_conn).await);
+                try_in_tx!(cx, &tracked_conn, commit_read_tx(cx, &tracked_conn).await);
                 return Outcome::Ok((reservations, Vec::<i64>::new()));
             }
 
@@ -20358,7 +20268,7 @@ fn release_reservations_with_replay_cutoffs_and_actor<'a>(
 
             // Commit the read transaction first, then delegate writes to the
             // per-id release path which is more stable on FrankenSQLite.
-            try_in_tx!(cx, &tracked_conn, commit_tx(cx, &tracked_conn).await);
+            try_in_tx!(cx, &tracked_conn, commit_read_tx(cx, &tracked_conn).await);
             Outcome::Ok((reservations, target_ids))
         })
         .await;
@@ -22676,7 +22586,79 @@ async fn list_approved_contact_ids_on_connection(
     Outcome::Ok(out)
 }
 
-/// List recent contact counterpart IDs for a sender within a project.
+/// Messages whose recipients one statement of [`recipients_written_since`]
+/// reads. The engine's cost per id grows with the length of an `IN` list.
+const RECENT_CONTACT_MESSAGES_PER_READ: usize = 50;
+
+/// Which of `wanted` did `author_id` write to in this project after `since_ts`?
+///
+/// Reads the author's messages by index and their recipients by message id,
+/// newest first, until everyone wanted is found. Joined, the pinned engine
+/// reads every message in the project instead (br-nk0bk).
+async fn recipients_written_since(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    project_id: i64,
+    author_id: i64,
+    since_ts: i64,
+    wanted: &HashSet<i64>,
+) -> Outcome<HashSet<i64>, DbError> {
+    let ids = |rows: Vec<SqlRow>| {
+        rows.iter()
+            .map(|row| row.get_as::<i64>(0))
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|error| map_sql_error(&error))
+    };
+    let sent = traw_query(
+        cx,
+        tracked,
+        "SELECT id FROM messages WHERE project_id = ? AND sender_id = ? AND created_ts > ?",
+        &[
+            Value::BigInt(project_id),
+            Value::BigInt(author_id),
+            Value::BigInt(since_ts),
+        ],
+    )
+    .await;
+    let mut message_ids = match map_sql_outcome(sent) {
+        Outcome::Ok(rows) => match ids(rows) {
+            Ok(message_ids) => message_ids,
+            Err(error) => return Outcome::Err(error),
+        },
+        Outcome::Err(error) => return Outcome::Err(error),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    message_ids.sort_unstable_by(|a, b| b.cmp(a));
+
+    let mut found = HashSet::new();
+    for chunk in message_ids.chunks(RECENT_CONTACT_MESSAGES_PER_READ) {
+        let sql = format!(
+            "SELECT agent_id FROM message_recipients WHERE message_id IN ({})",
+            placeholders(chunk.len())
+        );
+        let params: Vec<Value> = chunk.iter().copied().map(Value::BigInt).collect();
+        match map_sql_outcome(traw_query(cx, tracked, &sql, &params).await) {
+            Outcome::Ok(rows) => match ids(rows) {
+                Ok(agent_ids) => {
+                    found.extend(agent_ids.into_iter().filter(|id| wanted.contains(id)));
+                }
+                Err(error) => return Outcome::Err(error),
+            },
+            Outcome::Err(error) => return Outcome::Err(error),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        }
+        if found.len() == wanted.len() {
+            break;
+        }
+    }
+    Outcome::Ok(found)
+}
+
+/// List recent contact counterpart IDs for a sender within a project: the
+/// candidates who got a message from the sender, or sent one to it, after
+/// `since_ts`. Sorted, without duplicates.
 pub async fn list_recent_contact_agent_ids(
     cx: &Cx,
     pool: &DbPool,
@@ -22698,42 +22680,32 @@ pub async fn list_recent_contact_agent_ids(
 
     let tracked = tracked(&*conn);
 
-    let mut out: Vec<i64> = Vec::with_capacity(candidate_ids.len().min(MAX_IN_CLAUSE_ITEMS));
-    for chunk in candidate_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-        let sql = recent_contact_union_sql(chunk.len());
-        let mut params: Vec<Value> = Vec::with_capacity((chunk.len() * 2) + 6);
-        params.push(Value::BigInt(project_id));
-        params.push(Value::BigInt(sender_id));
-        params.push(Value::BigInt(since_ts));
-        for id in chunk {
-            params.push(Value::BigInt(*id));
-        }
-        params.push(Value::BigInt(project_id));
-        params.push(Value::BigInt(sender_id));
-        params.push(Value::BigInt(since_ts));
-        for id in chunk {
-            params.push(Value::BigInt(*id));
-        }
-
-        let rows_out = map_sql_outcome(traw_query(cx, &tracked, sql, &params).await);
-        match rows_out {
-            Outcome::Ok(rows) => {
-                for row in rows {
-                    let id: i64 = match row.get_named("agent_id") {
-                        Ok(v) => v,
-                        Err(e) => return Outcome::Err(map_sql_error(&e)),
-                    };
-                    out.push(id);
-                }
-            }
+    let mut unknown: HashSet<i64> = candidate_ids.iter().copied().collect();
+    let written_to =
+        recipients_written_since(cx, &tracked, project_id, sender_id, since_ts, &unknown).await;
+    let mut contacts: Vec<i64> = match written_to {
+        Outcome::Ok(found) => found.into_iter().collect(),
+        Outcome::Err(e) => return Outcome::Err(e),
+        Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+        Outcome::Panicked(p) => return Outcome::Panicked(p),
+    };
+    for id in &contacts {
+        unknown.remove(id);
+    }
+    let sender = HashSet::from([sender_id]);
+    for candidate in unknown {
+        let heard_from =
+            recipients_written_since(cx, &tracked, project_id, candidate, since_ts, &sender).await;
+        match heard_from {
+            Outcome::Ok(found) if found.is_empty() => {}
+            Outcome::Ok(_) => contacts.push(candidate),
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    Outcome::Ok(out)
+    contacts.sort_unstable();
+    Outcome::Ok(contacts)
 }
 
 /// Check if contact is allowed between two agents.
@@ -23335,8 +23307,8 @@ async fn get_agent_last_mail_activity_on_connection(
          SELECT MAX(MAX(COALESCE(r.read_ts, 0)), MAX(COALESCE(r.ack_ts, 0))) AS latest_ts \
          FROM project_mailbox_receipts r \
          JOIN project_mailbox_deliveries d ON d.message_id = r.message_id \
-         JOIN messages m ON m.id = d.message_id AND m.project_id = d.project_id \
-         WHERE r.agent_id = ? AND d.project_id = ?)"
+         WHERE r.agent_id = ? AND d.project_id = ? \
+           AND (SELECT m.project_id FROM messages m WHERE m.id = d.message_id) = d.project_id)"
     );
     let params = [
         Value::BigInt(agent_id),
@@ -35751,16 +35723,6 @@ mod tests {
     }
 
     #[test]
-    fn recent_contact_union_sql_cache_matches_dynamic_template() {
-        for n in [1, 2, 8, 64, MAX_IN_CLAUSE_ITEMS, MAX_IN_CLAUSE_ITEMS + 25] {
-            let capped = n.min(MAX_IN_CLAUSE_ITEMS);
-            let expected =
-                build_recent_contact_union_sql_with_placeholders(&build_placeholders(capped));
-            assert_eq!(recent_contact_union_sql(n), expected, "arity={n}");
-        }
-    }
-
-    #[test]
     fn sql_template_caches_are_thread_safe() {
         let mut handles = Vec::new();
         for _ in 0..10 {
@@ -35768,7 +35730,6 @@ mod tests {
                 for n in [1, 3, 7, 64, MAX_IN_CLAUSE_ITEMS, MAX_IN_CLAUSE_ITEMS + 10] {
                     let _ = placeholders(n);
                     let _ = approved_contact_sql(n);
-                    let _ = recent_contact_union_sql(n);
                 }
             }));
         }
@@ -41221,6 +41182,44 @@ mod tests {
                 seeded.iter().map(|message| message.id).collect::<Vec<_>>(),
                 [8, 9]
             );
+            // A numbered root that belongs to a named thread brings that thread
+            // along. The newest messages win across all three sources, each
+            // message once, and never one of another project.
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute(
+                &cx,
+                "INSERT INTO messages(id, project_id, sender_id, thread_id, subject, body_md, created_ts) \
+                 VALUES (201, 1, 1, '201', 'names itself', '', 70), (202, 1, 1, '3', 'reply by number', '', 45), \
+                        (203, 1, 2, 'topic', 'by another agent', '', 46)",
+                &[],
+            )
+            .await
+            .into_result()
+            .unwrap();
+            drop(conn);
+            for (key, limit, expected) in [
+                ("3", None, vec![3, 5, 202, 203, 4]),
+                ("3", Some(3), vec![202, 203, 4]),
+                ("3", Some(0), vec![]),
+                ("201", None, vec![201]),
+                ("topic", Some(2), vec![203, 4]),
+                ("10", None, vec![]),
+                ("404", None, vec![]),
+            ] {
+                let messages = list_thread_messages(&cx, &pool, 1, key, limit)
+                    .await
+                    .into_result()
+                    .unwrap();
+                assert_eq!(
+                    messages.iter().map(|message| message.id).collect::<Vec<_>>(),
+                    expected,
+                    "{key} {limit:?}"
+                );
+                for message in messages {
+                    let sender = if message.id == 203 { "RedStone" } else { "BlueLake" };
+                    assert_eq!(message.from, sender, "{key}: {}", message.id);
+                }
+            }
         });
     }
 
@@ -48787,6 +48786,164 @@ mod tests {
         });
     }
 
+    /// br-dw0vz: agents that send, read and mark everything read at the same
+    /// time wait for each other's locks in turn. A commit that held one lock
+    /// while waiting for another stalled such calls for the whole busy budget.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn agents_marking_all_read_while_others_send_never_stall_each_other() {
+        use asupersync::runtime::RuntimeBuilder;
+        use std::time::Instant;
+
+        const NAMES: [&str; 6] = [
+            "BlueLake",
+            "GreenStone",
+            "RedFox",
+            "RedStone",
+            "GreenLake",
+            "BlueStone",
+        ];
+        const ROUNDS: usize = 8;
+        // A call that lasts this long has waited out a turn someone sat on.
+        let stalled = crate::turn_queue::SQLITE_WRITER_WAIT;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mark_all_read_beside_senders.db");
+        let pool = crate::create_pool(&crate::pool::DbPoolConfig {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: Some(dir.path().join("storage")),
+            min_connections: 1,
+            max_connections: 12,
+            run_migrations: true,
+            warmup_connections: 0,
+            ..Default::default()
+        })
+        .expect("create pool");
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (project_id, agents) = rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs a context");
+            let project = ensure_project(&cx, &pool, "/tmp/am-mark-all-beside-senders")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let project_id = project.id.expect("project id");
+            let mut agents = Vec::new();
+            for name in NAMES {
+                let agent = create_agent(
+                    &cx,
+                    &pool,
+                    project_id,
+                    name,
+                    "codex-cli",
+                    "gpt-5",
+                    None,
+                    None,
+                )
+                .await
+                .into_result()
+                .expect("create agent");
+                agents.push(agent.id.expect("agent id"));
+            }
+            (project_id, agents)
+        });
+
+        let barrier = std::sync::Barrier::new(NAMES.len());
+        let calls = std::thread::scope(|scope| {
+            // Start every agent before joining any: they meet at the barrier.
+            let mut handles = Vec::with_capacity(agents.len());
+            for &agent in &agents {
+                let (pool, barrier, agents) = (&pool, &barrier, &agents);
+                handles.push(scope.spawn(move || {
+                    let rt = RuntimeBuilder::current_thread()
+                        .build()
+                        .expect("agent runtime");
+                    let peers: Vec<_> = agents
+                        .iter()
+                        .filter(|&&peer| peer != agent)
+                        .map(|&peer| (peer, "to"))
+                        .collect();
+                    let mut calls = Vec::new();
+                    barrier.wait();
+                    for round in 0..ROUNDS {
+                        rt.block_on(async {
+                            let cx = Cx::current().expect("runtime installs a context");
+                            let began = Instant::now();
+                            let sent = create_message_with_recipients(
+                                &cx, pool, project_id, agent, "round", "body", None, "normal",
+                                false, "[]", &peers,
+                            )
+                            .await
+                            .into_result()
+                            .map(|_| ())
+                            .map_err(|error| format!("{error:?}"));
+                            calls.push(("send", round, began.elapsed(), sent));
+                            let began = Instant::now();
+                            let read = fetch_inbox(&cx, pool, project_id, agent, false, None, 20)
+                                .await
+                                .into_result()
+                                .map(|_| ())
+                                .map_err(|error| format!("{error:?}"));
+                            calls.push(("fetch", round, began.elapsed(), read));
+                            let began = Instant::now();
+                            let marked =
+                                mark_all_messages_read_in_project(&cx, pool, project_id, agent)
+                                    .await
+                                    .into_result()
+                                    .map(|_| ())
+                                    .map_err(|error| format!("{error:?}"));
+                            calls.push(("mark all read", round, began.elapsed(), marked));
+                        });
+                    }
+                    calls
+                }));
+            }
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().expect("agent thread"))
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(calls.len(), NAMES.len() * ROUNDS * 3);
+        let bad: Vec<_> = calls
+            .iter()
+            .filter(|(_, _, took, result)| result.is_err() || *took >= stalled)
+            .collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime installs a context");
+            for &agent in &agents {
+                mark_all_messages_read_in_project(&cx, &pool, project_id, agent)
+                    .await
+                    .into_result()
+                    .expect("mark what arrived after the last round");
+            }
+        });
+        drop(pool);
+        let verify = crate::CanonicalDbConn::open_file(db_path.display().to_string())
+            .expect("independent C SQLite connection");
+        let rows = verify
+            .query_sync(
+                "SELECT COUNT(*), SUM(read_ts IS NULL) FROM message_recipients",
+                &[],
+            )
+            .expect("count receipts");
+        let receipts = NAMES.len() * ROUNDS * (NAMES.len() - 1);
+        assert_eq!(
+            (
+                rows[0].get_as::<i64>(0).unwrap(),
+                rows[0].get_as::<i64>(1).unwrap()
+            ),
+            (i64::try_from(receipts).unwrap(), 0),
+            "every delivery is stored once and read"
+        );
+        let integrity = verify
+            .query_sync("PRAGMA integrity_check", &[])
+            .expect("integrity_check");
+        assert_eq!(integrity[0].get_as::<String>(0).unwrap(), "ok");
+    }
+
     /// br-kp1in.16: 16 and 32 concurrent autocommit writers (pinned MVCC
     /// concurrent mode, production retry wrapper) lose no rows and leave a
     /// database an independent C SQLite full `integrity_check` accepts.
@@ -51038,6 +51195,21 @@ mod tests {
             .expect("create target");
             let target_id = target.id.expect("target id");
 
+            let other = create_agent(
+                &cx,
+                &pool,
+                project_id,
+                "RedFox",
+                "e2e-test",
+                "test-model",
+                None,
+                Some("auto"),
+            )
+            .await
+            .into_result()
+            .expect("create other");
+            let other_id = other.id.expect("other id");
+
             let since_ts = now_micros().saturating_sub(1_000);
 
             create_message_with_recipients(
@@ -51056,6 +51228,27 @@ mod tests {
             .await
             .into_result()
             .expect("create target->sender");
+
+            // Newer mail to somebody else fills the first read of the target's
+            // messages; the contact is in the second.
+            for n in 0..=RECENT_CONTACT_MESSAGES_PER_READ {
+                create_message_with_recipients(
+                    &cx,
+                    &pool,
+                    project_id,
+                    target_id,
+                    &format!("newer {n}"),
+                    "body",
+                    None,
+                    "normal",
+                    false,
+                    "[]",
+                    &[(other_id, "to")],
+                )
+                .await
+                .into_result()
+                .expect("create target->other");
+            }
 
             let mut candidate_ids: Vec<i64> = (0..MAX_IN_CLAUSE_ITEMS as i64)
                 .map(|idx| 10_000 + idx)
@@ -55129,6 +55322,76 @@ mod tests {
                 touch_agent(&cx, &pool, agent_id).await,
                 Outcome::Ok(true)
             ));
+        });
+    }
+
+    /// br-x6ufn: a release waited for the write lock twice, once only to look
+    /// up what to release, which outlasted its request in a locked database.
+    #[test]
+    fn a_release_waits_for_a_locked_database_once() {
+        let (cx, pool, dir) = setup_test_pool("release_locked.db");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        rt.block_on(async {
+            let project = ensure_project(&cx, &pool, "/tmp/release-locked")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let project_id = project.id.expect("project id");
+            let agent = register_agent(
+                &cx,
+                &pool,
+                project_id,
+                "BlueLake",
+                "codex-cli",
+                "gpt-5",
+                None,
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .expect("register agent");
+            let agent_id = agent.id.expect("agent id");
+            let holder = WriteLockHolder::lock(&dir.path().join("release_locked.db"));
+
+            let started = std::time::Instant::now();
+            let nothing = release_reservations(&cx, &pool, project_id, agent_id, None, None)
+                .await
+                .into_result()
+                .expect("looking up what to release needs no write lock");
+            assert!(nothing.is_empty());
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            holder.release();
+
+            let held = create_file_reservations(
+                &cx,
+                &pool,
+                project_id,
+                agent_id,
+                &["src/lib.rs"],
+                3600,
+                true,
+                "edit",
+            )
+            .await
+            .into_result()
+            .expect("reserve");
+            let holder = WriteLockHolder::lock(&dir.path().join("release_locked.db"));
+            let started = std::time::Instant::now();
+            let refused = release_reservations(&cx, &pool, project_id, agent_id, None, None).await;
+            let waited = started.elapsed();
+            assert!(matches!(refused, Outcome::Err(_)), "{refused:?}");
+            assert!(waited < std::time::Duration::from_secs(20), "{waited:?}");
+            holder.release();
+
+            let released = release_reservations(&cx, &pool, project_id, agent_id, None, None)
+                .await
+                .into_result()
+                .expect("release");
+            assert_eq!(released.len(), 1);
+            assert_eq!(released[0].id, held[0].id);
         });
     }
 

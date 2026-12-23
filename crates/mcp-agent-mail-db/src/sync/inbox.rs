@@ -6,7 +6,7 @@
 //! the newest requested window. The caller supplies one read snapshot.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use asupersync::{CancelReason, Cx, Outcome};
 use sqlmodel_core::{Error as SqlError, Row, Value};
@@ -1136,7 +1136,7 @@ fn hydrate_delivery_event_page(
     }
     if let Some(viewer) = viewer {
         let ids: Vec<i64> = candidates.keys().copied().collect();
-        let mut deliveries = std::collections::HashSet::new();
+        let mut deliveries = HashSet::new();
         for chunk in ids.chunks(SHARED_PAGE_SIZE) {
             let (sql, params) = shared_lookup_query(
                 "project_mailbox_deliveries",
@@ -1555,6 +1555,108 @@ fn shared_header_window(
         }
         ceiling = last_ts;
         skip_at_ceiling = trailing_count;
+    }
+}
+
+/// Shared mail the viewer has not read, oldest id first, each with the ACK its
+/// receipt already holds; optionally only mail created by `older_than`.
+///
+/// One statement joining deliveries, messages, viewer and receipts makes the
+/// pinned engine read every message in the mailbox, even when the project has
+/// no shared mail (br-nk0bk). This pages the deliveries by id and resolves
+/// each page by key. Both shared tables are read before anything else is
+/// decided: a missing one is an error, never an empty mailbox. The caller
+/// supplies the transaction or read snapshot.
+pub fn oldest_unread_shared(
+    conn: &impl SyncQuery,
+    project_id: i64,
+    agent_id: i64,
+    older_than: Option<i64>,
+    limit: usize,
+) -> Result<Vec<(i64, Option<i64>)>, DbError> {
+    let agent = Value::BigInt(agent_id);
+    let mut unread = Vec::new();
+    let mut viewer = None;
+    let mut after = i64::MIN;
+    loop {
+        let page = query(
+            conn,
+            "SELECT message_id FROM project_mailbox_deliveries \
+             WHERE project_id = ? AND message_id > ? ORDER BY message_id LIMIT 128",
+            &[Value::BigInt(project_id), Value::BigInt(after)],
+        )?
+        .iter()
+        .map(|row| row.get_named::<i64>("message_id").map_err(db_error))
+        .collect::<Result<Vec<_>, _>>()?;
+        let range = [
+            agent.clone(),
+            Value::BigInt(after),
+            Value::BigInt(page.last().copied().unwrap_or(after)),
+        ];
+        let mut receipts = HashMap::new();
+        for row in query(
+            conn,
+            "SELECT message_id, read_ts, ack_ts FROM project_mailbox_receipts \
+             WHERE agent_id = ? AND message_id > ? AND message_id <= ?",
+            &range,
+        )? {
+            receipts.insert(
+                row.get_named::<i64>("message_id").map_err(db_error)?,
+                (
+                    crate::project_mailbox::receipt_timestamp(&row, "read_ts")?,
+                    crate::project_mailbox::receipt_timestamp(&row, "ack_ts")?,
+                ),
+            );
+        }
+        if viewer.is_none() {
+            viewer = shared_viewer(conn, project_id, agent_id)?;
+        }
+        let Some(viewer) = viewer else {
+            return Ok(unread);
+        };
+        let mut candidates = page.clone();
+        candidates.retain(|id| receipts.get(id).is_none_or(|(read, _)| read.is_none()));
+        if !candidates.is_empty() {
+            // A direct delivery wins over the shared one, whatever its own state.
+            let mut direct = HashSet::new();
+            for row in query(
+                conn,
+                "SELECT message_id FROM message_recipients \
+                 WHERE agent_id = ? AND message_id > ? AND message_id <= ?",
+                &range,
+            )? {
+                direct.insert(row.get_named::<i64>("message_id").map_err(db_error)?);
+            }
+            candidates.retain(|id| !direct.contains(id));
+        }
+        if !candidates.is_empty() {
+            let (sql, params) = lookup_query(
+                "messages",
+                "id, project_id, sender_id, created_ts",
+                &candidates,
+            );
+            let mut visible = HashSet::new();
+            for row in query(conn, &sql, &params)? {
+                let created = row.get_named::<i64>("created_ts").map_err(db_error)?;
+                if row.get_named::<i64>("project_id").map_err(db_error)? == viewer.project_id
+                    && row.get_named::<i64>("sender_id").map_err(db_error)? != viewer.agent_id
+                    && created >= viewer.inception
+                    && older_than.is_none_or(|cutoff| created <= cutoff)
+                {
+                    visible.insert(row.get_named::<i64>("id").map_err(db_error)?);
+                }
+            }
+            for id in candidates.into_iter().filter(|id| visible.contains(id)) {
+                if unread.len() == limit {
+                    return Ok(unread);
+                }
+                unread.push((id, receipts.get(&id).and_then(|(_, ack)| *ack)));
+            }
+        }
+        match page.last() {
+            Some(last) if page.len() == SHARED_PAGE_SIZE && unread.len() < limit => after = *last,
+            _ => return Ok(unread),
+        }
     }
 }
 

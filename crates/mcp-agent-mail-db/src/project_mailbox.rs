@@ -725,12 +725,13 @@ pub fn project_mailbox_recipients_from_conn(
     crate::sync::inbox::with_snapshot(conn, || {
         let mut recipients = HashMap::new();
         let placeholders = vec!["?"; message_ids.len()].join(", ");
+        // Lookups by key: for a join the engine reads every message (br-nk0bk).
         let sql = format!(
             "SELECT d.message_id, d.project_id, d.kind, \
-                    m.project_id AS message_project_id, p.slug \
+                    (SELECT m.project_id FROM messages m WHERE m.id = d.message_id) \
+                        AS message_project_id, \
+                    (SELECT p.slug FROM projects p WHERE p.id = d.project_id) AS slug \
              FROM project_mailbox_deliveries d \
-             LEFT JOIN messages m ON m.id = d.message_id \
-             LEFT JOIN projects p ON p.id = d.project_id \
              WHERE d.message_id IN ({placeholders})"
         );
         let params: Vec<Value> = message_ids.iter().copied().map(Value::BigInt).collect();
@@ -1610,13 +1611,10 @@ fn delivery_receipt_report_sql() -> String {
     )
 }
 
-/// Oldest-first ids of the visible project deliveries an agent has not read.
-///
-/// Optionally only those created at or before `older_than`. Returns
-/// `(sql, params)` selecting at most `limit` rows with `message_id` and the
-/// viewer's existing `ack_ts`, so read-only mutations can verify it is preserved.
-#[must_use]
-pub fn unread_visible_query(
+/// The visibility rule as one statement, the reference for
+/// `sync::inbox::oldest_unread_shared`.
+#[cfg(test)]
+fn reference_unread_visible_query(
     agent_id: i64,
     project_id: i64,
     older_than: Option<i64>,
@@ -3601,8 +3599,10 @@ mod tests {
             );
             let (sql, params) = visible_receipt_query(inactive, 100);
             assert!(conn.query_sync(&sql, &params).unwrap().is_empty());
-            let (sql, params) = unread_visible_query(inactive, 1, None, 50);
-            assert!(conn.query_sync(&sql, &params).unwrap().is_empty());
+            assert_eq!(
+                crate::sync::inbox::oldest_unread_shared(&conn, 1, inactive, None, 50).unwrap(),
+                Vec::<(i64, Option<i64>)>::new()
+            );
             assert_eq!(
                 mark_project_mailbox_read_batch_sync_conn(&conn, inactive, &[100, 101]).unwrap(),
                 None
@@ -4453,6 +4453,69 @@ mod tests {
         );
         conn.execute_raw(&sql).unwrap();
         conn
+    }
+
+    /// Three pages of deliveries, with every reason to skip one: read, sent by
+    /// the viewer, direct as well, older than the viewer, another project's.
+    #[test]
+    fn oldest_unread_shared_mail_matches_the_visibility_rule_across_pages() {
+        let conn = scaled_mailbox(6, 300);
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES (2, 'q', '/q', 0);
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts)
+             VALUES (20, 2, 'Other', 't', 't', 0, 0);
+             INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts, importance)
+             VALUES (400, 2, 20, 's', '', 400, 'normal'), (401, 1, 20, 's', '', 1, 'normal');
+             INSERT INTO project_mailbox_deliveries (message_id, project_id, kind, delivered_ts)
+             VALUES (400, 2, 'to', 400), (401, 1, 'to', 401);
+             UPDATE project_mailbox_receipts SET read_ts = NULL, ack_ts = message_id
+             WHERE message_id % 40 = 0;
+             INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+             SELECT id, 3, id, NULL FROM messages WHERE id <= 260;
+             UPDATE messages SET sender_id = 4 WHERE id % 3 = 0 AND id <= 300;
+             UPDATE agents SET inception_ts = 150 WHERE id = 5;
+             UPDATE agents SET contact_policy = 'Block_All' WHERE id = 6;",
+        )
+        .unwrap();
+        let mut longest = 0;
+        for viewer in [0, 1, 2, 3, 4, 5, 6, 7, 20] {
+            for project in [1, 2] {
+                for older_than in [None, Some(129), Some(0)] {
+                    for limit in [0_usize, 1, 127, 128, 129, 1_000] {
+                        let (sql, params) = reference_unread_visible_query(
+                            viewer,
+                            project,
+                            older_than,
+                            i64::try_from(limit).unwrap(),
+                        );
+                        let expected: Vec<(i64, Option<i64>)> = conn
+                            .query_sync(&sql, &params)
+                            .unwrap()
+                            .iter()
+                            .map(|row| {
+                                (
+                                    row.get_named("message_id").unwrap(),
+                                    receipt_timestamp(row, "ack_ts").unwrap(),
+                                )
+                            })
+                            .collect();
+                        longest = longest.max(expected.len());
+                        assert_eq!(
+                            crate::sync::inbox::oldest_unread_shared(
+                                &conn, project, viewer, older_than, limit,
+                            )
+                            .unwrap(),
+                            expected,
+                            "viewer {viewer}, project {project}, {older_than:?}, limit {limit}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            longest > 128,
+            "the fixture must need a second page: {longest}"
+        );
     }
 
     #[test]

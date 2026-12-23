@@ -8794,6 +8794,15 @@ pub struct MailboxDbInventory {
     pub project_identities: BTreeSet<crate::reconstruct::MailboxProjectIdentity>,
 }
 
+/// How many messages there are (`message_count`) and the newest id (`max_id`).
+///
+/// Every read tool asks this after a change to the mailbox. Two subselects:
+/// asked for both in one aggregate, the engine reads every message instead of
+/// counting index pages and taking the last key (br-nk0bk).
+pub const MESSAGE_COUNT_AND_NEWEST_SQL: &str = "SELECT \
+     (SELECT COUNT(*) FROM messages) AS message_count, \
+     COALESCE((SELECT MAX(id) FROM messages), 0) AS max_id";
+
 /// Treat archive-only metadata drift as decisive only when the live DB does not
 /// also have newer message evidence.
 #[must_use]
@@ -8893,10 +8902,7 @@ pub fn inspect_mailbox_db_inventory(primary_path: &Path) -> Result<MailboxDbInve
         0
     };
     let (messages, max_message_id) = if present.contains("messages") {
-        let rows = conn.query_sync(
-            "SELECT COUNT(*) AS message_count, COALESCE(MAX(id), 0) AS max_id FROM messages",
-            &[],
-        )?;
+        let rows = conn.query_sync(MESSAGE_COUNT_AND_NEWEST_SQL, &[])?;
         let Some(row) = rows.first() else {
             return Err(SqlError::Custom(
                 "no rows returned from sqlite message inventory query".to_string(),
