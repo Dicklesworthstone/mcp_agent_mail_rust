@@ -347,6 +347,8 @@ pub(crate) const HEALTH_SIGNATURE_HEADER_VALUE: &str = "1";
 enum HealthProbeStatus {
     AgentMailServer,
     OtherListener,
+    /// Something accepted the connection and then did not answer in time.
+    Silent,
     NoResponse,
 }
 
@@ -606,6 +608,19 @@ pub fn probe_agent_mail_mcp_blocking(config: &Config) -> bool {
     )
 }
 
+/// Whether the listener on `host:port` is an Agent Mail process that accepts
+/// connections but answers nothing, as a frozen server does.
+///
+/// [`check_port_status`] calls that another process, because nobody may adopt
+/// or defer to a server that does not answer. A repair has to know whose it is.
+#[must_use]
+pub fn agent_mail_listener_is_silent(host: &str, port: u16) -> bool {
+    matches!(
+        agent_mail_mcp_probe(host, port, "/mcp/"),
+        HealthProbeStatus::Silent
+    ) && is_agent_mail_by_pid(host, port)
+}
+
 #[cfg(test)]
 fn is_agent_mail_mcp_check_addrs(
     connect_host: &str,
@@ -625,19 +640,18 @@ fn agent_mail_mcp_probe_addrs(
     mcp_path: &str,
     addrs: impl IntoIterator<Item = std::net::SocketAddr>,
 ) -> HealthProbeStatus {
-    let mut saw_listener = false;
+    let mut status = HealthProbeStatus::NoResponse;
     for addr in addrs {
         match probe_agent_mail_mcp_addr(connect_host, port, mcp_path, addr) {
             HealthProbeStatus::AgentMailServer => return HealthProbeStatus::AgentMailServer,
-            HealthProbeStatus::OtherListener => saw_listener = true,
-            HealthProbeStatus::NoResponse => {}
+            HealthProbeStatus::OtherListener => status = HealthProbeStatus::OtherListener,
+            HealthProbeStatus::Silent if status == HealthProbeStatus::NoResponse => {
+                status = HealthProbeStatus::Silent;
+            }
+            HealthProbeStatus::Silent | HealthProbeStatus::NoResponse => {}
         }
     }
-    if saw_listener {
-        HealthProbeStatus::OtherListener
-    } else {
-        HealthProbeStatus::NoResponse
-    }
+    status
 }
 
 fn probe_agent_mail_mcp_addr(
@@ -672,8 +686,16 @@ fn probe_agent_mail_mcp_addr(
     );
 
     let mut stream = stream;
+    let mut silent = false;
+    let timed_out = |error: &std::io::Error| {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    };
     let result = (|| -> bool {
-        if stream.write_all(request.as_bytes()).is_err() {
+        if let Err(error) = stream.write_all(request.as_bytes()) {
+            silent = timed_out(&error);
             return false;
         }
 
@@ -681,7 +703,8 @@ fn probe_agent_mail_mcp_addr(
         // from malicious or misbehaving services listening on this port.
         let mut reader = BufReader::new((&stream).take((MAX_HEALTH_BODY_BYTES + 4096) as u64));
         let mut status_line = String::new();
-        if reader.read_line(&mut status_line).is_err() {
+        if let Err(error) = reader.read_line(&mut status_line) {
+            silent = status_line.is_empty() && timed_out(&error);
             return false;
         }
 
@@ -734,6 +757,8 @@ fn probe_agent_mail_mcp_addr(
 
     if result {
         HealthProbeStatus::AgentMailServer
+    } else if silent {
+        HealthProbeStatus::Silent
     } else {
         HealthProbeStatus::OtherListener
     }
@@ -4786,6 +4811,37 @@ mod tests {
 
         // Explicitly drop to release
         drop(listener);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_frozen_agent_mail_server_is_recognised_but_not_adopted() {
+        let dir = tempfile::tempdir().unwrap();
+        let tmpdir = dir.path().to_string_lossy().into_owned();
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("TMPDIR", tmpdir.as_str())],
+            || {
+                // The kernel completes connections to it; nothing reads them.
+                let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = listener.local_addr().unwrap().port();
+                assert!(
+                    !agent_mail_listener_is_silent("127.0.0.1", port),
+                    "a silent process that is not Agent Mail"
+                );
+
+                // The hint names this process as the port's Agent Mail server.
+                let _ = write_listener_pid_hint("127.0.0.1", port);
+                assert!(agent_mail_listener_is_silent("127.0.0.1", port));
+                let status = check_port_status("127.0.0.1", port);
+                assert!(
+                    matches!(status, PortStatus::OtherProcess { .. }),
+                    "a server that answers nothing must not be reused, got {status:?}"
+                );
+
+                drop(listener);
+                assert!(!agent_mail_listener_is_silent("127.0.0.1", port));
+            },
+        );
     }
 
     #[test]

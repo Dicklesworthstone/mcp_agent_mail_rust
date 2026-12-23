@@ -34305,9 +34305,17 @@ fn doctor_live_mailbox_target(
 }
 
 fn collect_doctor_server_runtime_diagnostics(config: &Config) -> DoctorServerRuntimeDiagnostics {
-    use mcp_agent_mail_server::startup_checks::check_port_status;
+    use mcp_agent_mail_server::startup_checks::{
+        PortStatus, agent_mail_listener_is_silent, check_port_status,
+    };
 
-    let port_status = check_port_status(&config.http_host, config.http_port);
+    let mut port_status = check_port_status(&config.http_host, config.http_port);
+    if matches!(port_status, PortStatus::OtherProcess { .. })
+        && agent_mail_listener_is_silent(&config.http_host, config.http_port)
+    {
+        // A frozen server is still ours: the probes below report it as failed.
+        port_status = PortStatus::AgentMailServer;
+    }
     let http_health = probe_local_http_health(config, &port_status);
     let jsonrpc_health = probe_local_jsonrpc_health(config, &port_status).result;
     let listener_pids = resolved_doctor_sample_pids(&config.http_host, config.http_port);
@@ -35798,9 +35806,8 @@ where
         }
     }
 
-    let message_rows =
-        query("SELECT COUNT(*) AS message_count, COALESCE(MAX(id), 0) AS max_id FROM messages")
-            .map_err(|e| CliError::Other(format!("failed to inspect message inventory: {e}")))?;
+    let message_rows = query(mcp_agent_mail_db::pool::MESSAGE_COUNT_AND_NEWEST_SQL)
+        .map_err(|e| CliError::Other(format!("failed to inspect message inventory: {e}")))?;
     let (message_count, max_message_id) = message_rows
         .first()
         .map(|row| {
