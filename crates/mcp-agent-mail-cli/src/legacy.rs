@@ -5146,6 +5146,12 @@ mod tests {
             ) {
                 continue;
             }
+            // Not part of the base tables above. A ledger that names it
+            // without the table is a state no release leaves behind.
+            if migration.id == "v6_create_inbox_stats" {
+                conn.execute_raw(&migration.up)
+                    .expect("create the counter table the ledger names");
+            }
             conn.execute_sync(
                 "INSERT INTO mcp_agent_mail_migrations (id, description, applied_at) VALUES (?, ?, ?)",
                 &[
