@@ -15692,9 +15692,14 @@ pub fn take_last_unhealthy_reason(path: &Path) -> Option<UnhealthyProbeReason> {
 // staging and checking again. Only healthy verdicts are kept; an unhealthy
 // family is always re-probed.
 
-/// How long a healthy staged-probe verdict may be reused for an unchanged
-/// family. `AM_HEALTH_VERDICT_REUSE_SECS` overrides it; `0` disables reuse.
+/// How long a healthy staged-probe verdict may at least be reused for an
+/// unchanged family. `AM_HEALTH_VERDICT_REUSE_SECS` replaces this and the
+/// factor below; `0` disables reuse.
 const HEALTH_VERDICT_REUSE_WINDOW_SECS: u64 = 30;
+/// A verdict that took longer to reach also lasts longer. With 200,000
+/// messages the probe takes 25 s and the steps of a start that ask for it are
+/// about a minute apart, so a fixed window made each start probe twice.
+const HEALTH_VERDICT_REUSE_FACTOR: u32 = 10;
 const HEALTH_VERDICT_REUSE_WINDOW_MAX_SECS: u64 = 600;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -15733,6 +15738,7 @@ struct HealthProbeFileStamp {
 struct HealthVerdictEntry {
     fingerprint: HealthVerdictFingerprint,
     verified_at: Instant,
+    probe_took: Duration,
 }
 
 static HEALTHY_VERDICT_CACHE: OnceLock<
@@ -15744,11 +15750,18 @@ fn healthy_verdict_cache()
     HEALTHY_VERDICT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn health_verdict_reuse_window() -> Duration {
-    let secs = mcp_agent_mail_core::config::process_env_value("AM_HEALTH_VERDICT_REUSE_SECS")
+/// How long the healthy verdict of a probe that ran for `probe_took` counts.
+fn health_verdict_reuse_window(probe_took: Duration) -> Duration {
+    mcp_agent_mail_core::config::process_env_value("AM_HEALTH_VERDICT_REUSE_SECS")
         .and_then(|raw| raw.trim().parse::<u64>().ok())
-        .unwrap_or(HEALTH_VERDICT_REUSE_WINDOW_SECS);
-    Duration::from_secs(secs.min(HEALTH_VERDICT_REUSE_WINDOW_MAX_SECS))
+        .map_or_else(
+            || {
+                Duration::from_secs(HEALTH_VERDICT_REUSE_WINDOW_SECS)
+                    .max(probe_took.saturating_mul(HEALTH_VERDICT_REUSE_FACTOR))
+            },
+            Duration::from_secs,
+        )
+        .min(Duration::from_secs(HEALTH_VERDICT_REUSE_WINDOW_MAX_SECS))
 }
 
 /// Read metadata without opening a source descriptor or following a leaf link.
@@ -15849,15 +15862,17 @@ fn healthy_verdict_reusable(
     variant: HealthVerdictVariant,
     fingerprint: &HealthVerdictFingerprint,
 ) -> bool {
-    let window = health_verdict_reuse_window();
-    if window.is_zero() {
+    if health_verdict_reuse_window(Duration::ZERO).is_zero() {
         return false;
     }
     let now = Instant::now();
     let mut cache = healthy_verdict_cache()
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    cache.retain(|_, entry| now.saturating_duration_since(entry.verified_at) <= window);
+    cache.retain(|_, entry| {
+        now.saturating_duration_since(entry.verified_at)
+            <= health_verdict_reuse_window(entry.probe_took)
+    });
     let key = (normalize_sqlite_identity_path_buf(path), variant);
     let reusable = cache
         .get(&key)
@@ -15880,11 +15895,12 @@ fn remember_healthy_verdict(
     path: &Path,
     variant: HealthVerdictVariant,
     staged_fingerprint: Option<HealthVerdictFingerprint>,
+    probe_took: Duration,
 ) {
     let Some(fingerprint) = staged_fingerprint else {
         return;
     };
-    if health_verdict_reuse_window().is_zero()
+    if health_verdict_reuse_window(probe_took).is_zero()
         || health_verdict_fingerprint(path).as_ref() != Some(&fingerprint)
     {
         return;
@@ -15897,6 +15913,7 @@ fn remember_healthy_verdict(
             HealthVerdictEntry {
                 fingerprint,
                 verified_at: Instant::now(),
+                probe_took,
             },
         );
 }
@@ -16005,6 +16022,7 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
     {
         return Ok(true);
     }
+    let started = Instant::now();
     let probed = match probe_private_copy(path, HealthVerdictVariant::WithFamilyCleanup) {
         Ok(Some(probed)) => probed,
         Ok(None) => {
@@ -16020,6 +16038,7 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
         Err(error) => return Err(error),
     };
     let healthy = probed.healthy?;
+    let took = started.elapsed();
     if healthy {
         // Without a cleanup, this probe did exactly what the stricter contract
         // does. A server start asks for this one first and the stricter one
@@ -16029,9 +16048,15 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
                 path,
                 HealthVerdictVariant::WithoutFamilyCleanup,
                 fingerprint.clone(),
+                took,
             );
         }
-        remember_healthy_verdict(path, HealthVerdictVariant::WithFamilyCleanup, fingerprint);
+        remember_healthy_verdict(
+            path,
+            HealthVerdictVariant::WithFamilyCleanup,
+            fingerprint,
+            took,
+        );
     } else {
         transfer_unhealthy_reason(&probed.staged.path, path);
     }
@@ -16062,6 +16087,7 @@ pub fn sqlite_file_is_healthy_without_family_cleanup(path: &Path) -> Result<bool
     {
         return Ok(true);
     }
+    let started = Instant::now();
     let probed = match probe_private_copy(path, HealthVerdictVariant::WithoutFamilyCleanup) {
         Ok(Some(probed)) => probed,
         Ok(None) => return Ok(false),
@@ -16071,17 +16097,20 @@ pub fn sqlite_file_is_healthy_without_family_cleanup(path: &Path) -> Result<bool
         Err(error) => return Err(error),
     };
     let healthy = probed.healthy?;
+    let took = started.elapsed();
     if healthy {
         // Healthy without cleanup is also healthy where cleanup is allowed.
         remember_healthy_verdict(
             path,
             HealthVerdictVariant::WithFamilyCleanup,
             fingerprint.clone(),
+            took,
         );
         remember_healthy_verdict(
             path,
             HealthVerdictVariant::WithoutFamilyCleanup,
             fingerprint,
+            took,
         );
     } else {
         transfer_unhealthy_reason(&probed.staged.path, path);
@@ -37854,6 +37883,43 @@ mod tests {
         );
     }
 
+    /// The longer a probe takes, the further apart the steps of a start are
+    /// that ask for its verdict.
+    #[test]
+    fn the_verdict_of_a_slow_probe_is_reused_for_longer() {
+        let secs = Duration::from_secs;
+        assert_eq!(health_verdict_reuse_window(secs(1)), secs(30));
+        assert_eq!(health_verdict_reuse_window(secs(25)), secs(250));
+        assert_eq!(health_verdict_reuse_window(secs(90)), secs(600));
+        let overrides = [("AM_HEALTH_VERDICT_REUSE_SECS", "5")];
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(&overrides, || {
+            assert_eq!(health_verdict_reuse_window(secs(25)), secs(5));
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "slow.db");
+        let key = (
+            normalize_sqlite_identity_path_buf(&path),
+            HealthVerdictVariant::WithFamilyCleanup,
+        );
+        // A verdict reached 100 s ago, by a probe that took so long.
+        for (probe_took, probes) in [(secs(1), 2), (secs(25), 1)] {
+            let before = health_probe_stagings_for_test(&path);
+            assert!(sqlite_file_is_healthy(&path).unwrap());
+            healthy_verdict_cache()
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .and_modify(|entry| {
+                    entry.verified_at = Instant::now().checked_sub(secs(100)).unwrap();
+                    entry.probe_took = probe_took;
+                });
+            assert!(sqlite_file_is_healthy(&path).unwrap());
+            assert_eq!(health_probe_stagings_for_test(&path) - before, probes);
+            healthy_verdict_cache().lock().unwrap().remove(&key);
+        }
+    }
+
     #[test]
     fn healthy_staged_verdict_reuse_can_be_disabled() {
         let dir = tempfile::tempdir().unwrap();
@@ -38012,10 +38078,10 @@ mod tests {
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .unwrap();
-        let pool = |name: &str| {
+        let pool = |name: &str, archive: &Path| {
             DbPool::new(&DbPoolConfig {
                 database_url: sqlite_url_from_path(&dir.path().join(name)),
-                storage_root: Some(archive.clone()),
+                storage_root: Some(archive.to_path_buf()),
                 min_connections: 0,
                 max_connections: 1,
                 warmup_connections: 0,
@@ -38032,15 +38098,26 @@ mod tests {
             );
         };
 
-        open(pool("copy.db").with_search_identity_path("/mailbox/storage.sqlite3"));
+        open(pool("copy.db", &archive).with_search_identity_path("/mailbox/storage.sqlite3"));
         assert!(!state.exists(), "a copy publishes nothing");
 
-        open(pool("storage.sqlite3"));
+        // These copies were rebuilt elsewhere, each with its own generation.
+        for copy in ["rebuilt", "checked"] {
+            let made = dir.path().join("made").join(copy);
+            std::fs::create_dir_all(&made).unwrap();
+            open(pool(&format!("made/{copy}/copy.db"), &made.join("archive")));
+        }
+        std::fs::rename(dir.path().join("made"), dir.path().join("copies")).unwrap();
+
+        open(pool("storage.sqlite3", &archive));
         let published = |name: &str| std::fs::read(state.join(name)).expect("published state");
         let names = ["active.json", "delivery-cursor.json", "read-revision.json"];
         let before = names.map(published);
-        open(pool("rebuilt.db").with_search_identity_path("/mailbox/storage.sqlite3"));
-        open(pool("checked.db").with_checked_private_copy());
+        open(
+            pool("copies/rebuilt/copy.db", &archive)
+                .with_search_identity_path("/mailbox/storage.sqlite3"),
+        );
+        open(pool("copies/checked/copy.db", &archive).with_checked_private_copy());
         assert_eq!(
             names.map(published),
             before,
