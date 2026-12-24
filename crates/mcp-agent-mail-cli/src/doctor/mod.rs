@@ -3820,6 +3820,23 @@ fn redact_support_text(input: &str, ctx: &SupportRedactionContext) -> String {
     out
 }
 
+/// Size of a `-wal` file with content that has no `-shm` file beside it, as a
+/// killed command or a copy of the mailbox can leave it. Commands open the
+/// mailbox read-only first when no server runs, and the engine never creates a
+/// missing `-shm` for a reader, so all of them refuse it (br-5f9al).
+fn wal_without_shared_index(database_url: &str) -> Option<u64> {
+    let path = mcp_agent_mail_db::DbPoolConfig {
+        database_url: database_url.to_string(),
+        ..Default::default()
+    }
+    .sqlite_path()
+    .ok()?;
+    let sidecars = mcp_agent_mail_db::pool::inspect_mailbox_sidecar_state(Path::new(&path));
+    sidecars.wal_bytes.filter(|bytes| {
+        !sidecars.shm_exists && *bytes > mcp_agent_mail_db::pool::SQLITE_WAL_HEADER_BYTES
+    })
+}
+
 /// Print `am doctor health` — one-line liveness summary + exit 0/1.
 ///
 /// Cheap. For CI scheduling. Probes the live mailbox first, then reads
@@ -3856,6 +3873,7 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
         }
     }
     let mut live_mailbox_degraded = false;
+    let served = live_health.is_some();
     let fix_strategy = if live_health.is_some_and(|health| health.mailbox_healthy) {
         Ok(crate::DoctorDatabaseFixStrategy::None(
             "Database passed live server health_check probes".to_string(),
@@ -3932,6 +3950,14 @@ pub fn handle_health(target: &std::path::Path) -> CliResult<()> {
             ftui_runtime::ftui_println!("fail: live mailbox health probe failed: {error}");
             return Err(CliError::ExitCode(1));
         }
+    }
+    if !served && let Some(bytes) = wal_without_shared_index(&probe_target.database_url) {
+        ftui_runtime::ftui_println!(
+            "fail: the live mailbox has a -wal file of {bytes} bytes but no -shm file, so \
+             commands refuse it while no server runs; next: start the server, or run \
+             am doctor repair --yes"
+        );
+        return Err(CliError::ExitCode(1));
     }
 
     // A5 (br-bvq1x.1.5): surface corruption-class metrics when any have fired
@@ -5989,6 +6015,27 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn a_wal_with_content_and_no_shared_index_is_recognised() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("storage.sqlite3");
+        let url = format!("sqlite:///{}", path.display());
+        let wal = dir.path().join("storage.sqlite3-wal");
+        fs::write(&path, b"database").unwrap();
+        assert_eq!(wal_without_shared_index(&url), None, "no WAL");
+        let header = mcp_agent_mail_db::pool::SQLITE_WAL_HEADER_BYTES;
+        for (bytes, expected) in [(0, None), (header, None), (header + 1, Some(header + 1))] {
+            fs::write(&wal, vec![1; usize::try_from(bytes).unwrap()]).unwrap();
+            assert_eq!(wal_without_shared_index(&url), expected, "{bytes} bytes");
+        }
+        fs::write(dir.path().join("storage.sqlite3-shm"), b"").unwrap();
+        assert_eq!(
+            wal_without_shared_index(&url),
+            None,
+            "the engine rebuilds an empty one"
+        );
     }
 
     #[test]
