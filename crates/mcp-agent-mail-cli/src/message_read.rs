@@ -513,7 +513,12 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-            &[("AGENT_MAIL_TOKEN", "invalid bearer token")],
+            &[
+                ("AGENT_MAIL_TOKEN", "invalid bearer token"),
+                // Named, or the explicit read below looks for the server of
+                // whatever mailbox the test machine has.
+                ("AGENT_MAIL_URL", "http://127.0.0.1:9/mcp/"),
+            ],
             || {
                 for mode in [
                     ProjectIdentityMode::GitRemote,
