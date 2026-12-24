@@ -639,6 +639,15 @@ fn seed_live_python_mailbox(path: &Path) -> mcp_agent_mail_db::CanonicalDbConn {
              path_pattern VARCHAR(512) NOT NULL, exclusive BOOLEAN NOT NULL DEFAULT 1,
              reason VARCHAR(512) NOT NULL DEFAULT '', created_ts DATETIME NOT NULL,
              expires_ts DATETIME NOT NULL, released_ts DATETIME);
+         CREATE TABLE agent_links(id INTEGER PRIMARY KEY,
+             a_project_id INTEGER NOT NULL REFERENCES projects(id),
+             a_agent_id INTEGER NOT NULL REFERENCES agents(id),
+             b_project_id INTEGER NOT NULL REFERENCES projects(id),
+             b_agent_id INTEGER NOT NULL REFERENCES agents(id),
+             status VARCHAR(16) NOT NULL DEFAULT 'pending',
+             reason VARCHAR(512) NOT NULL DEFAULT '', created_ts DATETIME NOT NULL,
+             updated_ts DATETIME NOT NULL, expires_ts DATETIME,
+             CONSTRAINT uq_agentlink_pair UNIQUE(a_project_id, a_agent_id, b_project_id, b_agent_id));
          INSERT INTO projects VALUES(1, 'data-legacy', '/data/legacy',
              '2026-01-02 03:04:05.000000');
          INSERT INTO agents(id, project_id, name, program, model, inception_ts, last_active_ts)
