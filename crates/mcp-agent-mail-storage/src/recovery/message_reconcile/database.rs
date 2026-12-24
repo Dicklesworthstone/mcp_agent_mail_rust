@@ -1537,6 +1537,10 @@ fn reconcile_message_batch_with_clock(
     let history_started_at = cursor.backfill_ceiling;
     let startup_started_at = cursor.startup_tail.as_ref().map(|range| range.ceiling);
     let now = clock();
+    #[cfg(not(test))]
+    let turn = MAX_BATCH_TURN;
+    #[cfg(test)]
+    let turn = tests::BATCH_TURN.get();
     let mut retries = cursor
         .retries
         .iter()
@@ -1567,7 +1571,7 @@ fn reconcile_message_batch_with_clock(
         }
         if report.repaired >= MAX_REPAIRS_PER_BATCH
             || report.scanned >= MAX_IDS_PER_PASS
-            || (report.scanned > 0 && clock().saturating_duration_since(now) >= MAX_BATCH_TURN)
+            || (report.scanned > 0 && clock().saturating_duration_since(now) >= turn)
         {
             let leftover = std::iter::once(lane)
                 .chain(selected.map(|(_, lane)| lane))
@@ -2098,6 +2102,24 @@ mod tests {
     std::thread_local! {
         static DISCOVERY_READ_FAULT: std::cell::Cell<Option<(usize, bool)>> =
             const { std::cell::Cell::new(None) };
+        pub(super) static BATCH_TURN: std::cell::Cell<Duration> =
+            const { std::cell::Cell::new(MAX_BATCH_TURN) };
+    }
+
+    /// The tests here count messages, so no pass may end early because one
+    /// repair takes longer than a turn on the disk they run on. Tests of the
+    /// turn itself bring their own clock or work through the original.
+    fn reconcile_message_batch(
+        cx: &Cx,
+        pool: &DbPool,
+        config: &Config,
+        cursor: &mut ReconcileCursor,
+        stop: &AtomicBool,
+    ) -> Result<ReconcileReport, String> {
+        BATCH_TURN.set(Duration::MAX);
+        let report = super::reconcile_message_batch(cx, pool, config, cursor, stop);
+        BATCH_TURN.set(MAX_BATCH_TURN);
+        report
     }
 
     // Fail one chosen SQL boundary on the owning test thread. Real queries,
