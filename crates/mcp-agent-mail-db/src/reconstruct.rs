@@ -836,6 +836,10 @@ impl ArchiveMessageInventory {
         duplicate_ids: &mut BTreeSet<i64>,
     ) {
         self.canonical_message_files += 1;
+        if let Some(id) = crate::id_floor::intact_message_id(path, MAX_ARCHIVE_ARTIFACT_BYTES) {
+            self.record_message_id(id, seen_ids, duplicate_ids);
+            return;
+        }
         match read_archive_message_id(path) {
             Ok(Ok(Some(message_id))) => {
                 self.record_message_id(message_id, seen_ids, duplicate_ids);

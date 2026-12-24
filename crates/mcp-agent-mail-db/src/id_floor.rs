@@ -18,7 +18,7 @@
 //! Safe to call on every startup — when the DB is already at or ahead of
 //! the archive it's a no-op.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -39,6 +39,124 @@ use crate::error::{DbError, DbResult};
 /// id allocation, so a file whose closing frontmatter marker is not within
 /// this bound counts as damaged.
 const MAX_FRONTMATTER_PREFIX_BYTES: u64 = 256 * 1024;
+
+/// Intact message files this process has read, by device and inode.
+///
+/// The start, every pool, the integrity guard, the first message and each
+/// health check go through the whole archive. Whenever 200,000 small files had
+/// left the page cache, reading them again took 40 seconds, longer than a
+/// request may last: first messages and health checks timed out (br-h54a3). A
+/// file whose inode, length and change time are the same still holds the id it
+/// held, so it is not read again.
+static KNOWN_MESSAGE_FILES: LazyLock<Mutex<HashMap<(u64, u64), KnownMessageFile>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Bounds [`KNOWN_MESSAGE_FILES`] to about 45 MB. Files beyond it are read by
+/// every walk.
+const KNOWN_MESSAGE_FILES_KEPT: usize = 900_000;
+
+/// Coarser than the change times of the filesystems an archive may live on. A
+/// file changed less than this before it was read can change again without
+/// showing it, so it is not remembered.
+const UNSETTLED_FILE_US: i64 = 2_000_000;
+
+#[derive(Clone, Copy)]
+struct KnownMessageFile {
+    len: u64,
+    changed_ns: i64,
+    id: i64,
+}
+
+/// One state of one regular file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileVersion {
+    file: (u64, u64),
+    len: u64,
+    changed_ns: i64,
+}
+
+impl FileVersion {
+    #[cfg(unix)]
+    fn of(metadata: &std::fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let changed_ns = metadata
+            .ctime()
+            .checked_mul(1_000_000_000)?
+            .checked_add(metadata.ctime_nsec())?;
+        metadata.is_file().then(|| Self {
+            file: (metadata.dev(), metadata.ino()),
+            len: metadata.len(),
+            changed_ns,
+        })
+    }
+
+    /// Without a change time a rewritten file cannot be told apart.
+    #[cfg(not(unix))]
+    const fn of(_metadata: &std::fs::Metadata) -> Option<Self> {
+        None
+    }
+
+    fn known_id(self) -> Option<i64> {
+        let known = KNOWN_MESSAGE_FILES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&self.file)
+            .copied()?;
+        (known.len == self.len && known.changed_ns == self.changed_ns).then_some(known.id)
+    }
+
+    /// `read_at_us` is the time just before the file was read.
+    fn remember(self, id: i64, read_at_us: i64) {
+        if self.changed_ns / 1_000 + UNSETTLED_FILE_US >= read_at_us {
+            return;
+        }
+        let mut known = KNOWN_MESSAGE_FILES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if known.len() < KNOWN_MESSAGE_FILES_KEPT || known.contains_key(&self.file) {
+            known.insert(
+                self.file,
+                KnownMessageFile {
+                    len: self.len,
+                    changed_ns: self.changed_ns,
+                    id,
+                },
+            );
+        }
+    }
+}
+
+/// Whether some version of this file, given by device and inode, has been read.
+/// Only good for deciding what to load ahead.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn has_read_file(file: (u64, u64)) -> bool {
+    KNOWN_MESSAGE_FILES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains_key(&file)
+}
+
+/// The id in an intact message file of at most `max_len` bytes, without reading
+/// a file again that has not changed. `None` proves nothing about the file: the
+/// caller has to look at it.
+pub(crate) fn intact_message_id(path: &Path, max_len: u64) -> Option<i64> {
+    let listed = FileVersion::of(&std::fs::symlink_metadata(path).ok()?)?;
+    if listed.len > max_len {
+        return None;
+    }
+    if let Some(id) = listed.known_id() {
+        return Some(id);
+    }
+    let read_at_us = crate::now_micros_raw();
+    let file = mcp_agent_mail_core::disk::open_regular_file_no_follow(path).ok()?;
+    let id = read_message_id_from_frontmatter(path, &file).ok()?.ok()?;
+    if FileVersion::of(&file.metadata().ok()?)? != listed {
+        return None;
+    }
+    listed.remember(id, read_at_us);
+    Some(id)
+}
 
 /// Scan the archive at `storage_root` for the maximum message id found
 /// in any canonical message file. Returns `Ok(None)` when no archive exists
@@ -192,7 +310,7 @@ fn scan_startup_archive_with_hook(
 /// change canonical history.
 #[cfg(unix)]
 mod descriptor_scan {
-    use std::ffi::OsStr;
+    use std::ffi::{OsStr, OsString};
     use std::fs::File;
     use std::os::unix::ffi::OsStrExt as _;
     use std::path::Component;
@@ -200,7 +318,7 @@ mod descriptor_scan {
     use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, Stat};
 
     use super::{
-        DbResult, Path, PathBuf, archive_scan_error, message_id_in_archive_file,
+        DbResult, FileVersion, Path, PathBuf, archive_scan_error, message_id_in_archive_file,
         note_damaged_message_file,
     };
 
@@ -217,6 +335,37 @@ mod descriptor_scan {
         .union(OFlags::CLOEXEC);
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     const DIRECTORY_FLAGS: OFlags = READ_FLAGS.union(OFlags::DIRECTORY);
+
+    const LOAD_AHEAD_FILES: usize = 64;
+
+    /// A name in an enumerated directory, with its inode if it is a regular file.
+    type ListedName = (OsString, Option<u64>);
+
+    /// Have the kernel start loading the message files that are read next.
+    /// 200,000 of them took 40 seconds from disk one after the other, and 5
+    /// this way. What is read and checked stays the same.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fn load_ahead(directory: &Opened, names: &[ListedName]) {
+        use std::os::unix::fs::MetadataExt as _;
+
+        const BYTES: Option<std::num::NonZeroU64> = std::num::NonZeroU64::new(64 * 1024);
+
+        let Ok(device) = directory.file.metadata().map(|metadata| metadata.dev()) else {
+            return;
+        };
+        for (name, inode) in names {
+            if inode.is_none_or(|inode| super::has_read_file((device, inode))) {
+                continue;
+            }
+            if let Ok(file) = rustix::fs::openat(&directory.file, name, READ_FLAGS, Mode::empty()) {
+                // Only a hint: the read below works without it.
+                let _ = rustix::fs::fadvise(&file, 0, BYTES, rustix::fs::Advice::WillNeed);
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    const fn load_ahead(_directory: &Opened, _names: &[ListedName]) {}
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(super) enum Phase {
@@ -407,13 +556,25 @@ mod descriptor_scan {
             return Ok(None);
         };
         let result = if is_message {
-            let (id, damage) = message_id_in_archive_file(&child.path, &child.file)?;
+            let version = child
+                .file
+                .metadata()
+                .ok()
+                .and_then(|metadata| FileVersion::of(&metadata));
+            let read_at_us = crate::now_micros_raw();
+            let (id, damage) = match version.and_then(FileVersion::known_id) {
+                Some(id) => (id, None),
+                None => message_id_in_archive_file(&child.path, &child.file)?,
+            };
             hook(&child.path, Phase::Scanned);
             validate_generation(&child)?;
             if let Some(damage) = damage {
                 note_damaged_message_file(&child.path, &damage);
                 hook(&child.path, Phase::DamagedMessage);
             } else {
+                if let Some(version) = version {
+                    version.remember(id, read_at_us);
+                }
                 let bytes = u64::try_from(child.stat.st_size).unwrap_or(u64::MAX);
                 hook(&child.path, Phase::Message { id, bytes });
             }
@@ -509,7 +670,7 @@ mod descriptor_scan {
                 let entries = Dir::new(readable).map_err(|error| {
                     archive_scan_error(&directory.path, "read retained directory", error)
                 })?;
-                let mut max_id = None;
+                let mut names = Vec::<ListedName>::new();
                 for entry in entries {
                     let entry = entry.map_err(|error| {
                         archive_scan_error(&directory.path, "walk retained directory", error)
@@ -531,6 +692,16 @@ mod descriptor_scan {
                         _ => true,
                     };
                     if valid {
+                        let regular = entry.file_type() == FileType::RegularFile;
+                        names.push((name.to_os_string(), regular.then(|| entry.ino())));
+                    }
+                }
+                let mut max_id = None;
+                for batch in names.chunks(LOAD_AHEAD_FILES) {
+                    if level == Level::Month {
+                        load_ahead(directory, batch);
+                    }
+                    for (name, _) in batch {
                         max_id = max_id.max(scan_child(directory, name, level, hook)?);
                     }
                 }
@@ -910,9 +1081,16 @@ fn message_id_in_archive_file(
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static MESSAGE_FILE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The outer error means the file could not be read, the inner one that it was
 /// read and holds no usable envelope.
 fn read_message_id_from_frontmatter(path: &Path, file: &std::fs::File) -> DbResult<DbResult<i64>> {
+    #[cfg(test)]
+    MESSAGE_FILE_READS.with(|reads| reads.set(reads.get() + 1));
     let mut prefix = Vec::with_capacity(8 * 1024);
     let mut reader = BufReader::new(file).take(MAX_FRONTMATTER_PREFIX_BYTES + 1);
     let frontmatter_end = loop {
@@ -1766,6 +1944,75 @@ mod tests {
             inventory,
             crate::reconstruct::scan_archive_message_inventory(root)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unchanged_message_file_is_read_once_for_all_walks() {
+        use crate::reconstruct::scan_archive_message_inventory;
+
+        let reads = || MESSAGE_FILE_READS.with(std::cell::Cell::take);
+        let dir = tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let root = canonical.as_path();
+        for id in 1..=3 {
+            write_canonical_message(root, "a", "2026", "12", &format!("{id}.md"), id);
+        }
+        let month = root.join("projects/a/messages/2026/12");
+
+        // Written a moment ago, so every walk looks into them.
+        reads();
+        assert_eq!(max_message_id_in_archive(root).unwrap(), Some(3));
+        assert_eq!(scan_archive_message_inventory(root).unique_message_ids, 3);
+        assert_eq!(reads(), 6);
+
+        std::thread::sleep(std::time::Duration::from_micros(
+            UNSETTLED_FILE_US.unsigned_abs() + 100_000,
+        ));
+        let (inventory, floor) = scan_startup_archive(root).unwrap();
+        assert_eq!((floor, reads()), (Some(3), 3));
+        assert_eq!(max_message_id_in_archive(root).unwrap(), Some(3));
+        assert_eq!(scan_archive_message_inventory(root), inventory);
+        assert_eq!(scan_startup_archive(root).unwrap(), (inventory, floor));
+        assert_eq!(reads(), 0);
+
+        // A new id in place, with the old length and modification time.
+        let path = month.join("1.md");
+        let before = fs::metadata(&path).unwrap();
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace("\"id\": 1", "\"id\": 9")).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(after.len(), before.len());
+        assert_eq!(after.modified().unwrap(), before.modified().unwrap());
+        assert_eq!(max_message_id_in_archive(root).unwrap(), Some(9));
+        assert_eq!(
+            scan_archive_message_inventory(root).latest_message_id,
+            Some(9)
+        );
+        assert_eq!(reads(), 2);
+
+        // Damage is noticed, whatever the file held before. The inventory
+        // counts a header without an end as a file without an id.
+        fs::write(month.join("2.md"), "---json\n{\"id\": 2").unwrap();
+        assert!(max_message_id_in_archive(root).is_err());
+        assert_eq!(scan_archive_message_inventory(root).unique_message_ids, 2);
+        fs::write(month.join("2.md"), "---json\n{\"id\": 2\n---\n").unwrap();
+        assert!(max_message_id_in_archive(root).is_err());
+        assert_eq!(scan_archive_message_inventory(root).parse_errors, 1);
+
+        // Another file under a known name is read as well.
+        fs::rename(month.join("3.md"), month.join("2.md")).unwrap();
+        write_canonical_message(root, "a", "2026", "12", "3.md", 4);
+        let inventory = scan_archive_message_inventory(root);
+        assert_eq!(inventory.unique_message_ids, 3);
+        assert_eq!(inventory.latest_message_id, Some(9));
+        assert_eq!(inventory.parse_errors, 0);
     }
 
     #[cfg(unix)]
