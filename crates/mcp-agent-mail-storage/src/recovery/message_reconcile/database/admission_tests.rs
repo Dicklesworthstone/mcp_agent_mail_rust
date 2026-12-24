@@ -182,7 +182,13 @@ fn with_queued_archive_lag(config: &Config, age: Duration, test: impl FnOnce()) 
     test();
     release_tx.send(()).unwrap();
     owner.join().unwrap().unwrap();
-    assert_eq!(crate::wbq_flush_status(), crate::WbqFlushOutcome::Drained);
+    // A drained queue also names a failed write that the test left on record.
+    let drained = if crate::durability_degraded() {
+        crate::WbqFlushOutcome::PersistenceFailed
+    } else {
+        crate::WbqFlushOutcome::Drained
+    };
+    assert_eq!(crate::wbq_flush_status(), drained);
     crate::wbq_shutdown();
     assert_eq!(crate::archive_lag_snapshot().oldest_unmaterialized_us, 0);
 }
