@@ -7037,8 +7037,8 @@ mod tests {
             stop_after: None,
             live: std::cell::Cell::new(true),
         };
-        let error = persist_project_receipts(&source, &root, 19, 29).unwrap_err();
-        assert!(is_publication_error(&error));
+        // The arrival is not one of the receipts this call answers for.
+        persist_project_receipts(&source, &root, 19, 29).unwrap();
         assert_eq!(
             source.payloads.get(),
             1,
