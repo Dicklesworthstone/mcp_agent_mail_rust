@@ -1780,7 +1780,9 @@ pub(crate) mod tests {
         for response in [
             serde_json::json!({"jsonrpc":"2.0","id":"wrong-request","result":{}}),
             serde_json::json!({"jsonrpc":"1.0","result":{}}),
-            serde_json::json!({"jsonrpc":"2.0","error":{"code":-32603,"message":"private-token"}}),
+            // The server's reason is shown, without our credential and URLs.
+            serde_json::json!({"jsonrpc":"2.0","error":{"code":-32603,
+                "message":"refused read-test-token at http://user:private-token@peer/"}}),
             serde_json::json!({"jsonrpc":"2.0","result":{"isError":true,"content":[{"type":"text","text":"{}"}]}}),
             serde_json::json!({"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"{}"}],"structuredContent":{"different":true}}}),
             serde_json::json!({"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"x".repeat(FILE_RESERVATION_SNAPSHOT_MAX_BYTES + 1)}]}}),
@@ -1796,6 +1798,7 @@ pub(crate) mod tests {
             );
             let error = result.unwrap_err().to_string();
             assert!(!error.contains("private-token"));
+            assert!(!error.contains("read-test-token"));
             assert_eq!(requests.len(), 2);
         }
         for drift_in_health in [true, false] {
