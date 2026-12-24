@@ -27015,7 +27015,7 @@ mod tests {
              VALUES
                 (1, 1, 'BlueLake', 'codex-cli', 'gpt-5', 1000, 1000),
                 (2, 1, 'bluelake', 'codex-cli', 'gpt-5', 2000, 2000),
-                (3, 1, 'bad_name', 'codex-cli', 'gpt-5', 1500, 1500),
+                (3, 1, 'bad name', 'codex-cli', 'gpt-5', 1500, 1500),
                 (4, 2, 'SilverCove', 'codex-cli', 'gpt-5', 2500, 2500)",
             &empty,
         )
