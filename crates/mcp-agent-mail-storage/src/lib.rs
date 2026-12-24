@@ -18957,7 +18957,9 @@ const ARCHIVE_INDEX_SYNC_QUIET_PERIOD: Duration = Duration::from_secs(2);
 const ARCHIVE_INDEX_SYNC_MAX_LAG: Duration = Duration::from_secs(300);
 /// Without a matching record, an index equal to one of this many most recent
 /// first-parent commits is a sync that fell behind, not foreign state.
-const ARCHIVE_INDEX_SYNC_ANCESTOR_LIMIT: usize = 64;
+/// An index refused for its size can be thousands of commits behind. The
+/// search reads commits only, 1,250 of them in about 20 ms.
+const ARCHIVE_INDEX_SYNC_ANCESTOR_LIMIT: usize = 100_000;
 
 #[derive(Default)]
 struct ArchiveIndexSyncState {
@@ -19234,6 +19236,43 @@ fn write_archive_index_sync_record(
 ) -> std::io::Result<()> {
     let content = format!("{ARCHIVE_INDEX_SYNC_FORMAT_VERSION}\n{tree}\n{identity}\n");
     write_archive_control_file(git_dir, ARCHIVE_INDEX_SYNC_FILE_NAME, content.as_bytes())
+}
+
+/// The tree the shared index holds, while it is the exact file the last sync
+/// wrote. Nothing is staged then that this tree does not show, so nobody has to
+/// read the index itself, about 180 bytes for every archived file (br-eywzw).
+fn synced_archive_index_tree(repo: &Repository) -> Option<git2::Tree<'_>> {
+    let index_path = repo.path().join("index");
+    if path_existing_prefix_has_symlink(&index_path).unwrap_or(true) {
+        return None;
+    }
+    let (tree, recorded) = read_archive_index_sync_record(repo.path())?;
+    let metadata = fs::symlink_metadata(&index_path).ok()?;
+    if !metadata.is_file() || archive_index_file_identity(&metadata) != recorded {
+        return None;
+    }
+    repo.find_tree(tree).ok()
+}
+
+/// Bring the shared index up to HEAD, then make its bytes useless without
+/// changing what the sync recorded about the file: whoever reads it fails.
+#[cfg(test)]
+fn spoil_synced_index(repo: &Repository) {
+    let path = repo.path().join("index");
+    assert_eq!(
+        sync_archive_index_to_head(repo.path()).unwrap(),
+        ArchiveIndexSync::Settled
+    );
+    let metadata = fs::metadata(&path).unwrap();
+    let useless = vec![0; usize::try_from(metadata.len()).unwrap()];
+    fs::write(&path, useless).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(metadata.modified().unwrap())
+        .unwrap();
+    assert!(synced_archive_index_tree(repo).is_some());
 }
 
 /// Whether `tree` is the tree of `head` or of one of its recent first-parent
@@ -19587,8 +19626,10 @@ impl Drop for IndexSyncLockOwner<'_> {
 /// locked or otherwise foreign indexes stay untouched: they may hold an
 /// interrupted writer's only evidence.
 fn sync_archive_index_to_head(git_dir: &Path) -> Result<ArchiveIndexSync> {
-    const MAX_INDEX_BYTES: u64 = 128 * 1024 * 1024;
-    const MAX_INDEX_ENTRIES: u32 = 500_000;
+    // Room for about 450,000 messages. The worker rests 30 times as long as a
+    // rewrite took, so even such an index costs little of its time.
+    const MAX_INDEX_BYTES: u64 = 256 * 1024 * 1024;
+    const MAX_INDEX_ENTRIES: u32 = 1_400_000;
     let index_path = git_dir.join("index");
     let lock_path = git_dir.join("index.lock");
     if path_existing_prefix_has_symlink(&index_path)?
@@ -19725,11 +19766,14 @@ fn sync_archive_index_to_head(git_dir: &Path) -> Result<ArchiveIndexSync> {
     }
     index.read_tree(&head.tree()?)?;
     index.write()?;
-    let bytes = mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
-        &scratch_path,
-        MAX_INDEX_BYTES,
-    )?;
-    lock.write_all(&bytes)?;
+    drop(index);
+    let mut rewritten = fs::File::open(&scratch_path)?;
+    if rewritten.metadata()?.len() > MAX_INDEX_BYTES {
+        return Err(StorageError::InvalidPath(
+            "archive index exceeds its size limit".to_string(),
+        ));
+    }
+    std::io::copy(&mut rewritten, lock.as_file_mut())?;
     lock.as_file().sync_all()?;
     // A crash during a partial write changes the witness and is left for
     // explicit cleanup. Only the fully written/synced lock gets fresh proof.
@@ -45451,13 +45495,20 @@ mod tests {
         }
     }
 
+    /// Give the worker `timeout`, and before that the rest it owes: thirty
+    /// times its last attempt, which is long on a slow disk.
     fn wait_for_archive_index_sync_state(
         ready: impl Fn(&ArchiveIndexSyncState) -> bool,
         timeout: Duration,
     ) -> std::sync::MutexGuard<'static, ArchiveIndexSyncState> {
         let (state_lock, wake) = &*ARCHIVE_INDEX_SYNC;
         let mut state = state_lock.lock().unwrap();
-        let deadline = Instant::now() + timeout;
+        let now = Instant::now();
+        let rested = state
+            .next_due
+            .values()
+            .fold(now, |latest, due| latest.max(*due));
+        let deadline = rested + timeout;
         while !ready(&state) {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -45509,7 +45560,7 @@ mod tests {
 
         let state = wait_for_archive_index_sync_state(
             |state| state.warned.contains(&git_dir) && !state.in_flight,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         );
         let observed_failure = state.warned.contains(&git_dir) && !state.in_flight;
         let retained_lag = state.pending.get(&git_dir).copied();
@@ -45634,7 +45685,7 @@ mod tests {
 
         let state = wait_for_archive_index_sync_state(
             |state| state.warned.contains(&git_dir) && !state.in_flight,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         );
         let retained_lag = state.pending.get(&git_dir).copied();
         let warned_after_panic = state.warned.contains(&git_dir);
@@ -45677,7 +45728,7 @@ mod tests {
         .unwrap();
         let state = wait_for_archive_index_sync_state(
             |state| state.warned.contains(&git_dir) && !state.in_flight,
-            Duration::from_secs(10),
+            Duration::from_secs(60),
         );
         let pending_at_shutdown = state.pending.contains_key(&git_dir);
         let warned_at_shutdown = state.warned.contains(&git_dir);
@@ -45763,11 +45814,13 @@ mod tests {
         assert_eq!(shared_index_tree(&repo), head_tree());
 
         // Without the record (an upgrade or a lost record) an index equal to
-        // a recent ancestor of HEAD is still a sync that fell behind.
+        // an ancestor of HEAD is still a sync that fell behind, however far.
         let moved = tmp.path().join("moved-record");
         fs::rename(&record, &moved).unwrap();
         commit("e.txt");
-        commit("f.txt");
+        for n in 0..70 {
+            commit(&format!("f{n}.txt"));
+        }
         sync_archive_index_to_head(&git_dir).unwrap();
         assert_eq!(shared_index_tree(&repo), head_tree());
 

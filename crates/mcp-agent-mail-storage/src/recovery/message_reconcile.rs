@@ -464,6 +464,20 @@ fn scan_checkpoint(control: Option<RepairControl<'_>>, stage: &'static str) -> c
     Ok(())
 }
 
+/// Whether the shared index certainly holds none of these files. While it is
+/// the file the last sync wrote, that is known without reading it. `false`
+/// proves nothing.
+fn synced_index_lacks(repo: &Repository, files: &[String]) -> bool {
+    crate::synced_archive_index_tree(repo).is_some_and(|tree| {
+        let budget = CanonicalScanBudget::default();
+        files.iter().all(|relative| {
+            // An unavailable directory object is an error here, not an absence.
+            let entry = identity::committed_path_entry(repo, Some(&tree), relative, &budget);
+            matches!(entry, Ok(None))
+        })
+    })
+}
+
 impl CanonicalScanBudget<'_> {
     fn checkpoint(&self, stage: &'static str) -> crate::Result<()> {
         scan_checkpoint(self.control, stage)

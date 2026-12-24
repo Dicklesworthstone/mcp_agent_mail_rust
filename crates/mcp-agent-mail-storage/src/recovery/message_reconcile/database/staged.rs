@@ -268,6 +268,14 @@ pub(super) fn read_metadata(
     control: Option<RepairControl<'_>>,
 ) -> Result<Option<Value>, ReconcileFailure> {
     super::super::checkpoint(control)?;
+    let copies: crate::Result<Vec<_>> = [&paths.canonical, &paths.outbox]
+        .into_iter()
+        .chain(&paths.inbox)
+        .map(|path| crate::rel_path_cached(&archive.canonical_repo_root, path))
+        .collect();
+    if copies.is_ok_and(|copies| super::super::synced_index_lacks(repo, &copies)) {
+        return Ok(None);
+    }
     let Some(snapshot) = StagedMessages::open(repo)? else {
         return Ok(None);
     };
@@ -317,6 +325,44 @@ mod tests {
     use super::super::{ReconcileResult, read_surviving_message, reconcile_prepared};
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_index_the_sync_wrote_is_not_read_for_a_message_it_lacks() {
+        let (_temp, config, original, archive) = git_fixture();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let paths = crate::message_paths_for_bundle(
+            &archive,
+            &original.message,
+            &original.sender,
+            &original.recipients,
+        )
+        .unwrap()
+        .0;
+        let read = || read_metadata(&repo, &archive, &original, &paths, None);
+        crate::spoil_synced_index(&repo);
+        assert!(read().unwrap().is_none());
+
+        // Once the index holds one of the copies, it has to be read.
+        let inbox = &paths.inbox[0];
+        crate::ensure_parent_dir(inbox).unwrap();
+        let content = crate::render_message_bundle_content(
+            &crate::redact_message_bcc_for_inbox(&original.message),
+            &original.body,
+        )
+        .unwrap();
+        std::fs::write(inbox, content).unwrap();
+        let relative = crate::rel_path_cached(&archive.canonical_repo_root, inbox).unwrap();
+        std::fs::rename(
+            repo.path().join("index"),
+            config.storage_root.join("retained-useless-index"),
+        )
+        .unwrap();
+        crate::commit_paths_with_retry(&archive.repo_root, &config, "fixture", &[&relative])
+            .unwrap();
+        crate::spoil_synced_index(&repo);
+        let failure = read().unwrap_err();
+        assert!(failure.detail.contains("invalid signature"), "{failure:?}");
+    }
 
     #[test]
     fn staged_index_pressure_uses_typed_errors_not_context_or_error_text() {

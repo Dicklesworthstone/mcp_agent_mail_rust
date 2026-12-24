@@ -1088,6 +1088,12 @@ mod tests {
         // Only the one canonical source is enumerated in the index, not
         // bootstrap files elsewhere in the repository-wide index.
         let index_path = repo.path().join("index");
+        // Without the sync's record the index has to be read.
+        std::fs::rename(
+            repo.path().join(crate::ARCHIVE_INDEX_SYNC_FILE_NAME),
+            config.storage_root.join("retained-sync-record"),
+        )
+        .unwrap();
         let (index_bytes, index_entries) = if index_path.exists() {
             (std::fs::metadata(&index_path).unwrap().len(), 1)
         } else {

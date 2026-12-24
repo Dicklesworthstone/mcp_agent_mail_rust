@@ -99,6 +99,66 @@ fn committed_entry<'repo>(
     head.get_path(Path::new(path))
 }
 
+/// Whether an index holding exactly the files of `synced` stages nothing
+/// against this message: the canonical file and the required ones are absent or
+/// as expected, and every canonical file of the project is the one in HEAD.
+/// `false` and errors prove nothing; the index has to be read then.
+fn synced_index_stages_nothing(
+    repo: &Repository,
+    archive: &ProjectArchive,
+    synced: &Tree<'_>,
+    head: Option<&Tree<'_>>,
+    canonical_entry: (&str, Oid),
+    required_entries: &[(String, Oid)],
+    budget: &CanonicalScanBudget<'_>,
+) -> crate::Result<bool> {
+    let required = required_entries
+        .iter()
+        .map(|(path, expected)| (path.as_str(), *expected));
+    for (path, expected) in required.chain([canonical_entry]) {
+        if let Some(entry) = super::committed_path_entry(repo, Some(synced), path, budget)?
+            && (entry.id() != expected
+                || entry.kind() != Some(ObjectType::Blob)
+                || !matches!(entry.filemode(), 0o100644 | 0o100755))
+        {
+            return Ok(false);
+        }
+    }
+    let root = crate::archive_project_root_checked(archive)?.join("messages");
+    let relative = crate::rel_path_cached(&archive.canonical_repo_root, &root)?;
+    let Some(staged) = super::namespace_tree(repo, Some(synced), &relative, budget)? else {
+        return Ok(true);
+    };
+    let Some(committed) = super::namespace_tree(repo, head, &relative, budget)? else {
+        return Ok(false);
+    };
+    // HEAD is usually some commits ahead. Only directories changed since the
+    // sync differ, and they normally gained files without losing any.
+    let mut changed = vec![(staged, committed)];
+    while let Some((staged, committed)) = changed.pop() {
+        if staged == committed {
+            continue;
+        }
+        let (staged, committed) = (repo.find_tree(staged)?, repo.find_tree(committed)?);
+        for entry in &staged {
+            budget.checkpoint("staged canonical entry")?;
+            let Some(kept) = committed.get_name_bytes(entry.name_bytes()) else {
+                return Ok(false);
+            };
+            if kept.filemode() != entry.filemode() {
+                return Ok(false);
+            }
+            if kept.id() != entry.id() {
+                if entry.kind() != Some(ObjectType::Tree) {
+                    return Ok(false);
+                }
+                changed.push((entry.id(), kept.id()));
+            }
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn preflight_bundle(
     repo: &Repository,
     archive: &ProjectArchive,
@@ -113,6 +173,20 @@ pub(super) fn preflight_bundle(
     let path = repo.path().join("index");
     if crate::path_existing_prefix_has_symlink(&path)? {
         return Err(invalid("staged canonical index has a symlinked authority"));
+    }
+    if let Some(synced) = crate::synced_archive_index_tree(repo)
+        && synced_index_stages_nothing(
+            repo,
+            archive,
+            &synced,
+            head,
+            canonical_entry,
+            required_entries,
+            budget,
+        )
+        .unwrap_or(false)
+    {
+        return budget.checkpoint("staged canonical result");
     }
     let bytes = match mcp_agent_mail_core::disk::read_regular_file_no_follow_bounded(
         &path,
@@ -331,6 +405,75 @@ mod tests {
         index.add_path(Path::new(&relative)).unwrap();
         index.write().unwrap();
         index.get_path(Path::new(&relative), 0).unwrap().id
+    }
+
+    #[test]
+    fn an_index_the_sync_wrote_is_read_only_for_what_head_lacks() {
+        let (_dir, config, archive, message, recipients) = fixture();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        let commit = |id: i64| {
+            let path = archive.root.join(format!("messages/2025/01/{id}.md"));
+            crate::ensure_parent_dir(&path).unwrap();
+            std::fs::write(&path, format!("---json\n{{\"id\":{id}}}\n---\n\nretained")).unwrap();
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path).unwrap();
+            crate::commit_paths_with_retry(&archive.repo_root, &config, "fixture", &[&relative])
+                .unwrap();
+            let head = repo.head().unwrap();
+            let tree = head.peel_to_tree().unwrap();
+            let blob = tree.get_path(Path::new(&relative)).unwrap().id();
+            (head.target().unwrap(), relative, blob)
+        };
+        let paths = crate::message_paths_for_bundle(&archive, &message, "BlueLake", &recipients)
+            .unwrap()
+            .0;
+        let canonical =
+            crate::rel_path_cached(&archive.canonical_repo_root, &paths.canonical).unwrap();
+        let expected = Oid::hash_object(ObjectType::Blob, b"new").unwrap();
+        let check = |id: i64, required: &[(String, Oid)]| {
+            let head = repo.head().unwrap().peel_to_tree().unwrap();
+            preflight_bundle(
+                &repo,
+                &archive,
+                id,
+                (&canonical, expected),
+                required,
+                Some(&head),
+                &mut CanonicalScanBudget::default(),
+            )
+        };
+
+        let (before, first, first_blob) = commit(98);
+        commit(99);
+        let index_path = repo.path().join("index");
+        crate::sync_archive_index_to_head(repo.path()).unwrap();
+        let index = std::fs::read(&index_path).unwrap();
+        crate::spoil_synced_index(&repo);
+        check(42, &[(first.clone(), first_blob)]).unwrap();
+        // Commits since the sync only added files.
+        crate::ARCHIVE_INDEX_SYNC_INLINE.with(|inline| inline.set(false));
+        let (_, third, third_blob) = commit(100);
+        check(42, &[(first.clone(), first_blob), (third, third_blob)]).unwrap();
+
+        let unreadable = |result: crate::Result<()>| {
+            let error = result.unwrap_err();
+            assert!(error.to_string().contains("invalid signature"), "{error}");
+        };
+        // Another version of a required file, or a directory in its place.
+        unreadable(check(42, &[(first, expected)]));
+        let directory = canonical.rsplit_once("/messages/").unwrap().0.to_string();
+        unreadable(check(42, &[(directory, expected)]));
+        // HEAD lost a message that the index still holds.
+        repo.head()
+            .unwrap()
+            .set_target(before, "lose a message")
+            .unwrap();
+        unreadable(check(42, &[]));
+
+        // Reading the index finds that message.
+        std::fs::write(&index_path, index).unwrap();
+        check(42, &[]).unwrap();
+        let error = check(99, &[]).unwrap_err();
+        assert!(error.to_string().contains("already staged"), "{error}");
     }
 
     #[test]

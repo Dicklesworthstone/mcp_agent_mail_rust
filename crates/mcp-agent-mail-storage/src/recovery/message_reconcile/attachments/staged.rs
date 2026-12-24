@@ -36,6 +36,9 @@ impl StagedAttachments {
         remaining_bytes: usize,
     ) -> crate::Result<Option<Vec<u8>>> {
         if !self.opened {
+            if super::super::synced_index_lacks(repo, &[relative.to_string()]) {
+                return Ok(None);
+            }
             self.snapshot = Snapshot::open(repo)?;
             self.opened = true;
         }
@@ -130,6 +133,34 @@ mod tests {
 
     const KEY: &str = "projects/test/attachments/files/payload.bin";
     const BYTES: &[u8] = b"staged binary\x00\xff";
+
+    #[test]
+    fn an_index_the_sync_wrote_is_not_read_for_an_attachment_it_lacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = crate::Config {
+            storage_root: dir.path().to_path_buf(),
+            ..crate::Config::default()
+        };
+        let archive = crate::ensure_archive(&config, "synced-index").unwrap();
+        let held = "projects/synced-index/attachments/files/held.bin";
+        let path = archive.repo_root.join(held);
+        crate::ensure_parent_dir(&path).unwrap();
+        std::fs::write(&path, BYTES).unwrap();
+        crate::commit_paths_with_retry(&archive.repo_root, &config, "fixture", &[held]).unwrap();
+        let repo = Repository::open(&archive.repo_root).unwrap();
+        crate::spoil_synced_index(&repo);
+
+        let mut staged = StagedAttachments::default();
+        let lost = "projects/synced-index/attachments/files/lost.bin";
+        assert!(staged.read(&repo, lost, 1024).unwrap().is_none());
+        // A file the index does hold still comes from the index.
+        let error = staged.read(&repo, held, 1024).unwrap_err();
+        assert!(error.to_string().contains("invalid signature"), "{error}");
+        // So does every file once somebody else has written the index.
+        std::fs::write(repo.path().join("index"), b"not an index at all").unwrap();
+        let error = StagedAttachments::default().read(&repo, lost, 1024);
+        assert!(error.is_err());
+    }
 
     fn fixture() -> (tempfile::TempDir, Repository) {
         let dir = tempfile::tempdir().unwrap();
