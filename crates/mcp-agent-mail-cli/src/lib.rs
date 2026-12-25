@@ -9358,8 +9358,33 @@ pub fn prepare_runtime_server_startup_with_takeover(
     run_runtime_server_startup_prep_with(
         config,
         |cfg| auto_clear_db_blockers_with_takeover(cfg, takeover),
-        run_startup_database_self_heal,
+        |cfg| {
+            read_archive_ahead(cfg);
+            // On a large mailbox this is the longest step of a start.
+            mcp_agent_mail_server::startup_checks::timed_startup_phase(
+                "database-self-check",
+                || run_startup_database_self_heal(cfg),
+            )
+        },
     )
+}
+
+/// Read the archive's message files in the background while the database is
+/// checked.
+///
+/// The start needs all of them right afterwards, and on a large mailbox either
+/// job takes many seconds. Nothing depends on how far this gets, and a start
+/// that fails does not wait for it.
+fn read_archive_ahead(config: &Config) {
+    let storage_root = config.storage_root.clone();
+    let reader = std::thread::Builder::new()
+        .name("archive-ahead".to_string())
+        .spawn(move || {
+            mcp_agent_mail_db::id_floor::read_message_files_ahead(&storage_root);
+        });
+    if let Err(error) = reader {
+        tracing::debug!(%error, "the archive is not read ahead");
+    }
 }
 
 /// Startup probes stage private copies of the mailbox under `$TMPDIR`. Prove
@@ -36849,10 +36874,17 @@ fn doctor_database_fix_strategy_read_only_probes(
         }
     }
 
-    let integrity_ok = match doctor_read_only_physical_integrity_check(
-        &opened,
-        mcp_agent_mail_db::CheckKind::Full,
-    ) {
+    // The file-sanity probe that ran just before has put a private copy through
+    // the same check in the same engine. While not a byte has changed since,
+    // reading a large mailbox once more could only repeat its plain "ok".
+    let integrity = if mcp_agent_mail_db::pool::canonical_integrity_was_just_proven(Path::new(
+        &opened.opened_path,
+    )) {
+        Ok(true)
+    } else {
+        doctor_read_only_physical_integrity_check(&opened, mcp_agent_mail_db::CheckKind::Full)
+    };
+    let integrity_ok = match integrity {
         Ok(ok) => ok,
         Err(error) => {
             doctor_require_recoverable_probe_error(&error)?;
@@ -36926,15 +36958,27 @@ fn doctor_database_fix_strategy_with_wal_cleanup(
 
     let archive_root = storage_root.join("projects");
     let archive_available = path_is_real_directory(&archive_root);
-    // br-kp1in.18: `am doctor health` (run at every agent session start)
-    // judges from the filename-only probe; the per-message parse happens only
-    // for a drift decision the probe cannot settle.
-    let archive_probe = archive_available.then(|| collect_doctor_archive_cheap_probe(storage_root));
+    let resolved_path = resolve_sqlite_runtime_path(&configured_path);
+    let resolved = Path::new(&resolved_path);
+    // Both only read, and on a large mailbox each takes seconds, so a caller
+    // that repairs nothing checks the database while the archive is walked.
+    let (archive_probe, early_file_sanity) = std::thread::scope(|scope| {
+        // br-kp1in.18: `am doctor health` (run at every agent session start)
+        // judges from the filename-only probe; the per-message parse happens
+        // only for a drift decision the probe cannot settle.
+        let walk = archive_available
+            .then(|| scope.spawn(|| collect_doctor_archive_cheap_probe(storage_root)));
+        let sanity = (!cleanup_truncated_wal && resolved.exists())
+            .then(|| sqlite_doctor_file_sanity_read_only(&resolved_path));
+        let probe = walk.map(|walk| {
+            walk.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        });
+        (probe, sanity)
+    });
     let archive_has_state = archive_probe
         .as_ref()
         .is_some_and(|probe| probe.counts != DoctorInventoryCounts::default());
-    let resolved_path = resolve_sqlite_runtime_path(&configured_path);
-    let resolved = Path::new(&resolved_path);
     let storage_root_is_explicit = storage_root_is_effectively_explicit(storage_root);
     let archive_reconstruct_available = archive_has_state
         && doctor_archive_is_authoritative_for_sqlite_path(
@@ -36976,11 +37020,13 @@ fn doctor_database_fix_strategy_with_wal_cleanup(
             })?;
     }
 
-    let file_sanity = if cleanup_truncated_wal {
-        sqlite_doctor_file_sanity(&resolved_path)
-    } else {
-        sqlite_doctor_file_sanity_read_only(&resolved_path)
-    };
+    let file_sanity = early_file_sanity.unwrap_or_else(|| {
+        if cleanup_truncated_wal {
+            sqlite_doctor_file_sanity(&resolved_path)
+        } else {
+            sqlite_doctor_file_sanity_read_only(&resolved_path)
+        }
+    });
     let file_sanity = match file_sanity {
         Ok(sanity) => sanity,
         Err(error) => {

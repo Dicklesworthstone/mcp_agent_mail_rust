@@ -3353,10 +3353,11 @@ fn shared_runtime_startup_probes(
     results
 }
 
-/// Attribute startup wall time without changing the phase's return value or
-/// failure handling. A finish event means the call returned, not that it passed.
-/// A start with no finish also identifies a phase that stalls or panics.
-pub(crate) fn timed_startup_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
+/// Log when a startup phase begins and ends, and how long it took.
+///
+/// A finish event means the call returned, not that it passed. A start with no
+/// finish also identifies a phase that stalls or panics.
+pub fn timed_startup_phase<T>(phase: &'static str, run: impl FnOnce() -> T) -> T {
     tracing::info!(
         target: "mcp_agent_mail_server::startup",
         phase,
