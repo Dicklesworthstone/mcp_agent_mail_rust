@@ -217,7 +217,7 @@ asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2
 # bd-r0n0h). The other half of that fix is in fsqlite-pager below: move both
 # together.
 # This core-only backport preserves the existing 0.4.14 package and dependencies;
-# except for the three packages below, the engine stays on its registry versions.
+# except for the four packages below, the engine stays on its registry versions.
 # Drop it with the move to fsqlite 0.6.
 fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "9cf892d207e4cb86facd61e678b70144b20df833" }
 # br-l8gax / GH#439: replacing a separator on an interior index page moved the
@@ -233,6 +233,12 @@ fsqlite-btree = { git = "https://github.com/Dicklesworthstone/frankensqlite", re
 # upstream fixes and the pager's half of bd-r0n0h. Drop it with the move to
 # fsqlite 0.6.
 fsqlite-pager = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "0e0d7fb248150f629c4b588802e1fb33689a1640" }
+# br-kp1in.147: the first `NOT IN (SELECT ...)` on a connection, which every
+# reservation lookup contains, made that connection keep about 25 MB of empty
+# cursor places. This is the exact registry 0.4.13 package plus a change that
+# makes such a place one pointer. fsqlite 0.6.0 still has the fault: drop this
+# pin with the release that contains upstream bd-w4pr1.38.45.
+fsqlite-vdbe = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "5afea74531d8e4b34ecc81df69341d748f982b40" }
 # br-kp1in.33: the registry 0.4.13 VFS reuses a cached -shm mapping after the
 # file shrinks, and the server dies with SIGBUS. This is that exact package plus
 # the upstream fix (bd-7do1d). Drop it with the move to fsqlite 0.5.

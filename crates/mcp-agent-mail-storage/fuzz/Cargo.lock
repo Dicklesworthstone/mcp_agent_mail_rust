@@ -1877,8 +1877,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-vdbe"
 version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ebdb969e559db53f5ff2fed49fdfc4cd651a3fd50e6eefc3350ea46a708d125"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=5afea74531d8e4b34ecc81df69341d748f982b40#5afea74531d8e4b34ecc81df69341d748f982b40"
 dependencies = [
  "asupersync",
  "crossbeam-deque",
