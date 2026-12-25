@@ -4704,6 +4704,11 @@ where
 /// lets each `fsqlite*` WARN call site through at most once per window; other
 /// targets and levels are untouched, and ERROR is never limited. It applies to
 /// the fmt layer only, so counting layers still observe every event.
+///
+/// That WAL-FEC line itself is dropped: it says that the engine writes no
+/// repair symbols for its WAL, a feature Agent Mail does not use, and it was the
+/// first warning of every start. FrankenSQLite 0.6 no longer writes it
+/// (bd-71vt5); this exception goes with the move to 0.6 (br-xd51d).
 #[derive(Debug, Default)]
 pub struct DependencyWarnRateLimit {
     last_emitted: std::sync::Mutex<
@@ -4714,6 +4719,23 @@ pub struct DependencyWarnRateLimit {
 impl DependencyWarnRateLimit {
     /// Minimum spacing between two emissions of the same call site.
     pub const WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+    const WAL_FEC_UNUSED: &str =
+        "WAL-FEC requires a caller-owned native runtime; primary WAL durability is unchanged";
+
+    fn is_wal_fec_unused(event: &tracing::Event<'_>) -> bool {
+        struct Found(bool);
+
+        impl tracing::field::Visit for Found {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 |= field.name() == "message"
+                    && format!("{value:?}") == DependencyWarnRateLimit::WAL_FEC_UNUSED;
+            }
+        }
+
+        let mut found = Found(false);
+        event.record(&mut found);
+        found.0
+    }
 
     fn is_limited_callsite(meta: &tracing::Metadata<'_>) -> bool {
         meta.is_event()
@@ -4746,6 +4768,14 @@ impl<S> tracing_subscriber::layer::Filter<S> for DependencyWarnRateLimit {
         _cx: &tracing_subscriber::layer::Context<'_, S>,
     ) -> bool {
         self.admit_at(meta, std::time::Instant::now())
+    }
+
+    fn event_enabled(
+        &self,
+        event: &tracing::Event<'_>,
+        _cx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        !Self::is_limited_callsite(event.metadata()) || !Self::is_wal_fec_unused(event)
     }
 
     fn callsite_enabled(
@@ -51731,6 +51761,8 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
 
     /// br-kp1in.26: a WARN emitted on every connection open must not flood the
     /// log, while engine errors and Agent Mail's own warnings stay complete.
+    /// The engine's line about unused WAL repair symbols is not shown at all,
+    /// its other WAL-FEC warnings are.
     #[test]
     fn dependency_warn_rate_limit_emits_each_engine_warn_callsite_once() {
         use tracing_subscriber::Layer as _;
@@ -51743,7 +51775,13 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
             for _ in 0..100 {
                 tracing::warn!(
                     target: "fsqlite_core::connection",
-                    "WAL-FEC requires a caller-owned native runtime"
+                    "WAL-FEC requires a caller-owned native runtime; primary WAL durability is unchanged"
+                );
+            }
+            for _ in 0..100 {
+                tracing::warn!(
+                    target: "fsqlite_core::connection",
+                    "WAL-FEC configuration unreadable; primary WAL recovery remains available"
                 );
             }
             for _ in 0..3 {
@@ -51766,7 +51804,7 @@ Environment="HTTP_BEARER_TOKEN=tok&en with spaces"
         assert_eq!(
             count("fsqlite_core::connection", tracing::Level::WARN),
             2,
-            "exactly one line per distinct engine WARN call site"
+            "one line for each engine warning, none for the unused WAL-FEC"
         );
         assert_eq!(count("mcp_agent_mail_db", tracing::Level::WARN), 5);
         assert_eq!(count("fsqlite_core::connection", tracing::Level::ERROR), 4);

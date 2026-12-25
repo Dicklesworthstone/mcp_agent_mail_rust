@@ -581,7 +581,8 @@ fn call_tool(
         .ok_or_else(|| format!("{name} returned no JSON payload: {reply}"))
 }
 
-/// Ask a server to stop the way its supervisor does, and require a clean exit.
+/// Ask a server to stop the way its supervisor does, and require a clean exit
+/// and a log without the engine's line about unused WAL-FEC (br-kp1in.26).
 #[cfg(unix)]
 fn stop_cleanly(mut guard: ChildGuard, stage: &str, log: &Path) {
     let pid = nix::unistd::Pid::from_raw(i32::try_from(guard.0.id()).unwrap());
@@ -589,10 +590,15 @@ fn stop_cleanly(mut guard: ChildGuard, stage: &str, log: &Path) {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         if let Some(status) = guard.0.try_wait().expect("inspect own server") {
+            let log = std::fs::read_to_string(log).expect("read own server log");
             assert!(
                 status.success(),
-                "{stage}: server exited with {status}\n{}",
-                std::fs::read_to_string(log).unwrap_or_default()
+                "{stage}: server exited with {status}\n{log}"
+            );
+            assert!(!log.is_empty(), "{stage}: the server logged nothing");
+            assert!(
+                !log.contains("WAL-FEC requires a caller-owned"),
+                "{stage}: {log}"
             );
             return;
         }
