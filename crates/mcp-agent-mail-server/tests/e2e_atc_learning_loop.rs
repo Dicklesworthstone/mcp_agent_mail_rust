@@ -816,6 +816,28 @@ fn e2e_message_learning_loop_covers_ack_and_ack_overdue_branches() {
                 "GreenCanyon inbox should include message two"
             );
 
+            // The sweep reads activity from the database, and an agent's calls
+            // update it at most once a minute. Registering again always does.
+            let active_again = tool_payload(
+                "register_agent.beta_again",
+                &call_tool(
+                    port,
+                    10,
+                    "register_agent",
+                    json!({
+                        "project_key": project_key,
+                        "program": "codex-cli",
+                        "model": "gpt-5",
+                        "name": "GreenCanyon",
+                        "task_description": "ATC learning loop recipient"
+                    }),
+                ),
+            );
+            assert_eq!(
+                active_again.get("name").and_then(Value::as_str),
+                Some("GreenCanyon")
+            );
+
             age_message_sent_row(&runtime, &cx, &db_pool, message_two_id);
             // The operator thread's periodic cadence is covered in the server
             // unit tests. Drive the same sweep directly here so this E2E stays
@@ -916,7 +938,7 @@ fn e2e_message_learning_loop_covers_ack_and_ack_overdue_branches() {
 }
 
 #[test]
-fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
+fn e2e_opt_in_atc_stores_no_content_on_real_http_observation_path() {
     const CANARY: &str = "ghp_ATC_SYNTHETIC_HTTP_CANARY_20261027";
     let _guard = ATC_LEARNING_LOOP_TEST_LOCK
         .lock()
@@ -1064,10 +1086,10 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
                 "real rollup refresh must include the HTTP acknowledgement"
             );
 
-            // Thread IDs enter generated observation context. This follows
-            // real HTTP post-processing directly into append_atc_experience.
-            let rejected = tool_payload(
-                "send_message.rejected_observation",
+            // An observation says whether there is a thread, never which one.
+            // This follows real HTTP post-processing into append_atc_experience.
+            let threaded = tool_payload(
+                "send_message.secret_thread",
                 &call_tool(
                     port,
                     7,
@@ -1082,20 +1104,16 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
                     }),
                 ),
             );
-            let rejected_message_id = rejected["deliveries"][0]["payload"]["id"]
+            let threaded_message_id = threaded["deliveries"][0]["payload"]["id"]
                 .as_i64()
                 .expect("second delivered message ID");
+            let threaded = get_message_sent_row(&runtime, &cx, &pool, threaded_message_id);
+            assert_eq!(threaded.context.as_ref().unwrap()["thread_present"], true);
             assert!(
-                runtime
-                    .block_on(fetch_message_sent_atc_experience(
-                        &cx,
-                        &pool,
-                        rejected_message_id
-                    ))
-                    .into_result()
-                    .expect("check rejected observation")
-                    .is_none(),
-                "real server append persisted prohibited context"
+                !serde_json::to_string(&threaded)
+                    .expect("observation JSON")
+                    .contains(CANARY),
+                "real server append persisted the thread's name"
             );
             assert_eq!(
                 get_message_sent_row(&runtime, &cx, &pool, message_id),
@@ -1104,10 +1122,10 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
             let rollups_after = runtime
                 .block_on(query_rollups(&cx, &pool))
                 .into_result()
-                .expect("rollups after refused observation");
+                .expect("rollups after the second observation");
             assert!(
                 rollups_after == rollups_before,
-                "rejected append changed rollups"
+                "an unresolved observation changed rollups"
             );
 
             let (status, body) = http_request(port, "GET", "/health/readiness", None)
@@ -1126,12 +1144,15 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
             let stored = verify
                 .query_sync("SELECT * FROM atc_experiences ORDER BY experience_id", &[])
                 .expect("read persisted server rows");
-            assert_eq!(stored.len(), 1, "only the valid observation should persist");
+            assert_eq!(stored.len(), 2, "both sends are observed");
             assert!(!format!("{stored:?}").contains(CANARY));
-            let state: String = stored[0]
-                .get_named("state")
-                .expect("stored lifecycle state");
-            assert_eq!(state, "resolved");
+            let lifecycles: Vec<String> = stored
+                .iter()
+                .map(|row| row.get_named("state").expect("stored lifecycle state"))
+                .collect();
+            assert_eq!(lifecycles[0], "resolved");
+            // The operator loop may have opened the second one for resolution.
+            assert!(["executed", "open"].contains(&lifecycles[1].as_str()));
             let outcome_json: String = stored[0].get_named("outcome_json").expect("stored outcome");
             let outcome: Value = serde_json::from_str(&outcome_json).expect("stored outcome JSON");
             assert_eq!(outcome["label"], "acknowledged");
@@ -1155,7 +1176,7 @@ fn e2e_opt_in_atc_rejects_content_on_real_http_observation_path() {
             );
             let inventory = mcp_agent_mail_db::pool::inspect_atc_sidecar_health(&database_path_str);
             assert!(inventory.present);
-            assert_eq!(inventory.experience_rows, Some(1));
+            assert_eq!(inventory.experience_rows, Some(2));
             assert_eq!(inventory.quick_check_ok, Some(true));
         },
     );
