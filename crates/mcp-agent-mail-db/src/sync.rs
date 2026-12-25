@@ -7311,9 +7311,14 @@ mod tests {
                     assert_eq!(stored(conn, recipient).unwrap()[..3], [3, 2, 2]);
                 }
 
-                // A recipient row whose message is gone was never counted.
-                conn.execute_raw(&format!("DELETE FROM messages WHERE id = {third}"))
-                    .unwrap();
+                // A recipient row whose message is gone was never counted. A
+                // delete takes the row along; an older database may keep one.
+                conn.execute_raw(&format!(
+                    "DELETE FROM messages WHERE id = {third}; \
+                     INSERT INTO message_recipients(message_id, agent_id, kind) \
+                     VALUES ({third}, {recipient}, 'to')"
+                ))
+                .unwrap();
                 rebuild_agent_inbox_stats_sync(conn, recipient).unwrap();
                 assert!(
                     OpenInboxCounts::after_receipt(conn, recipient, third, true).is_none(),
@@ -7962,7 +7967,8 @@ mod tests {
             let refused = match self.refuse {
                 Refuse::Nothing => false,
                 Refuse::ReceiptsOf(agent) => {
-                    sql.contains("r.agent_id = ?") && params.first() == Some(&Value::BigInt(agent))
+                    sql.contains("agent_id = ? AND message_id IN (")
+                        && params.first() == Some(&Value::BigInt(agent))
                 }
                 Refuse::LinkTo(agent) => {
                     sql.contains("b_agent_id = ?") && params.last() == Some(&Value::BigInt(agent))
