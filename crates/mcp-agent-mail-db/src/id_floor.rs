@@ -185,6 +185,20 @@ pub fn max_message_id_in_archive(storage_root: &Path) -> DbResult<Option<i64>> {
     result
 }
 
+/// Read the message files that the next walk of this archive will need, and
+/// remember them in [`KNOWN_MESSAGE_FILES`].
+///
+/// For a start that has something else to do first. This walk answers nothing
+/// and records no refusal: the one that counts still visits every entry, and
+/// reads each file that has changed or that this one did not reach.
+pub fn read_message_files_ahead(storage_root: &Path) {
+    #[cfg(unix)]
+    let _ = descriptor_scan::scan(storage_root, &mut |_, _| {});
+    // Files are only remembered where a rewritten one can be told apart.
+    #[cfg(not(unix))]
+    let _ = storage_root;
+}
+
 /// Why the last scan of an archive was refused, by resolved storage root.
 static SCAN_REFUSALS: LazyLock<Mutex<BTreeMap<PathBuf, String>>> =
     LazyLock::new(|| Mutex::new(BTreeMap::new()));
@@ -2013,6 +2027,39 @@ mod tests {
         assert_eq!(inventory.unique_message_ids, 3);
         assert_eq!(inventory.latest_message_id, Some(9));
         assert_eq!(inventory.parse_errors, 0);
+    }
+
+    /// A start reads the archive in the background while it checks the
+    /// database, and then only looks for what has changed.
+    #[cfg(unix)]
+    #[test]
+    fn files_read_ahead_are_not_read_again_by_a_start() {
+        // Counted for each thread, so only what this one reads.
+        let reads = || MESSAGE_FILE_READS.with(std::cell::Cell::take);
+        let dir = tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let root = canonical.as_path();
+        for id in 1..=3 {
+            write_canonical_message(root, "a", "2026", "12", &format!("{id}.md"), id);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(
+            UNSETTLED_FILE_US.unsigned_abs() + 100_000,
+        ));
+        let ahead = |root: PathBuf| std::thread::spawn(move || read_message_files_ahead(&root));
+        ahead(root.to_path_buf()).join().unwrap();
+        write_canonical_message(root, "a", "2026", "12", "4.md", 4);
+        reads();
+        assert_eq!(scan_startup_archive(root).unwrap().1, Some(4));
+        assert_eq!(reads(), 1, "only the message that arrived since");
+
+        // It decides nothing, not even about an archive that has to be refused.
+        let month = root.join("projects/a/messages/2026/12");
+        fs::write(month.join("nameless.md"), "damaged").unwrap();
+        ahead(root.to_path_buf()).join().unwrap();
+        assert_eq!(archive_scan_refusal(root), None);
+        assert!(scan_startup_archive(root).is_err());
+        assert!(archive_scan_refusal(root).is_some());
+        ahead(root.join("missing")).join().unwrap();
     }
 
     #[cfg(unix)]
