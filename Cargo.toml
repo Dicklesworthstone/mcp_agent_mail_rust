@@ -211,9 +211,15 @@ asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2
 # br-dw0vz: a COMMIT waits for another connection's write lock without the
 # guard that connection needs for its own COMMIT (upstream bd-39dla, bd-i0tn6);
 # such a pair stood still for the whole busy_timeout.
+# br-kp1in.146: after a checkpoint a connection could count fewer commits than
+# there were. Every single statement it then wrote outside a transaction was
+# refused until its busy_timeout ended, with nobody else writing (upstream
+# bd-r0n0h). The other half of that fix is in fsqlite-pager below: move both
+# together.
 # This core-only backport preserves the existing 0.4.14 package and dependencies;
 # except for the three packages below, the engine stays on its registry versions.
-fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "5778c5a3832c105f13ac7ca7b53736973aa7dbb9" }
+# Drop it with the move to fsqlite 0.6.
+fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "9cf892d207e4cb86facd61e678b70144b20df833" }
 # br-l8gax / GH#439: replacing a separator on an interior index page moved the
 # cells but kept the page's old freeblock pointer, so one release of 128
 # reservations could leave an index that fails integrity_check. This is the
@@ -224,8 +230,9 @@ fsqlite-btree = { git = "https://github.com/Dicklesworthstone/frankensqlite", re
 # committed. A single statement outside a transaction was then refused at every
 # retry (upstream bd-iay3d), and with two processes one page could end up in two
 # tables (bd-ivhow). This is the exact registry 0.4.13 package plus both
-# upstream fixes. Drop it with the move to fsqlite 0.5.
-fsqlite-pager = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "034e28863729f978b960808c02cb7e7d5611f9cf" }
+# upstream fixes and the pager's half of bd-r0n0h. Drop it with the move to
+# fsqlite 0.6.
+fsqlite-pager = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "0e0d7fb248150f629c4b588802e1fb33689a1640" }
 # br-kp1in.33: the registry 0.4.13 VFS reuses a cached -shm mapping after the
 # file shrinks, and the server dies with SIGBUS. This is that exact package plus
 # the upstream fix (bd-7do1d). Drop it with the move to fsqlite 0.5.

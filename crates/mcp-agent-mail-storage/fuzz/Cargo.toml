@@ -16,9 +16,9 @@ mcp-agent-mail-storage = { path = ".." }
 # revisions as the mailbox. Cargo ignores patches in a dependency's workspace.
 [patch.crates-io]
 asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2946438a5d2bd164c9aee73a5ea079afe0c13907" }
-fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "5778c5a3832c105f13ac7ca7b53736973aa7dbb9" }
+fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "9cf892d207e4cb86facd61e678b70144b20df833" }
 fsqlite-btree = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "d5938125dad9be190c5972f4c755b76c2a1b37b1" }
-fsqlite-pager = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "034e28863729f978b960808c02cb7e7d5611f9cf" }
+fsqlite-pager = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "0e0d7fb248150f629c4b588802e1fb33689a1640" }
 fsqlite-vfs = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "b3f0e53fe8af5d8d84f79d41f4c140159d013d49" }
 sqlmodel-pool = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
 sqlmodel-core = { git = "https://github.com/Dicklesworthstone/sqlmodel_rust", rev = "ca959f899b98fbea7af19e942e687dae9b71f258" }
