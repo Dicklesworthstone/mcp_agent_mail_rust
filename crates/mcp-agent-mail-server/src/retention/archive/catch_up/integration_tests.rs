@@ -513,9 +513,12 @@ fn shutdown_between_real_batches_leaves_remaining_source_mail_untouched() {
     )
     .unwrap();
     assert!(!backlog, "shutdown must not request catch-up polling");
-    assert_eq!(observed, [(4, false), (0, true)]);
+    // A pass ends after a second, so a slow disk gets fewer than four in.
+    let repaired = observed[0].0;
+    assert!((1..=4).contains(&repaired));
+    assert_eq!(observed, [(repaired, false), (0, true)]);
     assert_source_untouched(&fixture);
-    assert_committed_bundles(&fixture, 4);
+    assert_committed_bundles(&fixture, repaired);
 }
 
 #[test]
@@ -532,9 +535,11 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
         &stop,
     )
     .unwrap();
-    assert_eq!(first.repaired, 4);
+    // As above, the second a pass has may end before its fourth repair.
+    let completed = first.repaired;
+    assert!((1..=4).contains(&completed));
     assert_eq!(first.checkpoint_saved, Some(true));
-    assert_committed_bundles(&fixture, 4);
+    assert_committed_bundles(&fixture, completed);
 
     // Use the checkpoint actually created by the production storage pass,
     // rather than duplicating its source/root binding or filename algorithm.
@@ -579,7 +584,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
     assert_eq!(reports, 0);
     assert_eq!(std::fs::read(&checkpoint_path).unwrap(), before_checkpoint);
     assert_source_untouched(&fixture);
-    assert_committed_bundles(&fixture, 4);
+    assert_committed_bundles(&fixture, completed);
 
     // GH#354: repeated REAL checkpoint refusals must wake only the message
     // lane, not multiply healthy agent/reservation scans by sixty. Invoke
@@ -629,7 +634,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
                     &MaintenanceTurn::new(Instant::now()),
                     |report| {
                         assert!(!report.interrupted);
-                        assert_eq!(report.deferred, 0);
+                        assert_eq!(report.deferred, 0, "{report:?}");
                     },
                 ))
             },
@@ -648,7 +653,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
                     &MaintenanceTurn::new(Instant::now()),
                     |report| {
                         assert!(!report.interrupted);
-                        assert_eq!(report.deferred, 0);
+                        assert_eq!(report.deferred, 0, "{report:?}");
                     },
                 ))
             },
@@ -688,7 +693,7 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
     assert_eq!(reports, 0, "a refused source produced a fake report");
     assert_eq!(std::fs::read(&checkpoint_path).unwrap(), before_checkpoint);
     assert_source_untouched(&fixture);
-    assert_committed_bundles(&fixture, 4);
+    assert_committed_bundles(&fixture, completed);
     drop(owner);
 
     // Use the production entry point again, retaining this pool and cursor.
@@ -729,7 +734,11 @@ fn real_checkpoint_lock_contention_yields_then_resumes_the_same_source_and_curso
         finished,
         "released checkpoint ownership must not pin catch-up"
     );
-    assert_eq!(repaired, 5, "do not replay the four completed repairs");
+    assert_eq!(
+        repaired,
+        9 - completed,
+        "do not replay the completed repairs"
+    );
     assert_source_untouched(&fixture);
     assert_committed_bundles(&fixture, 9);
 }

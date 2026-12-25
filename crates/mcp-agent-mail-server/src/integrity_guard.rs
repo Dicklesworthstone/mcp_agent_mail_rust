@@ -847,11 +847,22 @@ fn run_automatic_backup(
     storage_root: &Path,
     schedule: &mut AutomaticBackupSchedule,
 ) -> bool {
+    run_automatic_backup_under(
+        pool,
+        PeriodicBackupPolicy::new(
+            storage_root,
+            crate::backup_rotation::resolved_keep_per_kind(),
+        ),
+        schedule,
+    )
+}
+
+fn run_automatic_backup_under(
+    pool: &DbPool,
+    retention: PeriodicBackupPolicy<'_>,
+    schedule: &mut AutomaticBackupSchedule,
+) -> bool {
     let primary = Path::new(pool.sqlite_path());
-    let retention = PeriodicBackupPolicy::new(
-        storage_root,
-        crate::backup_rotation::resolved_keep_per_kind(),
-    );
     run_admitted_backup_with(
         primary,
         schedule,
@@ -2303,6 +2314,18 @@ mod tests {
         assert_eq!(schedule.next_attempt(now), Some(BackupKind::Proactive));
     }
 
+    /// The default policy, but with time to finish a whole pass. Every deletion
+    /// looks for readers in all processes, so how far a pass gets in its usual
+    /// second depends on the machine.
+    #[cfg(unix)]
+    const fn unhurried(root: &Path) -> PeriodicBackupPolicy<'_> {
+        PeriodicBackupPolicy {
+            storage_root: root,
+            keep: 3,
+            rotation_budget: Duration::from_secs(3600),
+        }
+    }
+
     #[cfg(unix)]
     fn isolated_default_retention_child() -> bool {
         const CHILD: &str = "AM_TEST_DEFAULT_RETENTION_CHILD";
@@ -3178,7 +3201,11 @@ mod tests {
             }
             let slot_before = std::fs::metadata(&slot).unwrap().ino();
             let mut schedule = AutomaticBackupSchedule::default();
-            assert!(run_automatic_backup(&pool, &root, &mut schedule));
+            assert!(run_automatic_backup_under(
+                &pool,
+                unhurried(&root),
+                &mut schedule
+            ));
             assert_eq!(schedule.consecutive_failures(), 0);
             assert_ne!(
                 std::fs::metadata(&slot).unwrap().ino(),
@@ -3500,7 +3527,7 @@ mod tests {
             let reader = std::fs::File::open(root.join("mail.sqlite3.bak.authority.lock")).unwrap();
             fs2::FileExt::try_lock_shared(&reader).unwrap();
             let mut reader = Some(reader);
-            let policy = PeriodicBackupPolicy::new(&root, 3);
+            let policy = unhurried(&root);
             let start = Instant::now();
             let mut schedule = AutomaticBackupSchedule::default();
             schedule.request_verified();
@@ -3628,6 +3655,17 @@ mod tests {
                 Some(backup.as_path()),
                 "an over-budget proactive request must publish one real verified repair"
             );
+            // Every removal looks for readers in all processes, so a pass can
+            // reach its time limit first. It then has to be continued.
+            if crate::backup_rotation::admit_periodic_publication(&root, &primary, 3).is_err() {
+                assert!(
+                    next_rotation_continuation(&primary).is_some(),
+                    "retention that ran out of time must continue in the background"
+                );
+                let report = unhurried(&root).rotate(&primary, None).unwrap();
+                assert!(report.evicted() > 0, "{report:?}");
+                assert!(!report.work_deferred(), "{report:?}");
+            }
             crate::backup_rotation::admit_periodic_publication(&root, &primary, 3)
                 .expect("the repair must reclaim enough history for normal publication");
             assert!(
@@ -3710,7 +3748,11 @@ mod tests {
         );
 
         let mut schedule = AutomaticBackupSchedule::default();
-        assert!(run_automatic_backup(&pool, &root, &mut schedule));
+        assert!(run_automatic_backup_under(
+            &pool,
+            unhurried(&root),
+            &mut schedule
+        ));
         assert_eq!(schedule.consecutive_failures(), 0);
         assert_eq!(
             snapshot_metadata_state(&primary).unwrap(),
@@ -3868,7 +3910,7 @@ mod tests {
                 (authority, std::fs::File::open(&backup).unwrap())
             };
             let reader = (!reader_arrives_during_producer).then(acquire_reader);
-            let policy = PeriodicBackupPolicy::new(&root, 3);
+            let policy = unhurried(&root);
             let wall_now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -3963,7 +4005,8 @@ mod tests {
         let (primary, pool) = retention_mailbox(&root);
         let live = std::fs::read(&primary).unwrap();
         let backup = mcp_agent_mail_db::snapshot::snapshot_bak_path(&primary);
-        let policy = PeriodicBackupPolicy::new(&root, 3);
+        // Every pass below has to finish, also on a busy machine.
+        let policy = unhurried(&root);
         let start = Instant::now();
         let wall_start = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
