@@ -2062,6 +2062,43 @@ mod tests {
         ahead(root.join("missing")).join().unwrap();
     }
 
+    /// The first message after a start may give up before the walk is through.
+    /// If the next one had to start over, none would ever finish on a large
+    /// archive.
+    #[cfg(unix)]
+    #[test]
+    fn a_walk_that_ends_early_leaves_what_it_has_read() {
+        let reads = || MESSAGE_FILE_READS.with(std::cell::Cell::take);
+        let dir = tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let root = canonical.as_path();
+        for id in 1..=5 {
+            write_canonical_message(root, "a", "2026", "12", &format!("{id}.md"), id);
+        }
+        std::thread::sleep(std::time::Duration::from_micros(
+            UNSETTLED_FILE_US.unsigned_abs() + 100_000,
+        ));
+
+        reads();
+        let mut opened = 0;
+        let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            scan_startup_archive_with_hook(root, &mut |path, phase| {
+                if phase == descriptor_scan::Phase::Opened
+                    && path.extension().is_some_and(|e| e == "md")
+                {
+                    opened += 1;
+                    assert!(opened < 4, "the walk ends at the fourth file");
+                }
+            })
+        }));
+        assert!(ended.is_err());
+        assert_eq!(reads(), 3);
+
+        // The next walk still visits every file and answers for all of them.
+        assert_eq!(max_message_id_in_archive(root).unwrap(), Some(5));
+        assert_eq!(reads(), 2, "only the files the first walk did not reach");
+    }
+
     #[cfg(unix)]
     #[test]
     fn startup_archive_keeps_reconstruction_cap_separate_from_allocator_authority() {
