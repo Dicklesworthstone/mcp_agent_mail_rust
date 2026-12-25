@@ -7,6 +7,37 @@ projects, 12,236 agents, and 203,498 messages, under a two-core CPU quota and a
 4 GiB memory limit. Those measurements are the reporter's baseline, not timings
 from the synthetic fixtures introduced here.
 
+## Measured, December 2026
+
+One mailbox with the reporter's counts (242 projects, 12,236 agents, 203,498
+messages), served by the release build of v0.3.41 and by this tree, each started
+three times on its own copy. The server had two CPUs and 4 GiB; the machine has 16
+cores and other work was running (load 17 to 26 while this tree ran). Message
+texts are made up.
+Both programs are static musl builds, which is what `install.sh` installs on
+x86-64 Linux.
+
+| | v0.3.41, two copies | this tree |
+|---|---|---|
+| First start: healthy after | 270 / 320 s | 74 s |
+| Restart, files not in memory | 252 / 250 s | 32 s |
+| Restart, files in memory | 252 / 288 s | 26 s |
+| Failed sends, 20 after each start | 0, 0, 1 / 1, 13, 1 | 0, 0, 0 |
+| Send, median after each start | 0.37 to 0.49 s, once 30 s (timed out) | 0.02 to 0.04 s |
+| Peak memory, three starts | 1,395, 841, 827 / 1,241, 1,573, 815 MiB | 2,230, 1,266, 995 MiB |
+| `/mail/api/unified-inbox`, p95 of 20 | 0.11 to 0.19 s | 0.07 to 0.14 s |
+| Search, p95 of 20 | 0.03 to 0.08 s | 0.05 to 0.12 s |
+
+Four further restarts of this tree took 26 to 29 s. The first start needs more memory
+than v0.3.41 did and stays below the 4 GiB limit; search is a little slower.
+
+The two versions ran on different days (December 23 and 24), not side by side. SHA-256 of
+the programs: v0.3.41 `96205fd82b59d8d2dc283b51d911e5de99742cb6130bcb7810cda85c8531dea2`,
+this tree `ea573c7253d55d2cd457d343de160327615f0b9c124cbd7348099b078036d8f6`.
+
+Not met: a restart in under 15 seconds. Two full integrity checks of the database, one by
+each engine, take up to 16 of the 26 seconds, and a start still insists on both.
+
 ## Evidence status
 
 **November 11 follow-through:** source packet `540db95c` plus ten overlays

@@ -174,9 +174,10 @@ instead of killing the existing server. If you expect auth to be enabled, drop
 
 For a slow headless start (`--no-tui`), use `LOG_LEVEL=info` in the launching
 environment. Look for `startup_phase_started` and `startup_phase_finished`.
-The `phase` field identifies listener detection,
+The `phase` field identifies the database self-check, listener detection,
 backup rotation, individual probes and archive preflight; `duration_us` records
-elapsed work. A finish event means the call returned; use the probe report to
+elapsed work. On a large mailbox `database-self-check` takes longest: it checks
+a private copy before anything opens the live database. A finish event means the call returned; use the probe report to
 determine success. A start with no finish identifies an interrupted or still
 running phase. Work deferred during listener handoff has no phase events.
 
