@@ -105,6 +105,17 @@ where
     unreachable!()
 }
 
+/// Whether an operation of the endurance test worked. A failure counts against
+/// its error limit; without the reason in the log nobody could tell the cause.
+fn succeeded<T, E: std::fmt::Debug>(operation: &str, outcome: Outcome<T, E>) -> bool {
+    let outcome = outcome.map(|_| ());
+    let ok = matches!(outcome, Outcome::Ok(()));
+    if !ok {
+        eprintln!("  {operation} failed: {outcome:?}");
+    }
+    ok
+}
+
 fn unique_human_key(prefix: &str) -> String {
     let suffix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3311,7 +3322,7 @@ fn stress_sustained_100_agents_60s() {
                                         .await
                                     }
                                 });
-                                matches!(result, Outcome::Ok(_))
+                                succeeded("inbox", result)
                             }
                             13..=15 => {
                                 // 15% search
@@ -3332,7 +3343,7 @@ fn stress_sustained_100_agents_60s() {
                                             .await
                                     }
                                 });
-                                matches!(result, Outcome::Ok(_))
+                                succeeded("search", result)
                             }
                             16..=17 => {
                                 // 10% file reservation
@@ -3354,7 +3365,7 @@ fn stress_sustained_100_agents_60s() {
                                         .await
                                     }
                                 });
-                                matches!(result, Outcome::Ok(_))
+                                succeeded("reservation", result)
                             }
                             18 => {
                                 // 5% agent profile update (archive only)
@@ -3365,6 +3376,7 @@ fn stress_sustained_100_agents_60s() {
                                     "op": op_counter,
                                 });
                                 write_agent_profile_with_config(&archive, &config, &agent_json)
+                                    .inspect_err(|error| eprintln!("  profile failed: {error:?}"))
                                     .is_ok()
                             }
                             _ => {
@@ -3378,24 +3390,25 @@ fn stress_sustained_100_agents_60s() {
                                         .await
                                     }
                                 });
-                                if let Outcome::Ok(rows) = inbox {
-                                    if let Some(row) = rows.first() {
-                                        let ack = block_on(|cx| {
-                                            let pool = pool.clone();
-                                            let mid = row.message.id.expect("inbox msg id");
-                                            async move {
-                                                queries::acknowledge_message(
-                                                    &cx, &pool, *agent_id, mid,
-                                                )
-                                                .await
-                                            }
-                                        });
-                                        matches!(ack, Outcome::Ok(_))
-                                    } else {
-                                        true // no messages to ack, not an error
+                                match inbox {
+                                    Outcome::Ok(rows) => {
+                                        if let Some(row) = rows.first() {
+                                            let ack = block_on(|cx| {
+                                                let pool = pool.clone();
+                                                let mid = row.message.id.expect("inbox msg id");
+                                                async move {
+                                                    queries::acknowledge_message(
+                                                        &cx, &pool, *agent_id, mid,
+                                                    )
+                                                    .await
+                                                }
+                                            });
+                                            succeeded("acknowledgement", ack)
+                                        } else {
+                                            true // no messages to ack, not an error
+                                        }
                                     }
-                                } else {
-                                    false
+                                    failed => succeeded("inbox to acknowledge", failed),
                                 }
                             }
                         };
