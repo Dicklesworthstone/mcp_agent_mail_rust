@@ -134,13 +134,18 @@ fn snapshot_slugs(conn: &Conn) -> ShareResult<HashSet<String>> {
 }
 
 /// Up to 500 messages with attachments, in the order of their ids.
+///
+/// The id stands in the text as a number: beside other conditions the engine
+/// walks to a bound one from the first row.
 fn messages_with_attachments(conn: &Conn, after_id: i64) -> ShareResult<Vec<sqlmodel_core::Row>> {
     conn.query_sync(
-        "SELECT id, attachments \
-         FROM messages \
-         WHERE attachments != '[]' AND attachments != '' AND id > ? \
-         ORDER BY id ASC LIMIT 500",
-        &[SqlValue::BigInt(after_id)],
+        &format!(
+            "SELECT id, attachments \
+             FROM messages \
+             WHERE attachments != '[]' AND attachments != '' AND id > {after_id} \
+             ORDER BY id ASC LIMIT 500"
+        ),
+        &[],
     )
     .map_err(|e| ShareError::Sqlite {
         message: format!("SELECT messages failed: {e}"),

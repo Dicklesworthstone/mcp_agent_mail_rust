@@ -339,6 +339,31 @@ struct Scan<'a> {
     slot: usize,
 }
 
+impl Scan<'_> {
+    /// The page that follows row `after`, and the values it binds.
+    ///
+    /// The cursor stands in the text as a number. Beside a filter the engine
+    /// jumps only to a number it can read there. It walks to a bound one from
+    /// the first row, which makes every page slower than the page before it.
+    /// Negative keys, which only a damaged or foreign mailbox has, stay bound.
+    fn page(&self, after: Option<i64>) -> (String, Vec<Value>) {
+        let mut params = self.params.to_vec();
+        let continuation = match after {
+            None => String::new(),
+            Some(id) if id >= 0 => format!(" AND {} > {id}", self.key),
+            Some(id) => {
+                params.push(Value::BigInt(id));
+                format!(" AND {} > ?", self.key)
+            }
+        };
+        let sql = format!(
+            "{} WHERE ({}){continuation} ORDER BY {} LIMIT {OVERVIEW_PAGE_ROWS}",
+            self.select, self.predicate, self.key,
+        );
+        (sql, params)
+    }
+}
+
 fn scan_pages<F>(
     conn: &impl SyncQuery,
     work: &mut ScanWork,
@@ -350,17 +375,7 @@ where
 {
     let mut after = None;
     loop {
-        let mut params = scan.params.to_vec();
-        let continuation = if let Some(id) = after {
-            params.push(Value::BigInt(id));
-            format!(" AND {} > ?", scan.key)
-        } else {
-            String::new()
-        };
-        let sql = format!(
-            "{} WHERE ({}){continuation} ORDER BY {} LIMIT {OVERVIEW_PAGE_ROWS}",
-            scan.select, scan.predicate, scan.key,
-        );
+        let (sql, params) = scan.page(after);
         let rows = bounded_query(conn, &sql, &params, work)?;
         work.rows[scan.slot] += rows.len();
         // Reject an invalid/non-progressing cursor instead of looping forever
@@ -611,7 +626,9 @@ fn lookup_ids(
         ));
     }
     let placeholders = vec!["?"; ids.len()].join(",");
-    let sql = format!("{select} WHERE {key} IN ({placeholders}) LIMIT {OVERVIEW_PAGE_ROWS}");
+    // No LIMIT: with one, the engine reads the whole table for an `IN` list
+    // instead of seeking each key. `bounded_query` checks the row count.
+    let sql = format!("{select} WHERE {key} IN ({placeholders})");
     let mut params = leading_params.to_vec();
     params.extend(ids.iter().copied().map(Value::BigInt));
     bounded_query(conn, &sql, &params, work)
@@ -1111,6 +1128,48 @@ mod inventory_tests {
         let mut ids: Vec<_> = projects.into_keys().collect();
         ids.sort_unstable();
         (ids, work)
+    }
+
+    #[test]
+    fn a_later_page_jumps_to_its_cursor_and_no_row_is_missed() {
+        let (_dir, conn) = fixture();
+        execute(&conn, "BEGIN");
+        for id in -300..=600 {
+            let importance = if id % 3 == 0 { "low" } else { "high" };
+            execute(
+                &conn,
+                &format!("INSERT INTO messages VALUES ({id}, 1, '{importance}', 1, 0)"),
+            );
+        }
+        execute(&conn, "COMMIT");
+        let high = [Value::Text("high".to_string())];
+        let scan = || Scan {
+            select: MESSAGE_INVENTORY_SQL,
+            predicate: "importance = ?",
+            key: "id",
+            params: &high,
+            slot: 2,
+        };
+        let mut seen = Vec::new();
+        scan_pages(&conn, &mut ScanWork::default(), scan(), |rows, _| {
+            for row in rows {
+                seen.push(integer(row, "id")?);
+            }
+            Ok(())
+        })
+        .expect("filtered pages");
+        let expected: Vec<i64> = (-300..=600).filter(|id| id % 3 != 0).collect();
+        assert_eq!(seen, expected);
+
+        let (sql, params) = scan().page(Some(256));
+        let program: Vec<String> = conn
+            .query_sync(&format!("EXPLAIN {sql}"), &params)
+            .expect("program of a later page")
+            .iter()
+            .map(|row| row.get_as::<String>(1).expect("opcode"))
+            .collect();
+        assert!(program.iter().any(|op| op == "SeekGT"), "{program:?}");
+        assert!(!program.iter().any(|op| op == "Rewind"), "{program:?}");
     }
 
     #[test]

@@ -664,6 +664,18 @@ fn select_ids(
     Ok(selected)
 }
 
+/// The newest messages of a range of ids, for one bound settlement time.
+///
+/// The range stands in the text as numbers. Beside the time the engine walks
+/// to a bound row number from the end of the table: with 50,000 newer messages
+/// that took a tenth of a second for every page of old history.
+fn settled_ids_sql(after: i64, ceiling: i64) -> String {
+    format!(
+        "SELECT id FROM messages WHERE id > {after} AND id <= {ceiling} \
+         AND created_ts <= ? ORDER BY id DESC LIMIT {IDS_PER_LANE}"
+    )
+}
+
 fn select_ids_from_connection(
     conn: &mcp_agent_mail_db::DbConn,
     cursor: &mut ReconcileCursor,
@@ -778,16 +790,12 @@ fn select_ids_from_connection(
     };
     tail.sort_unstable();
     let history = query(
-            "SELECT id FROM messages WHERE id > 0 AND id <= ? AND created_ts <= ? ORDER BY id DESC LIMIT ?",
-            &[
-                cursor.backfill_ceiling.unwrap_or(max_id).into(),
-                cutoff.into(),
-                IDS_PER_LANE.into(),
-            ],
-        )?
-        .into_iter()
-        .map(|row| row.get_named::<i64>("id").map_err(source_error))
-        .collect::<Result<Vec<_>, _>>()?;
+        &settled_ids_sql(0, cursor.backfill_ceiling.unwrap_or(max_id)),
+        &[cutoff.into()],
+    )?
+    .into_iter()
+    .map(|row| row.get_named::<i64>("id").map_err(source_error))
+    .collect::<Result<Vec<_>, _>>()?;
     if history.is_empty() {
         cursor.backfill_ceiling = None;
         // The descending round is finite even while new IDs keep arriving.
@@ -796,13 +804,8 @@ fn select_ids_from_connection(
     }
     let startup = if let Some(range) = &cursor.startup_tail {
         query(
-            "SELECT id FROM messages WHERE id > ? AND id <= ? AND created_ts <= ? ORDER BY id DESC LIMIT ?",
-            &[
-                range.after.into(),
-                range.ceiling.into(),
-                cursor.settled_before_us.into(),
-                IDS_PER_LANE.into(),
-            ],
+            &settled_ids_sql(range.after, range.ceiling),
+            &[cursor.settled_before_us.into()],
         )?
         .into_iter()
         .map(|row| row.get_named::<i64>("id").map_err(source_error))
@@ -2917,6 +2920,46 @@ mod tests {
     }
 
     #[test]
+    fn a_page_of_old_history_jumps_to_its_ceiling() {
+        let conn = mcp_agent_mail_db::DbConn::open_memory().unwrap();
+        conn.execute_raw("CREATE TABLE messages (id INTEGER PRIMARY KEY, created_ts INTEGER)")
+            .unwrap();
+        // Every tenth message is younger than the settlement time.
+        for id in 1..=100_i64 {
+            let created_ts = if id % 10 == 0 { 9_000 } else { 1_000 };
+            conn.execute_sync(
+                "INSERT INTO messages VALUES (?, ?)",
+                &[id.into(), created_ts.into()],
+            )
+            .unwrap();
+        }
+        let settled = [5_000_i64.into()];
+        for (after, ceiling) in [(0, 100), (0, 40), (30, 40), (0, 7), (50, 50), (0, 0)] {
+            let sql = settled_ids_sql(after, ceiling);
+            let ids: Vec<i64> = conn
+                .query_sync(&sql, &settled)
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("id").unwrap())
+                .collect();
+            let expected: Vec<i64> = (after + 1..=ceiling)
+                .rev()
+                .filter(|id| id % 10 != 0)
+                .take(usize::try_from(IDS_PER_LANE).unwrap())
+                .collect();
+            assert_eq!(ids, expected, "{after}..={ceiling}");
+        }
+        let program: Vec<String> = conn
+            .query_sync(&format!("EXPLAIN {}", settled_ids_sql(0, 40)), &settled)
+            .unwrap()
+            .iter()
+            .map(|row| row.get_as(1).unwrap())
+            .collect();
+        assert!(program.iter().any(|op| op == "SeekLE"), "{program:?}");
+        assert!(!program.iter().any(|op| op == "Last"), "{program:?}");
+    }
+
+    #[test]
     fn json_expansion_can_exceed_batch_limit_without_exceeding_sql_input_limit() {
         let subject = "\u{0001}".repeat(3 * 1024 * 1024);
         assert!(subject.len() < usize::try_from(MAX_DB_PAYLOAD_BYTES).unwrap());
@@ -4239,6 +4282,7 @@ mod tests {
     #[test]
     fn newest_page_retains_young_lower_id_without_blocking_history_repairs() {
         retention_fixture(20, |cx, pool, config| {
+            BATCH_TURN.set(Duration::MAX);
             let conn = outcome(block_on(pool.acquire(cx))).unwrap();
             conn.execute_raw("UPDATE messages SET created_ts = 2000000 WHERE id = 901")
                 .unwrap();

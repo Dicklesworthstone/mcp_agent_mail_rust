@@ -356,18 +356,21 @@ fn select_ids(
         }
         // History walks a bounded primary-key window, including active rows as
         // unchanged, so a sparse release history cannot force a full table scan.
+        // The window and the limit stand in the text as numbers: beside other
+        // conditions the engine walks to a bound row number from the first row.
         let rows = discovery_query(
             conn,
-            "SELECT fr.id FROM file_reservations fr WHERE fr.id > ? AND fr.id <= ? \
-         AND (? = 0 OR (fr.expires_ts > ? AND (fr.released_ts IS NOT NULL OR EXISTS \
-             (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id)))) \
-         ORDER BY fr.id LIMIT ?",
+            &format!(
+                "SELECT fr.id FROM file_reservations fr WHERE fr.id > {} AND fr.id <= {} \
+                 AND (? = 0 OR (fr.expires_ts > ? AND (fr.released_ts IS NOT NULL OR EXISTS \
+                 (SELECT 1 FROM file_reservation_releases rr WHERE rr.reservation_id = fr.id)))) \
+                 ORDER BY fr.id LIMIT {limit}",
+                selected.after,
+                selected.ceiling.unwrap_or(0),
+            ),
             &[
-                selected.after.into(),
-                selected.ceiling.unwrap_or(0).into(),
                 i64::from(unexpired_only).into(),
                 pool.mailbox_now_micros().map_err(source_error)?.into(),
-                limit.into(),
             ],
         )?;
         if rows.is_empty() {

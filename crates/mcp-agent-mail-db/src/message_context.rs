@@ -103,14 +103,15 @@ fn bound_error() -> DbError {
 ///
 /// One size per row, added up here: with bound values the engine answers a
 /// `COUNT(*)` or `SUM(...)` over a key and a second condition by reading the
-/// whole table (br-nk0bk).
+/// whole table (br-nk0bk). A LIMIT beside an `IN` list does the same, so it
+/// stands outside.
 fn preflight(
     conn: &impl SyncQuery,
     sql: &str,
     params: &[Value],
     bytes: &mut i64,
 ) -> Result<usize, DbError> {
-    let sql = format!("{sql} LIMIT {}", MAX_CONTEXT_ROWS + 1);
+    let sql = format!("SELECT bytes FROM ({sql}) LIMIT {}", MAX_CONTEXT_ROWS + 1);
     let rows = query(conn, &sql, params)?;
     if rows.len() > MAX_CONTEXT_ROWS {
         return Err(bound_error());
@@ -278,10 +279,12 @@ fn context_recipients(
             &params,
             bytes,
         )?;
+        // No LIMIT: with one, the engine reads every delivery in the mailbox
+        // for an `IN` list. The rows were counted just above.
         let rows = query(
             conn,
             &format!(
-                "SELECT message_id,agent_id,kind,ack_ts IS NOT NULL AS acked FROM message_recipients WHERE message_id IN ({marks}) LIMIT 10001"
+                "SELECT message_id,agent_id,kind,ack_ts IS NOT NULL AS acked FROM message_recipients WHERE message_id IN ({marks})"
             ),
             &params,
         )?;
