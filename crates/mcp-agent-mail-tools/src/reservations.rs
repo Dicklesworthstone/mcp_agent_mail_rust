@@ -9159,11 +9159,13 @@ mod tests {
                         Outcome::Err(error) => error,
                         other => panic!("competing writer must exhaust the release: {other:?}"),
                     };
+                    // The selection before it only reads, so the release
+                    // itself is the first to meet the held lock.
                     assert!(
                         matches!(
                             &error,
                             DbError::RetryBudgetExhausted {
-                                operation: "release_reservations_select",
+                                operation: "release_reservations_by_ids",
                                 attempts: 1,
                                 budget: 1,
                                 ..
