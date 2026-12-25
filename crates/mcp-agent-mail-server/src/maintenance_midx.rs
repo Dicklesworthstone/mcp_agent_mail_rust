@@ -696,7 +696,8 @@ mod tests {
                 .args(args.iter().copied())
                 .env("GIT_CONFIG_NOSYSTEM", "1")
                 .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .timeout(std::time::Duration::from_secs(5));
+                // Only the fixture's own commands: a slow disk is no fault.
+                .timeout(std::time::Duration::from_secs(30));
             if let Some(input) = input {
                 command = command.stdin(input.into_bytes());
             }
