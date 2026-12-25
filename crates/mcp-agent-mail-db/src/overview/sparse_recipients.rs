@@ -1,20 +1,19 @@
 //! Count unread mail and read-but-unacknowledged mail from disjoint candidates.
 //!
-//! Most read, non-ack-required mail keeps ack_ts NULL forever. Treating that
-//! NULL as actionable materializes historical recipients and repeatedly fetches
-//! their messages. The indexed path below never fetches those recipient rows.
-//! Its GROUP BY is over one table and at most one page of message IDs, not a
-//! mailbox-wide recipient/message join. Older read-only schemas keep the
-//! original bounded scanner instead of creating indexes during an observation.
+//! Read mail that never asked for an acknowledgement keeps `ack_ts` NULL
+//! forever. Treating that NULL as open work reads nearly every recipient of an
+//! old mailbox. The route below reads the unread recipients, then starts from
+//! the messages that ask and looks up only their recipients.
 
 use std::collections::HashMap;
 
-use sqlmodel_core::{Row, Value};
+use sqlmodel_core::Value;
 
 use super::{
-    ACK_OVERDUE_THRESHOLD_US, MESSAGES_SQL, OVERVIEW_PAGE_ROWS, OverviewProject, RECIPIENT_FILTER,
-    RECIPIENTS_SQL, Scan, ScanWork, bounded_query, full_index_with_prefix, integer, lookup_ids,
-    micros_ago, project, quoted_identifier, scan_pages,
+    ACK_OVERDUE_THRESHOLD_US, OVERVIEW_PAGE_ROWS, OverviewProject, RECIPIENT_FILTER,
+    RECIPIENT_LOOKUP_MESSAGES, RECIPIENTS_SQL, Scan, ScanWork, bounded_query,
+    full_index_with_prefix, integer, lookup_messages, micros_ago, project, rows_of_messages,
+    scan_pages,
 };
 use crate::error::DbError;
 use crate::pool::SyncQuery;
@@ -22,33 +21,26 @@ use crate::pool::SyncQuery;
 const UNREAD_FILTER: &str = "read_ts IS NULL";
 const ACK_MESSAGES_SQL: &str = "SELECT id, project_id FROM messages";
 const ACK_MESSAGES_FILTER: &str = "ack_required = 1 AND created_ts < ?";
-const ACK_COUNTS_SQL: &str = "SELECT message_id, COUNT(*) AS pending_count FROM message_recipients";
-const ACK_PENDING_IDS_SQL: &str = "SELECT message_id FROM message_recipients";
-const ACK_PENDING_FILTER: &str = "ack_ts IS NULL AND message_id IS NOT NULL";
+const ACK_OPEN_SQL: &str = "SELECT message_id FROM message_recipients";
+const ACK_OPEN_FILTER: &str = "ack_ts IS NULL AND read_ts IS NOT NULL";
 
-/// Return false without modifying project counters when indexes are absent or
-/// a bounded sample is unread-heavy. Work includes the strategy sample, which
-/// the fallback intentionally rereads; this costs at most one page, not history.
-/// All probes and both counting passes share build_at's read snapshot.
+/// Return false without modifying project counters when recipients cannot be
+/// found by message or a bounded sample is unread-heavy. Work includes the
+/// strategy sample, which the fallback intentionally rereads; this costs at most
+/// one page, not history.
+/// All probes and both counting passes share `build_at`'s read snapshot.
 pub(super) fn try_collect(
     conn: &impl SyncQuery,
     now_us: i64,
     projects: &mut HashMap<i64, OverviewProject>,
     work: &mut ScanWork,
 ) -> Result<bool, DbError> {
-    let Some(message_index) = full_index_with_prefix(conn, "messages", &["ack_required", "id"])?
-    else {
+    if full_index_with_prefix(conn, "message_recipients", &["message_id"])?.is_none() {
         return Ok(false);
-    };
-    let Some(recipient_index) =
-        full_index_with_prefix(conn, "message_recipients", &["ack_ts", "message_id"])?
-    else {
-        return Ok(false);
-    };
+    }
     // Prefer the existing one-pass collector for unread-heavy traffic: it
     // already gets overdue metadata with the unread lookup. Do not decide by
-    // counting a whole table, or let an all-unread mailbox pay another full
-    // ack-index scan merely to discover that no read-but-unacked rows exist.
+    // counting a whole table.
     let sample = bounded_query(
         conn,
         &format!(
@@ -87,14 +79,7 @@ pub(super) fn try_collect(
                 .collect();
             ids.sort_unstable();
             ids.dedup();
-            let metadata = lookup_ids(
-                conn,
-                MESSAGES_SQL,
-                "id",
-                &[Value::BigInt(threshold)],
-                &ids,
-                work,
-            )?;
+            let metadata = lookup_messages(conn, threshold, &ids, work)?;
             work.message_lookup_rows += metadata.len();
             let mut messages = HashMap::with_capacity(metadata.len());
             for row in metadata {
@@ -128,182 +113,65 @@ pub(super) fn try_collect(
             Ok(())
         },
     )?;
-
-    collect_read_ack_counts(
-        conn,
-        threshold,
-        &message_index,
-        &recipient_index,
-        projects,
-        work,
-    )?;
+    collect_read_ack_counts(conn, threshold, projects, work)?;
     Ok(true)
 }
 
-/// Seek a covering (ack_ts, message_id) index rather than walking settled mail.
-/// Do NOT filter read_ts here: that would require visiting recipient payloads
-/// and could scan arbitrarily large unread fanout just to find the next key.
-/// Unread, non-ack-required and dangling recipients are safe false positives;
-/// the normal message predicate and grouped count still decide what counts.
-fn next_unacked_id(
-    conn: &impl SyncQuery,
-    recipient_index: &str,
-    after: Option<i64>,
-    work: &mut ScanWork,
-) -> Result<Option<i64>, DbError> {
-    let (continuation, params) = after.map_or_else(
-        || ("", Vec::new()),
-        |id| (" AND message_id > ?", vec![Value::BigInt(id)]),
-    );
-    let sql = format!(
-        "{ACK_PENDING_IDS_SQL} INDEXED BY {} WHERE {ACK_PENDING_FILTER}\
-         {continuation} ORDER BY message_id LIMIT 1",
-        quoted_identifier(recipient_index),
-    );
-    let rows = bounded_query(conn, &sql, &params, work)?;
-    if rows.len() > 1 {
-        return Err(DbError::Internal(
-            "overview acknowledgement seek exceeded one row".to_string(),
-        ));
-    }
-    let Some(row) = rows.first() else {
-        return Ok(None);
-    };
-    let id = integer(row, "message_id")?;
-    if after.is_some_and(|previous| id <= previous) {
-        return Err(DbError::Internal(
-            "overview acknowledgement seek did not advance".to_string(),
-        ));
-    }
-    Ok(Some(id))
-}
-
-/// Skip settled prefixes, suffixes and gaps without sampling away obligations.
-/// The caller verified both indexes and holds one read snapshot for all phases.
-/// Seek initially and once per streak of full pages with no read-ack groups.
-/// Repeated non-ack decoys must not add a query to every historical page;
-/// another nonempty count page re-arms the lookahead. Dense pending pages keep
-/// the previous two-query batching plan. No seek uses id + 1, so i64::MIN/MAX
-/// and an obligation exactly at the seek key are safe.
+/// Add the recipients who read a message and still owe its acknowledgement.
+///
+/// The walk follows the message ids. The index on `ack_required` offers the same
+/// pages, but the engine reads it from the first entry again for every page:
+/// 130 to 250 ms against 2 ms at 200,000 messages (br-6eppj). Unread recipients
+/// were counted in the first pass, so they are left out here.
 fn collect_read_ack_counts(
     conn: &impl SyncQuery,
     threshold: i64,
-    message_index: &str,
-    recipient_index: &str,
     projects: &mut HashMap<i64, OverviewProject>,
     work: &mut ScanWork,
 ) -> Result<(), DbError> {
-    let Some(mut lower) = next_unacked_id(conn, recipient_index, None, work)? else {
-        return Ok(());
-    };
-    let mut inclusive = true;
-    let mut seek_empty = true;
-    loop {
-        let comparison = if inclusive { ">=" } else { ">" };
-        let sql = format!(
-            "{ACK_MESSAGES_SQL} INDEXED BY {} WHERE ({ACK_MESSAGES_FILTER}) \
-             AND id {comparison} ? ORDER BY id LIMIT {OVERVIEW_PAGE_ROWS}",
-            quoted_identifier(message_index),
-        );
-        let rows = bounded_query(
-            conn,
-            &sql,
-            &[Value::BigInt(threshold), Value::BigInt(lower)],
-            work,
-        )?;
-        work.ack_message_rows += rows.len();
-        let mut last = None;
-        for row in &rows {
-            let id = integer(row, "id")?;
-            if id < lower
-                || (!inclusive && id == lower)
-                || last.is_some_and(|previous| id <= previous)
-            {
-                return Err(DbError::Internal(
-                    "overview acknowledgement message cursor did not advance".to_string(),
-                ));
+    scan_pages(
+        conn,
+        work,
+        Scan {
+            select: ACK_MESSAGES_SQL,
+            predicate: ACK_MESSAGES_FILTER,
+            key: "id",
+            params: &[Value::BigInt(threshold)],
+            slot: 5,
+        },
+        |messages, work| {
+            let mut ids = Vec::with_capacity(messages.len());
+            let mut message_projects = HashMap::with_capacity(messages.len());
+            for row in messages {
+                let id = integer(row, "id")?;
+                ids.push(id);
+                message_projects.insert(id, integer(row, "project_id")?);
             }
-            last = Some(id);
-        }
-        let Some(last) = last else {
-            return Ok(());
-        };
-        let had_counts = count_read_ack_page(conn, recipient_index, &rows, projects, work)?;
-        if rows.len() < OVERVIEW_PAGE_ROWS {
-            return Ok(());
-        }
-        if !had_counts && seek_empty {
-            seek_empty = false;
-            // An empty result alone proves nothing about later messages.
-            // Advance only as far as the exact next unacknowledged index key.
-            let Some(next) = next_unacked_id(conn, recipient_index, Some(last), work)? else {
-                return Ok(());
-            };
-            lower = next;
-            inclusive = true;
-        } else {
-            lower = last;
-            inclusive = false;
-            if had_counts {
-                seek_empty = true;
+            work.peak_message_keys = work.peak_message_keys.max(message_projects.len());
+            for ids in ids.chunks(RECIPIENT_LOOKUP_MESSAGES) {
+                let open = rows_of_messages(conn, ACK_OPEN_SQL, ACK_OPEN_FILTER, ids, work)?;
+                work.ack_open_rows += open.len();
+                for row in open {
+                    let Some(&project_id) = message_projects.get(&integer(&row, "message_id")?)
+                    else {
+                        return Err(DbError::Internal(
+                            "overview received a recipient of another message".to_string(),
+                        ));
+                    };
+                    project(projects, project_id, work.bounds)?.ack_overdue += 1;
+                }
             }
-        }
-    }
-}
-
-fn count_read_ack_page(
-    conn: &impl SyncQuery,
-    recipient_index: &str,
-    rows: &[Row],
-    projects: &mut HashMap<i64, OverviewProject>,
-    work: &mut ScanWork,
-) -> Result<bool, DbError> {
-    let mut message_projects = HashMap::with_capacity(rows.len());
-    let mut params = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id = integer(row, "id")?;
-        message_projects.insert(id, integer(row, "project_id")?);
-        params.push(Value::BigInt(id));
-    }
-    work.peak_message_keys = work.peak_message_keys.max(message_projects.len());
-    let placeholders = vec!["?"; params.len()].join(",");
-    // Same grouped lookup as before the seek optimization: the index key
-    // does not decide visibility or multiplicity. Exclude unread recipients
-    // already counted in the first pass. Do not LIMIT away unexpected groups.
-    let sql = format!(
-        "{ACK_COUNTS_SQL} INDEXED BY {} \
-         WHERE ack_ts IS NULL AND read_ts IS NOT NULL \
-         AND message_id IN ({placeholders}) GROUP BY message_id",
-        quoted_identifier(recipient_index),
-    );
-    let counts = bounded_query(conn, &sql, &params, work)?;
-    let had_counts = !counts.is_empty();
-    work.ack_count_rows += counts.len();
-    for row in counts {
-        let id = integer(&row, "message_id")?;
-        let project_id = message_projects.remove(&id).ok_or_else(|| {
-            DbError::Internal(
-                "overview acknowledgement group was duplicate or unrequested".to_string(),
-            )
-        })?;
-        let count = usize::try_from(integer(&row, "pending_count")?).map_err(|_| {
-            DbError::Internal(
-                "overview acknowledgement count was negative or overflowed".to_string(),
-            )
-        })?;
-        let counts = project(projects, project_id, work.bounds)?;
-        counts.ack_overdue = counts.ack_overdue.checked_add(count).ok_or_else(|| {
-            DbError::Internal("overview acknowledgement total overflowed".to_string())
-        })?;
-    }
-    Ok(had_counts)
+            Ok(())
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::time::Instant;
 
-    use super::super::{build_at, collect_recipients_scan};
+    use super::super::{build_at, collect_recipients_scan, rows_of_messages_sql};
     use super::*;
     use crate::DbConn;
 
@@ -322,7 +190,9 @@ mod tests {
             "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL)",
             "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, importance TEXT, ack_required INTEGER, created_ts INTEGER)",
             "CREATE INDEX inventory ON messages(project_id)",
+            "CREATE INDEX ack_messages ON messages(ack_required, id)",
             "CREATE TABLE message_recipients (message_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id))",
+            "CREATE INDEX ack_recipients ON message_recipients(ack_ts, message_id)",
             "CREATE TABLE file_reservations (id INTEGER PRIMARY KEY, project_id INTEGER, expires_ts INTEGER)",
             "INSERT INTO projects VALUES (1, 'alpha'), (2, 'empty')",
         ] {
@@ -331,29 +201,56 @@ mod tests {
         (dir, conn)
     }
 
-    fn indexes(conn: &DbConn) {
-        execute(
-            conn,
-            "CREATE INDEX ack_messages ON messages(ack_required, id)",
-        );
-        execute(
-            conn,
-            "CREATE INDEX ack_recipients ON message_recipients(ack_ts, message_id)",
-        );
+    /// Unread, urgent and overdue numbers of each project that has any.
+    fn open_mail(projects: &HashMap<i64, OverviewProject>) -> BTreeMap<i64, (usize, usize, usize)> {
+        projects
+            .iter()
+            .map(|(id, row)| (*id, (row.unread, row.urgent, row.ack_overdue)))
+            .filter(|(_, counts)| *counts != (0, 0, 0))
+            .collect()
     }
 
-    fn json(rows: &[OverviewProject]) -> serde_json::Value {
-        serde_json::to_value(rows).expect("serialize overview")
-    }
-
-    fn compare_before_and_after_indexes(conn: &DbConn) -> (ScanWork, ScanWork) {
-        let (expected, old) = build_at(conn, NOW).expect("original scanner");
-        indexes(conn);
-        let (actual, new) = build_at(conn, NOW).expect("indexed counters");
-        assert_eq!(json(&actual), json(&expected));
+    /// Both routes must give the same numbers. Returns the work of the scan,
+    /// then that of the route under test.
+    fn compare_with_scan(conn: &DbConn) -> (ScanWork, ScanWork) {
+        let (mut expected, mut old) = (HashMap::new(), ScanWork::default());
+        collect_recipients_scan(conn, NOW, &mut expected, &mut old).expect("scan");
+        let (mut actual, mut new) = (HashMap::new(), ScanWork::default());
+        assert!(try_collect(conn, NOW, &mut actual, &mut new).expect("sparse route"));
+        assert_eq!(open_mail(&actual), open_mail(&expected));
         assert!(new.peak_query_rows <= OVERVIEW_PAGE_ROWS);
         assert!(new.peak_message_keys <= OVERVIEW_PAGE_ROWS);
         (old, new)
+    }
+
+    /// Runs the acknowledgement pass alone. One join, which shares no code with
+    /// it, says what it must find.
+    fn read_ack_counts(conn: &DbConn) -> (BTreeMap<i64, usize>, ScanWork) {
+        let threshold = micros_ago(NOW, ACK_OVERDUE_THRESHOLD_US);
+        let (mut projects, mut work) = (HashMap::new(), ScanWork::default());
+        collect_read_ack_counts(conn, threshold, &mut projects, &mut work)
+            .expect("acknowledgement pass");
+        let counts: BTreeMap<_, _> = projects
+            .into_iter()
+            .map(|(id, row)| (id, row.ack_overdue))
+            .collect();
+        let expected: BTreeMap<_, _> = conn
+            .query_sync(
+                "SELECT m.project_id AS project_id, COUNT(*) AS open \
+                 FROM message_recipients r JOIN messages m ON m.id = r.message_id \
+                 WHERE r.read_ts IS NOT NULL AND r.ack_ts IS NULL \
+                 AND m.ack_required = 1 AND m.created_ts < ? GROUP BY m.project_id",
+                &[Value::BigInt(threshold)],
+            )
+            .expect("reference join")
+            .iter()
+            .map(|row| {
+                let open = usize::try_from(integer(row, "open").unwrap()).unwrap();
+                (integer(row, "project_id").unwrap(), open)
+            })
+            .collect();
+        assert_eq!(counts, expected);
+        (counts, work)
     }
 
     fn seed_history(conn: &DbConn, size: usize) {
@@ -381,6 +278,12 @@ mod tests {
         execute(conn, "COMMIT");
     }
 
+    fn seed_settled_ack_history(conn: &DbConn, size: usize) {
+        seed_history(conn, size);
+        execute(conn, "UPDATE messages SET ack_required = 1");
+        execute(conn, "UPDATE message_recipients SET ack_ts = 0");
+    }
+
     #[test]
     fn read_non_ack_history_does_not_materialize_recipients_or_message_lookups() {
         for history in [OVERVIEW_PAGE_ROWS * 4 + 1, OVERVIEW_PAGE_ROWS * 16 + 1] {
@@ -394,12 +297,12 @@ mod tests {
                 &conn,
                 "INSERT INTO message_recipients VALUES (99999, 1, NULL, NULL), (99999, 2, 0, NULL)",
             );
-            let (old, new) = compare_before_and_after_indexes(&conn);
+            let (old, new) = compare_with_scan(&conn);
             assert_eq!(old.rows[3], history + 2);
             assert_eq!(new.rows[3], 1);
             assert_eq!(new.message_lookup_rows, 1);
-            assert_eq!(new.ack_message_rows, 1);
-            assert_eq!(new.ack_count_rows, 1);
+            assert_eq!(new.rows[5], 1);
+            assert_eq!(new.ack_open_rows, 1);
             assert!(new.queries < old.queries, "old={old:?} new={new:?}");
             let rows = build_at(&conn, NOW).unwrap().0;
             let orphan = rows
@@ -414,7 +317,7 @@ mod tests {
     }
 
     #[test]
-    fn read_acknowledgement_fanout_is_one_group_not_unbounded_recipient_rows() {
+    fn every_recipient_of_one_message_that_still_owes_an_answer_is_counted() {
         let (_dir, conn) = fixture();
         let fanout = OVERVIEW_PAGE_ROWS * 3 + 7;
         execute(&conn, "INSERT INTO messages VALUES (1, 1, 'high', 1, 0)");
@@ -426,11 +329,12 @@ mod tests {
             );
         }
         execute(&conn, "COMMIT");
-        let (_, new) = compare_before_and_after_indexes(&conn);
+        let (_, new) = compare_with_scan(&conn);
         assert_eq!(new.rows[3], 0);
         assert_eq!(new.message_lookup_rows, 0);
-        assert_eq!(new.ack_message_rows, 1);
-        assert_eq!(new.ack_count_rows, 1);
+        assert_eq!(new.rows[5], 1);
+        assert_eq!(new.ack_open_rows, fanout);
+        assert_eq!(new.peak_recipient_rows, fanout);
         let rows = build_at(&conn, NOW).unwrap().0;
         assert_eq!(rows[0].ack_overdue, fanout);
     }
@@ -459,8 +363,8 @@ mod tests {
             (5, 2, 0, NULL), (5, 3, 0, NULL), (5, 4, 0, NULL),
             (5, 5, 0, NULL), (5, 6, 0, NULL), (5, 7, 0, NULL)",
         );
-        let (_, work) = compare_before_and_after_indexes(&conn);
-        assert_eq!(work.ack_message_rows, 1);
+        let (_, work) = compare_with_scan(&conn);
+        assert_eq!(work.rows[5], 1);
         let rows = build_at(&conn, NOW).unwrap().0;
         let alpha = rows.iter().find(|row| row.slug == "alpha").unwrap();
         assert_eq!((alpha.unread, alpha.urgent, alpha.ack_overdue), (6, 3, 2));
@@ -493,23 +397,20 @@ mod tests {
                 );
             }
             execute(&conn, "COMMIT");
-            let (_, new) = compare_before_and_after_indexes(&conn);
-            assert_eq!(new.ack_message_rows, size);
-            assert_eq!(new.ack_count_rows, size);
+            let (_, new) = compare_with_scan(&conn);
+            assert_eq!(new.rows[5], size);
+            assert_eq!(new.ack_open_rows, size);
             assert_eq!(build_at(&conn, NOW).unwrap().0[0].ack_overdue, size);
         }
     }
 
     #[test]
-    fn fully_acknowledged_history_skips_the_ack_message_scan() {
+    fn fully_settled_mail_reads_no_message() {
         let (_dir, conn) = fixture();
-        seed_history(&conn, OVERVIEW_PAGE_ROWS * 3);
-        execute(&conn, "UPDATE messages SET ack_required = 1");
-        execute(&conn, "UPDATE message_recipients SET ack_ts = 0");
-        let (_, new) = compare_before_and_after_indexes(&conn);
-        assert_eq!(new.rows[3], 0);
-        assert_eq!(new.ack_message_rows, 0);
-        assert_eq!(new.ack_count_rows, 0);
+        seed_settled_ack_history(&conn, OVERVIEW_PAGE_ROWS * 3);
+        let (_, new) = compare_with_scan(&conn);
+        assert_eq!(new.rows, [0; 6]);
+        assert_eq!(new.ack_open_rows, 0);
         assert!(
             build_at(&conn, NOW)
                 .unwrap()
@@ -526,62 +427,45 @@ mod tests {
         seed_history(&conn, size);
         execute(&conn, "UPDATE messages SET ack_required = 1");
         execute(&conn, "UPDATE message_recipients SET read_ts = NULL");
-        let (_, new) = compare_before_and_after_indexes(&conn);
-        assert_eq!(new.rows[3], size);
-        assert_eq!(new.ack_message_rows, 0);
-        assert_eq!(new.ack_count_rows, 0);
-        let rows = build_at(&conn, NOW).unwrap().0;
+        let (mut projects, mut work) = (HashMap::new(), ScanWork::default());
+        assert!(!try_collect(&conn, NOW, &mut projects, &mut work).unwrap());
+        assert!(projects.is_empty());
+        let (rows, work) = build_at(&conn, NOW).unwrap();
+        assert_eq!(work.rows[3], size);
+        assert_eq!(work.rows[5], 0);
+        assert_eq!(work.ack_open_rows, 0);
         assert_eq!((rows[0].unread, rows[0].ack_overdue), (size, size));
     }
 
     #[test]
-    fn unsupported_index_shapes_leave_counters_untouched_and_keep_the_fallback() {
+    fn recipients_that_no_index_finds_by_message_keep_the_scan() {
         for ddl in [
-            "CREATE INDEX unsuitable ON messages(ack_required) WHERE ack_required = 1",
-            "CREATE INDEX unsuitable ON messages(id, ack_required)",
-            "CREATE INDEX unsuitable ON messages((ack_required + 0), id)",
-            "CREATE INDEX unsuitable ON messages(ack_required, created_ts, id)",
+            None,
+            Some("CREATE INDEX unsuitable ON message_recipients(message_id) WHERE message_id > 0"),
+            Some("CREATE INDEX unsuitable ON message_recipients(agent_id, message_id)"),
+            Some("CREATE INDEX unsuitable ON message_recipients((message_id + 0))"),
         ] {
             let (_dir, conn) = fixture();
-            execute(&conn, ddl);
+            execute(&conn, "DROP TABLE message_recipients");
             execute(
                 &conn,
-                "CREATE INDEX ack_recipients ON message_recipients(ack_ts,message_id)",
+                "CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, read_ts INTEGER, ack_ts INTEGER)",
             );
+            if let Some(ddl) = ddl {
+                execute(&conn, ddl);
+            }
             seed_history(&conn, 1);
-            let mut projects = HashMap::new();
-            let mut work = ScanWork::default();
+            let (mut projects, mut work) = (HashMap::new(), ScanWork::default());
             assert!(!try_collect(&conn, NOW, &mut projects, &mut work).unwrap());
             assert!(projects.is_empty());
             assert_eq!(work, ScanWork::default());
             assert_eq!(build_at(&conn, NOW).unwrap().1.rows[3], 1);
         }
-        let (_dir, conn) = fixture();
-        execute(
-            &conn,
-            "CREATE INDEX ack_messages ON messages(ack_required, id)",
-        );
-        execute(
-            &conn,
-            "CREATE INDEX wrong_order ON message_recipients(message_id, ack_ts)",
-        );
-        let mut projects = HashMap::new();
-        let mut work = ScanWork::default();
-        assert!(!try_collect(&conn, NOW, &mut projects, &mut work).unwrap());
-        assert_eq!(work, ScanWork::default());
     }
 
     #[test]
-    fn quoted_indexes_work_inside_a_read_only_caller_transaction() {
+    fn counts_work_inside_a_read_only_caller_transaction() {
         let (_dir, conn) = fixture();
-        execute(
-            &conn,
-            "CREATE INDEX \"ack\"\"messages\" ON messages(ack_required, id)",
-        );
-        execute(
-            &conn,
-            "CREATE INDEX \"ack\"\"recipients\" ON message_recipients(ack_ts,message_id)",
-        );
         execute(&conn, "INSERT INTO messages VALUES (1, 1, 'urgent', 1, 0)");
         execute(
             &conn,
@@ -589,16 +473,15 @@ mod tests {
         );
         execute(&conn, "PRAGMA query_only = ON");
         execute(&conn, "BEGIN");
-        let (rows, work) = build_at(&conn, NOW).expect("query-only indexed overview");
+        let (rows, work) = build_at(&conn, NOW).expect("query-only overview");
         assert_eq!(rows[0].ack_overdue, 1);
-        assert_eq!(work.ack_count_rows, 1);
+        assert_eq!(work.ack_open_rows, 1);
         execute(&conn, "ROLLBACK");
     }
 
     #[test]
-    fn indexed_counts_recompute_time_and_mutations_without_a_max_timestamp_shortcut() {
+    fn counts_recompute_time_and_mutations_without_a_max_timestamp_shortcut() {
         let (_dir, conn) = fixture();
-        indexes(&conn);
         let threshold = micros_ago(NOW, ACK_OVERDUE_THRESHOLD_US);
         execute(
             &conn,
@@ -625,149 +508,74 @@ mod tests {
         );
     }
 
-    // The incumbent acknowledgement page walk from 38c9d8a8. Keep its real
-    // native query plan beside the new path, not a wall-clock estimate or a
-    // source-text assertion. The grouped count helper is unchanged.
-    fn ack_phase(conn: &DbConn, seek: bool) -> (serde_json::Value, ScanWork) {
-        let mut projects = HashMap::new();
-        let mut work = ScanWork::default();
-        let threshold = micros_ago(NOW, ACK_OVERDUE_THRESHOLD_US);
-        if seek {
-            collect_read_ack_counts(
-                conn,
-                threshold,
-                "ack_messages",
-                "ack_recipients",
-                &mut projects,
-                &mut work,
-            )
-            .expect("seek acknowledgement phase");
-        } else {
-            scan_pages(
-                conn,
-                &mut work,
-                Scan {
-                    select: "SELECT id, project_id FROM messages INDEXED BY ack_messages",
-                    predicate: ACK_MESSAGES_FILTER,
-                    key: "id",
-                    params: &[Value::BigInt(threshold)],
-                    slot: 2,
-                },
-                |rows, work| {
-                    count_read_ack_page(conn, "ack_recipients", rows, &mut projects, work)?;
-                    Ok(())
-                },
-            )
-            .expect("incumbent acknowledgement phase");
-            work.ack_message_rows = work.rows[2];
-        }
-        (serde_json::to_value(projects).unwrap(), work)
-    }
-
-    fn seed_settled_ack_history(conn: &DbConn, size: usize) {
-        seed_history(conn, size);
-        execute(conn, "UPDATE messages SET ack_required = 1");
-        execute(conn, "UPDATE message_recipients SET ack_ts = 0");
-    }
-
     #[test]
-    fn settled_ack_prefix_is_skipped_even_with_pending_non_ack_mail() {
+    fn an_obligation_behind_a_long_settled_history_is_found() {
         for history in [OVERVIEW_PAGE_ROWS * 4 + 1, OVERVIEW_PAGE_ROWS * 16 + 1] {
             let (_dir, conn) = fixture();
             seed_settled_ack_history(&conn, history);
             execute(
                 &conn,
-                "INSERT INTO messages VALUES (99999, 77, 'high', 1, 0)",
+                "INSERT INTO messages VALUES (0, 1, 'normal', 0, 0), (99999, 77, 'high', 1, 0)",
             );
             execute(
                 &conn,
-                "INSERT INTO message_recipients VALUES (99999, 1, 0, NULL), (99999, 2, NULL, NULL)",
+                "INSERT INTO message_recipients VALUES (0, 1, 0, NULL), \
+                 (99999, 1, 0, NULL), (99999, 2, NULL, NULL)",
             );
-            // Fallback vs optimized *full* overview also covers the unread
-            // contribution. The sought ID is inclusive and its fanout is exact.
-            let (_, new) = compare_before_and_after_indexes(&conn);
-            assert_eq!(new.ack_message_rows, 1);
-            let (expected, old) = ack_phase(&conn, false);
-            let (actual, work) = ack_phase(&conn, true);
-            assert_eq!(actual, expected);
-            assert_eq!(actual["77"]["ack_overdue"], 1);
-            assert_eq!(old.ack_message_rows, history + 1);
-            assert_eq!(work.ack_message_rows, 1);
-            assert_eq!(work.queries, 3);
-            assert!(work.queries < old.queries);
+            compare_with_scan(&conn);
+            let (counts, work) = read_ack_counts(&conn);
+            assert_eq!(counts, BTreeMap::from([(77, 1)]));
+            let asking = history + 1;
+            assert_eq!(work.rows[5], asking);
+            assert_eq!(work.ack_open_rows, 1);
+            assert_eq!(
+                work.queries,
+                asking / OVERVIEW_PAGE_ROWS + 1 + asking.div_ceil(RECIPIENT_LOOKUP_MESSAGES)
+            );
             execute(
                 &conn,
                 "UPDATE messages SET ack_required = 0 WHERE id = 99999",
             );
-            let (actual, work) = ack_phase(&conn, true);
-            assert_eq!(actual, ack_phase(&conn, false).0);
-            assert_eq!(work.ack_message_rows, 0);
-            assert_eq!(work.queries, 2);
+            assert_eq!(read_ack_counts(&conn).0, BTreeMap::new());
         }
     }
 
     #[test]
-    fn non_ack_decoy_does_not_force_a_complete_settled_gap_walk() {
-        let (_dir, conn) = fixture();
-        seed_settled_ack_history(&conn, OVERVIEW_PAGE_ROWS * 16 + 1);
-        execute(
-            &conn,
-            "INSERT INTO messages VALUES (0, 1, 'normal', 0, 0), (99999, 77, 'high', 1, 0)",
-        );
-        execute(
-            &conn,
-            "INSERT INTO message_recipients VALUES (0, 1, 0, NULL), (99999, 1, 0, NULL)",
-        );
-        let (_, work) = compare_before_and_after_indexes(&conn);
-        assert_eq!(work.ack_message_rows, OVERVIEW_PAGE_ROWS + 1);
-        let (actual, work) = ack_phase(&conn, true);
-        assert_eq!(actual, ack_phase(&conn, false).0);
-        assert_eq!(actual["77"]["ack_overdue"], 1);
-        assert_eq!(work.queries, 6);
-        assert!(work.peak_query_rows <= OVERVIEW_PAGE_ROWS);
-    }
-
-    #[test]
-    fn dense_read_ack_pages_pay_one_initial_seek_not_one_per_page() {
+    fn open_mail_on_every_page_is_counted_with_few_rows_at_a_time() {
         let (_dir, conn) = fixture();
         let size = OVERVIEW_PAGE_ROWS * 3 + 7;
         seed_history(&conn, size);
         execute(&conn, "UPDATE messages SET ack_required = 1");
-        indexes(&conn);
-        let (expected, old) = ack_phase(&conn, false);
-        let (actual, work) = ack_phase(&conn, true);
-        assert_eq!(actual, expected);
-        assert_eq!(actual["1"]["ack_overdue"], size);
-        assert_eq!(work.ack_message_rows, size);
-        assert_eq!(work.queries, old.queries + 1);
+        let (counts, work) = read_ack_counts(&conn);
+        assert_eq!(counts, BTreeMap::from([(1, size)]));
+        assert_eq!(work.ack_open_rows, size);
+        assert_eq!(work.peak_recipient_rows, RECIPIENT_LOOKUP_MESSAGES);
     }
 
     #[test]
-    fn interleaved_non_ack_decoys_do_not_add_a_seek_to_every_empty_page() {
+    fn read_mail_that_never_asked_owes_nothing() {
         let (_dir, conn) = fixture();
-        seed_history(&conn, OVERVIEW_PAGE_ROWS * 8 + 2);
+        let size = OVERVIEW_PAGE_ROWS * 8 + 2;
+        seed_history(&conn, size);
         execute(&conn, "UPDATE messages SET ack_required = id % 2");
         execute(
             &conn,
             "UPDATE message_recipients SET ack_ts = CASE WHEN message_id % 2 = 1 THEN 0 ELSE NULL END",
         );
-        indexes(&conn);
-        let (expected, old) = ack_phase(&conn, false);
-        let (actual, work) = ack_phase(&conn, true);
-        assert_eq!(actual, expected);
-        assert_eq!(actual, serde_json::json!({}));
-        // Skipping the first settled key can also remove a partial page.
-        assert!(work.queries <= old.queries + 2);
+        let (counts, work) = read_ack_counts(&conn);
+        assert_eq!(counts, BTreeMap::new());
+        assert_eq!(work.rows[5], size / 2);
+        assert_eq!(work.ack_open_rows, 0);
     }
 
     #[test]
-    fn seek_keeps_signed_endpoints_and_unread_dangling_false_positives() {
+    fn unread_settled_and_dangling_recipients_owe_nothing_here() {
         let (_dir, conn) = fixture();
-        indexes(&conn);
         execute(
             &conn,
             &format!(
-                "INSERT INTO messages VALUES ({}, 1, 'high', 1, 0), ({}, 77, 'normal', 1, 0)",
+                "INSERT INTO messages VALUES ({}, 1, 'high', 1, 0), (5, 1, 'high', 1, 0), \
+                 ({}, 77, 'normal', 1, 0)",
                 i64::MIN,
                 i64::MAX
             ),
@@ -776,30 +584,59 @@ mod tests {
             &conn,
             &format!(
                 "INSERT INTO message_recipients VALUES ({}, 1, 0, NULL), \
-                 (-1, 1, NULL, NULL), (0, 1, 0, 0), ({}, 1, 0, NULL)",
+                 (-1, 1, 0, NULL), (5, 1, 0, 0), (5, 2, NULL, NULL), ({}, 1, 0, NULL)",
                 i64::MIN,
                 i64::MAX
             ),
         );
-        let mut work = ScanWork::default();
-        assert_eq!(
-            next_unacked_id(&conn, "ack_recipients", None, &mut work).unwrap(),
-            Some(i64::MIN)
-        );
-        assert_eq!(
-            next_unacked_id(&conn, "ack_recipients", Some(i64::MIN), &mut work).unwrap(),
-            Some(-1)
-        );
-        assert_eq!(
-            next_unacked_id(&conn, "ack_recipients", Some(-1), &mut work).unwrap(),
-            Some(i64::MAX)
-        );
-        assert_eq!(
-            next_unacked_id(&conn, "ack_recipients", Some(i64::MAX), &mut work).unwrap(),
-            None
-        );
-        assert_eq!(ack_phase(&conn, true).0, ack_phase(&conn, false).0);
-        assert!(next_unacked_id(&conn, "missing_index", None, &mut work).is_err());
+        assert_eq!(read_ack_counts(&conn).0, BTreeMap::from([(1, 1), (77, 1)]));
+        compare_with_scan(&conn);
+    }
+
+    /// The tables and indexes that a statement reads from their first entry.
+    fn walks(conn: &DbConn, sql: &str, params: &[Value]) -> Vec<String> {
+        let program = conn
+            .query_sync(&format!("EXPLAIN {sql}"), params)
+            .expect("program of the statement");
+        let mut stored = HashMap::new();
+        let mut walked = Vec::new();
+        for row in &program {
+            let cursor = row.get_as::<i64>(2).expect("cursor");
+            match row.get_as::<String>(1).expect("opcode").as_str() {
+                "OpenRead" => {
+                    stored.insert(cursor, row.get_as::<String>(5).expect("name"));
+                }
+                // The list of keys is a table of its own. Only stored ones count.
+                "Rewind" | "Last" => walked.extend(stored.get(&cursor).cloned()),
+                _ => {}
+            }
+        }
+        assert!(!stored.is_empty(), "{sql}: {program:?}");
+        walked
+    }
+
+    #[test]
+    fn later_pages_and_lookups_never_read_from_the_first_row() {
+        let (_dir, conn) = fixture();
+        seed_history(&conn, OVERVIEW_PAGE_ROWS * 2);
+        execute(&conn, "UPDATE messages SET ack_required = 1");
+        let threshold = [Value::BigInt(1)];
+        let (page, params) = Scan {
+            select: ACK_MESSAGES_SQL,
+            predicate: ACK_MESSAGES_FILTER,
+            key: "id",
+            params: &threshold,
+            slot: 5,
+        }
+        .page(Some(256));
+        assert_eq!(walks(&conn, &page, &params), Vec::<String>::new());
+        let ids = [Value::BigInt(3), Value::BigInt(300)];
+        let lookup = rows_of_messages_sql(ACK_OPEN_SQL, ACK_OPEN_FILTER, ids.len());
+        assert_eq!(walks(&conn, &lookup, &ids), Vec::<String>::new());
+        // Without this the two checks above could pass for any statement. When
+        // the engine seeks here too, counting in the statement is the better way.
+        let grouped = format!("{lookup} GROUP BY message_id");
+        assert_ne!(walks(&conn, &grouped, &ids), Vec::<String>::new());
     }
 
     #[test]
@@ -814,7 +651,6 @@ mod tests {
             &conn,
             "INSERT INTO message_recipients VALUES (99999, 1, 0, NULL)",
         );
-        indexes(&conn);
         assert!(
             build_at(&conn, NOW)
                 .unwrap()
@@ -850,9 +686,8 @@ mod tests {
     }
 
     #[test]
-    fn seek_and_count_share_the_native_wal_read_snapshot() {
+    fn pages_and_lookups_share_the_native_wal_read_snapshot() {
         let (dir, conn) = fixture();
-        indexes(&conn);
         execute(&conn, "PRAGMA journal_mode = WAL");
         execute(
             &conn,
@@ -865,11 +700,7 @@ mod tests {
         let writer =
             DbConn::open_file(dir.path().join("recipients.sqlite3").to_str().unwrap()).unwrap();
         execute(&conn, "SAVEPOINT held_overview");
-        let mut work = ScanWork::default();
-        assert_eq!(
-            next_unacked_id(&conn, "ack_recipients", None, &mut work).unwrap(),
-            Some(1)
-        );
+        assert_eq!(read_ack_counts(&conn).0, BTreeMap::from([(1, 1)]));
         execute(&writer, "BEGIN IMMEDIATE");
         execute(
             &writer,
@@ -880,68 +711,9 @@ mod tests {
             "UPDATE message_recipients SET ack_ts = NULL WHERE message_id = 2",
         );
         execute(&writer, "COMMIT");
-        let held = ack_phase(&conn, true).0;
-        assert_eq!(held["1"]["ack_overdue"], 1);
-        assert!(held.get("77").is_none());
+        assert_eq!(read_ack_counts(&conn).0, BTreeMap::from([(1, 1)]));
         execute(&conn, "RELEASE held_overview");
-        let fresh = ack_phase(&conn, true).0;
-        assert!(fresh.get("1").is_none());
-        assert_eq!(fresh["77"]["ack_overdue"], 1);
-    }
-
-    #[test]
-    #[ignore = "native acknowledgement-phase comparison, including dense adverse case"]
-    fn benchmark_ack_seek_against_current_page_walk() {
-        let history = std::env::var("AM_OVERVIEW_ACK_HISTORY").map_or(24_000, |value| {
-            value.parse().expect("positive history size")
-        });
-        assert!(history > 0);
-        for settled in [true, false] {
-            let (_dir, conn) = fixture();
-            seed_settled_ack_history(&conn, history);
-            execute(&conn, "UPDATE messages SET project_id = id % 33 + 1");
-            execute(&conn, "INSERT INTO messages VALUES (0, 1, 'normal', 0, 0)");
-            execute(
-                &conn,
-                "INSERT INTO message_recipients VALUES (0, 1, 0, NULL)",
-            );
-            let active = history + 1;
-            execute(
-                &conn,
-                &format!("INSERT INTO messages VALUES ({active}, 1, 'high', 1, 0)"),
-            );
-            execute(
-                &conn,
-                &format!("INSERT INTO message_recipients VALUES ({active}, 1, 0, NULL)"),
-            );
-            if !settled {
-                execute(&conn, "UPDATE message_recipients SET ack_ts = NULL");
-            }
-            indexes(&conn);
-            let expected = ack_phase(&conn, false).0;
-            let mut old_times = Vec::new();
-            let mut new_times = Vec::new();
-            for iteration in 0..6 {
-                for seek in [iteration % 2 == 0, iteration % 2 != 0] {
-                    let start = Instant::now();
-                    let (actual, work) = ack_phase(&conn, seek);
-                    let elapsed = start.elapsed();
-                    assert_eq!(actual, expected);
-                    eprintln!("settled={settled} seek={seek} elapsed={elapsed:?} work={work:?}");
-                    if seek {
-                        new_times.push(elapsed);
-                    } else {
-                        old_times.push(elapsed);
-                    }
-                }
-            }
-            old_times.sort_unstable();
-            new_times.sort_unstable();
-            eprintln!(
-                "native ack phase; history={history}; settled={settled}; old={:?}; new={:?}",
-                old_times[3], new_times[3]
-            );
-        }
+        assert_eq!(read_ack_counts(&conn).0, BTreeMap::from([(77, 1)]));
     }
 
     #[test]
@@ -964,8 +736,6 @@ mod tests {
                 "INSERT INTO message_recipients VALUES ({active}, 1, NULL, NULL), ({active}, 2, 0, NULL)"
             ),
         );
-        indexes(&conn);
-        let mut baseline = None;
         let mut old_times = Vec::new();
         let mut new_times = Vec::new();
         for iteration in 0..6 {
@@ -979,12 +749,7 @@ mod tests {
                     collect_recipients_scan(&conn, NOW, &mut projects, &mut work).unwrap();
                 }
                 let elapsed = start.elapsed();
-                let value = serde_json::to_value(&projects).unwrap();
-                if let Some(expected) = &baseline {
-                    assert_eq!(&value, expected);
-                } else {
-                    baseline = Some(value);
-                }
+                assert_eq!(open_mail(&projects), BTreeMap::from([(1, (1, 1, 2))]));
                 eprintln!("sparse={sparse} elapsed={elapsed:?} work={work:?}");
                 if sparse {
                     new_times.push(elapsed);

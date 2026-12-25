@@ -3,7 +3,8 @@
 //! Eligible registration times form a sorted population per project. Each
 //! message starts with that population at its send time, minus its sender.
 //! Only stored direct deliveries and nonempty receipts can reduce that count.
-//! The canonical DB-layer query remains the oracle and the dense/schema fallback.
+//! The canonical DB-layer query remains the oracle, and the fallback for larger
+//! populations and older schemas.
 //! No virtual recipient or receipt is ever written by this observation.
 
 use std::collections::{HashMap, HashSet};
@@ -11,14 +12,14 @@ use std::collections::{HashMap, HashSet};
 use sqlmodel_core::{Row, Value};
 
 use super::{
-    OVERVIEW_PAGE_ROWS, OverviewProject, ScanWork, bounded_query, full_index_with_prefix, integer,
-    lookup_ids, project, quoted_identifier,
+    OVERVIEW_PAGE_ROWS, OverviewProject, RECIPIENT_LOOKUP_MESSAGES, ScanWork, bounded_query,
+    full_index_with_prefix, integer, lookup_ids, project, quoted_identifier, rows_of_messages,
 };
 use crate::error::DbError;
 use crate::pool::SyncQuery;
 
-// Strategy limits, never result limits. Abandon the strategy BEFORE adding a
-// page's counters when either bound is exceeded, then use the canonical query.
+// Strategy limit, never a result limit. Abandon the strategy BEFORE adding a
+// page's counters when it is exceeded, then use the canonical query.
 const MAX_SHARED_VIEWERS: usize = 4096;
 // Bound recovery attempts, not results. A large fleet can contain many small
 // shared mailboxes even when its combined agent population exceeds the cap.
@@ -52,8 +53,6 @@ struct Viewer {
 struct Population {
     viewers: HashMap<i64, Viewer>,
     inception: HashMap<i64, Vec<i64>>,
-    direct_index: String,
-    receipt_index: String,
 }
 
 /// One collector per read snapshot, never a process-local or persistent cache.
@@ -74,11 +73,7 @@ enum State {
 enum PopulationLoad {
     Ready(Population),
     Unavailable,
-    Overflow {
-        direct_index: String,
-        receipt_index: String,
-        oversized_projects: HashSet<i64>,
-    },
+    Overflow { oversized_projects: HashSet<i64> },
 }
 
 /// Recovery for a fleet-wide population overflow. Keep at most one complete
@@ -86,8 +81,6 @@ enum PopulationLoad {
 /// a project with no viewers. The cache belongs to the caller's read snapshot.
 struct ScopedPopulation {
     agent_index: String,
-    direct_index: String,
-    receipt_index: String,
     oversized_projects: HashSet<i64>,
     attempted_scope: Option<HashSet<i64>>,
     population: Option<Population>,
@@ -110,7 +103,7 @@ fn failed(message: &str) -> DbError {
 
 /// A full UNIQUE two-column index proves pair identity, unlike an index that
 /// merely starts with the pair or is unique only with an additional column.
-fn pair_index(conn: &impl SyncQuery, table: &str) -> Result<Option<String>, DbError> {
+fn has_pair_index(conn: &impl SyncQuery, table: &str) -> Result<bool, DbError> {
     let indexes = conn
         .query_sync(
             &format!("PRAGMA index_list({})", quoted_identifier(table)),
@@ -142,20 +135,19 @@ fn pair_index(conn: &impl SyncQuery, table: &str) -> Result<Option<String>, DbEr
                     })
                 })
         {
-            return Ok(Some(name));
+            return Ok(true);
         }
     }
-    Ok(None)
+    Ok(false)
 }
 
 impl Population {
     fn load(conn: &impl SyncQuery, work: &mut ScanWork) -> Result<PopulationLoad, DbError> {
-        let Some(direct_index) = pair_index(conn, "message_recipients")? else {
+        if !has_pair_index(conn, "message_recipients")?
+            || !has_pair_index(conn, "project_mailbox_receipts")?
+        {
             return Ok(PopulationLoad::Unavailable);
-        };
-        let Some(receipt_index) = pair_index(conn, "project_mailbox_receipts")? else {
-            return Ok(PopulationLoad::Unavailable);
-        };
+        }
         let mut viewers = HashMap::new();
         let mut inception: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut after = None;
@@ -186,11 +178,7 @@ impl Population {
                     .into_iter()
                     .filter_map(|(id, size)| (size > MAX_SHARED_VIEWERS).then_some(id))
                     .collect();
-                return Ok(PopulationLoad::Overflow {
-                    direct_index,
-                    receipt_index,
-                    oversized_projects,
-                });
+                return Ok(PopulationLoad::Overflow { oversized_projects });
             }
             for row in &rows {
                 let id = integer(row, "id")?;
@@ -215,12 +203,7 @@ impl Population {
         for times in inception.values_mut() {
             times.sort_unstable();
         }
-        Ok(PopulationLoad::Ready(Self {
-            viewers,
-            inception,
-            direct_index,
-            receipt_index,
-        }))
+        Ok(PopulationLoad::Ready(Self { viewers, inception }))
     }
 
     fn eligible(&self, agent_id: i64, delta: &Delta) -> bool {
@@ -237,7 +220,7 @@ impl Population {
         deliveries: &[Row],
         threshold: i64,
         work: &mut ScanWork,
-    ) -> Result<Option<Vec<Delta>>, DbError> {
+    ) -> Result<Vec<Delta>, DbError> {
         let mut delivery_projects = HashMap::with_capacity(deliveries.len());
         let mut ids = Vec::with_capacity(deliveries.len());
         for row in deliveries {
@@ -252,36 +235,6 @@ impl Population {
         }
         if ids.is_empty() || ids.len() > OVERVIEW_PAGE_ROWS {
             return Err(failed("received an invalid delivery page"));
-        }
-        let marks = vec!["?"; ids.len()].join(",");
-        let params: Vec<_> = ids.iter().copied().map(Value::BigInt).collect();
-        // One sentinel row fits in the existing page budget. Exactly a full
-        // page is inconclusive, even if it happens to be the entire result.
-        let direct = bounded_query(
-            conn,
-            &format!(
-                "{DIRECT_SQL} INDEXED BY {} WHERE message_id IN ({marks}) \
-             AND ({DIRECT_FILTER}) LIMIT {OVERVIEW_PAGE_ROWS}",
-                quoted_identifier(&self.direct_index),
-            ),
-            &params,
-            work,
-        )?;
-        if direct.len() == OVERVIEW_PAGE_ROWS {
-            return Ok(None);
-        }
-        let receipts = bounded_query(
-            conn,
-            &format!(
-                "{RECEIPTS_SQL} INDEXED BY {} WHERE message_id IN ({marks}) \
-             AND ({RECEIPTS_FILTER}) LIMIT {OVERVIEW_PAGE_ROWS}",
-                quoted_identifier(&self.receipt_index),
-            ),
-            &params,
-            work,
-        )?;
-        if receipts.len() == OVERVIEW_PAGE_ROWS {
-            return Ok(None);
         }
         let metadata = lookup_ids(
             conn,
@@ -337,32 +290,35 @@ impl Population {
             }
             deltas.insert(id, delta);
         }
-        let mut direct_pairs = HashSet::with_capacity(direct.len());
-        for row in direct {
-            let pair = (integer(&row, "message_id")?, integer(&row, "agent_id")?);
-            if !direct_pairs.insert(pair) {
-                return Err(failed("duplicate direct pair in a unique index"));
+        for ids in ids.chunks(RECIPIENT_LOOKUP_MESSAGES) {
+            let direct = rows_of_messages(conn, DIRECT_SQL, DIRECT_FILTER, ids, work)?;
+            let mut direct_pairs = HashSet::with_capacity(direct.len());
+            for row in direct {
+                let pair = (integer(&row, "message_id")?, integer(&row, "agent_id")?);
+                if !direct_pairs.insert(pair) {
+                    return Err(failed("duplicate direct pair in a unique index"));
+                }
+                if let Some(delta) = deltas.get_mut(&pair.0)
+                    && self.eligible(pair.1, delta)
+                {
+                    subtract(&mut delta.unread, true)?;
+                    subtract(&mut delta.unacked, true)?;
+                }
             }
-            if let Some(delta) = deltas.get_mut(&pair.0)
-                && self.eligible(pair.1, delta)
-            {
-                subtract(&mut delta.unread, true)?;
-                subtract(&mut delta.unacked, true)?;
+            for row in rows_of_messages(conn, RECEIPTS_SQL, RECEIPTS_FILTER, ids, work)? {
+                let pair = (integer(&row, "message_id")?, integer(&row, "agent_id")?);
+                if direct_pairs.contains(&pair) {
+                    continue; // Direct delivery always wins, regardless of its state.
+                }
+                if let Some(delta) = deltas.get_mut(&pair.0)
+                    && self.eligible(pair.1, delta)
+                {
+                    subtract(&mut delta.unread, integer(&row, "read_set")? != 0)?;
+                    subtract(&mut delta.unacked, integer(&row, "ack_set")? != 0)?;
+                }
             }
         }
-        for row in receipts {
-            let pair = (integer(&row, "message_id")?, integer(&row, "agent_id")?);
-            if direct_pairs.contains(&pair) {
-                continue; // Direct delivery always wins, regardless of its state.
-            }
-            if let Some(delta) = deltas.get_mut(&pair.0)
-                && self.eligible(pair.1, delta)
-            {
-                subtract(&mut delta.unread, integer(&row, "read_set")? != 0)?;
-                subtract(&mut delta.unacked, integer(&row, "ack_set")? != 0)?;
-            }
-        }
-        Ok(Some(deltas.into_values().collect()))
+        Ok(deltas.into_values().collect())
     }
 }
 
@@ -465,12 +421,7 @@ impl ScopedPopulation {
         for times in inception.values_mut() {
             times.sort_unstable();
         }
-        Ok(Some(Population {
-            viewers,
-            inception,
-            direct_index: self.direct_index.clone(),
-            receipt_index: self.receipt_index.clone(),
-        }))
+        Ok(Some(Population { viewers, inception }))
     }
 }
 
@@ -488,19 +439,13 @@ impl Collector {
         match Population::load(conn, work)? {
             PopulationLoad::Ready(population) => Ok(State::Ready(population)),
             PopulationLoad::Unavailable => Ok(State::Disabled),
-            PopulationLoad::Overflow {
-                direct_index,
-                receipt_index,
-                oversized_projects,
-            } => {
+            PopulationLoad::Overflow { oversized_projects } => {
                 let Some(agent_index) = full_index_with_prefix(conn, "agents", &["project_id"])?
                 else {
                     return Ok(State::Disabled);
                 };
                 Ok(State::Scoped(ScopedPopulation {
                     agent_index,
-                    direct_index,
-                    receipt_index,
                     oversized_projects,
                     attempted_scope: None,
                     population: None,
@@ -510,9 +455,8 @@ impl Collector {
         }
     }
 
-    /// False leaves project counters untouched. A dense page disables this
-    /// strategy for the rest of the invocation, so every later dense page does
-    /// not pay another sentinel probe. The caller then uses the canonical query.
+    /// False leaves project counters untouched. The caller then uses the
+    /// canonical query for this page.
     pub(super) fn try_page(
         &mut self,
         conn: &impl SyncQuery,
@@ -534,10 +478,7 @@ impl Collector {
             }
             State::Unprepared | State::Disabled => return Ok(false),
         };
-        let Some(deltas) = population.page(conn, deliveries, threshold, work)? else {
-            self.state = State::Disabled;
-            return Ok(false);
-        };
+        let deltas = population.page(conn, deliveries, threshold, work)?;
         // Both correction sets were complete before any counters are published.
         for delta in deltas {
             let urgent = if delta.urgent { delta.unread } else { 0 };
@@ -858,7 +799,7 @@ mod tests {
     }
 
     #[test]
-    fn dense_corrections_fall_back_without_partial_counts_or_truncating_later_pages() {
+    fn shared_mail_that_everyone_has_read_stays_on_the_same_route() {
         for direct in [false, true] {
             let (_dir, conn) = fixture();
             seed(&conn, 3, OVERVIEW_PAGE_ROWS * 2 + 1);
@@ -876,7 +817,7 @@ mod tests {
             let mut projects = HashMap::new();
             let mut work = ScanWork::default();
             assert!(
-                !collector
+                collector
                     .try_page(
                         &conn,
                         &first_page(&conn),
@@ -886,23 +827,9 @@ mod tests {
                     )
                     .unwrap()
             );
-            assert!(projects.is_empty());
-            let queries = work.queries;
-            assert!(
-                !collector
-                    .try_page(
-                        &conn,
-                        &first_page(&conn),
-                        SENT + 1,
-                        &mut projects,
-                        &mut work
-                    )
-                    .unwrap()
-            );
-            assert_eq!(
-                work.queries, queries,
-                "dense fallback must not repeat probes"
-            );
+            // Of agents 2 and 3 only the third has not read these messages.
+            assert_eq!(projects[&1].unread, OVERVIEW_PAGE_ROWS);
+            assert_eq!(work.peak_recipient_rows, RECIPIENT_LOOKUP_MESSAGES);
             assert_eq!(optimized(&conn).0, canonical(&conn));
         }
     }
@@ -943,7 +870,7 @@ mod tests {
                 "CREATE TABLE exceptions (message_id INTEGER, agent_id INTEGER, other INTEGER)",
             );
             execute(&conn, ddl);
-            assert!(pair_index(&conn, "exceptions").unwrap().is_none());
+            assert!(!has_pair_index(&conn, "exceptions").unwrap());
         }
     }
 
@@ -1151,8 +1078,8 @@ mod tests {
         );
         assert_eq!(
             work.queries - queries,
-            3,
-            "reuse scope; only correction and message queries"
+            1 + 2 * OVERVIEW_PAGE_ROWS / RECIPIENT_LOOKUP_MESSAGES,
+            "reuse scope; only message and correction queries"
         );
         assert_eq!(optimized(&conn).0, canonical(&conn));
         assert_eq!(optimized(&conn).0["1"]["unread"], 19 * 513);
@@ -1391,31 +1318,26 @@ mod tests {
     }
 
     #[test]
-    fn dense_scoped_corrections_disable_repeated_probes_without_publishing_partial_counts() {
+    fn shared_mail_that_everyone_has_read_stays_on_the_scoped_route() {
         let (_dir, conn) = fixture();
         seed(&conn, 3, OVERVIEW_PAGE_ROWS + 1);
         seed_unrelated(&conn);
         execute(
             &conn,
-            "INSERT INTO project_mailbox_receipts SELECT message_id,2,0,0 FROM project_mailbox_deliveries",
+            "INSERT INTO project_mailbox_receipts SELECT d.message_id,a.id,0,0 \
+             FROM project_mailbox_deliveries d JOIN agents a ON a.project_id=d.project_id",
         );
         let mut collector = Collector::default();
         let mut counts = HashMap::new();
         let mut work = ScanWork::default();
         assert!(
-            !collector
+            collector
                 .try_page(&conn, &first_page(&conn), SENT + 1, &mut counts, &mut work)
                 .unwrap()
         );
         assert!(counts.is_empty());
-        assert!(matches!(collector.state, State::Disabled));
-        let queries = work.queries;
-        assert!(
-            !collector
-                .try_page(&conn, &first_page(&conn), SENT + 1, &mut counts, &mut work)
-                .unwrap()
-        );
-        assert_eq!(work.queries, queries);
+        assert!(matches!(collector.state, State::Scoped(_)));
+        assert_eq!(work.peak_recipient_rows, 3 * RECIPIENT_LOOKUP_MESSAGES);
         assert_eq!(optimized(&conn).0, canonical(&conn));
     }
 
@@ -1485,12 +1407,11 @@ mod tests {
     // Frozen population preparation from 5e178010, before scoped recovery.
     // Keep its actual SQL and cap behavior in the same native invocation.
     fn incumbent_state(conn: &DbConn, work: &mut ScanWork) -> State {
-        let Some(direct_index) = pair_index(conn, "message_recipients").unwrap() else {
+        if !has_pair_index(conn, "message_recipients").unwrap()
+            || !has_pair_index(conn, "project_mailbox_receipts").unwrap()
+        {
             return State::Disabled;
-        };
-        let Some(receipt_index) = pair_index(conn, "project_mailbox_receipts").unwrap() else {
-            return State::Disabled;
-        };
+        }
         let mut viewers = HashMap::new();
         let mut inception: HashMap<i64, Vec<i64>> = HashMap::new();
         let mut after = None;
@@ -1526,12 +1447,7 @@ mod tests {
         for times in inception.values_mut() {
             times.sort_unstable();
         }
-        State::Ready(Population {
-            viewers,
-            inception,
-            direct_index,
-            receipt_index,
-        })
+        State::Ready(Population { viewers, inception })
     }
 
     fn measured_shared_phase(conn: &DbConn, recover: bool) -> (serde_json::Value, ScanWork) {

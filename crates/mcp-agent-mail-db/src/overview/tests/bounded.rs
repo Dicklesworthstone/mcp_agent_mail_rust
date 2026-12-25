@@ -164,7 +164,7 @@ fn cursors_include_negative_minimum_and_maximum_keys() {
         (rows[0].unread, rows[0].urgent, rows[0].ack_overdue),
         (expected, expected, expected)
     );
-    assert_eq!(work.rows[2], 2);
+    assert_eq!(work.rows[2], 1);
     assert_eq!(work.rows[3], expected);
     assert_buffers_bounded(&work);
 }

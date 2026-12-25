@@ -2,13 +2,13 @@
 //!
 //! Keyset pages bound the Rust row buffers independently of mailbox size.
 //! Separate unread recipients from overdue acknowledgement candidates when
-//! the schema supports indexed counts, and consult the release ledger only
+//! most open recipients have read their mail, and consult the release ledger only
 //! for the current active-reservation page.
 //! Inventory seeks past already-discovered project groups through a suitable
 //! index, rather than returning every historical message and agent row.
 //! Shared-mailbox counts use a capped viewer population and sparse corrections,
-//! with the canonical visibility query as the dense/schema fallback. No
-//! recipient rows or read receipts are created by this observation.
+//! with the canonical visibility query as the fallback for larger populations
+//! and older schemas. No recipient rows or read receipts are created here.
 //! The returned project list necessarily remains proportional to projects.
 
 use std::collections::{HashMap, HashSet};
@@ -28,6 +28,8 @@ const ACK_OVERDUE_THRESHOLD_US: i64 = 30 * 60 * 1_000_000;
 // Below the conservative SQLite limit of 999 bindings, including the time
 // parameter in a message lookup. Never build an unbounded IN parameter list.
 const OVERVIEW_PAGE_ROWS: usize = 256;
+/// Messages whose recipients or receipts are read, and held, together.
+const RECIPIENT_LOOKUP_MESSAGES: usize = 64;
 
 fn micros_ago(now: i64, delta: i64) -> i64 {
     now.saturating_sub(delta)
@@ -255,9 +257,6 @@ impl OverviewSnapshot {
 
 const PROJECTS_SQL: &str = "SELECT id, slug FROM projects";
 const PROJECT_SIZES_SQL: &str = "SELECT id, length(CAST(slug AS BLOB)) AS slug_bytes FROM projects";
-const AGENTS_SQL: &str = "SELECT id, project_id FROM agents";
-const MESSAGE_INVENTORY_SQL: &str = "SELECT id, project_id FROM messages";
-const PROJECT_INVENTORY_SQL: &str = "SELECT project_id FROM";
 const MESSAGES_SQL: &str = "SELECT id, project_id,
     CASE WHEN importance IN ('urgent', 'high') THEN 1 ELSE 0 END AS urgent,
     CASE WHEN ack_required = 1 AND created_ts < ? THEN 1 ELSE 0 END AS overdue
@@ -283,25 +282,28 @@ struct Message {
 }
 
 /// Actual data statements and returned rows, excluding schema/savepoint probes.
-/// `rows` covers inventory/recipient/reservation scans; indexed message and
-/// release lookups are counted separately. Peaks measure Rust result buffers,
-/// not the embedded engine's internal memory or VM work.
+/// `rows` covers the scans: projects, the projects of agents, the projects of
+/// messages, recipients, reservations, and messages that ask for an
+/// acknowledgement. Indexed message and release lookups are counted separately.
+/// Peaks measure Rust result buffers, not the embedded engine's internal memory
+/// or VM work.
 /// Inventory slots count returned keys, not the history skipped by index seeks.
-/// `ack_message_rows` and `ack_count_rows` cover the separate indexed ack pass;
-/// the latter counts grouped result rows, not the recipients represented by them.
+/// `ack_open_rows` counts recipients who read a message that asks and still owe
+/// the acknowledgement. `peak_recipient_rows` is the largest answer of
+/// `rows_of_messages`, which a number of messages bounds and not a page.
 #[derive(Debug, Default, PartialEq, Eq)]
 struct ScanWork {
     bounds: Option<OverviewBounds>,
     queries: usize,
-    rows: [usize; 5],
+    rows: [usize; 6],
     message_lookup_rows: usize,
     release_lookup_rows: usize,
     reservation_project_rows: usize,
     recipient_sample_rows: usize,
-    ack_message_rows: usize,
-    ack_count_rows: usize,
+    ack_open_rows: usize,
     project_mailbox_message_rows: usize,
     peak_query_rows: usize,
+    peak_recipient_rows: usize,
     peak_message_keys: usize,
     peak_release_keys: usize,
 }
@@ -312,7 +314,7 @@ fn integer(row: &Row, column: &str) -> Result<i64, DbError> {
         .ok_or_else(|| DbError::Internal(format!("overview {column} returned a non-integer")))
 }
 
-fn bounded_query(
+fn query(
     conn: &impl SyncQuery,
     sql: &str,
     params: &[Value],
@@ -322,6 +324,16 @@ fn bounded_query(
         .query_sync(sql, params)
         .map_err(|error| DbError::Sqlite(format!("overview query failed: {error}")))?;
     work.queries += 1;
+    Ok(rows)
+}
+
+fn bounded_query(
+    conn: &impl SyncQuery,
+    sql: &str,
+    params: &[Value],
+    work: &mut ScanWork,
+) -> Result<Vec<Row>, DbError> {
+    let rows = query(conn, sql, params, work)?;
     work.peak_query_rows = work.peak_query_rows.max(rows.len());
     if rows.len() > OVERVIEW_PAGE_ROWS {
         return Err(DbError::Internal(
@@ -450,77 +462,32 @@ fn full_index_with_prefix(
     Ok(None)
 }
 
-/// Inventory needs presence, not multiplicity. A page may end partway through
-/// a project's history: the next project_id > cursor seek skips that tail.
-/// Every project appears in at most one page; every nonempty page discovers a
-/// new project. With an index, at most min(history rows, PAGE * projects) keys
-/// and no more data statements than the old ID scan are needed. A dense set of
-/// one-row projects still uses full pages instead of one query per project.
-fn scan_project_inventory(
+fn project_inventory_sql(table: &str) -> String {
+    format!("SELECT DISTINCT project_id FROM {table}")
+}
+
+/// Every project that `table` names, also one that is not registered.
+///
+/// With a full index that leads with `project_id` the engine steps from project
+/// to project and never reads the rows between. It does so only for this plain
+/// statement: beside a WHERE, ORDER BY or LIMIT it walks the index from its
+/// first entry, and paging by `project_id > ?` took minutes on a mailbox of 242
+/// projects (br-6eppj). Without such an index it reads the table once. The
+/// answer is one number for each project, which `projects` holds anyway, so it
+/// needs no page limit.
+fn collect_project_inventory(
     conn: &impl SyncQuery,
     work: &mut ScanWork,
     table: &str,
-    fallback_select: &str,
     slot: usize,
     projects: &mut HashMap<i64, OverviewProject>,
 ) -> Result<(), DbError> {
-    let Some(index) = project_inventory_index(conn, table)? else {
-        return scan_pages(
-            conn,
-            work,
-            Scan {
-                select: fallback_select,
-                predicate: "1 = 1",
-                key: "id",
-                params: &[],
-                slot,
-            },
-            |rows, work| {
-                for row in rows {
-                    project(projects, integer(row, "project_id")?, work.bounds)?;
-                }
-                Ok(())
-            },
-        );
-    };
-    let mut after = None;
-    loop {
-        let (predicate, params) = match after {
-            Some(id) => ("WHERE project_id > ?", vec![Value::BigInt(id)]),
-            None => ("", Vec::new()),
-        };
-        // Explicitly use the verified index so the engine cannot silently
-        // substitute repeated history scans/sorts. The schema is held stable
-        // by build_at's existing read snapshot; a refused hint is an error.
-        let sql = format!(
-            "{PROJECT_INVENTORY_SQL} {} INDEXED BY {} {predicate} \
-             ORDER BY project_id LIMIT {OVERVIEW_PAGE_ROWS}",
-            quoted_identifier(table),
-            quoted_identifier(&index),
-        );
-        let rows = bounded_query(conn, &sql, &params, work)?;
-        work.rows[slot] += rows.len();
-        let mut previous = after;
-        for row in &rows {
-            let id = integer(row, "project_id")?;
-            // Equal keys within a page are intentional; replaying an earlier
-            // page or receiving unsorted/malformed results is not.
-            if after.is_some_and(|cursor| id <= cursor)
-                || previous.is_some_and(|cursor| id < cursor)
-            {
-                return Err(DbError::Internal(format!(
-                    "overview project cursor did not advance: {table} INDEXED BY {index}, \
-                     cursor {after:?}, previous {previous:?}, returned {id}"
-                )));
-            }
-            project(projects, id, work.bounds)?;
-            previous = Some(id);
-        }
-        if rows.len() < OVERVIEW_PAGE_ROWS {
-            return Ok(());
-        }
-        after = previous;
+    let rows = query(conn, &project_inventory_sql(table), &[], work)?;
+    work.rows[slot] += rows.len();
+    for row in &rows {
+        project(projects, integer(row, "project_id")?, work.bounds)?;
     }
+    Ok(())
 }
 
 /// Walk the expiry index, not the entire reservation history in ID order.
@@ -632,6 +599,63 @@ fn lookup_ids(
     let mut params = leading_params.to_vec();
     params.extend(ids.iter().copied().map(Value::BigInt));
     bounded_query(conn, &sql, &params, work)
+}
+
+/// The messages of one page of deliveries, by ascending `ids`.
+///
+/// Mostly these ids lie side by side, and then one range costs less than half of
+/// seeking each. It may return neighbours too; callers look up by id.
+fn lookup_messages(
+    conn: &impl SyncQuery,
+    overdue_before: i64,
+    ids: &[i64],
+    work: &mut ScanWork,
+) -> Result<Vec<Row>, DbError> {
+    let overdue_before = Value::BigInt(overdue_before);
+    if let (Some(&first), Some(&last)) = (ids.first(), ids.last())
+        && last
+            .checked_sub(first)
+            .and_then(|span| usize::try_from(span).ok())
+            .is_some_and(|span| span < OVERVIEW_PAGE_ROWS)
+    {
+        return bounded_query(
+            conn,
+            &format!("{MESSAGES_SQL} WHERE id >= ? AND id <= ?"),
+            &[overdue_before, Value::BigInt(first), Value::BigInt(last)],
+            work,
+        );
+    }
+    lookup_ids(conn, MESSAGES_SQL, "id", &[overdue_before], ids, work)
+}
+
+fn rows_of_messages_sql(select: &str, filter: &str, messages: usize) -> String {
+    let marks = vec!["?"; messages].join(",");
+    format!("{select} WHERE message_id IN ({marks}) AND ({filter})")
+}
+
+/// All recipients, or all receipts, of a few messages that pass `filter`.
+///
+/// The engine seeks each message only for this plain form. Beside COUNT, GROUP
+/// BY, DISTINCT, LIMIT or an index hint it reads the whole table or index, which
+/// took 55 to 380 ms for one call at 200,000 recipients instead of 1 ms
+/// (br-6eppj). So callers count, and give [`RECIPIENT_LOOKUP_MESSAGES`] at most.
+fn rows_of_messages(
+    conn: &impl SyncQuery,
+    select: &str,
+    filter: &str,
+    ids: &[i64],
+    work: &mut ScanWork,
+) -> Result<Vec<Row>, DbError> {
+    if ids.len() > RECIPIENT_LOOKUP_MESSAGES {
+        return Err(DbError::Internal(
+            "overview recipient lookup exceeded its message budget".to_string(),
+        ));
+    }
+    let sql = rows_of_messages_sql(select, filter, ids.len());
+    let params: Vec<_> = ids.iter().copied().map(Value::BigInt).collect();
+    let rows = query(conn, &sql, &params, work)?;
+    work.peak_recipient_rows = work.peak_recipient_rows.max(rows.len());
+    Ok(rows)
 }
 
 fn project(
@@ -749,14 +773,10 @@ fn collect_at(
     collect_registered_projects(conn, &mut projects, &mut work)?;
 
     // Inventory must still include agent-only/message-only orphan projects,
-    // even if they have no pending recipients. Skip repeated history keys
-    // when an appropriate full index is available; never create an index in
-    // this read-only command or suppress an orphan to avoid scanning it.
-    for (table, select, slot) in [
-        ("agents", AGENTS_SQL, 1),
-        ("messages", MESSAGE_INVENTORY_SQL, 2),
-    ] {
-        scan_project_inventory(conn, &mut work, table, select, slot, &mut projects)?;
+    // even if they have no pending recipients. Never create an index in this
+    // read-only command or suppress an orphan to avoid scanning it.
+    for (table, slot) in [("agents", 1), ("messages", 2)] {
+        collect_project_inventory(conn, &mut work, table, slot, &mut projects)?;
     }
 
     if !sparse_recipients::try_collect(conn, now_us, &mut projects, &mut work)? {
@@ -972,7 +992,7 @@ fn collect_reservations(
     })
 }
 
-/// Read-only fallback for schemas without the acknowledgement indexes.
+/// One pass over all open recipients, for mail that is mostly unread.
 /// Kept separately so native benchmarks can compare the actual implementations.
 fn collect_recipients_scan(
     conn: &impl SyncQuery,
@@ -997,11 +1017,9 @@ fn collect_recipients_scan(
                 .collect();
             ids.sort_unstable();
             ids.dedup();
-            let message_rows = lookup_ids(
+            let message_rows = lookup_messages(
                 conn,
-                MESSAGES_SQL,
-                "id",
-                &[Value::BigInt(micros_ago(now_us, ACK_OVERDUE_THRESHOLD_US))],
+                micros_ago(now_us, ACK_OVERDUE_THRESHOLD_US),
                 &ids,
                 work,
             )?;
@@ -1050,6 +1068,8 @@ mod inventory_tests {
     use super::*;
     use std::time::Instant;
 
+    const MESSAGES_BY_ID: &str = "SELECT id, project_id FROM messages";
+
     fn execute(conn: &DbConn, sql: &str) {
         conn.execute_sync(sql, &[]).expect(sql);
     }
@@ -1092,25 +1112,19 @@ mod inventory_tests {
         execute(conn, "COMMIT");
     }
 
-    fn inventory(conn: &DbConn, indexed: bool) -> (Vec<i64>, ScanWork) {
+    /// The inventory as the overview takes it, or from every row in id order.
+    fn inventory(conn: &DbConn, distinct: bool) -> (Vec<i64>, ScanWork) {
         let mut projects = HashMap::new();
         let mut work = ScanWork::default();
-        if indexed {
-            scan_project_inventory(
-                conn,
-                &mut work,
-                "messages",
-                MESSAGE_INVENTORY_SQL,
-                2,
-                &mut projects,
-            )
-            .expect("project-key inventory");
+        if distinct {
+            collect_project_inventory(conn, &mut work, "messages", 2, &mut projects)
+                .expect("project-key inventory");
         } else {
             scan_pages(
                 conn,
                 &mut work,
                 Scan {
-                    select: MESSAGE_INVENTORY_SQL,
+                    select: MESSAGES_BY_ID,
                     predicate: "1 = 1",
                     key: "id",
                     params: &[],
@@ -1123,11 +1137,22 @@ mod inventory_tests {
                     Ok(())
                 },
             )
-            .expect("previous ID inventory");
+            .expect("ID inventory");
         }
         let mut ids: Vec<_> = projects.into_keys().collect();
         ids.sort_unstable();
         (ids, work)
+    }
+
+    /// Whether the engine steps from project to project instead of reading each row.
+    fn inventory_skips_rows(conn: &DbConn) -> bool {
+        conn.query_sync(
+            &format!("EXPLAIN {}", project_inventory_sql("messages")),
+            &[],
+        )
+        .expect("program of the inventory")
+        .iter()
+        .any(|row| row.get_as::<String>(1).expect("opcode") == "SeekGT")
     }
 
     #[test]
@@ -1144,7 +1169,7 @@ mod inventory_tests {
         execute(&conn, "COMMIT");
         let high = [Value::Text("high".to_string())];
         let scan = || Scan {
-            select: MESSAGE_INVENTORY_SQL,
+            select: MESSAGES_BY_ID,
             predicate: "importance = ?",
             key: "id",
             params: &high,
@@ -1173,7 +1198,56 @@ mod inventory_tests {
     }
 
     #[test]
-    fn inventory_pages_through_the_mailbox_nocase_agent_index() {
+    fn messages_are_found_by_range_when_side_by_side_and_by_id_when_far_apart() {
+        let page = i64::try_from(OVERVIEW_PAGE_ROWS).unwrap();
+        let (_dir, conn) = fixture();
+        execute(&conn, "BEGIN");
+        for id in (-5..page + 5).chain([i64::MIN, i64::MAX]) {
+            // 7 is missing: a delivery may name a message that is gone.
+            if id != 7 {
+                execute(
+                    &conn,
+                    &format!("INSERT INTO messages VALUES ({id}, 1, 'high', 1, 99)"),
+                );
+            }
+        }
+        execute(&conn, "COMMIT");
+        for (ids, ranged) in [
+            (vec![], false),
+            (vec![3], true),
+            (vec![-5, 0, 7, 9], true),
+            (vec![0, page - 1], true),
+            (vec![0, page], false),
+            (vec![i64::MIN, 0, i64::MAX], false),
+        ] {
+            let mut work = ScanWork::default();
+            let rows = lookup_messages(&conn, 100, &ids, &mut work).expect("messages of a page");
+            let mut found = Vec::new();
+            for row in &rows {
+                assert_eq!(integer(row, "urgent").unwrap(), 1);
+                assert_eq!(integer(row, "overdue").unwrap(), 1);
+                found.push(integer(row, "id").unwrap());
+            }
+            let mut expected = ids.clone();
+            expected.retain(|id| *id != 7);
+            if ranged {
+                let neighbours = ids[0]..=ids[ids.len() - 1];
+                expected = neighbours.filter(|id| *id != 7).collect();
+            }
+            found.sort_unstable();
+            assert_eq!(found, expected, "{ids:?}");
+            assert_eq!(work.queries, usize::from(!ids.is_empty()));
+        }
+        // The threshold is strict.
+        let mut work = ScanWork::default();
+        for ids in [vec![1], vec![1, page + 1]] {
+            let rows = lookup_messages(&conn, 99, &ids, &mut work).expect("boundary");
+            assert_eq!(integer(&rows[0], "overdue").unwrap(), 0);
+        }
+    }
+
+    #[test]
+    fn inventory_reads_the_mailbox_nocase_agent_index() {
         // The live mailbox schema: agents carries a (project_id, name COLLATE
         // NOCASE) index, listed first. `am robot overview` failed with
         // "overview project cursor did not advance" on a mailbox of 846
@@ -1207,13 +1281,13 @@ mod inventory_tests {
 
         let mut projects = HashMap::new();
         let mut work = ScanWork::default();
-        scan_project_inventory(&conn, &mut work, "agents", AGENTS_SQL, 1, &mut projects)
-            .expect("the inventory pages through the NOCASE agent index");
+        collect_project_inventory(&conn, &mut work, "agents", 1, &mut projects)
+            .expect("the inventory reads the NOCASE agent index");
         assert_eq!(projects.len(), 29);
     }
 
     #[test]
-    fn inventory_pages_through_the_mailbox_importance_index() {
+    fn inventory_reads_the_mailbox_importance_index() {
         // The index `am robot overview` picked on the live mailbox, where the
         // engine returned message rowids from project 2 for `project_id > 3`.
         for size in [OVERVIEW_PAGE_ROWS + 1, OVERVIEW_PAGE_ROWS * 4 + 13] {
@@ -1230,7 +1304,7 @@ mod inventory_tests {
     }
 
     #[test]
-    fn history_growth_does_not_grow_indexed_inventory_results() {
+    fn history_growth_does_not_grow_the_indexed_inventory() {
         for size in [OVERVIEW_PAGE_ROWS + 1, OVERVIEW_PAGE_ROWS * 4 + 13] {
             let (_dir, conn) = fixture();
             execute(
@@ -1242,28 +1316,29 @@ mod inventory_tests {
             let (actual, new) = inventory(&conn, true);
             assert_eq!(actual, expected);
             assert_eq!(actual, [-8, 1, 77]);
-            assert_eq!(new.rows[2], 3 * OVERVIEW_PAGE_ROWS);
-            assert_eq!(new.queries, 4);
+            assert_eq!(new.rows[2], 3);
+            assert_eq!(new.queries, 1);
             assert_eq!(old.rows[2], 3 * size);
-            assert!(new.queries <= old.queries);
-            assert_eq!(new.peak_query_rows, OVERVIEW_PAGE_ROWS);
+            assert!(inventory_skips_rows(&conn));
+            // The check above can fail.
+            execute(&conn, "DROP INDEX by_project");
+            assert!(!inventory_skips_rows(&conn));
         }
     }
 
     #[test]
-    fn one_row_projects_still_use_batches_not_one_query_per_project() {
+    fn one_row_projects_take_one_query_not_one_for_each_project() {
         let (_dir, conn) = fixture();
         execute(&conn, "CREATE INDEX by_project ON messages(project_id)");
         let groups: Vec<_> = (0..OVERVIEW_PAGE_ROWS * 2 + 5)
             .map(|id| (i64::try_from(id).unwrap() - 500, 1))
             .collect();
         seed(&conn, &groups);
-        let (expected, old) = inventory(&conn, false);
+        let (expected, _) = inventory(&conn, false);
         let (actual, new) = inventory(&conn, true);
         assert_eq!(actual, expected);
         assert_eq!(new.rows[2], groups.len());
-        assert_eq!(new.queries, old.queries);
-        assert_eq!(new.queries, 3);
+        assert_eq!(new.queries, 1);
     }
 
     #[test]
@@ -1280,12 +1355,12 @@ mod inventory_tests {
         );
         let (ids, work) = inventory(&conn, true);
         assert_eq!(ids, [i64::MIN, 0, i64::MAX]);
-        assert_eq!(work.rows[2], OVERVIEW_PAGE_ROWS * 2);
-        assert_eq!(work.queries, 3);
+        assert_eq!(work.rows[2], 3);
+        assert_eq!(work.queries, 1);
     }
 
     #[test]
-    fn missing_partial_expression_and_nonleading_indexes_keep_the_id_scan() {
+    fn missing_partial_expression_and_nonleading_indexes_lose_no_project() {
         for ddl in [
             None,
             Some("CREATE INDEX unsuitable ON messages(project_id) WHERE project_id = 1"),
@@ -1302,10 +1377,11 @@ mod inventory_tests {
                     .unwrap()
                     .is_none()
             );
-            let expected = inventory(&conn, false);
-            let actual = inventory(&conn, true);
+            assert!(!inventory_skips_rows(&conn), "unsuitable index: {ddl:?}");
+            let (expected, _) = inventory(&conn, false);
+            let (actual, _) = inventory(&conn, true);
             assert_eq!(actual, expected, "unsuitable index: {ddl:?}");
-            assert_eq!(actual.0, [1, 99]);
+            assert_eq!(actual, [1, 99]);
         }
     }
 
@@ -1325,11 +1401,11 @@ mod inventory_tests {
         );
         let (ids, work) = inventory(&conn, true);
         assert_eq!(ids, [-4, 9]);
-        assert_eq!(work.rows[2], OVERVIEW_PAGE_ROWS);
+        assert_eq!(work.rows[2], 2);
     }
 
     #[test]
-    fn empty_index_has_one_empty_page_and_no_synthetic_project() {
+    fn an_empty_index_gives_no_project() {
         let (_dir, conn) = fixture();
         execute(&conn, "CREATE INDEX by_project ON messages(project_id)");
         let (ids, work) = inventory(&conn, true);
@@ -1366,7 +1442,7 @@ mod inventory_tests {
         assert_eq!(before.len(), 4);
         assert!(before.iter().any(|row| row.slug == "[unknown-project-777]"));
         assert!(before.iter().any(|row| row.slug == "[unknown-project-888]"));
-        assert_eq!(work.rows[2], OVERVIEW_PAGE_ROWS + 1);
+        assert_eq!(work.rows[2], 2);
         execute(&conn, "BEGIN");
         execute(
             &conn,
@@ -1385,20 +1461,12 @@ mod inventory_tests {
     }
 
     #[test]
-    fn index_probe_read_errors_are_not_reported_as_empty_inventory() {
+    fn read_errors_are_not_reported_as_empty_inventory() {
         let (_dir, conn) = fixture();
         let mut work = ScanWork::default();
         let mut projects = HashMap::new();
         assert!(
-            scan_project_inventory(
-                &conn,
-                &mut work,
-                "missing_table",
-                "SELECT id, project_id FROM missing_table",
-                2,
-                &mut projects
-            )
-            .is_err()
+            collect_project_inventory(&conn, &mut work, "missing_table", 2, &mut projects).is_err()
         );
         assert!(projects.is_empty());
     }

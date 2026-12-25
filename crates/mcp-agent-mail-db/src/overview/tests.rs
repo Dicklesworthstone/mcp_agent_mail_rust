@@ -632,8 +632,8 @@ fn linear_overview_preserves_strict_time_boundaries_and_null_semantics() {
         ),
         (5, 3, 2, 1)
     );
-    assert_eq!(work.queries, 7);
-    assert_eq!(work.rows, [1, 0, 4, 6, 1]);
+    assert_eq!(work.queries, 8);
+    assert_eq!(work.rows, [1, 0, 1, 6, 1, 0]);
 }
 
 // Frozen live-build query shape from f8ca6f74 (before the linear collector).
@@ -960,21 +960,25 @@ fn linear_overview_work_is_bounded_by_input_rows_not_project_times_recipients() 
         seed_scale(&conn, projects, 10);
         let (rows, work) = build_at(&conn, crate::now_micros()).expect("overview");
         let pages = |count: usize| count / OVERVIEW_PAGE_ROWS + 1;
-        let recipient_batches = (projects * 20).div_ceil(OVERVIEW_PAGE_ROWS);
+        let messages = projects * 10;
+        // Projects, two inventories, the sample, unread recipients with their
+        // messages, asking messages with their recipients, reservations.
         assert_eq!(
             work.queries,
-            2 * pages(projects)
-                + pages(projects * 10)
-                + pages(projects * 20)
+            pages(projects)
+                + 2
                 + 1
-                + recipient_batches
+                + pages(messages)
+                + messages.div_ceil(OVERVIEW_PAGE_ROWS)
+                + pages(messages)
+                + messages.div_ceil(RECIPIENT_LOOKUP_MESSAGES)
+                + 1
         );
         assert!(work.peak_query_rows <= OVERVIEW_PAGE_ROWS);
         assert!(work.peak_message_keys <= OVERVIEW_PAGE_ROWS);
-        assert_eq!(
-            work.rows,
-            [projects, projects, projects * 10, projects * 20, 0]
-        );
+        let inventory = [projects, projects, projects];
+        assert_eq!(work.rows[..3], inventory);
+        assert_eq!(work.rows[3..], [messages, 0, messages]);
         assert_eq!(rows.len(), projects);
         for row in rows {
             assert_eq!(
@@ -983,7 +987,7 @@ fn linear_overview_work_is_bounded_by_input_rows_not_project_times_recipients() 
             );
         }
     }
-    for sql in [PROJECTS_SQL, AGENTS_SQL, MESSAGES_SQL, RECIPIENTS_SQL] {
+    for sql in [PROJECTS_SQL, MESSAGES_SQL, RECIPIENTS_SQL] {
         assert!(!sql.contains("JOIN"));
         assert!(!sql.contains("GROUP BY"));
         assert!(!sql.contains("DISTINCT"));
