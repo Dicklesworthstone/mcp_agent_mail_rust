@@ -846,7 +846,9 @@ fn run_reconciliation_with_live_git_writer_and_inbox_readers() {
         )
         .unwrap();
         let full = serde_json::json!({
-            "id": id, "from": "BlueLake", "to": ["GreenStone"], "cc": [], "bcc": ["RedFox"],
+            "id": id, "from": "BlueLake",
+            "sender_project": "/gh374", "sender_project_slug": "gh374",
+            "to": ["GreenStone"], "cc": [], "bcc": ["RedFox"],
             "subject": format!("handoff-{id}"), "created": mcp_agent_mail_db::micros_to_iso(created_ts),
             "thread_id": "recovery-thread", "topic": "handoffs", "project": "/gh374", "project_slug": "gh374",
             "importance": "high", "ack_required": true, "attachments": [], "reply_to": 700,
