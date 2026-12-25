@@ -3874,6 +3874,16 @@ impl DbPool {
         authority: DbPoolAuthority,
     ) -> DbResult<Self> {
         let core_config = mcp_agent_mail_core::Config::from_env();
+        if !query_only && !skip_startup_init {
+            mcp_agent_mail_core::config::check_ephemeral_storage_access(
+                &authority.storage_root_alias,
+                &core_config,
+            )
+            .map_err(|error| DbError::InvalidArgument {
+                field: "storage_root",
+                message: error.to_string(),
+            })?;
+        }
         let atc_experience_max_rows = core_config.atc_experience_max_rows;
         let configured_journal_size_limit =
             checked_journal_size_limit(core_config.db_journal_size_limit_bytes)?;
@@ -49729,6 +49739,58 @@ mod tests {
             ..DbPoolConfig::default()
         };
         assert_eq!(config.resolved_storage_root(), custom);
+    }
+
+    /// br-w3fz3: the folder for temporary mailboxes belongs to whoever used it
+    /// first. Another account got only "Permission denied", from a later step.
+    #[cfg(unix)]
+    #[test]
+    fn a_closed_folder_for_temporary_mailboxes_is_named_before_anything_is_created() {
+        use mcp_agent_mail_core::config::with_process_env_overrides_for_test;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let db_path = tmp.path().join("db.sqlite3");
+        let config = DbPoolConfig {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            ..DbPoolConfig::default()
+        };
+        let close = |path: &Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                .expect("close the folder");
+        };
+        let refusal = |base: &Path, open: &dyn Fn() -> DbResult<DbPool>| {
+            let base = base.to_str().expect("UTF-8 path");
+            let text = with_process_env_overrides_for_test(&[("AM_EPHEMERAL_ROOT", base)], || {
+                open().map(|_| ()).expect_err("a closed folder").to_string()
+            });
+            assert!(text.contains(base), "{text}");
+            assert!(text.contains("AM_EPHEMERAL_ROOT"), "{text}");
+            assert!(!db_path.exists());
+        };
+
+        // Root may write into any folder, but not use a plain file as one.
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"").expect("plain file");
+        close(&file, 0o600);
+        let mut authority = DbPoolAuthority::resolve(&config).expect("authority");
+        authority.storage_root_alias = file.join("mailbox");
+        refusal(&file, &|| {
+            DbPool::new_with_authority(&config, false, false, authority.clone())
+        });
+        // Reading somebody else's mailbox needs no folder of one's own.
+        DbPool::new_with_authority(&config, true, true, authority)
+            .map(|_| ())
+            .expect("a query-only pool");
+
+        if !rustix::process::geteuid().is_root() {
+            let folder = tmp.path().join("folder");
+            std::fs::create_dir(&folder).expect("folder");
+            close(&folder, 0o500);
+            refusal(&folder, &|| DbPool::new(&config));
+            refusal(&folder, &|| get_or_create_pool(&config));
+            assert_eq!(std::fs::read_dir(&folder).expect("folder").count(), 0);
+        }
     }
 
     // ── Canary namespace tests (br-97gc6.5.2.6.5.4) ───────────────────

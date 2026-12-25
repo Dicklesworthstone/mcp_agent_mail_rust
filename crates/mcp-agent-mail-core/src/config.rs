@@ -1510,6 +1510,56 @@ fn prepare_ephemeral_directory(root: &Path) -> io::Result<()> {
         }
         Ok(())
     })
+    .map_err(|error| {
+        // The system's own refusal names neither the folder nor the way out.
+        if error.kind() == io::ErrorKind::PermissionDenied && error.raw_os_error().is_some() {
+            unwritable_ephemeral_storage(root)
+        } else {
+            error
+        }
+    })
+}
+
+fn ephemeral_base(config: &Config) -> &Path {
+    config
+        .ephemeral_root
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_EPHEMERAL_BASE))
+}
+
+fn nearest_existing(path: &Path) -> &Path {
+    path.ancestors().find(|part| part.exists()).unwrap_or(path)
+}
+
+fn unwritable_ephemeral_storage(root: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "this account cannot write the temporary mailbox folder {}. Set AM_EPHEMERAL_ROOT to a private directory",
+            nearest_existing(root).display()
+        ),
+    )
+}
+
+/// Refuse a temporary mailbox that this account cannot write. The folder for
+/// them belongs to whoever used it first, so every other account on the machine
+/// needs to hear which folder it is and how to choose another (br-w3fz3).
+///
+/// Any other storage root passes unchecked. Nothing is created.
+pub fn check_ephemeral_storage_access(root: &Path, config: &Config) -> io::Result<()> {
+    if root.parent() != Some(ephemeral_base(config)) {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        use nix::unistd::{AccessFlags, access};
+
+        let needed = AccessFlags::W_OK | AccessFlags::X_OK;
+        if access(nearest_existing(root), needed).is_err() {
+            return Err(unwritable_ephemeral_storage(root));
+        }
+    }
+    Ok(())
 }
 
 /// Compute an isolated storage root for an ephemeral project.
@@ -1572,11 +1622,7 @@ pub fn compute_ephemeral_storage_root_with_env(
     let hash_hex = ephemeral_path_hash(&path_str);
 
     // 4. Build the isolated root.
-    let base = config
-        .ephemeral_root
-        .as_deref()
-        .unwrap_or_else(|| Path::new(DEFAULT_EPHEMERAL_BASE));
-    Some(base.join(&hash_hex))
+    Some(ephemeral_base(config).join(&hash_hex))
 }
 
 /// Compute a 12-character hex hash of a path string for ephemeral isolation.
@@ -9035,6 +9081,26 @@ fn after() { var("KEEP_AFTER"); }
         let err = prepare_ephemeral_directory(&refused).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert!(!refused.exists());
+        // Root may write into any folder, but not use a plain file as one.
+        let closed_base = home.join("closed");
+        fs::write(&closed_base, b"").unwrap();
+        fs::set_permissions(&closed_base, fs::Permissions::from_mode(0o600)).unwrap();
+        let below = |base: &Path| Config {
+            ephemeral_root: Some(base.to_path_buf()),
+            ..Config::default()
+        };
+        let err =
+            check_ephemeral_storage_access(&closed_base.join("mailbox"), &below(&closed_base))
+                .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let text = err.to_string();
+        assert!(text.contains(closed_base.to_str().unwrap()), "{text}");
+        assert!(text.contains("AM_EPHEMERAL_ROOT"), "{text}");
+        // A mailbox somewhere else is not this check's business.
+        check_ephemeral_storage_access(&closed_base.join("mailbox"), &below(&home)).unwrap();
+        let open_base = home.join("not-yet-there");
+        check_ephemeral_storage_access(&open_base.join("mailbox"), &below(&open_base)).unwrap();
+        assert!(!open_base.exists());
         let left = home.join("collision-a");
         let right = home.join("collision_a");
         assert_eq!(
