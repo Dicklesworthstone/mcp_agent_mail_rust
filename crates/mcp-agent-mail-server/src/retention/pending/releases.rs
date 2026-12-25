@@ -1104,11 +1104,22 @@ mod tests {
 
                 // Remaining or uncommitted rows converge from the release
                 // ledger; no captured WriteOp needs to survive this pass.
+                // The commits of the replay may still hold a lock. A pass that
+                // meets it puts the row aside for a while, so only a pass
+                // without one counts.
                 let mut cursor = mcp_agent_mail_storage::recovery::reservation_reconcile::ReservationReconcileCursor::default();
-                for _ in 0..3 {
-                    mcp_agent_mail_storage::recovery::reservation_reconcile::reconcile_reservation_releases(
+                let give_up = std::time::Instant::now() + std::time::Duration::from_secs(60);
+                let mut undisturbed = 0;
+                while undisturbed < 3 {
+                    let report = mcp_agent_mail_storage::recovery::reservation_reconcile::reconcile_reservation_releases(
                         cx, pool, config, &mut cursor, &AtomicBool::new(false),
                     ).unwrap();
+                    if report.retry_len == 0 && !report.publication_fence_busy {
+                        undisturbed += 1;
+                    } else {
+                        assert!(std::time::Instant::now() < give_up, "{report:?}");
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                 }
                 for id in ids {
                     let artifact: serde_json::Value =
