@@ -16775,18 +16775,35 @@ pub async fn mark_messages_read_bulk_if_live(
                 map_sql_outcome(traw_execute(cx, &tracked, &sql, &params).await)
             );
         }
-        for receipt in receipts.iter().filter(|receipt| receipt.shared) {
-            for (sql, params) in crate::project_mailbox::receipt_write_statements(
-                crate::project_mailbox::ReceiptUpdate::Read,
-                receipt.message_id,
-                agent_id,
-                now,
-            ) {
-                try_in_tx!(
-                    cx,
-                    &tracked,
-                    map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
-                );
+        let shared_ids: Vec<_> = receipts
+            .iter()
+            .filter(|receipt| receipt.shared)
+            .map(|receipt| receipt.message_id)
+            .collect();
+        for chunk in shared_ids.chunks(crate::recovery_state::RECEIPT_LOOKUP_IDS) {
+            let (sql, params) = crate::project_mailbox::read_receipts_insert(chunk, agent_id, now);
+            let created = try_in_tx!(
+                cx,
+                &tracked,
+                map_sql_outcome(traw_execute(cx, &tracked, &sql, &params).await)
+            );
+            if usize::try_from(created) == Ok(chunk.len()) {
+                continue;
+            }
+            // Some have a receipt without a read time: fill it in by its key.
+            for &message_id in chunk {
+                for (sql, params) in crate::project_mailbox::receipt_write_statements(
+                    crate::project_mailbox::ReceiptUpdate::Read,
+                    message_id,
+                    agent_id,
+                    now,
+                ) {
+                    try_in_tx!(
+                        cx,
+                        &tracked,
+                        map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
+                    );
+                }
             }
         }
         if !direct_ids.is_empty() {
@@ -17029,16 +17046,15 @@ pub async fn list_prunable_message_ids(
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         },
     };
+    // The range and the limit stand in the text as numbers: beside other
+    // conditions the engine walks to a bound row number from the first row.
     let sql = format!(
-        "SELECT m.id FROM messages m WHERE m.id > ? AND m.id <= ? \
-         AND m.created_ts <= ? AND {SETTLED_MESSAGE_PREDICATE} ORDER BY m.id LIMIT ?"
+        "SELECT m.id FROM messages m WHERE m.id > {} AND m.id <= {ceiling} \
+         AND m.created_ts <= ? AND {SETTLED_MESSAGE_PREDICATE} ORDER BY m.id LIMIT {}",
+        after_id.max(0),
+        limit + 1,
     );
-    let params = [
-        Value::BigInt(after_id.max(0)),
-        Value::BigInt(ceiling),
-        Value::BigInt(older_than_us),
-        Value::BigInt(i64::try_from(limit + 1).unwrap_or(i64::MAX)),
-    ];
+    let params = [Value::BigInt(older_than_us)];
     match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
         Outcome::Ok(rows) => Outcome::Ok(MessagePruneIdPage {
             ids: rows.iter().take(limit).filter_map(row_first_i64).collect(),
@@ -29517,8 +29533,13 @@ mod tests {
         let cx = asupersync::Cx::for_testing();
         let suffix = format!("{}_{}", std::process::id(), now_micros());
 
+        // The default archive takes no temporary project, and under a test
+        // runner every project may count as one.
+        let archive_a = tempfile::tempdir().expect("archive a");
+        let archive_b = tempfile::tempdir().expect("archive b");
         let cfg_a = crate::pool::DbPoolConfig {
             database_url: format!("sqlite://file:mem_a_{suffix}?mode=memory&cache=shared"),
+            storage_root: Some(archive_a.path().to_path_buf()),
             min_connections: 1,
             max_connections: 1,
             warmup_connections: 0,
@@ -29526,6 +29547,7 @@ mod tests {
         };
         let cfg_b = crate::pool::DbPoolConfig {
             database_url: format!("sqlite://file:mem_b_{suffix}?mode=memory&cache=shared"),
+            storage_root: Some(archive_b.path().to_path_buf()),
             min_connections: 1,
             max_connections: 1,
             warmup_connections: 0,
@@ -38070,10 +38092,28 @@ mod tests {
                             assert!(rows[0].get_named::<i64>("read_ts").unwrap() > 0);
                             assert_eq!(rows[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
                         }
+                        // One receipt takes itself off the counts, and shared
+                        // mail is not in them. Marking many counts them anew:
+                        // one direct message, read and still to acknowledge.
                         let stats = conn.query_sync(
-                            "SELECT total_count FROM inbox_stats WHERE agent_id = 2", &[],
-                        ).expect("staged stats rebuild");
-                        assert_ne!(stats[0].get_named::<i64>("total_count").unwrap(), 99);
+                            "SELECT total_count, unread_count, ack_pending_count \
+                             FROM inbox_stats WHERE agent_id = 2", &[],
+                        ).expect("staged inbox counts");
+                        let direct = message_id == 1;
+                        let expected = if mode == "bulk" {
+                            [1, 0, 1]
+                        } else {
+                            [
+                                99,
+                                99 - i64::from(direct),
+                                99 - i64::from(direct && mode.contains("ack")),
+                            ]
+                        };
+                        assert_eq!(
+                            ["total_count", "unread_count", "ack_pending_count"]
+                                .map(|column| stats[0].get_named::<i64>(column).unwrap()),
+                            expected,
+                        );
                         let claims = conn.query_sync(
                             "SELECT COUNT(*) AS n FROM idempotency_keys", &[],
                         ).expect("staged idempotency claim");
@@ -38344,6 +38384,89 @@ mod tests {
         });
     }
 
+    /// Shared receipts are created 32 at a time. One that exists already, empty
+    /// or acknowledged, is filled in without losing its acknowledgement, and
+    /// each of them is recorded for the archive before the commit.
+    #[test]
+    fn bulk_mark_read_creates_and_completes_shared_receipts() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        let (_setup_cx, pool, _dir) = setup_test_pool("bulk_shared_batches.db");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects (id, slug, human_key, created_at)
+                 VALUES (1, 'shared', '/tmp/bulk-shared-batches', 0);
+                 INSERT INTO agents
+                     (id, project_id, name, program, model, inception_ts, last_active_ts)
+                 VALUES (1, 1, 'Sender', 'test', 'test', 0, 0),
+                        (2, 1, 'Viewer', 'test', 'test', 0, 0);",
+            )
+            .unwrap();
+            for id in 1..=70 {
+                conn.execute_raw(&format!(
+                    "INSERT INTO messages
+                         (id, project_id, sender_id, subject, body_md, created_ts, ack_required)
+                     VALUES ({id}, 1, 1, 'shared', '', {id}, 1);
+                     INSERT INTO project_mailbox_deliveries
+                         (message_id, project_id, kind, delivered_ts)
+                     VALUES ({id}, 1, 'to', {id});"
+                ))
+                .unwrap();
+            }
+            conn.execute_raw(
+                "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts, ack_ts)
+                 VALUES (5, 2, NULL, 55), (6, 2, NULL, NULL), (70, 2, NULL, 77);",
+            )
+            .unwrap();
+            drop(conn);
+
+            let recorded = Arc::new(std::sync::OnceLock::new());
+            let seen = Arc::clone(&recorded);
+            BEFORE_RECEIPT_COMMIT.with_borrow_mut(|hook| {
+                *hook = Some(Box::new(move |conn| {
+                    let rows = conn
+                        .query_sync(
+                            "SELECT COUNT(*) AS n, COUNT(read_ts) AS with_read_time, \
+                                    COUNT(ack_ts) AS with_ack_time FROM recovery_receipt_outbox \
+                             WHERE agent_id = 2 AND shared = 1",
+                            &[],
+                        )
+                        .expect("receipts recorded for the archive");
+                    let counts = ["n", "with_read_time", "with_ack_time"]
+                        .map(|name| rows[0].get_named::<i64>(name).unwrap());
+                    seen.set(counts).expect("one transaction");
+                }));
+            });
+            assert_eq!(
+                mark_messages_read_bulk(&cx, &pool, 1, 2, None, 500)
+                    .await
+                    .into_result()
+                    .unwrap(),
+                BulkMarkReadOutcome {
+                    marked: 70,
+                    more: false
+                }
+            );
+            assert_eq!(recorded.get(), Some(&[70, 70, 2]));
+
+            let conn = pool.acquire(&cx).await.into_result().unwrap();
+            let rows = conn
+                .query_sync(
+                    "SELECT COUNT(*) AS n, COUNT(DISTINCT read_ts) AS read_times, \
+                            GROUP_CONCAT(ack_ts) AS acks \
+                     FROM project_mailbox_receipts WHERE agent_id = 2 AND read_ts IS NOT NULL",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 70);
+            assert_eq!(rows[0].get_named::<i64>("read_times").unwrap(), 1);
+            assert_eq!(rows[0].get_named::<String>("acks").unwrap(), "55,77");
+        });
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn bulk_mark_read_merges_shared_mail_with_one_limit_and_viewer_receipts() {
@@ -38565,6 +38688,15 @@ mod tests {
                  VALUES (2, 1, 'to', 200), (3, 1, 'to', 300);",
             )
             .unwrap();
+            // A new receipt is created complete. Only one that exists already
+            // is filled in by an UPDATE, so message 3 starts with an empty one.
+            let empty_receipts = i64::from(label != "suppressed_insert");
+            if empty_receipts == 1 {
+                seed.execute_raw(
+                    "INSERT INTO project_mailbox_receipts (message_id, agent_id) VALUES (3, 2)",
+                )
+                .unwrap();
+            }
             // Install the real trigger before pooled transactions begin.
             seed.execute_raw(trigger).unwrap();
             drop(seed);
@@ -38619,8 +38751,14 @@ mod tests {
                 ).unwrap();
                 assert_eq!(rows[0].get_named::<Option<i64>>("read_ts").unwrap(), None, "{label}: direct update rolls back");
                 assert_eq!(rows[0].get_named::<Option<i64>>("ack_ts").unwrap(), None);
-                let rows = conn.query_sync("SELECT COUNT(*) AS n FROM project_mailbox_receipts", &[]).unwrap();
-                assert_eq!(rows[0].get_named::<i64>("n").unwrap(), 0, "{label}: all lazy shared receipts roll back");
+                let rows = conn.query_sync(
+                    "SELECT COUNT(*) AS n, COUNT(read_ts) AS n_read, COUNT(ack_ts) AS n_acked \
+                     FROM project_mailbox_receipts",
+                    &[],
+                ).unwrap();
+                assert_eq!(rows[0].get_named::<i64>("n").unwrap(), empty_receipts, "{label}: all lazy shared receipts roll back");
+                assert_eq!(rows[0].get_named::<i64>("n_read").unwrap(), 0, "{label}");
+                assert_eq!(rows[0].get_named::<i64>("n_acked").unwrap(), 0, "{label}");
                 let rows = conn.query_sync("SELECT total_count FROM inbox_stats WHERE agent_id = 2", &[]).unwrap();
                 assert_eq!(rows[0].get_named::<i64>("total_count").unwrap(), 99, "{label}: stats rebuild rolls back");
                 conn.execute_sync("BEGIN IMMEDIATE", &[]).expect("failure releases the transaction");

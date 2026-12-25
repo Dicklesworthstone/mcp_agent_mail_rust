@@ -255,17 +255,6 @@ fn has_project_deliveries(
     Ok(false)
 }
 
-/// Whether a project has shared deliveries, with a consistent schema observation.
-///
-/// A completely legacy schema is empty; incomplete shared-mail authority is an
-/// error so callers cannot mistake an unreadable mailbox for a direct-only one.
-pub fn has_project_mailbox_deliveries(
-    conn: &impl crate::pool::SyncQuery,
-    project_id: i64,
-) -> Result<bool, DbError> {
-    crate::sync::inbox::with_snapshot(conn, || has_project_deliveries(conn, project_id))
-}
-
 /// Hard work ceilings for one exact roster count. Exhaustion is an explicit
 /// refusal, never an apparently complete set of partial or zero counts.
 pub const ROSTER_UNREAD_MAX_ROWS: usize = 100_000;
@@ -795,9 +784,9 @@ pub struct ProjectMailboxInboxCounts {
 
 /// Count visible shared mail without loading message bodies.
 ///
-/// All bounded pages share a read snapshot. Read and acknowledgement state are
-/// independent, and the canonical visibility predicate gives direct mail
-/// precedence over shared delivery of the same message.
+/// All bounded pages share a read snapshot. Read and acknowledgement state
+/// are independent, and direct mail has precedence over shared delivery of
+/// the same message.
 pub fn project_mailbox_inbox_counts_from_conn(
     conn: &impl crate::pool::SyncQuery,
     project_id: i64,
@@ -814,20 +803,17 @@ pub fn project_mailbox_inbox_counts_from_conn(
         loop {
             let ids =
                 project_mailbox_delivery_ids(conn, project_id, &mut floor, &mut skip_at_floor)?;
-            if ids.is_empty() {
-                return Ok(counts);
-            }
-            let page =
-                project_mailbox_count_page(conn, project_id, agent_id, overdue_before, &ids)?;
-            for (total, increment) in [
-                (&mut counts.unread, page.unread),
-                (&mut counts.urgent, page.urgent),
-                (&mut counts.ack_required, page.ack_required),
-                (&mut counts.ack_overdue, page.ack_overdue),
-            ] {
-                *total = total
-                    .checked_add(increment)
-                    .ok_or_else(|| DbError::Internal("project inbox count overflow".to_string()))?;
+            // The viewer's project is the page's project: its deliveries are
+            // the only ones the rule lets this agent see.
+            for delivery in crate::sync::inbox::visible_deliveries(conn, agent_id, &ids)? {
+                let unread = delivery.read_ts.is_none();
+                let urgent = matches!(delivery.importance.as_str(), "urgent" | "high");
+                let unacknowledged = delivery.ack_required && delivery.ack_ts.is_none();
+                counts.unread += usize::from(unread);
+                counts.urgent += usize::from(unread && urgent);
+                counts.ack_required += usize::from(unacknowledged);
+                counts.ack_overdue +=
+                    usize::from(unacknowledged && delivery.created_ts < overdue_before);
             }
             if ids.len() < 128 {
                 return Ok(counts);
@@ -893,77 +879,6 @@ pub(crate) fn project_mailbox_delivery_ids(
     *floor = last_ts;
     *skip_at_floor = trailing_count;
     Ok(ids)
-}
-
-fn project_mailbox_count_page(
-    conn: &impl crate::pool::SyncQuery,
-    project_id: i64,
-    agent_id: i64,
-    overdue_before: i64,
-    ids: &[i64],
-) -> Result<ProjectMailboxInboxCounts, DbError> {
-    let placeholders = vec!["?"; ids.len()].join(", ");
-    let sql = format!(
-        "SELECT COUNT(*) AS visible,
-                COALESCE(SUM(CASE WHEN pr.read_ts IS NULL THEN 1 ELSE 0 END), 0) AS unread,
-                COALESCE(SUM(CASE WHEN pr.read_ts IS NULL
-                    AND m.importance IN ('urgent','high') THEN 1 ELSE 0 END), 0) AS urgent,
-                COALESCE(SUM(CASE WHEN m.ack_required = 1 AND pr.ack_ts IS NULL
-                    THEN 1 ELSE 0 END), 0) AS ack_required,
-                COALESCE(SUM(CASE WHEN m.ack_required = 1 AND pr.ack_ts IS NULL
-                    AND m.created_ts < ? THEN 1 ELSE 0 END), 0) AS ack_overdue
-         FROM project_mailbox_deliveries d
-         JOIN messages m ON m.id = d.message_id
-         JOIN agents viewer ON viewer.id = ?
-         LEFT JOIN project_mailbox_receipts pr
-             ON pr.message_id = d.message_id AND pr.agent_id = viewer.id
-         WHERE d.project_id = ? AND d.message_id IN ({placeholders})
-             AND {VISIBLE_TO_VIEWER_SQL}"
-    );
-    let mut params = vec![
-        Value::BigInt(overdue_before),
-        Value::BigInt(agent_id),
-        Value::BigInt(project_id),
-    ];
-    params.extend(ids.iter().copied().map(Value::BigInt));
-    let rows = conn
-        .query_sync(&sql, &params)
-        .map_err(|error| DbError::Sqlite(error.to_string()))?;
-    if rows.len() != 1 {
-        return Err(DbError::Internal(
-            "project inbox count query did not return one aggregate row".to_string(),
-        ));
-    }
-    let row = &rows[0];
-    let count = |name: &str| -> Result<usize, DbError> {
-        let raw = row
-            .get_named::<i64>(name)
-            .map_err(|error| DbError::Sqlite(error.to_string()))?;
-        let value = usize::try_from(raw)
-            .map_err(|_| DbError::Internal(format!("invalid project inbox {name} count")))?;
-        if value > ids.len() {
-            return Err(DbError::Internal(format!(
-                "project inbox {name} count exceeded its page"
-            )));
-        }
-        Ok(value)
-    };
-    let visible = count("visible")?;
-    let bounded_count = |name: &str| -> Result<usize, DbError> {
-        let value = count(name)?;
-        if value > visible {
-            return Err(DbError::Internal(format!(
-                "project inbox {name} count exceeded visible messages"
-            )));
-        }
-        Ok(value)
-    };
-    Ok(ProjectMailboxInboxCounts {
-        unread: bounded_count("unread")?,
-        urgent: bounded_count("urgent")?,
-        ack_required: bounded_count("ack_required")?,
-        ack_overdue: bounded_count("ack_overdue")?,
-    })
 }
 
 /// Read and acknowledgement state of one visible ACK-required message.
@@ -1460,40 +1375,17 @@ pub(crate) fn visible_receipts(
     agent_id: i64,
     message_ids: &[i64],
 ) -> Result<Vec<VisibleReceipt>, DbError> {
-    let mut out = Vec::new();
-    for chunk in message_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-        let placeholders = std::iter::repeat_n("?", chunk.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT d.message_id AS message_id, pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
-             FROM project_mailbox_deliveries d \
-             JOIN messages m ON m.id = d.message_id \
-             JOIN agents viewer ON viewer.id = ? \
-             LEFT JOIN project_mailbox_receipts pr \
-                    ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-             WHERE d.message_id IN ({placeholders}) AND {VISIBLE_TO_VIEWER_SQL}"
-        );
-        let mut params = Vec::with_capacity(1 + chunk.len());
-        params.push(Value::BigInt(agent_id));
-        params.extend(chunk.iter().copied().map(Value::BigInt));
-        let rows = match conn.query_sync(&sql, &params) {
-            Ok(rows) => rows,
-            Err(error) => {
-                allow_absent_shared_schema(conn, &error.to_string())?;
-                return Ok(Vec::new());
-            }
-        };
-        for row in rows {
-            let message_id = row
-                .get_named::<i64>("message_id")
-                .map_err(|error| DbError::Sqlite(error.to_string()))?;
-            let read_ts = receipt_timestamp(&row, "read_ts")?;
-            let ack_ts = receipt_timestamp(&row, "ack_ts")?;
-            out.push((message_id, read_ts, ack_ts));
+    match crate::sync::inbox::visible_deliveries(conn, agent_id, message_ids) {
+        Ok(deliveries) => Ok(deliveries
+            .into_iter()
+            .map(|delivery| (delivery.id, delivery.read_ts, delivery.ack_ts))
+            .collect()),
+        Err(DbError::Sqlite(error)) => {
+            allow_absent_shared_schema(conn, &error)?;
+            Ok(Vec::new())
         }
+        Err(error) => Err(error),
     }
-    Ok(out)
 }
 
 /// Which receipt field a write records.
@@ -1545,6 +1437,30 @@ pub fn receipt_write_statements(
         ),
     };
     [insert, update]
+}
+
+/// One statement that creates read receipts of `agent_id` for `message_ids`.
+///
+/// It reports how many it created: a message that has a receipt already keeps
+/// it unchanged and still needs [`receipt_write_statements`]. The placeholders
+/// are numbered because the engine refuses anonymous ones in a multi-row insert
+/// into a table with triggers.
+pub(crate) fn read_receipts_insert(
+    message_ids: &[i64],
+    agent_id: i64,
+    now: i64,
+) -> (String, Vec<Value>) {
+    let rows: Vec<_> = (3..message_ids.len() + 3)
+        .map(|message| format!("(?{message}, ?1, ?2)"))
+        .collect();
+    let mut params = vec![Value::BigInt(agent_id), Value::BigInt(now)];
+    params.extend(message_ids.iter().copied().map(Value::BigInt));
+    let sql = format!(
+        "INSERT INTO project_mailbox_receipts (message_id, agent_id, read_ts) \
+         VALUES {} ON CONFLICT DO NOTHING",
+        rows.join(", ")
+    );
+    (sql, params)
 }
 
 /// The visibility check and stored receipt of one project delivery.
@@ -2691,13 +2607,13 @@ mod tests {
             "CREATE TABLE projects (id INTEGER PRIMARY KEY)",
             "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), inception_ts INTEGER NOT NULL, retired_at INTEGER, contact_policy TEXT)",
             "CREATE TABLE agent_deregistrations (agent_id INTEGER PRIMARY KEY REFERENCES agents(id), deregistered_at INTEGER NOT NULL)",
-            "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), sender_id INTEGER NOT NULL REFERENCES agents(id), created_ts INTEGER NOT NULL)",
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), sender_id INTEGER NOT NULL REFERENCES agents(id), created_ts INTEGER NOT NULL, importance TEXT NOT NULL DEFAULT 'normal', ack_required INTEGER NOT NULL DEFAULT 0)",
             "CREATE TABLE message_recipients (message_id INTEGER REFERENCES messages(id), agent_id INTEGER REFERENCES agents(id), PRIMARY KEY(message_id, agent_id))",
             "CREATE TABLE project_mailbox_deliveries (message_id INTEGER PRIMARY KEY REFERENCES messages(id), project_id INTEGER NOT NULL REFERENCES projects(id))",
             "CREATE TABLE project_mailbox_receipts (message_id INTEGER REFERENCES messages(id), agent_id INTEGER REFERENCES agents(id), read_ts INTEGER, ack_ts INTEGER, PRIMARY KEY(message_id, agent_id))",
             "INSERT INTO projects VALUES (1)",
             "INSERT INTO agents VALUES (10, 1, 1, NULL, 'auto'), (20, 1, 1, NULL, 'auto'), (30, 1, 1, NULL, 'auto')",
-            "INSERT INTO messages VALUES (100, 1, 10, 1000), (200, 1, 10, 2000)",
+            "INSERT INTO messages (id, project_id, sender_id, created_ts) VALUES (100, 1, 10, 1000), (200, 1, 10, 2000)",
             "INSERT INTO project_mailbox_deliveries VALUES (100, 1), (200, 1)",
         ] {
             conn.execute_raw(sql).unwrap();
@@ -3334,7 +3250,7 @@ mod tests {
                 conn.execute_raw("BEGIN IMMEDIATE").unwrap();
                 for message in 1000..=last {
                     conn.execute_sync(
-                        "INSERT INTO messages VALUES (?, 1, 10, 3000)",
+                        "INSERT INTO messages (id, project_id, sender_id, created_ts) VALUES (?, 1, 10, 3000)",
                         &[Value::BigInt(message)],
                     )
                     .unwrap();
@@ -3984,8 +3900,8 @@ mod tests {
                 params: &[Value],
             ) -> Result<Vec<sqlmodel_core::Row>, sqlmodel_core::Error> {
                 let rows = self.conn.query_sync(sql, params)?;
-                if sql.contains("FROM project_mailbox_receipts WHERE message_id IN")
-                    || sql.contains("FROM message_recipients WHERE message_id IN")
+                if sql.contains("FROM project_mailbox_receipts WHERE agent_id = ?")
+                    || sql.contains("FROM message_recipients WHERE agent_id = ?")
                 {
                     let plans = self
                         .conn
@@ -3996,43 +3912,34 @@ mod tests {
                         .collect::<Vec<_>>()
                         .join("\n");
                     assert!(
-                        details.contains("USING INDEX sqlite_autoindex_"),
+                        details.contains("INDEX") && details.contains("agent"),
                         "{details}: {sql}"
                     );
-                    // The pinned EXPLAIN QUERY PLAN labels a covering IN
-                    // lookup as SCAN despite emitting one SeekGE per key.
-                    // Check the actual program: no rewind/history walk, and
-                    // one composite-index seek for every bounded literal ID.
+                    // The plan calls a two-column range a SCAN of its index.
+                    // Check the actual program: one index seek, and a walk
+                    // only on the engine's path for a key that is no integer,
+                    // which sits behind a type check.
                     let program = self.conn.query_sync(&format!("EXPLAIN {sql}"), params)?;
                     let opcodes = program
                         .iter()
                         .map(|row| row.get_as::<String>(1).unwrap())
                         .collect::<Vec<_>>();
-                    let key_count = sql
-                        .split_once("message_id IN (")
-                        .unwrap()
-                        .1
-                        .split(')')
-                        .next()
-                        .unwrap()
-                        .split(',')
-                        .count();
-                    assert!((1..=8).contains(&key_count));
                     assert_eq!(
                         opcodes
                             .iter()
                             .filter(|opcode| opcode.as_str() == "SeekGE")
                             .count(),
-                        key_count,
-                        "every requested key must drive its own index seek: {details}"
+                        1,
+                        "one index seek must find the page's receipts: {opcodes:?}"
                     );
+                    let guard = opcodes.iter().position(|opcode| opcode == "IsType");
                     assert!(
-                        opcodes
-                            .iter()
-                            .all(|opcode| !matches!(opcode.as_str(), "Rewind" | "Last")),
-                        "receipt lookup must not start a table/index history walk: {details}"
+                        opcodes.iter().enumerate().all(|(at, opcode)| {
+                            !matches!(opcode.as_str(), "Rewind" | "Last")
+                                || guard.is_some_and(|guard| guard < at)
+                        }),
+                        "receipt lookup must not start a table/index history walk: {opcodes:?}"
                     );
-                    assert!(rows.len() <= 8);
                 }
                 self.calls
                     .borrow_mut()
@@ -4055,6 +3962,13 @@ mod tests {
         assert_eq!(actual.len(), 50);
         assert_eq!(format!("{actual:?}"), format!("{expected:?}"));
         let calls = observed.calls.borrow();
+        for table in ["project_mailbox_receipts", "message_recipients"] {
+            let lookup = format!("FROM {table} WHERE agent_id = ?");
+            assert!(
+                calls.iter().any(|(sql, _, _)| sql.contains(&lookup)),
+                "the plan check never saw a lookup in {table}"
+            );
+        }
         assert!(calls.iter().all(|(sql, params, rows)| !sql.contains("JOIN")
             && params.len() <= 129
             && *rows <= 128));
@@ -4457,8 +4371,7 @@ mod tests {
 
     /// Three pages of deliveries, with every reason to skip one: read, sent by
     /// the viewer, direct as well, older than the viewer, another project's.
-    #[test]
-    fn oldest_unread_shared_mail_matches_the_visibility_rule_across_pages() {
+    fn mixed_mailbox() -> DbConn {
         let conn = scaled_mailbox(6, 300);
         conn.execute_raw(
             "INSERT INTO projects (id, slug, human_key, created_at) VALUES (2, 'q', '/q', 0);
@@ -4477,6 +4390,82 @@ mod tests {
              UPDATE agents SET contact_policy = 'Block_All' WHERE id = 6;",
         )
         .unwrap();
+        conn
+    }
+
+    #[test]
+    fn visible_shared_mail_and_its_counts_match_the_join_they_replaced() {
+        let conn = mixed_mailbox();
+        conn.execute_raw(
+            "UPDATE messages SET importance = 'urgent' WHERE id % 5 = 0;
+             UPDATE messages SET importance = 'high' WHERE id % 11 = 0;
+             UPDATE messages SET ack_required = 1 WHERE id % 4 < 2;
+             INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (7, 5);",
+        )
+        .unwrap();
+        let ids: Vec<i64> = (0..=402).collect();
+        let marks = vec!["?"; ids.len()].join(",");
+        let joined = format!(
+            "FROM project_mailbox_deliveries d \
+             JOIN messages m ON m.id = d.message_id \
+             JOIN agents viewer ON viewer.id = ? \
+             LEFT JOIN project_mailbox_receipts pr \
+                    ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+             WHERE d.message_id IN ({marks}) AND {VISIBLE_TO_VIEWER_SQL}"
+        );
+        let mut seen = 0;
+        for viewer in [0, 1, 2, 3, 4, 5, 6, 7, 20] {
+            let mut params = vec![Value::BigInt(viewer)];
+            params.extend(ids.iter().copied().map(Value::BigInt));
+            let expected: Vec<VisibleReceipt> = conn
+                .query_sync(
+                    &format!("SELECT d.message_id, pr.read_ts, pr.ack_ts {joined} ORDER BY 1"),
+                    &params,
+                )
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        row.get_as(0).unwrap(),
+                        row.get_as(1).unwrap(),
+                        row.get_as(2).unwrap(),
+                    )
+                })
+                .collect();
+            seen += expected.len();
+            assert_eq!(visible_receipts(&conn, viewer, &ids).unwrap(), expected);
+
+            for project in [1, 2] {
+                let totals = format!(
+                    "SELECT SUM(pr.read_ts IS NULL), \
+                            SUM(pr.read_ts IS NULL AND m.importance IN ('urgent', 'high')), \
+                            SUM(m.ack_required = 1 AND pr.ack_ts IS NULL), \
+                            SUM(m.ack_required = 1 AND pr.ack_ts IS NULL AND m.created_ts < 90) \
+                     {joined} AND d.project_id = {project}"
+                );
+                let totals = conn.query_sync(&totals, &params).unwrap();
+                let total = |column: usize| -> usize {
+                    let sum: Option<i64> = totals[0].get_as(column).unwrap();
+                    usize::try_from(sum.unwrap_or(0)).unwrap()
+                };
+                assert_eq!(
+                    project_mailbox_inbox_counts_from_conn(&conn, project, viewer, 90).unwrap(),
+                    ProjectMailboxInboxCounts {
+                        unread: total(0),
+                        urgent: total(1),
+                        ack_required: total(2),
+                        ack_overdue: total(3),
+                    },
+                    "viewer {viewer}, project {project}"
+                );
+            }
+        }
+        assert!(seen > 500, "the fixture must show mail to viewers: {seen}");
+    }
+
+    #[test]
+    fn oldest_unread_shared_mail_matches_the_visibility_rule_across_pages() {
+        let conn = mixed_mailbox();
         let mut longest = 0;
         for viewer in [0, 1, 2, 3, 4, 5, 6, 7, 20] {
             for project in [1, 2] {

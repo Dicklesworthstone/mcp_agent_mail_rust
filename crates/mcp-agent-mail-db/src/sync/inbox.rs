@@ -324,7 +324,7 @@ fn page_receipts(
     // A full read may have cut off rows of this page: use key batches.
     if rows.len() >= RECIPIENT_RANGE_LIMIT {
         let ids: Vec<i64> = candidates.keys().copied().collect();
-        rows = shared_receipt_rows(
+        rows = keyed_receipt_rows(
             conn,
             "message_recipients",
             "message_id, kind, read_ts, ack_ts",
@@ -1233,6 +1233,16 @@ fn shared_viewer(
     project_id: i64,
     agent_id: i64,
 ) -> Result<Option<SharedViewer>, DbError> {
+    Ok(viewer_of_shared_mail(conn, agent_id)?.filter(|viewer| viewer.project_id == project_id))
+}
+
+/// The agent as a viewer of its own project's shared mail. `None` for an
+/// unknown, retired or deregistered agent and for one that has opted out of
+/// unsolicited mail.
+fn viewer_of_shared_mail(
+    conn: &impl SyncQuery,
+    agent_id: i64,
+) -> Result<Option<SharedViewer>, DbError> {
     let viewer = query(
         conn,
         crate::project_mailbox::SHARED_VIEWER_SQL,
@@ -1241,11 +1251,10 @@ fn shared_viewer(
     let Some(viewer) = viewer.first() else {
         return Ok(None);
     };
-    if viewer.get_named::<i64>("project_id").map_err(db_error)? != project_id
-        || viewer
-            .get_named::<Option<i64>>("retired_at")
-            .map_err(db_error)?
-            .is_some()
+    if viewer
+        .get_named::<Option<i64>>("retired_at")
+        .map_err(db_error)?
+        .is_some()
         || viewer
             .get_named::<Option<String>>("contact_policy")
             .map_err(db_error)?
@@ -1254,7 +1263,7 @@ fn shared_viewer(
         return Ok(None);
     }
     Ok(Some(SharedViewer {
-        project_id,
+        project_id: viewer.get_named::<i64>("project_id").map_err(db_error)?,
         agent_id,
         inception: viewer.get_named::<i64>("inception_ts").map_err(db_error)?,
     }))
@@ -1303,10 +1312,57 @@ fn shared_lookup_query(
     (sql, params)
 }
 
+/// [`RECIPIENT_RANGE_SQL`] for either receipt table: both have an index on
+/// `(agent_id, message_id)`.
+fn receipt_range_sql(table: &str, columns: &str) -> String {
+    format!(
+        "SELECT {columns} FROM {table} \
+         WHERE agent_id = ? AND message_id >= ? AND message_id <= ? LIMIT {RECIPIENT_RANGE_LIMIT}"
+    )
+}
+
+/// The agent's rows of a receipt table for one page of messages. Pages hold
+/// neighbouring messages, so one range read answers nearly always. A new
+/// statement text for every eight keys took seconds to prepare over a long
+/// shared history (br-nk0bk). A full range read may have been cut off: it
+/// proves nothing, and key batches answer instead.
+pub fn shared_receipt_rows(
+    conn: &impl SyncQuery,
+    table: &str,
+    columns: &str,
+    ids: &[i64],
+    agent_id: i64,
+) -> Result<Vec<Row>, DbError> {
+    let (Some(&low), Some(&high)) = (ids.iter().min(), ids.iter().max()) else {
+        return Ok(Vec::new());
+    };
+    let rows = query(
+        conn,
+        &receipt_range_sql(table, columns),
+        &[agent_id, low, high].map(Value::BigInt),
+    )?;
+    if rows.len() >= RECIPIENT_RANGE_LIMIT {
+        return keyed_receipt_rows(conn, table, columns, ids, agent_id);
+    }
+    let requested: HashSet<i64> = ids.iter().copied().collect();
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        if requested.contains(&row.get_named::<i64>("message_id").map_err(db_error)?) {
+            out.push(row);
+        }
+    }
+    if out.len() > requested.len() {
+        return Err(DbError::Internal(
+            "shared inbox receipt range returned duplicate keys".into(),
+        ));
+    }
+    Ok(out)
+}
+
 /// Bound composite IN keys scan the pinned engine's entire receipt table;
 /// large literal lists also lose the composite-index path. Small batches of
 /// typed i64 keys preserve indexed lookups without interpolating user text.
-fn shared_receipt_rows(
+fn keyed_receipt_rows(
     conn: &impl SyncQuery,
     table: &str,
     columns: &str,
@@ -1331,6 +1387,112 @@ fn shared_receipt_rows(
         out.extend(rows);
     }
     Ok(out)
+}
+
+/// A shared delivery its viewer may see, with what receipts and counts need.
+pub struct VisibleDelivery {
+    pub id: i64,
+    pub created_ts: i64,
+    pub importance: String,
+    pub ack_required: bool,
+    pub read_ts: Option<i64>,
+    pub ack_ts: Option<i64>,
+}
+
+/// The deliveries among `ids` that `agent_id` may see, in ID order, by the
+/// rule in [`crate::project_mailbox`]. As one join of five tables the pinned
+/// engine took 56 to 150 ms for a page of 128, also within the write
+/// transactions that record receipts; these reads by key take about 3 ms
+/// (br-nk0bk). A caller that must not mix states supplies a snapshot
+/// or a transaction.
+pub fn visible_deliveries(
+    conn: &impl SyncQuery,
+    agent_id: i64,
+    ids: &[i64],
+) -> Result<Vec<VisibleDelivery>, DbError> {
+    let mut visible = BTreeMap::new();
+    for chunk in ids.chunks(SHARED_PAGE_SIZE) {
+        // Both shared tables are read before any early answer: when one is
+        // missing, the schema is incomplete and the mailbox is not empty.
+        let (sql, params) = shared_lookup_query(
+            "project_mailbox_deliveries",
+            "message_id, project_id",
+            chunk,
+            None,
+        );
+        let mut deliveries = HashMap::with_capacity(chunk.len());
+        for row in query(conn, &sql, &params)? {
+            deliveries.insert(
+                row.get_named::<i64>("message_id").map_err(db_error)?,
+                row.get_named::<i64>("project_id").map_err(db_error)?,
+            );
+        }
+        let mut receipts = HashMap::new();
+        for row in shared_receipt_rows(
+            conn,
+            "project_mailbox_receipts",
+            "message_id, read_ts, ack_ts",
+            chunk,
+            agent_id,
+        )? {
+            receipts.insert(row.get_named::<i64>("message_id").map_err(db_error)?, row);
+        }
+        let Some(viewer) = viewer_of_shared_mail(conn, agent_id)? else {
+            return Ok(Vec::new());
+        };
+        deliveries.retain(|_, project_id| *project_id == viewer.project_id);
+        let keys: Vec<i64> = deliveries.keys().copied().collect();
+        for row in shared_receipt_rows(conn, "message_recipients", "message_id", &keys, agent_id)? {
+            // The direct delivery wins, whatever its own state.
+            deliveries.remove(&row.get_named::<i64>("message_id").map_err(db_error)?);
+        }
+        if deliveries.is_empty() {
+            continue;
+        }
+        let keys: Vec<i64> = deliveries.keys().copied().collect();
+        let (sql, params) = lookup_query(
+            "messages",
+            "id, project_id, sender_id, created_ts, importance, ack_required",
+            &keys,
+        );
+        for row in query(conn, &sql, &params)? {
+            let id = row.get_named::<i64>("id").map_err(db_error)?;
+            if !deliveries.contains_key(&id) {
+                return Err(DbError::Internal(
+                    "unrequested shared delivery header".into(),
+                ));
+            }
+            let created_ts = row.get_named::<i64>("created_ts").map_err(db_error)?;
+            if row.get_named::<i64>("project_id").map_err(db_error)? != viewer.project_id
+                || row.get_named::<i64>("sender_id").map_err(db_error)? == agent_id
+                || created_ts < viewer.inception
+            {
+                continue;
+            }
+            let (read_ts, ack_ts) = match receipts.remove(&id) {
+                Some(receipt) => (
+                    crate::project_mailbox::receipt_timestamp(&receipt, "read_ts")?,
+                    crate::project_mailbox::receipt_timestamp(&receipt, "ack_ts")?,
+                ),
+                None => (None, None),
+            };
+            visible.insert(
+                id,
+                VisibleDelivery {
+                    id,
+                    created_ts,
+                    importance: row
+                        .get_named::<Option<String>>("importance")
+                        .map_err(db_error)?
+                        .unwrap_or_default(),
+                    ack_required: row.get_named::<i64>("ack_required").map_err(db_error)? == 1,
+                    read_ts,
+                    ack_ts,
+                },
+            );
+        }
+    }
+    Ok(visible.into_values().collect())
 }
 
 /// The public shared-mailbox reader checks schema authority and supplies a
@@ -2245,6 +2407,14 @@ mod tests {
             &[2_i64.into(), 1_i64.into(), 5_i64.into()],
             2,
         );
+        for table in ["message_recipients", "project_mailbox_receipts"] {
+            assert_bounded_seek(
+                &conn,
+                &receipt_range_sql(table, "message_id, read_ts, ack_ts"),
+                &[2_i64.into(), 1_i64.into(), 5_i64.into()],
+                2,
+            );
+        }
         let hint = conn
             .query_sync(
                 &format!("EXPLAIN QUERY PLAN {INBOX_STATS_HINT_SQL}"),
@@ -2259,6 +2429,67 @@ mod tests {
             hint.contains("SEARCH inbox_stats USING INTEGER PRIMARY KEY"),
             "{hint}"
         );
+    }
+
+    #[test]
+    fn receipts_of_a_shared_page_take_one_read_unless_the_range_is_full() {
+        let conn = walk_conn();
+        seed_walk(&conn, (1, 300), i64::MAX, |id| id * 1000, |_| "normal");
+        conn.execute_raw(
+            "INSERT INTO project_mailbox_deliveries(message_id,project_id,kind,delivered_ts) \
+             SELECT id,project_id,'to',id FROM messages; \
+             INSERT INTO project_mailbox_receipts(message_id,agent_id,read_ts,ack_ts) \
+             SELECT id,2,id,NULL FROM messages",
+        )
+        .unwrap();
+        for (ids, statements) in [
+            (Vec::new(), 0),
+            ((1..=128).collect::<Vec<i64>>(), 1),
+            (vec![200, 7, 90], 1),
+            // 300 receipts lie between these keys: more than one read returns.
+            (vec![300, 1], 2),
+        ] {
+            let recording = Recording {
+                conn: &conn,
+                calls: RefCell::new(Vec::new()),
+            };
+            let columns = "message_id, read_ts, ack_ts";
+            let table = "project_mailbox_receipts";
+            let mut found: Vec<i64> = shared_receipt_rows(&recording, table, columns, &ids, 2)
+                .unwrap()
+                .iter()
+                .map(|row| row.get_named("message_id").unwrap())
+                .collect();
+            found.sort_unstable();
+            let mut expected = ids.clone();
+            expected.sort_unstable();
+            assert_eq!(found, expected);
+            assert_eq!(recording.calls.borrow().len(), statements, "{ids:?}");
+            if statements == 2 {
+                // Without the range, every key must seek the index itself.
+                let calls = recording.calls.borrow();
+                let (sql, _, rows) = &calls[1];
+                assert!(sql.contains("message_id IN (300,1)"), "{sql}");
+                assert_eq!(*rows, ids.len());
+                let ops = explain_ops(&conn, sql, &[2_i64.into()]);
+                assert_eq!(ops.iter().filter(|(op, _, _)| op == "SeekGE").count(), 2);
+                assert!(!ops.iter().any(|(op, _, _)| op == "Rewind" || op == "Last"));
+            }
+        }
+
+        let recording = Recording {
+            conn: &conn,
+            calls: RefCell::new(Vec::new()),
+        };
+        let ids: Vec<i64> = (1..=300).collect();
+        let visible = visible_deliveries(&recording, 2, &ids).unwrap();
+        assert!(visible.iter().map(|delivery| delivery.id).eq(1..=300));
+        assert!(visible.iter().all(|one| one.read_ts == Some(one.id)));
+        let calls = recording.calls.borrow();
+        assert_eq!(calls.len(), 15, "five reads for each of three pages");
+        assert!(calls.iter().all(|(sql, binds, rows)| !sql.contains("JOIN")
+            && *binds <= SHARED_PAGE_SIZE
+            && *rows <= SHARED_PAGE_SIZE));
     }
 
     pub(super) fn walk_conn() -> DbConn {
@@ -3000,7 +3231,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_delivery_receipts_are_hydrated_only_for_selected_rows() {
+    fn shared_delivery_receipts_are_read_once_across_the_selected_rows() {
         let conn = walk_conn();
         seed_walk(&conn, (1, 257), i64::MAX, |id| id * 1000, mixed_importance);
         conn.execute_raw(
@@ -3098,11 +3329,18 @@ mod tests {
                     .collect();
                 let receipt_rows: usize = receipt_calls.iter().map(|(_, _, rows)| *rows).sum();
                 // The shared lane retains its own top twenty before merging
-                // with the one direct row. Every planted shared receipt exists,
-                // so both returned rows and probe count measure actual work.
-                let expected_receipts: usize = if case == "empty_topic" { 0 } else { 20 };
+                // with the one direct row, 256. Every planted shared receipt
+                // exists, so one read returns all from the oldest retained
+                // message to the newest: 237 to 257, 218 to 253 (four of every
+                // eight are urgent) and 176 to 252 (every fourth has the topic).
+                let expected_receipts: usize = match case {
+                    "default" => 21,
+                    "urgent" => 36,
+                    "topic" => 77,
+                    _ => 0,
+                };
                 assert_eq!(receipt_rows, expected_receipts, "{case}");
-                assert_eq!(receipt_calls.len(), expected_receipts.div_ceil(8), "{case}");
+                assert_eq!(receipt_calls.len(), usize::from(expected_receipts > 0));
                 assert!(calls.iter().all(|(_, _, rows)| *rows <= PAGE_SIZE));
                 let work = (calls.len(), header_pages, delivery_rows, receipt_rows);
                 if let Some(previous) = work_by_case.insert(case, work) {
@@ -3534,9 +3772,10 @@ mod tests {
         .unwrap();
         assert_eq!(expected.len(), 2);
         let header_prefix = format!("SELECT {HEADER_COLUMNS} FROM messages WHERE id IN");
+        let receipts = receipt_range_sql("project_mailbox_receipts", "message_id, read_ts, ack_ts");
         for prefix in [
             crate::project_mailbox::DELIVERY_PAGE_SQL,
-            "SELECT message_id, read_ts, ack_ts FROM project_mailbox_receipts WHERE message_id IN",
+            receipts.as_str(),
             header_prefix.as_str(),
         ] {
             assert!(

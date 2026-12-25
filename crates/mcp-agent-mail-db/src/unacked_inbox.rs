@@ -470,33 +470,12 @@ fn keyed_receipts(
     agent_id: i64,
 ) -> Result<BTreeMap<i64, Row>, DbError> {
     let mut out = BTreeMap::new();
-    // The current inbox reader uses eight literal integer keys to retain the
-    // pinned engine's composite-index plan. Names/projections are constants;
-    // identities and cutoffs never interpolate user-provided text.
-    for chunk in ids.chunks(8) {
-        let keys = chunk
-            .iter()
-            .map(i64::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let sql = format!(
-            "SELECT {columns} FROM {table} WHERE message_id IN ({keys}) AND agent_id = ? LIMIT 9"
-        );
-        let rows = conn
-            .query_sync(&sql, &[Value::BigInt(agent_id)])
-            .map_err(db_error)?;
-        if rows.len() > chunk.len() {
+    for row in inbox::shared_receipt_rows(conn, table, columns, ids, agent_id)? {
+        let id = row.get_named::<i64>("message_id").map_err(db_error)?;
+        if out.insert(id, row).is_some() {
             return Err(DbError::Internal(
-                "pending acknowledgement receipt lookup exceeded its bound".into(),
+                "duplicate pending acknowledgement receipt".into(),
             ));
-        }
-        for row in rows {
-            let id = row.get_named::<i64>("message_id").map_err(db_error)?;
-            if !chunk.contains(&id) || out.insert(id, row).is_some() {
-                return Err(DbError::Internal(
-                    "unrequested or duplicate pending acknowledgement receipt".into(),
-                ));
-            }
         }
     }
     Ok(out)
