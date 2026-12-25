@@ -4927,9 +4927,15 @@ mod tests {
         }
         // The archive has not heard of the older release yet: both still count.
         write(1, "BlueLake", "2026-12-20T08:00:00Z", None);
-        let mut both = holders();
-        both.sort();
+        let active = read_active_reservations_from_archive(td.path(), false).expect("read");
+        let mut both: Vec<_> = active
+            .iter()
+            .map(|lease| lease.agent_name.as_str())
+            .collect();
+        both.sort_unstable();
         assert_eq!(both, ["BlueLake", "GreenLake"]);
+        // A refused path names one holder.
+        assert_eq!(holders().len(), 1);
 
         write(
             1,
