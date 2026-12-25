@@ -5013,9 +5013,16 @@ impl DbPool {
             require_source_neutral_preopen_proof,
             "startup integrity check",
         )?;
+        // The proof read all of these bytes in a private copy, with this
+        // check among others. The live family still has to open, but reading
+        // it all once more could only repeat the answer. The server checks the
+        // live database again after its migrations and repairs have run.
+        let proven_on_a_copy = require_source_neutral_preopen_proof && !requires_preopen_admission;
         let run_live_check = || -> DbResult<integrity::IntegrityCheckResult> {
             self.validated_sqlite_path("startup integrity live open")?;
             self.verify_sqlite_authority("startup integrity live open")?;
+            // A recovery replaces the bytes that the copy was made of.
+            let mut recovered = false;
             let conn = crate::guard_db_conn(
                 match open_sqlite_file_with_lock_retry(&self.sqlite_path) {
                     Ok(conn) => conn,
@@ -5037,6 +5044,7 @@ impl DbPool {
                             Some(&self.storage_root_authority),
                         )
                         .map_err(|re| DbError::Sqlite(format!("startup recovery failed: {re}")))?;
+                        recovered = true;
                         self.validated_sqlite_path("startup integrity post-recovery open")?;
                         self.verify_sqlite_authority("startup integrity post-recovery open")?;
                         open_sqlite_file_with_lock_retry(&self.sqlite_path).map_err(|reopen| {
@@ -5048,6 +5056,9 @@ impl DbPool {
                 },
                 "startup integrity check connection",
             );
+            if proven_on_a_copy && !recovered {
+                return integrity::quick_check_passed_on_a_private_copy();
+            }
 
             // GH#114: route through the canonical-fallback helper instead of
             // calling `integrity::quick_check` directly. If the bespoke probe
@@ -11881,15 +11892,54 @@ fn sqlite_pragma_check_details_canonical(
     Ok(integrity::extract_check_details(&rows, kind))
 }
 
+/// What `quick_check` and `integrity_check(1)` each say about one file.
+struct BothChecks {
+    quick: Result<Vec<String>, SqlError>,
+    incremental: Result<Vec<String>, SqlError>,
+    /// `integrity_check` had nothing at all to report.
+    clean: bool,
+}
+
+impl BothChecks {
+    /// Ask `details` for the outcome of the checks, for as few as it takes.
+    ///
+    /// `integrity_check` makes every check that `quick_check` makes, in
+    /// canonical `SQLite` as in `FrankenSQLite`, so its plain "ok" answers for
+    /// both and a healthy file is read once instead of twice. After any other
+    /// answer both run. Callers judge the two separately, and the single row
+    /// of `integrity_check(1)` can hide what `quick_check` has to report.
+    fn run(mut details: impl FnMut(integrity::CheckKind) -> Result<Vec<String>, SqlError>) -> Self {
+        let incremental = details(integrity::CheckKind::Incremental);
+        let clean = incremental
+            .as_ref()
+            .is_ok_and(|rows| integrity::details_indicate_ok(rows));
+        let quick = if clean {
+            Ok(vec!["ok".to_string()])
+        } else {
+            details(integrity::CheckKind::Quick)
+        };
+        Self {
+            quick,
+            incremental,
+            clean,
+        }
+    }
+}
+
+/// Whether what canonical `SQLite` reported is "ok" or an accepted exception.
+fn canonical_check_details_are_ok(conn: &crate::CanonicalDbConn, details: &[String]) -> bool {
+    integrity::details_indicate_ok(details)
+        || integrity::integrity_details_are_suspect(details)
+        || canonical_details_are_collated_index_disagreement(conn, details)
+}
+
 #[allow(clippy::result_large_err)]
 fn sqlite_pragma_check_is_ok_canonical(
     conn: &crate::CanonicalDbConn,
     kind: integrity::CheckKind,
 ) -> Result<bool, SqlError> {
     let details = sqlite_pragma_check_details_canonical(conn, kind)?;
-    Ok(integrity::details_indicate_ok(&details)
-        || integrity::integrity_details_are_suspect(&details)
-        || canonical_details_are_collated_index_disagreement(conn, &details))
+    Ok(canonical_check_details_are_ok(conn, &details))
 }
 
 /// GH#293: whether a canonical verdict is only collated-index lookup misses.
@@ -12737,18 +12787,6 @@ fn sqlite_primary_check_is_ok_with_canonical_fallback(
             }
         }
     }
-}
-
-#[allow(clippy::result_large_err)]
-fn sqlite_canonical_quick_check_is_ok(conn: &crate::CanonicalDbConn) -> Result<bool, SqlError> {
-    sqlite_pragma_check_is_ok_canonical(conn, integrity::CheckKind::Quick)
-}
-
-#[allow(clippy::result_large_err)]
-fn sqlite_canonical_incremental_check_is_ok(
-    conn: &crate::CanonicalDbConn,
-) -> Result<bool, SqlError> {
-    sqlite_pragma_check_is_ok_canonical(conn, integrity::CheckKind::Incremental)
 }
 
 /// Reconcile a primary (bespoke / frankensqlite) integrity verdict against a
@@ -15134,22 +15172,47 @@ pub fn copy_sqlite_family_for_read_pool(source: &Path) -> Option<SqliteHealthPro
     copied.ok().flatten()
 }
 
+/// What the checks made of a closed private file.
+#[derive(Debug, Clone, Copy)]
+struct FileVerdict {
+    healthy: bool,
+    /// Canonical `integrity_check` had nothing at all to report. A healthy
+    /// verdict can also rest on an accepted exception.
+    clean: bool,
+}
+
+impl FileVerdict {
+    const UNHEALTHY: Self = Self {
+        healthy: false,
+        clean: false,
+    };
+}
+
 #[allow(clippy::result_large_err)]
 fn sqlite_file_is_healthy_canonical(path: &Path) -> Result<bool, SqlError> {
-    let conn = crate::CanonicalDbConn::open_file(sqlite_path_as_utf8(path)?)?;
+    canonical_file_verdict(path).map(|verdict| verdict.healthy)
+}
 
-    if !sqlite_canonical_quick_check_is_ok(&conn)? {
+#[allow(clippy::result_large_err)]
+fn canonical_file_verdict(path: &Path) -> Result<FileVerdict, SqlError> {
+    let conn = crate::CanonicalDbConn::open_file(sqlite_path_as_utf8(path)?)?;
+    let checks = BothChecks::run(|kind| sqlite_pragma_check_details_canonical(&conn, kind));
+
+    if !canonical_check_details_are_ok(&conn, &checks.quick?) {
         note_conclusive_unhealthy_reason(path, "canonical SQLite quick_check reported problems");
-        return Ok(false);
+        return Ok(FileVerdict::UNHEALTHY);
     }
-    let incremental_ok = sqlite_canonical_incremental_check_is_ok(&conn)?;
-    if !incremental_ok {
+    if !canonical_check_details_are_ok(&conn, &checks.incremental?) {
         note_conclusive_unhealthy_reason(
             path,
             "canonical SQLite incremental integrity check reported problems",
         );
+        return Ok(FileVerdict::UNHEALTHY);
     }
-    Ok(incremental_ok)
+    Ok(FileVerdict {
+        healthy: true,
+        clean: checks.clean,
+    })
 }
 
 #[allow(clippy::result_large_err)]
@@ -15305,8 +15368,7 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
     // returns. Close the FrankenSQLite connection synchronously on every early
     // return so a delayed drop cannot recreate the just-quarantined live path.
     let conn = crate::guard_db_conn(conn, "sqlite primary health probe");
-    let quick_details = sqlite_pragma_check_details(&conn, integrity::CheckKind::Quick);
-    let incremental_details = sqlite_pragma_check_details(&conn, integrity::CheckKind::Incremental);
+    let checks = BothChecks::run(|kind| sqlite_pragma_check_details(&conn, kind));
     let ack_pending_result = sqlite_ack_pending_probe_is_ok(&conn);
     // This path owns a private staged image. Finish its native reads before
     // asking canonical SQLite for a second opinion; otherwise our own idle
@@ -15315,7 +15377,7 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
 
     match sqlite_primary_check_is_ok_with_canonical_fallback(
         path,
-        quick_details,
+        checks.quick,
         integrity::CheckKind::Quick,
     ) {
         Ok(false) => return Ok(false),
@@ -15338,7 +15400,7 @@ fn sqlite_primary_read_path_is_healthy_direct_with_cleanup(
 
     match sqlite_primary_check_is_ok_with_canonical_fallback(
         path,
-        incremental_details,
+        checks.incremental,
         integrity::CheckKind::Incremental,
     ) {
         Ok(false) => return Ok(false),
@@ -15427,11 +15489,12 @@ fn sqlite_live_read_path_is_healthy(
             }
             Err(error) => return Err(error),
         };
-    for kind in [
-        integrity::CheckKind::Quick,
-        integrity::CheckKind::Incremental,
+    let checks = BothChecks::run(|kind| sqlite_pragma_check_details(&conn, kind));
+    for (kind, details) in [
+        (integrity::CheckKind::Quick, checks.quick),
+        (integrity::CheckKind::Incremental, checks.incremental),
     ] {
-        let details = sqlite_pragma_check_details(&conn, kind)?;
+        let details = details?;
         if !integrity::details_indicate_ok(&details)
             && !integrity::integrity_details_are_suspect(&details)
         {
@@ -15462,11 +15525,16 @@ fn sqlite_live_read_path_is_healthy(
 fn sqlite_file_is_healthy_staged(
     path: &Path,
     cleanup_applied: Option<&std::cell::Cell<bool>>,
-) -> Result<bool, SqlError> {
+) -> Result<FileVerdict, SqlError> {
     if !sqlite_primary_read_path_is_healthy_direct_with_cleanup(path, cleanup_applied)? {
-        return Ok(false);
+        return Ok(FileVerdict::UNHEALTHY);
     }
-    normalize_compatibility_probe_result(path, sqlite_file_is_healthy_canonical(path))
+    let canonical = canonical_file_verdict(path);
+    let clean = canonical.as_ref().is_ok_and(|verdict| verdict.clean);
+    Ok(FileVerdict {
+        healthy: normalize_compatibility_probe_result(path, canonical.map(|found| found.healthy))?,
+        clean,
+    })
 }
 
 #[allow(clippy::result_large_err)]
@@ -15739,6 +15807,8 @@ struct HealthVerdictEntry {
     fingerprint: HealthVerdictFingerprint,
     verified_at: Instant,
     probe_took: Duration,
+    /// See [`FileVerdict::clean`].
+    clean: bool,
 }
 
 static HEALTHY_VERDICT_CACHE: OnceLock<
@@ -15862,8 +15932,17 @@ fn healthy_verdict_reusable(
     variant: HealthVerdictVariant,
     fingerprint: &HealthVerdictFingerprint,
 ) -> bool {
+    recent_healthy_verdict_is_clean(path, variant, fingerprint).is_some()
+}
+
+/// `None` without a healthy verdict that still counts for `fingerprint`.
+fn recent_healthy_verdict_is_clean(
+    path: &Path,
+    variant: HealthVerdictVariant,
+    fingerprint: &HealthVerdictFingerprint,
+) -> Option<bool> {
     if health_verdict_reuse_window(Duration::ZERO).is_zero() {
-        return false;
+        return None;
     }
     let now = Instant::now();
     let mut cache = healthy_verdict_cache()
@@ -15874,18 +15953,38 @@ fn healthy_verdict_reusable(
             <= health_verdict_reuse_window(entry.probe_took)
     });
     let key = (normalize_sqlite_identity_path_buf(path), variant);
-    let reusable = cache
+    let clean = cache
         .get(&key)
-        .is_some_and(|entry| entry.fingerprint == *fingerprint);
+        .filter(|entry| entry.fingerprint == *fingerprint)
+        .map(|entry| entry.clean);
     drop(cache);
-    if reusable {
+    if clean.is_some() {
         tracing::debug!(
             path = %path.display(),
             variant = ?variant,
             "reusing the recent healthy staged-probe verdict for an unchanged sqlite family"
         );
     }
-    reusable
+    clean
+}
+
+/// Whether canonical `SQLite` has just run `integrity_check` over a private
+/// copy of the bytes that are at `path` now and had nothing to report.
+///
+/// Another `integrity_check` of the same bytes by the same engine could only
+/// say "ok" again. `false` proves nothing: the caller has to run the check.
+/// Copies that needed a cleanup first and accepted exceptions do not count.
+#[must_use]
+pub fn canonical_integrity_was_just_proven(path: &Path) -> bool {
+    health_verdict_fingerprint(path)
+        .and_then(|fingerprint| {
+            recent_healthy_verdict_is_clean(
+                path,
+                HealthVerdictVariant::WithoutFamilyCleanup,
+                &fingerprint,
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// Keep a healthy verdict, but only when the family is still exactly what was
@@ -15896,6 +15995,7 @@ fn remember_healthy_verdict(
     variant: HealthVerdictVariant,
     staged_fingerprint: Option<HealthVerdictFingerprint>,
     probe_took: Duration,
+    clean: bool,
 ) {
     let Some(fingerprint) = staged_fingerprint else {
         return;
@@ -15914,6 +16014,7 @@ fn remember_healthy_verdict(
                 fingerprint,
                 verified_at: Instant::now(),
                 probe_took,
+                clean,
             },
         );
 }
@@ -15957,6 +16058,8 @@ pub fn sqlite_compatibility_read_path_is_healthy(path: &Path) -> Result<bool, Sq
 struct ProbedCopy {
     staged: SqliteHealthProbeSource,
     healthy: Result<bool, SqlError>,
+    /// See [`FileVerdict::clean`].
+    clean: bool,
     /// The copy was opened as it was, with no recovery and no cleanup.
     without_cleanup: bool,
 }
@@ -15989,6 +16092,7 @@ fn probe_private_copy(
                 return Ok(Some(ProbedCopy {
                     staged,
                     healthy: classified,
+                    clean: false,
                     without_cleanup: false,
                 }));
             }
@@ -15996,7 +16100,9 @@ fn probe_private_copy(
         // A record that could not be written only costs the time it saves.
         let carried =
             carry_record && matches!(carry_migration_record(path, &staged.path), Ok(true));
-        let healthy = sqlite_file_is_healthy_staged(&staged.path, cleanup_applied.as_ref());
+        let verdict = sqlite_file_is_healthy_staged(&staged.path, cleanup_applied.as_ref());
+        let clean = verdict.as_ref().is_ok_and(|verdict| verdict.clean);
+        let healthy = verdict.map(|verdict| verdict.healthy);
         if carried && !matches!(healthy, Ok(true)) {
             let _ = take_last_unhealthy_reason(&staged.path);
             carry_record = false;
@@ -16005,6 +16111,7 @@ fn probe_private_copy(
         return Ok(Some(ProbedCopy {
             staged,
             healthy,
+            clean,
             without_cleanup: needs_no_cleanup && !cleanup_applied.is_some_and(|used| used.get()),
         }));
     }
@@ -16049,6 +16156,7 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
                 HealthVerdictVariant::WithoutFamilyCleanup,
                 fingerprint.clone(),
                 took,
+                probed.clean,
             );
         }
         remember_healthy_verdict(
@@ -16056,6 +16164,7 @@ pub fn sqlite_file_is_healthy(path: &Path) -> Result<bool, SqlError> {
             HealthVerdictVariant::WithFamilyCleanup,
             fingerprint,
             took,
+            probed.clean,
         );
     } else {
         transfer_unhealthy_reason(&probed.staged.path, path);
@@ -16105,12 +16214,14 @@ pub fn sqlite_file_is_healthy_without_family_cleanup(path: &Path) -> Result<bool
             HealthVerdictVariant::WithFamilyCleanup,
             fingerprint.clone(),
             took,
+            probed.clean,
         );
         remember_healthy_verdict(
             path,
             HealthVerdictVariant::WithoutFamilyCleanup,
             fingerprint,
             took,
+            probed.clean,
         );
     } else {
         transfer_unhealthy_reason(&probed.staged.path, path);
@@ -37584,6 +37695,142 @@ mod tests {
         );
     }
 
+    /// A clean `integrity_check` spares the `quick_check`; any other answer
+    /// leaves both to be judged on their own.
+    #[test]
+    fn quick_check_runs_only_when_integrity_check_is_not_clean() {
+        type Answer = Result<Vec<String>, SqlError>;
+        let rows =
+            |rows: &[&str]| -> Answer { Ok(rows.iter().map(|row| (*row).to_string()).collect()) };
+        let run = |incremental: Answer, quick: Answer| {
+            let mut asked = Vec::new();
+            let mut answers = [Some(incremental), Some(quick)].into_iter();
+            let checks = BothChecks::run(|kind| {
+                asked.push(kind);
+                answers.next().flatten().expect("each check is asked once")
+            });
+            (asked, checks)
+        };
+
+        let (asked, checks) = run(rows(&["ok"]), rows(&["never asked"]));
+        assert_eq!(asked, [integrity::CheckKind::Incremental]);
+        assert!(checks.clean);
+        assert_eq!(checks.quick.unwrap(), ["ok"]);
+        assert_eq!(checks.incremental.unwrap(), ["ok"]);
+
+        for incremental in [
+            rows(&["row 1 missing from index i"]),
+            rows(&["ok", "note: something else"]),
+            rows(&[]),
+            Err(SqlError::Custom("cannot run".to_string())),
+        ] {
+            let expected = incremental.as_ref().ok().cloned();
+            let (asked, checks) = run(incremental, rows(&["NULL value in t.x"]));
+            assert_eq!(
+                asked,
+                [
+                    integrity::CheckKind::Incremental,
+                    integrity::CheckKind::Quick
+                ]
+            );
+            assert!(!checks.clean);
+            assert_eq!(checks.quick.unwrap(), ["NULL value in t.x"]);
+            assert_eq!(checks.incremental.ok(), expected);
+        }
+    }
+
+    /// The premise of [`BothChecks`], on real files in both engines: whatever
+    /// `quick_check` finds, `integrity_check` does not call clean.
+    #[cfg(unix)]
+    #[test]
+    fn integrity_check_is_never_clean_where_quick_check_reports_damage() {
+        let dir = tempfile::tempdir().unwrap();
+        let null_row = dir.path().join("null-row.sqlite3");
+        seed_staged_not_null_violation(&null_row);
+        // Without a write-ahead log, which would still hold the whole page.
+        let torn_page = dir.path().join("torn-page.sqlite3");
+        let conn = crate::CanonicalDbConn::open_file(torn_page.to_str().unwrap()).unwrap();
+        conn.execute_raw("CREATE TABLE t (x INTEGER)").unwrap();
+        drop(conn);
+        assert!(!sqlite_sidecar_path(&torn_page, "-wal").exists());
+        let mut bytes = std::fs::read(&torn_page).unwrap();
+        bytes[4_096..4_196].fill(0xff);
+        std::fs::write(&torn_page, bytes).unwrap();
+
+        for damaged in [null_row, torn_page] {
+            let path = damaged.to_str().unwrap();
+            let is_clean = |details: Result<Vec<String>, SqlError>| matches!(details.as_deref(), Ok([row]) if row == "ok");
+            for kind in [
+                integrity::CheckKind::Quick,
+                integrity::CheckKind::Incremental,
+            ] {
+                // A file the engine will not even open is not clean either.
+                let franken = DbConn::open_file(path).and_then(|conn| {
+                    let conn = crate::guard_db_conn(conn, "damaged fixture");
+                    sqlite_pragma_check_details(&conn, kind)
+                });
+                assert!(!is_clean(franken), "{path}: FrankenSQLite {kind}");
+            }
+            let staged = stage_sqlite_family_for_health_probe(&damaged)
+                .unwrap()
+                .expect("copy the damaged family");
+            for kind in [
+                integrity::CheckKind::Quick,
+                integrity::CheckKind::Incremental,
+            ] {
+                let canonical = crate::CanonicalDbConn::open_file(staged.path().to_str().unwrap())
+                    .and_then(|conn| sqlite_pragma_check_details_canonical(&conn, kind));
+                assert!(!is_clean(canonical), "{path}: canonical SQLite {kind}");
+            }
+            assert!(!matches!(sqlite_file_is_healthy(&damaged), Ok(true)));
+            assert!(!canonical_integrity_was_just_proven(&damaged));
+        }
+    }
+
+    #[test]
+    fn canonical_integrity_is_proven_only_for_the_bytes_that_were_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "proven.db");
+        assert!(!canonical_integrity_was_just_proven(&path));
+        assert!(sqlite_file_is_healthy(&path).unwrap());
+        assert!(canonical_integrity_was_just_proven(&path));
+        let overrides = [("AM_HEALTH_VERDICT_REUSE_SECS", "0")];
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(&overrides, || {
+            assert!(!canonical_integrity_was_just_proven(&path));
+        });
+
+        let conn = DbConn::open_file(path.to_string_lossy().as_ref()).unwrap();
+        conn.execute_raw("INSERT INTO t(x) VALUES (2)").unwrap();
+        crate::close_db_conn(conn, "mutate proven db");
+        assert!(!canonical_integrity_was_just_proven(&path));
+
+        // Healthy only once a garbage WAL is out of the way: that copy did not
+        // hold the bytes that are at the path.
+        let path = seed_healthy_probe_db(dir.path(), "cleaned.db");
+        std::fs::write(sqlite_sidecar_path(&path, "-wal"), [0_u8; 32]).unwrap();
+        assert!(sqlite_file_is_healthy(&path).unwrap());
+        assert!(!canonical_integrity_was_just_proven(&path));
+    }
+
+    /// A start checks a private copy before it opens the live family. Its first
+    /// live check rests on that; the later ones read the database.
+    #[test]
+    fn the_first_live_check_of_a_start_does_not_read_the_database_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = seed_healthy_probe_db(dir.path(), "start.db");
+        let pool = maintenance_test_pool(&path);
+        let stagings = health_probe_stagings_for_test(&path);
+        let startup = pool.run_startup_integrity_check().expect("startup check");
+        assert!(startup.ok);
+        assert_eq!(startup.kind, integrity::CheckKind::Quick);
+        assert_eq!(startup.details, ["ok"]);
+        assert_eq!(startup.duration_us, 0, "the copy was checked instead");
+        assert_eq!(health_probe_stagings_for_test(&path), stagings + 1);
+        let periodic = pool.run_periodic_integrity_check().expect("later check");
+        assert!(periodic.ok);
+        assert!(periodic.duration_us > 0, "a later check reads the database");
+    }
+
     /// br-eru3j: back-to-back probes of an unchanged family stage and check
     /// it once; the second call reuses the healthy verdict.
     #[test]
@@ -40241,7 +40488,25 @@ mod tests {
             )
             .unwrap();
         }
-        assert!(reconcile_archive_state_before_init(&primary, &storage_root).unwrap());
+        let conn = crate::CanonicalDbConn::open_file(primary.to_string_lossy().as_ref()).unwrap();
+        conn.execute_raw(&crate::schema::init_schema_sql_base())
+            .unwrap();
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) \
+             VALUES (1, 'hurt', '/hurt', 1); \
+             INSERT INTO agents \
+             (id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (1, 1, 'Alice', 'test', 'test', 1, 1), \
+             (2, 1, 'Bob', 'test', 'test', 1, 1); \
+             INSERT INTO messages \
+             (id, project_id, sender_id, subject, body_md, created_ts) \
+             VALUES (1, 1, 1, 'Note', 'body', 1774180801000000), \
+             (2, 1, 1, 'Note', 'body', 1774180802000000); \
+             INSERT INTO message_recipients (message_id, agent_id, kind) \
+             VALUES (1, 2, 'to'), (2, 2, 'to')",
+        )
+        .unwrap();
+        drop(conn);
         let refused = || {
             let error = reconcile_archive_state_before_init(&primary, &storage_root)
                 .expect_err("a rebuild would lose the damaged message");

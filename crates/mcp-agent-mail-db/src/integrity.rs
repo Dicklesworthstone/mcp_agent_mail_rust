@@ -1050,6 +1050,20 @@ where
     evaluate_check_rows(&rows, kind, duration_us)
 }
 
+/// Report a `quick_check` as passed that has just passed on a private copy of
+/// the same bytes.
+///
+/// The copy was read by the same engine, so reading the original again would
+/// only repeat the answer. Health still has to show that the check was made;
+/// the duration of zero says that this call did not make it.
+pub(crate) fn quick_check_passed_on_a_private_copy() -> DbResult<IntegrityCheckResult> {
+    let row = Row::new(
+        vec!["quick_check".to_string()],
+        vec![Value::Text("ok".to_string())],
+    );
+    evaluate_check_rows(&[row], CheckKind::Quick, 0)
+}
+
 /// Evaluate integrity/quick-check pragma rows and update global integrity metrics.
 ///
 /// Shared helper to keep integrity semantics consistent across all callers.
