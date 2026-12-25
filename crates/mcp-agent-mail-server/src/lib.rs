@@ -29656,7 +29656,7 @@ first body
         let state = build_state(config);
         let req = make_request(
             Http1Method::Get,
-            "/mail/archive/time-travel/snapshot?project=demo&agent=bad_name&timestamp=2026-02-11T12:30",
+            "/mail/archive/time-travel/snapshot?project=demo&agent=bad%20name&timestamp=2026-02-11T12:30",
             &[],
         );
         let resp = block_on(state.handle(req));
@@ -29920,19 +29920,23 @@ first body
             serde_json::from_slice(&resp.body).expect("bearer auth response json");
         assert_eq!(body["detail"], "Unauthorized");
 
-        // Health routes must bypass bearer auth.
-        for path in &[
-            "/health/liveness",
-            "/health/readiness",
-            "/health",
-            "/healthz",
+        // Health routes must bypass bearer auth. Nothing started a mailbox
+        // here, so readiness has to say no, but without asking for a token.
+        for (path, expected, health) in [
+            ("/health/liveness", 200, "alive"),
+            ("/health/readiness", 503, "unavailable"),
+            ("/health", 503, "unavailable"),
+            ("/healthz", 200, "alive"),
         ] {
             let req_health = make_request(Http1Method::Get, path, &[]);
             let resp_health = block_on(state.handle(req_health));
             assert_eq!(
-                resp_health.status, 200,
+                resp_health.status, expected,
                 "health path should bypass auth: {path}"
             );
+            let body: serde_json::Value =
+                serde_json::from_slice(&resp_health.body).expect("health response json");
+            assert_eq!(body["status"], health, "{path}");
         }
     }
 
@@ -30574,6 +30578,14 @@ first body
     fn mail_post_rbac_preserves_auth_csrf_and_local_policy() {
         with_serialized_tool_dispatch_env(&[], |_| {
             let config = mail_rbac_test_config();
+            // The real handler answers 503 until a mailbox has started.
+            let pool = mcp_agent_mail_db::get_or_create_pool(&DbPoolConfig::from_env())
+                .expect("private mailbox");
+            drop(
+                block_on(pool.acquire(&Cx::for_testing()))
+                    .into_result()
+                    .expect("started mailbox"),
+            );
             let state = build_state(config.clone());
             let uri = "/mail/p/overseer/send";
             let reader = format!(
