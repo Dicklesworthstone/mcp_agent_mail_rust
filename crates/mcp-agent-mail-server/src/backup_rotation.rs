@@ -687,8 +687,9 @@ impl PeriodicPublicationBudget {
 /// towards the byte limit only; otherwise a few of them end automatic backups
 /// for good (br-zrvju).
 ///
-/// Identities are read only when the images would reach the limit, and only
-/// until enough of this database's own images have been seen to reach it anyway.
+/// Identities are read only when the images would reach the limit, but then all
+/// of them: a pass subtracts what it deletes, so an image wrongly counted as
+/// this database's own costs a recent backup.
 fn other_generation_images(primary: &Path, images: &[PathBuf], count_limit: usize) -> usize {
     if images.len() < count_limit {
         return 0;
@@ -696,18 +697,10 @@ fn other_generation_images(primary: &Path, images: &[PathBuf], count_limit: usiz
     let published = mcp_agent_mail_db::snapshot::SnapshotGeneration::read(
         &mcp_agent_mail_db::snapshot::snapshot_bak_path(primary),
     );
-    let (mut own, mut other) = (0_usize, 0_usize);
-    for image in images {
-        if published.differs_from(image) {
-            other = other.saturating_add(1);
-        } else {
-            own = own.saturating_add(1);
-            if own >= count_limit {
-                break;
-            }
-        }
-    }
-    other
+    images
+        .iter()
+        .filter(|image| published.differs_from(image))
+        .count()
 }
 
 #[derive(Default)]
@@ -4499,19 +4492,22 @@ mod tests {
         admit_periodic_publication(tmp.path(), &primary, 3).unwrap();
 
         // This database's own images still fill the limit and are reclaimed.
+        let mut images = vec![mcp_agent_mail_db::snapshot::snapshot_bak_path(&primary)];
         for day in 1..=5 {
-            fs::copy(
-                &primary,
-                tmp.path()
-                    .join(format!("storage.sqlite3.bak.2001010{day}_000000")),
-            )
-            .unwrap();
+            let path = tmp
+                .path()
+                .join(format!("storage.sqlite3.bak.2001010{day}_000000"));
+            fs::copy(&primary, &path).unwrap();
+            images.push(path);
         }
-        assert!(
-            periodic_backup_footprint(tmp.path(), &primary, 3)
-                .unwrap()
-                .publication_refused()
-        );
+        let footprint = periodic_backup_footprint(tmp.path(), &primary, 3).unwrap();
+        assert_eq!(footprint.images, 6);
+        assert!(footprint.publication_refused());
+        // A directory lists its files in an order of its own.
+        images.extend(earlier.iter().map(|(path, _)| path.clone()));
+        assert_eq!(other_generation_images(&primary, &images, 6), 5);
+        images.reverse();
+        assert_eq!(other_generation_images(&primary, &images, 6), 5);
         let report = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
             &[("AM_BACKUP_ROTATION_DELETE", "true")],
             || rotate_storage_backups(tmp.path(), &primary, 3).unwrap(),
