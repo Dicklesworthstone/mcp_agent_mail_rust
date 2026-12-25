@@ -85,6 +85,10 @@ that should also advance the published aliases, pass them explicitly. With
   default-feature `cargo nextest run --locked --workspace` fits one 64-core host
   (one integration-test binary per crate, br-kp1in.28: ~26 GB of target, ~35 min),
   so an unavailable build fleet is not a reason to substitute selected suites.
+- [ ] Run the 100-agent endurance test, which the default suite skips, in the
+  release profile (br-kp1in.30; its throughput, latency and memory limits are
+  calibrated for that profile):
+  `cargo nextest run --locked --release -p mcp-agent-mail-storage --test it --run-ignored only -E 'test(stress_sustained_100_agents_60s)'`.
 - [ ] On the nextest execution host, verify real `age`, `age-keygen`, `python3`,
   and `sqlite3` (or the prepared `test_db` substitute). Build both candidate
   executables and put their target directory first on that host's `PATH`.
