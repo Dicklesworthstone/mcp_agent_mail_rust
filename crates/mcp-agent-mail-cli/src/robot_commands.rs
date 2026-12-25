@@ -21,7 +21,6 @@ use sha2::{Digest, Sha256};
 use sqlmodel_core::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::CliError;
@@ -4000,440 +3999,6 @@ const MICROS_PER_DAY: i64 = 24 * MICROS_PER_HOUR;
 const ACK_OVERDUE_THRESHOLD_US: i64 = 30 * MICROS_PER_MINUTE;
 const ACK_SLA_VIOLATION_THRESHOLD_US: i64 = MICROS_PER_HOUR;
 
-/// Freshness budget for coalesced robot status/overview snapshots.
-///
-/// The generation stamp below is recomputed on every call and invalidates on
-/// mailbox writes that affect the dashboard (counts plus monotone max
-/// timestamps across messages, recipient read/ack touches, reservations, and
-/// the release ledger), so a generation-verified cache entry is exact on every
-/// counted dimension regardless of age. The TTL only bounds time-derived
-/// drift inside the cached payload — age strings, reservation countdowns,
-/// active-agent windows — and the residual fingerprint blind spots.
-///
-/// GH#274: the original 500ms budget made the cache useless to real pollers
-/// (seconds-to-minutes cadence): every poll paid the full 4-queries-per-
-/// project rebuild even when the fingerprint proved nothing had changed. 30s
-/// keeps counts exact while letting an idle multi-project mailbox answer
-/// `am robot overview` from cache. Override with `AM_ROBOT_SNAPSHOT_TTL_MS`.
-const ROBOT_SNAPSHOT_CACHE_TTL_DEFAULT_MS: u64 = 30_000;
-const ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES: usize = 64;
-
-fn robot_snapshot_cache_ttl() -> Duration {
-    static TTL: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
-    *TTL.get_or_init(|| {
-        let ms = std::env::var("AM_ROBOT_SNAPSHOT_TTL_MS")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
-            .unwrap_or(ROBOT_SNAPSHOT_CACHE_TTL_DEFAULT_MS);
-        Duration::from_millis(ms)
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RobotSnapshotGeneration {
-    values: [i64; 10],
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotStatusSnapshotKey {
-    db_identity: String,
-    project_id: i64,
-    project_slug: String,
-    agent_id: Option<i64>,
-    agent_name: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotOverviewSnapshotKey {
-    db_identity: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotInboxSnapshotKey {
-    db_identity: String,
-    project_id: i64,
-    project_slug: String,
-    agent_id: i64,
-    agent_name: String,
-    urgent_only: bool,
-    ack_overdue_only: bool,
-    unread_only: bool,
-    show_all: bool,
-    limit: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotReservationsSnapshotKey {
-    db_identity: String,
-    project_id: i64,
-    project_slug: String,
-    agent_id: Option<i64>,
-    agent_name: Option<String>,
-    show_all: bool,
-    conflicts_only: bool,
-    expiring_minutes: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotAgentsSnapshotKey {
-    db_identity: String,
-    project_id: i64,
-    active_only: bool,
-    sort_field: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct RobotProjectsSnapshotKey {
-    db_identity: String,
-}
-
-#[derive(Debug, Clone)]
-struct RobotStatusSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    data: StatusData,
-    actions: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct RobotOverviewSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    projects: Vec<OverviewProject>,
-}
-
-#[derive(Debug, Clone)]
-struct RobotInboxSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    result: InboxResult,
-}
-
-#[derive(Debug, Clone)]
-struct RobotReservationsSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    data: ReservationsData,
-    actions: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-struct RobotAgentsSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    agents: Vec<AgentRow>,
-}
-
-#[derive(Debug, Clone)]
-struct RobotProjectsSnapshotEntry {
-    generation: RobotSnapshotGeneration,
-    cached_at: Instant,
-    projects: Vec<ProjectRow>,
-}
-
-static ROBOT_STATUS_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotStatusSnapshotKey, RobotStatusSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_OVERVIEW_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotOverviewSnapshotKey, RobotOverviewSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_INBOX_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotInboxSnapshotKey, RobotInboxSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_RESERVATIONS_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotReservationsSnapshotKey, RobotReservationsSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_AGENTS_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotAgentsSnapshotKey, RobotAgentsSnapshotEntry>>,
-> = OnceLock::new();
-static ROBOT_PROJECTS_SNAPSHOT_CACHE: OnceLock<
-    Mutex<HashMap<RobotProjectsSnapshotKey, RobotProjectsSnapshotEntry>>,
-> = OnceLock::new();
-
-fn robot_status_snapshot_cache()
--> &'static Mutex<HashMap<RobotStatusSnapshotKey, RobotStatusSnapshotEntry>> {
-    ROBOT_STATUS_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_overview_snapshot_cache()
--> &'static Mutex<HashMap<RobotOverviewSnapshotKey, RobotOverviewSnapshotEntry>> {
-    ROBOT_OVERVIEW_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_inbox_snapshot_cache()
--> &'static Mutex<HashMap<RobotInboxSnapshotKey, RobotInboxSnapshotEntry>> {
-    ROBOT_INBOX_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_reservations_snapshot_cache()
--> &'static Mutex<HashMap<RobotReservationsSnapshotKey, RobotReservationsSnapshotEntry>> {
-    ROBOT_RESERVATIONS_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_agents_snapshot_cache()
--> &'static Mutex<HashMap<RobotAgentsSnapshotKey, RobotAgentsSnapshotEntry>> {
-    ROBOT_AGENTS_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_projects_snapshot_cache()
--> &'static Mutex<HashMap<RobotProjectsSnapshotKey, RobotProjectsSnapshotEntry>> {
-    ROBOT_PROJECTS_SNAPSHOT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn robot_db_identity(conn: &DbConn) -> String {
-    conn.query_sync("PRAGMA database_list", &[])
-        .ok()
-        .and_then(|rows| {
-            rows.iter()
-                .find(|row| row.get_named::<String>("name").ok().as_deref() == Some("main"))
-                .and_then(|row| row.get_named::<String>("file").ok())
-                .filter(|path| !path.is_empty())
-        })
-        .unwrap_or_else(|| format!("conn:{conn:p}"))
-}
-
-fn robot_snapshot_i64(row: &sqlmodel_core::Row, field: &str, label: &str) -> Result<i64, CliError> {
-    row.get_by_name(field)
-        .and_then(sqlmodel_core::Value::as_i64)
-        .ok_or_else(|| CliError::Other(format!("{label} generation missing integer {field}")))
-}
-
-#[cfg(test)]
-thread_local! {
-    static FORCE_ROBOT_SNAPSHOT_GENERATION_ERROR: std::cell::Cell<bool> =
-        const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn robot_snapshot_generation_forced_error() -> bool {
-    FORCE_ROBOT_SNAPSHOT_GENERATION_ERROR.with(std::cell::Cell::get)
-}
-
-#[cfg(not(test))]
-fn robot_snapshot_generation_forced_error() -> bool {
-    false
-}
-
-#[cfg(test)]
-fn set_robot_snapshot_generation_forced_error(value: bool) {
-    FORCE_ROBOT_SNAPSHOT_GENERATION_ERROR.with(|cell| cell.set(value));
-}
-
-#[cfg(test)]
-fn clear_robot_snapshot_caches_for_tests() {
-    if let Some(cache) = ROBOT_STATUS_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_OVERVIEW_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_INBOX_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_RESERVATIONS_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_AGENTS_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    if let Some(cache) = ROBOT_PROJECTS_SNAPSHOT_CACHE.get() {
-        cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clear();
-    }
-    set_robot_snapshot_generation_forced_error(false);
-}
-
-#[allow(clippy::too_many_lines)]
-fn robot_status_snapshot_generation(
-    conn: &DbConn,
-    project_id: i64,
-) -> Result<RobotSnapshotGeneration, CliError> {
-    if robot_snapshot_generation_forced_error() {
-        return Err(CliError::Other(
-            "forced robot snapshot generation failure".to_string(),
-        ));
-    }
-
-    let has_release_ledger = has_file_reservation_release_ledger(conn);
-    let has_legacy_released_ts_column = has_file_reservations_released_ts_column(conn);
-    let reservation_max_expr = if has_legacy_released_ts_column {
-        "MAX(CASE
-             WHEN COALESCE(fr.released_ts, 0) >= fr.created_ts
-              AND COALESCE(fr.released_ts, 0) >= fr.expires_ts
-             THEN COALESCE(fr.released_ts, 0)
-             WHEN fr.created_ts >= fr.expires_ts THEN fr.created_ts
-             ELSE fr.expires_ts
-         END)"
-    } else {
-        "MAX(CASE WHEN fr.created_ts >= fr.expires_ts THEN fr.created_ts ELSE fr.expires_ts END)"
-    };
-    let release_columns = if has_release_ledger {
-        ",
-         COALESCE((
-             SELECT COUNT(*)
-             FROM file_reservation_releases rr
-             JOIN file_reservations fr ON fr.id = rr.reservation_id
-             WHERE fr.project_id = ?
-         ), 0) AS release_count,
-         COALESCE((
-             SELECT MAX(rr.released_ts)
-             FROM file_reservation_releases rr
-             JOIN file_reservations fr ON fr.id = rr.reservation_id
-             WHERE fr.project_id = ?
-         ), 0) AS release_max_ts"
-            .to_string()
-    } else {
-        ", 0 AS release_count, 0 AS release_max_ts".to_string()
-    };
-    let sql = format!(
-        "SELECT
-             COALESCE((SELECT COUNT(*) FROM messages WHERE project_id = ?), 0) AS message_count,
-             COALESCE((SELECT MAX(created_ts) FROM messages WHERE project_id = ?), 0) AS message_max_ts,
-             COALESCE((
-                 SELECT COUNT(*)
-                 FROM message_recipients mr
-                 JOIN messages m ON m.id = mr.message_id
-                 WHERE m.project_id = ?
-             ), 0) AS recipient_count,
-             COALESCE((
-                 SELECT MAX(CASE
-                     WHEN COALESCE(mr.read_ts, 0) >= COALESCE(mr.ack_ts, 0)
-                     THEN COALESCE(mr.read_ts, 0)
-                     ELSE COALESCE(mr.ack_ts, 0)
-                 END)
-                 FROM message_recipients mr
-                 JOIN messages m ON m.id = mr.message_id
-                 WHERE m.project_id = ?
-             ), 0) AS recipient_max_touch_ts,
-             COALESCE((SELECT COUNT(*) FROM agents WHERE project_id = ?), 0) AS agent_count,
-             COALESCE((SELECT MAX(last_active_ts) FROM agents WHERE project_id = ?), 0) AS agent_max_active_ts,
-             COALESCE((SELECT COUNT(*) FROM file_reservations WHERE project_id = ?), 0) AS reservation_count,
-             COALESCE((SELECT {reservation_max_expr} FROM file_reservations fr WHERE fr.project_id = ?), 0) AS reservation_max_ts
-             {release_columns}"
-    );
-    let mut params = vec![
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-        Value::BigInt(project_id),
-    ];
-    if has_release_ledger {
-        params.push(Value::BigInt(project_id));
-        params.push(Value::BigInt(project_id));
-    }
-    let rows = conn
-        .query_sync(&sql, &params)
-        .map_err(|e| CliError::Other(format!("status snapshot generation failed: {e}")))?;
-    let row = rows
-        .first()
-        .ok_or_else(|| CliError::Other("status snapshot generation returned no rows".into()))?;
-    Ok(RobotSnapshotGeneration {
-        values: [
-            robot_snapshot_i64(row, "message_count", "status")?,
-            robot_snapshot_i64(row, "message_max_ts", "status")?,
-            robot_snapshot_i64(row, "recipient_count", "status")?,
-            robot_snapshot_i64(row, "recipient_max_touch_ts", "status")?,
-            robot_snapshot_i64(row, "agent_count", "status")?,
-            robot_snapshot_i64(row, "agent_max_active_ts", "status")?,
-            robot_snapshot_i64(row, "reservation_count", "status")?,
-            robot_snapshot_i64(row, "reservation_max_ts", "status")?,
-            robot_snapshot_i64(row, "release_count", "status")?,
-            robot_snapshot_i64(row, "release_max_ts", "status")?,
-        ],
-    })
-}
-
-fn robot_overview_snapshot_generation(conn: &DbConn) -> Result<RobotSnapshotGeneration, CliError> {
-    if robot_snapshot_generation_forced_error() {
-        return Err(CliError::Other(
-            "forced robot snapshot generation failure".to_string(),
-        ));
-    }
-
-    let has_release_ledger = has_file_reservation_release_ledger(conn);
-    let has_legacy_released_ts_column = has_file_reservations_released_ts_column(conn);
-    let reservation_max_expr = if has_legacy_released_ts_column {
-        "MAX(CASE
-             WHEN COALESCE(released_ts, 0) >= created_ts
-              AND COALESCE(released_ts, 0) >= expires_ts
-             THEN COALESCE(released_ts, 0)
-             WHEN created_ts >= expires_ts THEN created_ts
-             ELSE expires_ts
-         END)"
-    } else {
-        "MAX(CASE WHEN created_ts >= expires_ts THEN created_ts ELSE expires_ts END)"
-    };
-    let release_columns = if has_release_ledger {
-        ",
-         COALESCE((SELECT COUNT(*) FROM file_reservation_releases), 0) AS release_count,
-         COALESCE((SELECT MAX(released_ts) FROM file_reservation_releases), 0) AS release_max_ts"
-            .to_string()
-    } else {
-        ", 0 AS release_count, 0 AS release_max_ts".to_string()
-    };
-    let sql = format!(
-        "SELECT
-             COALESCE((SELECT COUNT(*) FROM projects), 0) AS project_count,
-             COALESCE((SELECT COUNT(*) FROM messages), 0) AS message_count,
-             COALESCE((SELECT MAX(created_ts) FROM messages), 0) AS message_max_ts,
-             COALESCE((SELECT COUNT(*) FROM message_recipients), 0) AS recipient_count,
-             COALESCE((
-                 SELECT MAX(CASE
-                     WHEN COALESCE(read_ts, 0) >= COALESCE(ack_ts, 0)
-                     THEN COALESCE(read_ts, 0)
-                     ELSE COALESCE(ack_ts, 0)
-                 END)
-                 FROM message_recipients
-             ), 0) AS recipient_max_touch_ts,
-             COALESCE((SELECT COUNT(*) FROM agents), 0) AS agent_count,
-             COALESCE((SELECT COUNT(*) FROM file_reservations), 0) AS reservation_count,
-             COALESCE((SELECT {reservation_max_expr} FROM file_reservations), 0) AS reservation_max_ts
-             {release_columns}"
-    );
-    let rows = conn
-        .query_sync(&sql, &[])
-        .map_err(|e| CliError::Other(format!("overview snapshot generation failed: {e}")))?;
-    let row = rows
-        .first()
-        .ok_or_else(|| CliError::Other("overview snapshot generation returned no rows".into()))?;
-    Ok(RobotSnapshotGeneration {
-        values: [
-            robot_snapshot_i64(row, "project_count", "overview")?,
-            robot_snapshot_i64(row, "message_count", "overview")?,
-            robot_snapshot_i64(row, "message_max_ts", "overview")?,
-            robot_snapshot_i64(row, "recipient_count", "overview")?,
-            robot_snapshot_i64(row, "recipient_max_touch_ts", "overview")?,
-            robot_snapshot_i64(row, "agent_count", "overview")?,
-            robot_snapshot_i64(row, "reservation_count", "overview")?,
-            robot_snapshot_i64(row, "reservation_max_ts", "overview")?,
-            robot_snapshot_i64(row, "release_count", "overview")?,
-            robot_snapshot_i64(row, "release_max_ts", "overview")?,
-        ],
-    })
-}
-
 fn micros_ago(now_us: i64, delta_us: i64) -> i64 {
     now_us.saturating_sub(delta_us)
 }
@@ -5456,44 +5021,21 @@ fn build_status_with_phase(
     mark_tail_latency_phase(&mut phase, "sqlite_reservation_forecast");
 
     // 6. Top threads (3 most recently active)
-    let top_threads_rows = conn
-        .query_sync(
-            "SELECT CASE
-                        WHEN m.thread_id IS NOT NULL AND m.thread_id <> '' THEN m.thread_id
-                        ELSE CAST(m.id AS TEXT)
-                    END AS thread_id,
-                    COUNT(*) AS msg_count,
-                    MAX(created_ts) AS last_ts
-             FROM messages m
-             WHERE project_id = ?
-             GROUP BY CASE
-                        WHEN m.thread_id IS NOT NULL AND m.thread_id <> '' THEN m.thread_id
-                        ELSE CAST(m.id AS TEXT)
-                      END
-             ORDER BY last_ts DESC
-             LIMIT 3",
-            &[Value::BigInt(project_id)],
-        )
-        .map_err(|e| CliError::Other(format!("top threads query failed: {e}")))?;
-
-    let top_threads: Vec<ThreadSummary> = top_threads_rows
-        .iter()
-        .map(|r| -> Result<ThreadSummary, CliError> {
-            let thread_id: String = r.get_named("thread_id").unwrap_or_default();
-            let msg_count: i64 = r.get_named("msg_count").unwrap_or(0);
-            let last_ts: i64 = r.get_named("last_ts").unwrap_or(0);
+    let top_threads: Vec<ThreadSummary> = newest_threads(conn, project_id, 3)?
+        .into_iter()
+        .map(|thread_id| -> Result<ThreadSummary, CliError> {
             let members = load_thread_members(conn, project_id, &thread_id)?;
             let newest = members
                 .last()
                 .ok_or_else(|| CliError::Other(format!("top thread not found: {thread_id}")))?;
             let subject = load_message_subject(conn, newest.id)?;
             let participants = load_thread_participants(conn, &members)?.len();
-            let age_seconds = age_seconds_from_micros(now_us, last_ts);
+            let age_seconds = age_seconds_from_micros(now_us, newest.created_ts);
             Ok(ThreadSummary {
                 id: thread_id,
                 subject,
                 participants,
-                messages: msg_count as usize,
+                messages: members.len(),
                 last_activity: format_age(age_seconds),
             })
         })
@@ -5651,7 +5193,8 @@ fn build_status_with_phase(
     Ok((data, actions))
 }
 
-fn build_status_with_snapshot_cache(
+/// Everything in one status describes the same moment.
+fn build_status_in_snapshot(
     conn: &DbConn,
     project_id: i64,
     project_slug: &str,
@@ -5659,81 +5202,9 @@ fn build_status_with_snapshot_cache(
     phase: Option<&mut TailLatencyPhaseRecorder>,
 ) -> Result<(StatusData, Vec<String>), CliError> {
     let snapshot = RobotInboxReadSnapshot::begin(conn)?;
-    let result =
-        build_status_with_snapshot_cache_in_snapshot(conn, project_id, project_slug, agent, phase)?;
+    let result = build_status_with_phase(conn, project_id, project_slug, agent, phase)?;
     snapshot.finish()?;
     Ok(result)
-}
-
-fn build_status_with_snapshot_cache_in_snapshot(
-    conn: &DbConn,
-    project_id: i64,
-    project_slug: &str,
-    agent: Option<(i64, String)>,
-    mut phase: Option<&mut TailLatencyPhaseRecorder>,
-) -> Result<(StatusData, Vec<String>), CliError> {
-    // Shared visibility and receipts can change without touching the legacy
-    // generation's direct-recipient or last-active timestamps. As for the
-    // inbox cache, only a proven direct-only project may use that generation.
-    // Failed schema observations go through the live reader, which reports
-    // the error instead of returning stale or apparently empty mail.
-    if agent.is_some()
-        && !mcp_agent_mail_db::project_mailbox::has_project_mailbox_deliveries(conn, project_id)
-            .is_ok_and(|present| !present)
-    {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_bypass_shared_state");
-        return build_status_with_phase(conn, project_id, project_slug, agent, phase);
-    }
-
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_status_snapshot_generation(conn, project_id) {
-        Ok(generation) => {
-            mark_tail_latency_phase(&mut phase, "snapshot_generation");
-            generation
-        }
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot status snapshot generation unavailable; falling back to live build"
-            );
-            mark_tail_latency_phase(&mut phase, "snapshot_cache_unavailable");
-            return build_status_with_phase(conn, project_id, project_slug, agent, phase);
-        }
-    };
-    let key = RobotStatusSnapshotKey {
-        db_identity,
-        project_id,
-        project_slug: project_slug.to_string(),
-        agent_id: agent.as_ref().map(|(id, _)| *id),
-        agent_name: agent.as_ref().map(|(_, name)| name.clone()),
-    };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_status_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_hit");
-        return Ok((entry.data.clone(), entry.actions.clone()));
-    }
-
-    mark_tail_latency_phase(&mut phase, "snapshot_cache_miss");
-    let (data, actions) = build_status_with_phase(conn, project_id, project_slug, agent, phase)?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotStatusSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            data: data.clone(),
-            actions: actions.clone(),
-        },
-    );
-    Ok((data, actions))
 }
 
 fn status_health_from_recovery(
@@ -5966,12 +5437,41 @@ struct RobotInboxServerRequest {
     include_bodies: bool,
 }
 
+impl RobotInboxServerRequest {
+    /// Whether the requested view lists a message of this rank.
+    const fn shows(&self, bucket: i64, ack_overdue: bool) -> bool {
+        if self.urgent {
+            bucket == 1
+        } else if self.ack_overdue {
+            // Urgent unread mail ranks in bucket 1 even once its ack is overdue;
+            // `robot status` counts it as overdue and points here, so match on
+            // the overdue condition rather than the bucket.
+            ack_overdue
+        } else if self.unread && !self.all {
+            bucket <= 4 // unread, plus read mail whose ack is overdue
+        } else {
+            self.all || bucket <= 5 // include read but un-acked messages
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ServerInboxEntry {
     entry: InboxEntry,
     bucket: i64,
     ack_overdue: bool,
     created_ts: i64,
+}
+
+impl ServerInboxEntry {
+    /// The order of an inbox: most pressing first, then newest.
+    const fn rank(&self) -> (i64, std::cmp::Reverse<i64>, std::cmp::Reverse<i64>) {
+        (
+            self.bucket,
+            std::cmp::Reverse(self.created_ts),
+            std::cmp::Reverse(self.entry.id),
+        )
+    }
 }
 
 struct RobotInboxReadSnapshot<'a> {
@@ -6516,23 +6016,11 @@ fn validate_inbox_priority_snapshot(
             ack_threshold,
             request.include_bodies,
         )?;
-        let matches = if request.urgent {
-            row.bucket == 1
-        } else if request.ack_overdue {
-            row.ack_overdue
-        } else if request.all {
-            true
-        } else if request.unread {
-            row.bucket <= 4
-        } else {
-            row.bucket <= 5
-        };
-        let key = (
-            row.bucket,
-            std::cmp::Reverse(row.created_ts),
-            std::cmp::Reverse(row.entry.id),
-        );
-        if !matches || !seen.insert(row.entry.id) || previous.is_some_and(|prior| prior > key) {
+        let key = row.rank();
+        if !request.shows(row.bucket, row.ack_overdue)
+            || !seen.insert(row.entry.id)
+            || previous.is_some_and(|prior| prior > key)
+        {
             return Err(invalid_inbox_snapshot(
                 "duplicate, out-of-order or out-of-scope message",
             ));
@@ -6697,7 +6185,7 @@ fn render_local_inbox_result(
         )
     })?;
 
-    let result = build_inbox_with_snapshot_cache(
+    let result = build_inbox_with_phase(
         scope.conn(),
         scope.project_id,
         &scope.project_slug,
@@ -6782,135 +6270,101 @@ fn build_inbox_with_phase(
         include_bodies,
     };
 
-    // Build WHERE filter based on flags
-    let bucket_filter = if urgent_only {
-        "AND priority_bucket = 1"
-    } else if ack_overdue_only {
-        // Urgent unread mail ranks in bucket 1 even once its ack is overdue;
-        // `robot status` counts it as overdue and points here, so match on
-        // the overdue condition rather than the bucket.
-        "AND sub.ack_overdue = 1"
-    } else if show_all {
-        "" // no filter
-    } else if unread_only {
-        "AND priority_bucket <= 4" // unread, plus read mail whose ack is overdue
-    } else {
-        "AND priority_bucket <= 5" // include read but un-acked messages
-    };
-
-    let body_select = if include_bodies {
-        "m.body_md"
-    } else {
-        "'' AS body_md"
-    };
-    let sql = format!(
-        "SELECT sub.id, sub.subject, sub.topic, sub.thread_id, sub.importance, sub.ack_required,
-                sub.created_ts, sub.sender_id, sub.read_ts, sub.ack_ts, sub.body_md,
-                sub.priority_bucket, sub.ack_overdue,
-                COALESCE(a_sender.name, '{UNKNOWN_SENDER_DISPLAY}') AS sender_name
-         FROM (
-             SELECT m.id, m.subject, m.topic, m.thread_id, m.importance, m.ack_required,
-                    m.created_ts, m.sender_id, mr.read_ts, mr.ack_ts, {body_select},
-                    CASE
-                        WHEN m.importance IN ('urgent','high') AND mr.read_ts IS NULL THEN 1
-                        WHEN m.ack_required = 1 AND mr.ack_ts IS NULL AND m.created_ts < ? THEN 2
-                        WHEN m.ack_required = 1 AND mr.ack_ts IS NULL AND mr.read_ts IS NULL THEN 3
-                        WHEN mr.read_ts IS NULL THEN 4
-                        WHEN m.ack_required = 1 AND mr.ack_ts IS NULL THEN 5
-                        ELSE 6
-                    END AS priority_bucket,
-                    CASE
-                        WHEN m.ack_required = 1 AND mr.ack_ts IS NULL AND m.created_ts < ? THEN 1
-                        ELSE 0
-                    END AS ack_overdue
-             FROM message_recipients mr
-             JOIN messages m ON m.id = mr.message_id
-             WHERE mr.agent_id = ? AND m.project_id = ?
-         ) sub
-         LEFT JOIN agents a_sender ON a_sender.id = sub.sender_id
-         WHERE 1=1 {bucket_filter}
-         ORDER BY sub.priority_bucket ASC, sub.created_ts DESC, sub.id DESC
-         LIMIT ?"
-    );
-
-    let rows = conn
+    // The agent's deliveries first, then their messages by id, ranked here. For
+    // a join the engine reads every delivery in the mailbox (br-nk0bk).
+    let failed = |e| CliError::Other(format!("inbox query failed: {e}"));
+    // message -> (read, acknowledged)
+    let mut deliveries: BTreeMap<i64, (Option<i64>, Option<i64>)> = BTreeMap::new();
+    for row in conn
         .query_sync(
-            &sql,
-            &[
-                Value::BigInt(ack_threshold),
-                Value::BigInt(ack_threshold),
-                Value::BigInt(agent_id),
-                Value::BigInt(project_id),
-                Value::BigInt(limit.try_into().unwrap_or(i64::MAX)),
-            ],
+            "SELECT message_id, read_ts, ack_ts FROM message_recipients \
+             WHERE agent_id = ? ORDER BY message_id",
+            &[Value::BigInt(agent_id)],
         )
-        .map_err(|e| CliError::Other(format!("inbox query failed: {e}")))?;
+        .map_err(failed)?
+    {
+        let receipt = (row.get_named("read_ts").ok(), row.get_named("ack_ts").ok());
+        deliveries.insert(row.get_named("message_id").map_err(failed)?, receipt);
+    }
+    let delivered: Vec<i64> = deliveries.keys().copied().collect();
+    let rows = query_by_ids(
+        conn,
+        "SELECT id, project_id, sender_id, subject, topic, thread_id, importance, \
+                ack_required, created_ts FROM messages WHERE id",
+        &delivered,
+    )?;
     mark_tail_latency_phase(&mut phase, "sqlite_query");
 
-    let mut projected = Vec::new();
-
+    // (sender, message)
+    let mut direct: Vec<(i64, ServerInboxEntry)> = Vec::new();
     for row in &rows {
-        let id: i64 = row.get_named("id").unwrap_or(0);
-        let bucket: i64 = row.get_named("priority_bucket").unwrap_or(7);
-        let ack_overdue = row.get_named::<i64>("ack_overdue").unwrap_or(0) == 1;
-        let sender: String = row.get_named("sender_name").unwrap_or_default();
-        let subject: String = row.get_named("subject").unwrap_or_default();
-        let topic: Option<String> = row.get_named("topic").ok();
-        let thread_id: String = row.get_named("thread_id").unwrap_or_default();
-        let thread_ref = canonical_thread_ref(id, &thread_id);
+        if row.get_named::<i64>("project_id").map_err(failed)? != project_id {
+            continue;
+        }
+        let id: i64 = row.get_named("id").map_err(failed)?;
+        let (read_ts, ack_ts) = deliveries[&id];
         let importance: String = row.get_named("importance").unwrap_or_default();
         let created_ts: i64 = row.get_named("created_ts").unwrap_or(0);
         let ack_required: i64 = row.get_named("ack_required").unwrap_or(0);
-        let ack_ts: Option<i64> = row.get_named("ack_ts").ok();
-        let read_ts: Option<i64> = row.get_named("read_ts").ok();
-
-        let priority_label = match bucket {
-            1 => "urgent",
-            2 => "ack-overdue",
-            3 => "ack-required",
-            4 => "unread",
-            5 => "read-unacked",
-            _ => "read",
-        };
-
-        let ack_status = if ack_required == 0 {
-            "none".to_string()
-        } else if ack_ts.is_some() {
-            "acked".to_string()
-        } else if ack_overdue {
-            "overdue".to_string()
-        } else if read_ts.is_some() {
-            "pending".to_string()
-        } else {
-            "required".to_string()
-        };
-
-        let age_seconds = age_seconds_from_micros(now_us, created_ts);
-
-        let body_md = if include_bodies {
-            row.get_named::<String>("body_md").ok()
-        } else {
-            None
-        };
-
-        projected.push(ServerInboxEntry {
-            entry: InboxEntry {
-                id,
-                priority: priority_label.to_string(),
-                from: sender,
-                subject,
-                topic,
-                thread: thread_ref,
-                age: format_age(age_seconds),
-                ack_status,
-                importance,
-                via: None,
-                body_md,
-            },
-            bucket,
-            ack_overdue,
+        let priority = inbox_priority(
+            &importance,
+            ack_required != 0,
+            read_ts,
+            ack_ts,
             created_ts,
-        });
+            ack_threshold,
+        );
+        if !request.shows(priority.bucket, priority.ack_overdue) {
+            continue;
+        }
+        let thread_id: String = row.get_named("thread_id").unwrap_or_default();
+        direct.push((
+            row.get_named("sender_id").map_err(failed)?,
+            ServerInboxEntry {
+                entry: InboxEntry {
+                    id,
+                    priority: priority.label.to_string(),
+                    from: UNKNOWN_SENDER_DISPLAY.to_string(),
+                    subject: row.get_named("subject").unwrap_or_default(),
+                    topic: row.get_named("topic").ok(),
+                    thread: canonical_thread_ref(id, &thread_id),
+                    age: format_age(age_seconds_from_micros(now_us, created_ts)),
+                    ack_status: priority.ack_status.to_string(),
+                    importance,
+                    via: None,
+                    body_md: None,
+                },
+                bucket: priority.bucket,
+                ack_overdue: priority.ack_overdue,
+                created_ts,
+            },
+        ));
+    }
+    direct.sort_by_key(|(_, row)| row.rank());
+    direct.truncate(limit);
+
+    let senders: HashSet<i64> = direct.iter().map(|&(sender, _)| sender).collect();
+    let senders: Vec<i64> = senders.into_iter().collect();
+    let mut names: HashMap<i64, String> = HashMap::with_capacity(senders.len());
+    for row in query_by_ids(conn, "SELECT id, name FROM agents WHERE id", &senders)? {
+        let name = row.get_named("name").map_err(failed)?;
+        names.insert(row.get_named("id").map_err(failed)?, name);
+    }
+    let mut bodies: HashMap<i64, String> = HashMap::new();
+    if include_bodies {
+        let shown: Vec<i64> = direct.iter().map(|(_, row)| row.entry.id).collect();
+        for row in query_by_ids(conn, "SELECT id, body_md FROM messages WHERE id", &shown)? {
+            let body = row.get_named("body_md").map_err(failed)?;
+            bodies.insert(row.get_named("id").map_err(failed)?, body);
+        }
+    }
+    let mut projected = Vec::with_capacity(direct.len());
+    for (sender, mut row) in direct {
+        if let Some(name) = names.get(&sender) {
+            row.entry.from.clone_from(name);
+        }
+        row.entry.body_md = bodies.remove(&row.entry.id);
+        projected.push(row);
     }
     projected.extend(project_inbox_candidates(
         conn,
@@ -6921,12 +6375,7 @@ fn build_inbox_with_phase(
         ack_threshold,
     )?);
     snapshot.finish()?;
-    projected.sort_by(|left, right| {
-        left.bucket
-            .cmp(&right.bucket)
-            .then_with(|| right.created_ts.cmp(&left.created_ts))
-            .then_with(|| right.entry.id.cmp(&left.entry.id))
-    });
+    projected.sort_by_key(ServerInboxEntry::rank);
     projected.truncate(limit);
     let mut overdue_ids = Vec::new();
     let entries = projected
@@ -6987,165 +6436,6 @@ fn build_inbox_with_phase(
         alerts,
         actions,
     })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_inbox_with_snapshot_cache(
-    conn: &DbConn,
-    project_id: i64,
-    project_slug: &str,
-    agent_id: i64,
-    agent_name: &str,
-    urgent_only: bool,
-    ack_overdue_only: bool,
-    unread_only: bool,
-    show_all: bool,
-    limit: usize,
-    include_bodies: bool,
-    mut phase: Option<&mut TailLatencyPhaseRecorder>,
-) -> Result<InboxResult, CliError> {
-    if include_bodies {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_bypass_bodies");
-        return build_inbox_with_phase(
-            conn,
-            project_id,
-            project_slug,
-            agent_id,
-            agent_name,
-            urgent_only,
-            ack_overdue_only,
-            unread_only,
-            show_all,
-            limit,
-            include_bodies,
-            phase,
-        );
-    }
-
-    // The legacy generation stamp follows direct-recipient touches only.
-    // Shared visibility also depends on lazy receipts and viewer retirement/
-    // contact policy. Probe deliveries without visibility so a retired viewer
-    // cannot receive cached formerly-visible mail. A failed schema probe also
-    // bypasses the cache and lets the authoritative live reader report it.
-    let direct_only = conn
-        .query_sync(
-            "SELECT message_id FROM project_mailbox_deliveries WHERE project_id = ? LIMIT 1",
-            &[Value::BigInt(project_id)],
-        )
-        .is_ok_and(|rows| rows.is_empty())
-        && conn
-            .query_sync(
-                "SELECT message_id, agent_id, read_ts, ack_ts FROM project_mailbox_receipts LIMIT 0",
-                &[],
-            )
-            .is_ok();
-    if !direct_only {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_bypass_shared_state");
-        return build_inbox_with_phase(
-            conn,
-            project_id,
-            project_slug,
-            agent_id,
-            agent_name,
-            urgent_only,
-            ack_overdue_only,
-            unread_only,
-            show_all,
-            limit,
-            include_bodies,
-            phase,
-        );
-    }
-
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_status_snapshot_generation(conn, project_id) {
-        Ok(generation) => {
-            mark_tail_latency_phase(&mut phase, "snapshot_generation");
-            generation
-        }
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot inbox snapshot generation unavailable; falling back to live build"
-            );
-            mark_tail_latency_phase(&mut phase, "snapshot_cache_unavailable");
-            return build_inbox_with_phase(
-                conn,
-                project_id,
-                project_slug,
-                agent_id,
-                agent_name,
-                urgent_only,
-                ack_overdue_only,
-                unread_only,
-                show_all,
-                limit,
-                include_bodies,
-                phase,
-            );
-        }
-    };
-    let key = RobotInboxSnapshotKey {
-        db_identity,
-        project_id,
-        project_slug: project_slug.to_string(),
-        agent_id,
-        agent_name: agent_name.to_string(),
-        urgent_only,
-        ack_overdue_only,
-        unread_only,
-        show_all,
-        limit,
-    };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_inbox_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && entry
-            .result
-            .entries
-            .iter()
-            .all(|message| message.via.is_none())
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_hit");
-        return Ok(entry.result.clone());
-    }
-
-    mark_tail_latency_phase(&mut phase, "snapshot_cache_miss");
-    let result = build_inbox_with_phase(
-        conn,
-        project_id,
-        project_slug,
-        agent_id,
-        agent_name,
-        urgent_only,
-        ack_overdue_only,
-        unread_only,
-        show_all,
-        limit,
-        include_bodies,
-        phase,
-    )?;
-    // A shared delivery can arrive after the direct-only eligibility probe.
-    // Never store its live result under a generation that cannot track it.
-    if result.entries.iter().any(|message| message.via.is_some()) {
-        return Ok(result);
-    }
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotInboxSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            result: result.clone(),
-        },
-    );
-    Ok(result)
 }
 
 /// The primary recipients of a message or, without any, its copied ones
@@ -7738,6 +7028,42 @@ struct ThreadMember {
     created_ts: i64,
 }
 
+/// The threads of a project with the newest messages, newest first.
+///
+/// Reads back from the newest message until enough threads are named. Grouping
+/// the project's messages would read every one it ever had (br-nk0bk).
+fn newest_threads(conn: &DbConn, project_id: i64, count: usize) -> Result<Vec<String>, CliError> {
+    let failed = |e| CliError::Other(format!("newest threads query failed: {e}"));
+    let mut page: usize = 64;
+    loop {
+        let rows = conn
+            .query_sync(
+                "SELECT id, COALESCE(thread_id, '') AS thread_id FROM messages \
+                 WHERE project_id = ? ORDER BY created_ts DESC, id DESC LIMIT ?",
+                &[
+                    Value::BigInt(project_id),
+                    Value::BigInt(i64::try_from(page).unwrap_or(i64::MAX)),
+                ],
+            )
+            .map_err(failed)?;
+        let mut threads = Vec::with_capacity(count);
+        for row in &rows {
+            let mut thread: String = row.get_named("thread_id").map_err(failed)?;
+            if thread.is_empty() {
+                thread = row.get_named::<i64>("id").map_err(failed)?.to_string();
+            }
+            if threads.len() < count && !threads.contains(&thread) {
+                threads.push(thread);
+            }
+        }
+        if threads.len() == count || rows.len() < page {
+            return Ok(threads);
+        }
+        // One busy thread filled the page.
+        page = page.saturating_mul(8);
+    }
+}
+
 /// List the messages of a thread, oldest first.
 ///
 /// br-nk0bk: the engine reads the whole project for an `OR`, for a join, and
@@ -7789,7 +7115,7 @@ fn query_by_ids(
         let ids: Vec<Value> = ids.iter().copied().map(Value::BigInt).collect();
         rows.extend(
             conn.query_sync(&format!("{select} IN ({marks})"), &ids)
-                .map_err(|e| CliError::Other(format!("thread lookup failed: {e}")))?,
+                .map_err(|e| CliError::Other(format!("lookup by id failed: {e}")))?,
         );
     }
     Ok(rows)
@@ -10175,79 +9501,6 @@ fn build_reservations_from_records(
     ))
 }
 
-fn build_reservations_with_snapshot_cache(
-    conn: &DbConn,
-    project_id: i64,
-    project_slug: &str,
-    agent: Option<(i64, String)>,
-    show_all: bool,
-    conflicts_only: bool,
-    expiring_minutes: Option<u32>,
-) -> Result<(ReservationsData, Vec<String>), CliError> {
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_status_snapshot_generation(conn, project_id) {
-        Ok(generation) => generation,
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot reservations snapshot generation unavailable; falling back to live build"
-            );
-            return build_reservations(
-                conn,
-                project_id,
-                project_slug,
-                agent,
-                show_all,
-                conflicts_only,
-                expiring_minutes,
-            );
-        }
-    };
-    let key = RobotReservationsSnapshotKey {
-        db_identity,
-        project_id,
-        project_slug: project_slug.to_string(),
-        agent_id: agent.as_ref().map(|(id, _)| *id),
-        agent_name: agent.as_ref().map(|(_, name)| name.clone()),
-        show_all,
-        conflicts_only,
-        expiring_minutes,
-    };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_reservations_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        return Ok((entry.data.clone(), entry.actions.clone()));
-    }
-
-    let (data, actions) = build_reservations(
-        conn,
-        project_id,
-        project_slug,
-        agent,
-        show_all,
-        conflicts_only,
-        expiring_minutes,
-    )?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotReservationsSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            data: data.clone(),
-            actions: actions.clone(),
-        },
-    );
-    Ok((data, actions))
-}
-
 fn resolve_server_reservation_agent(
     read: &crate::reservation_read::ServerReservationRead,
     selected: Option<&str>,
@@ -11532,54 +10785,6 @@ fn build_overview(conn: &DbConn) -> Result<Vec<OverviewProject>, CliError> {
     Ok(projects)
 }
 
-fn build_overview_with_snapshot_cache(
-    conn: &DbConn,
-    mut phase: Option<&mut TailLatencyPhaseRecorder>,
-) -> Result<Vec<OverviewProject>, CliError> {
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_overview_snapshot_generation(conn) {
-        Ok(generation) => {
-            mark_tail_latency_phase(&mut phase, "snapshot_generation");
-            generation
-        }
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot overview snapshot generation unavailable; falling back to live build"
-            );
-            mark_tail_latency_phase(&mut phase, "snapshot_cache_unavailable");
-            return build_overview(conn);
-        }
-    };
-    let key = RobotOverviewSnapshotKey { db_identity };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_overview_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        mark_tail_latency_phase(&mut phase, "snapshot_cache_hit");
-        return Ok(entry.projects.clone());
-    }
-
-    mark_tail_latency_phase(&mut phase, "snapshot_cache_miss");
-    let projects = build_overview(conn)?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotOverviewSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            projects: projects.clone(),
-        },
-    );
-    Ok(projects)
-}
-
 // ── Analytics command implementation ────────────────────────────────────────
 
 fn build_analytics(
@@ -12478,82 +11683,6 @@ fn build_agents_with_health(
         .filter(|pending| pending.row.health.is_some() || threshold.is_none())
         .map(|pending| pending.row)
         .collect())
-}
-
-fn build_agents_with_snapshot_cache(
-    conn: &DbConn,
-    project_id: i64,
-    active_only: bool,
-    sort_field: Option<&str>,
-    health_target: Option<&str>,
-    threshold: Option<AgentHealthGrade>,
-) -> Result<Vec<AgentRow>, CliError> {
-    if health_target.is_some() || threshold.is_some() || sort_field == Some("health") {
-        return build_agents_with_health(
-            conn,
-            project_id,
-            active_only,
-            sort_field,
-            health_target,
-            threshold,
-        );
-    }
-
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_status_snapshot_generation(conn, project_id) {
-        Ok(generation) => generation,
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot agents snapshot generation unavailable; falling back to live build"
-            );
-            return build_agents_with_health(
-                conn,
-                project_id,
-                active_only,
-                sort_field,
-                health_target,
-                threshold,
-            );
-        }
-    };
-    let key = RobotAgentsSnapshotKey {
-        db_identity,
-        project_id,
-        active_only,
-        sort_field: sort_field.map(str::to_string),
-    };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_agents_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        return Ok(entry.agents.clone());
-    }
-
-    let agents = build_agents_with_health(
-        conn,
-        project_id,
-        active_only,
-        sort_field,
-        health_target,
-        None,
-    )?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotAgentsSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            agents: agents.clone(),
-        },
-    );
-    Ok(agents)
 }
 
 #[derive(Debug, Clone)]
@@ -13545,45 +12674,6 @@ fn build_projects(conn: &DbConn) -> Result<Vec<ProjectRow>, CliError> {
         });
     }
 
-    Ok(projects)
-}
-
-fn build_projects_with_snapshot_cache(conn: &DbConn) -> Result<Vec<ProjectRow>, CliError> {
-    let db_identity = robot_db_identity(conn);
-    let generation = match robot_overview_snapshot_generation(conn) {
-        Ok(generation) => generation,
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "robot projects snapshot generation unavailable; falling back to live build"
-            );
-            return build_projects(conn);
-        }
-    };
-    let key = RobotProjectsSnapshotKey { db_identity };
-    let cache_lookup_at = Instant::now();
-    let mut cache = robot_projects_snapshot_cache()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some(entry) = cache.get(&key)
-        && entry.generation == generation
-        && cache_lookup_at.duration_since(entry.cached_at) <= robot_snapshot_cache_ttl()
-    {
-        return Ok(entry.projects.clone());
-    }
-
-    let projects = build_projects(conn)?;
-    if cache.len() >= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES {
-        cache.clear();
-    }
-    cache.insert(
-        key,
-        RobotProjectsSnapshotEntry {
-            generation,
-            cached_at: Instant::now(),
-            projects: projects.clone(),
-        },
-    );
     Ok(projects)
 }
 
@@ -16650,7 +15740,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
 
                     let agent_name = scope.agent.as_ref().map(|(_, n)| n.clone());
                     let agent = scope.agent.clone();
-                    let (mut data, mut actions) = build_status_with_snapshot_cache(
+                    let (mut data, mut actions) = build_status_in_snapshot(
                         scope.conn(),
                         scope.project_id,
                         &scope.project_slug,
@@ -17330,7 +16420,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
                     let read_attestation = reservation_read_attestation(&config);
                     let scope = resolve_robot_scope(args.project.as_deref(), agent_flag)
                         .map_err(crate::reservation_server_read_error)?;
-                    let (data, actions) = build_reservations_with_snapshot_cache(
+                    let (data, actions) = build_reservations(
                         scope.conn(),
                         scope.project_id,
                         &scope.project_slug,
@@ -18310,7 +17400,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
         }
         RobotSubcommand::Overview { counts } => {
             let conn = crate::open_db_sync_robot()?;
-            let projects = build_overview_with_snapshot_cache(&conn, None)?;
+            let projects = build_overview(&conn)?;
             let project_count = projects.len();
 
             if counts {
@@ -18413,7 +17503,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
             if (health.is_some() || threshold.is_some()) && sort.is_none() {
                 sort = Some("health".to_string());
             }
-            let agents = build_agents_with_snapshot_cache(
+            let agents = build_agents_with_health(
                 scope.conn(),
                 scope.project_id,
                 active,
@@ -18488,7 +17578,7 @@ pub fn handle_robot(args: RobotArgs) -> Result<(), CliError> {
         }
         RobotSubcommand::Projects => {
             let conn = crate::open_db_sync_robot()?;
-            let projects = build_projects_with_snapshot_cache(&conn)?;
+            let projects = build_projects(&conn)?;
 
             #[derive(Serialize)]
             struct ProjectsData {
@@ -23900,452 +22990,39 @@ mod tests {
     }
 
     #[test]
-    fn build_status_snapshot_cache_reuses_fresh_generation() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
+    fn newest_threads_are_found_behind_a_thread_that_fills_whole_pages() {
         let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
+        let busy = (0..600)
+            .map(|n| format!("({}, 1, 1, 'busy', 's', '', {})", 2000 + n, 1000 + n))
+            .collect::<Vec<_>>()
+            .join(", ");
+        conn.execute_raw(&format!(
+            "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, created_ts)
+             VALUES (1000, 1, 1, 'old', 's', '', 10), (1001, 1, 1, NULL, 's', '', 20),
+                    (1002, 1, 1, '', 's', '', 30), (1003, 1, 1, '1001', 's', '', 40),
+                    (1004, 2, 1, 'elsewhere', 's', '', 9000), {busy}"
+        ))
+        .expect("seed one busy and four quiet threads");
 
-        let mut first_phase = TailLatencyPhaseRecorder::new("robot_status");
-        let (first, _) = build_status_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            Some((2, "Reader".to_string())),
-            Some(&mut first_phase),
-        )
-        .expect("first status build");
-        assert_eq!(first.unread, 1);
-
-        let mut second_phase = TailLatencyPhaseRecorder::new("robot_status");
-        let (second, _) = build_status_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            Some((2, "Reader".to_string())),
-            Some(&mut second_phase),
-        )
-        .expect("second status build");
-        assert_eq!(second.unread, 1);
-        let phase_names: Vec<String> = second_phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
+        let newest = |count| newest_threads(&conn, 1, count).expect("read the newest threads");
+        assert_eq!(newest(1), ["thread-1"]);
+        assert_eq!(newest(2), ["thread-1", "busy"]);
+        // A message without a thread is one of its own, and a reply joins it.
+        assert_eq!(newest(4), ["thread-1", "busy", "1001", "1002"]);
+        assert_eq!(newest(9), ["thread-1", "busy", "1001", "1002", "old"]);
         assert!(
-            phase_names.iter().any(|name| name == "snapshot_cache_hit"),
-            "expected cache hit phase, got {phase_names:?}"
+            newest_threads(&conn, 3, 3)
+                .expect("read an empty project")
+                .is_empty()
         );
-        assert!(
-            !phase_names.iter().any(|name| name == "sqlite_inbox_counts"),
-            "fresh cache hits should skip the expensive status query pipeline"
-        );
-    }
 
-    #[test]
-    fn build_status_snapshot_cache_invalidates_on_mailbox_generation_change() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-
-        build_status_with_snapshot_cache(&conn, 1, "demo", Some((2, "Reader".to_string())), None)
-            .expect("prime status cache");
-
-        let now_us = mcp_agent_mail_db::now_micros();
-        conn.query_sync(
-            "INSERT INTO messages
-             (id, project_id, sender_id, thread_id, subject, body_md, created_ts, ack_required, importance)
-             VALUES (2, 1, 1, 'thread-2', 'New subject', '', ?, 0, 'normal')",
-            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us)],
-        )
-        .expect("insert invalidating message");
-        conn.query_sync(
-            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
-             VALUES (2, 2, 'to', NULL, NULL)",
-            &[],
-        )
-        .expect("insert invalidating recipient");
-
-        let mut phase = TailLatencyPhaseRecorder::new("robot_status");
-        let (status, _) = build_status_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            Some((2, "Reader".to_string())),
-            Some(&mut phase),
-        )
-        .expect("status rebuild after invalidation");
-        assert_eq!(status.unread, 2);
-        assert_eq!(status.top_threads[0].subject, "New subject");
-        let phase_names: Vec<String> = phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
+        let (status, _) = build_status(&conn, 1, "demo", None).expect("build status");
+        let shown: Vec<(&str, usize)> = status
+            .top_threads
+            .iter()
+            .map(|thread| (thread.id.as_str(), thread.messages))
             .collect();
-        assert!(phase_names.iter().any(|name| name == "snapshot_cache_miss"));
-        assert!(phase_names.iter().any(|name| name == "sqlite_inbox_counts"));
-    }
-
-    #[test]
-    fn build_status_snapshot_cache_falls_back_when_generation_is_unavailable() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-        set_robot_snapshot_generation_forced_error(true);
-
-        let mut phase = TailLatencyPhaseRecorder::new("robot_status");
-        let (status, _) = build_status_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            Some((2, "Reader".to_string())),
-            Some(&mut phase),
-        )
-        .expect("status fallback build");
-        assert_eq!(status.unread, 1);
-        let phase_names: Vec<String> = phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(
-            phase_names
-                .iter()
-                .any(|name| name == "snapshot_cache_unavailable")
-        );
-        assert!(phase_names.iter().any(|name| name == "sqlite_inbox_counts"));
-        set_robot_snapshot_generation_forced_error(false);
-    }
-
-    #[test]
-    fn build_overview_snapshot_cache_reuses_and_invalidates_generation() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_thread_message_test_db();
-
-        let mut first_phase = TailLatencyPhaseRecorder::new("robot_overview");
-        let first = build_overview_with_snapshot_cache(&conn, Some(&mut first_phase))
-            .expect("first overview build");
-        assert_eq!(first.len(), 1);
-        assert_eq!(first[0].unread, 0);
-
-        let mut hit_phase = TailLatencyPhaseRecorder::new("robot_overview");
-        let cached = build_overview_with_snapshot_cache(&conn, Some(&mut hit_phase))
-            .expect("cached overview build");
-        assert_eq!(cached[0].unread, 0);
-        let hit_phase_names: Vec<String> = hit_phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(
-            hit_phase_names
-                .iter()
-                .any(|name| name == "snapshot_cache_hit")
-        );
-
-        let now_us = mcp_agent_mail_db::now_micros();
-        conn.query_sync(
-            "INSERT INTO messages
-             (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
-             VALUES (410, 1, 1, 'Overview invalidation', 'overview', 'urgent', 1, ?, 'body', '[]')",
-            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us)],
-        )
-        .expect("insert overview message");
-        conn.query_sync(
-            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
-             VALUES (410, 2, 'to', NULL, NULL)",
-            &[],
-        )
-        .expect("insert overview recipient");
-
-        let mut miss_phase = TailLatencyPhaseRecorder::new("robot_overview");
-        let updated = build_overview_with_snapshot_cache(&conn, Some(&mut miss_phase))
-            .expect("overview rebuild after invalidation");
-        assert_eq!(updated[0].unread, 1);
-        assert_eq!(updated[0].urgent, 1);
-        let miss_phase_names: Vec<String> = miss_phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(
-            miss_phase_names
-                .iter()
-                .any(|name| name == "snapshot_cache_miss")
-        );
-    }
-
-    #[test]
-    fn build_inbox_snapshot_cache_reuses_metadata_polling_generation() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-
-        let mut first_phase = TailLatencyPhaseRecorder::new("robot_inbox");
-        let first = build_inbox_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            2,
-            "Reader",
-            false,
-            false,
-            true,
-            false,
-            20,
-            false,
-            Some(&mut first_phase),
-        )
-        .expect("first inbox build");
-        assert_eq!(first.entries.len(), 1);
-
-        let mut hit_phase = TailLatencyPhaseRecorder::new("robot_inbox");
-        let cached = build_inbox_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            2,
-            "Reader",
-            false,
-            false,
-            true,
-            false,
-            20,
-            false,
-            Some(&mut hit_phase),
-        )
-        .expect("cached inbox build");
-        assert_eq!(
-            serde_json::to_value(&cached.entries).unwrap(),
-            serde_json::to_value(&first.entries).unwrap()
-        );
-        let phase_names: Vec<String> = hit_phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(phase_names.iter().any(|name| name == "snapshot_cache_hit"));
-        assert!(
-            !phase_names.iter().any(|name| name == "sqlite_query"),
-            "fresh metadata cache hits should skip the inbox SQL query"
-        );
-    }
-
-    #[test]
-    fn build_inbox_snapshot_cache_invalidates_on_message_generation_change() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-
-        build_inbox_with_snapshot_cache(
-            &conn, 1, "demo", 2, "Reader", false, false, true, false, 20, false, None,
-        )
-        .expect("prime inbox cache");
-
-        let now_us = mcp_agent_mail_db::now_micros();
-        conn.query_sync(
-            "INSERT INTO messages
-             (id, project_id, sender_id, thread_id, subject, body_md, created_ts, ack_required, importance)
-             VALUES (2, 1, 1, 'thread-2', 'New inbox subject', '', ?, 0, 'normal')",
-            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us)],
-        )
-        .expect("insert invalidating message");
-        conn.query_sync(
-            "INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts)
-             VALUES (2, 2, 'to', NULL, NULL)",
-            &[],
-        )
-        .expect("insert invalidating recipient");
-
-        let mut phase = TailLatencyPhaseRecorder::new("robot_inbox");
-        let result = build_inbox_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            2,
-            "Reader",
-            false,
-            false,
-            true,
-            false,
-            20,
-            false,
-            Some(&mut phase),
-        )
-        .expect("inbox rebuild after invalidation");
-        assert_eq!(result.entries.len(), 2);
-        assert_eq!(result.entries[0].subject, "New inbox subject");
-        let phase_names: Vec<String> = phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(phase_names.iter().any(|name| name == "snapshot_cache_miss"));
-        assert!(phase_names.iter().any(|name| name == "sqlite_query"));
-    }
-
-    #[test]
-    fn build_inbox_snapshot_cache_falls_back_when_generation_is_unavailable() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-        set_robot_snapshot_generation_forced_error(true);
-
-        let mut phase = TailLatencyPhaseRecorder::new("robot_inbox");
-        let result = build_inbox_with_snapshot_cache(
-            &conn,
-            1,
-            "demo",
-            2,
-            "Reader",
-            false,
-            false,
-            true,
-            false,
-            20,
-            false,
-            Some(&mut phase),
-        )
-        .expect("inbox fallback build");
-        assert_eq!(result.entries.len(), 1);
-        let phase_names: Vec<String> = phase
-            .finish("ok")
-            .phases
-            .into_iter()
-            .map(|phase| phase.name)
-            .collect();
-        assert!(
-            phase_names
-                .iter()
-                .any(|name| name == "snapshot_cache_unavailable")
-        );
-        assert!(phase_names.iter().any(|name| name == "sqlite_query"));
-        set_robot_snapshot_generation_forced_error(false);
-    }
-
-    #[test]
-    fn build_inbox_snapshot_cache_enforces_memory_cap() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (_temp_dir, conn) = setup_robot_status_snapshot_test_db();
-
-        for limit in 1..=(ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES + 2) {
-            build_inbox_with_snapshot_cache(
-                &conn, 1, "demo", 2, "Reader", false, false, true, false, limit, false, None,
-            )
-            .expect("populate inbox cache");
-        }
-
-        let cache_len = robot_inbox_snapshot_cache()
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len();
-        assert!(cache_len > 0);
-        assert!(
-            cache_len <= ROBOT_SNAPSHOT_CACHE_MAX_ENTRIES,
-            "cache should stay bounded, found {cache_len}"
-        );
-    }
-
-    #[test]
-    fn metadata_snapshot_cache_invalidates_reservations_agents_and_projects() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
-        let (temp_dir, conn) = setup_robot_thread_message_test_db();
-        let db_path = temp_dir.path().join("robot_thread_message_test.sqlite3");
-        let now_us = mcp_agent_mail_db::now_micros();
-
-        conn.query_sync(
-            "INSERT INTO file_reservations
-             (id, project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts)
-             VALUES (1, 1, 1, 'src/a.rs', 1, 'a', ?, ?, NULL)",
-            &[
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 3_600_000_000),
-            ],
-        )
-        .expect("insert initial reservation");
-
-        let (initial_reservations, _) =
-            build_reservations_with_snapshot_cache(&conn, 1, "proj", None, true, false, Some(10))
-                .expect("prime reservations cache");
-        assert_eq!(initial_reservations.all_active.len(), 1);
-
-        let initial_agents = build_agents_with_snapshot_cache(&conn, 1, false, None, None, None)
-            .expect("prime agents cache");
-        assert_eq!(initial_agents.len(), 3);
-
-        let initial_projects =
-            build_projects_with_snapshot_cache(&conn).expect("prime projects cache");
-        assert_eq!(initial_projects.len(), 1);
-
-        conn.query_sync(
-            "INSERT INTO file_reservations
-             (id, project_id, agent_id, path_pattern, exclusive, reason, created_ts, expires_ts, released_ts)
-             VALUES (2, 1, 2, 'src/b.rs', 1, 'b', ?, ?, NULL)",
-            &[
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 1),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 3_600_000_000),
-            ],
-        )
-        .expect("insert invalidating reservation");
-        conn.query_sync(
-            "INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts)
-             VALUES (4, 1, 'Delta', 'codex-cli', 'gpt-5', ?, ?)",
-            &[
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 2),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 2),
-            ],
-        )
-        .expect("insert invalidating agent");
-        conn.query_sync(
-            "INSERT INTO messages
-             (id, project_id, sender_id, subject, thread_id, importance, ack_required, created_ts, body_md, attachments)
-             VALUES (10, 1, 1, 'Project counter invalidation', 'proj-thread', 'normal', 0, ?, 'body', '[]')",
-            &[mcp_agent_mail_db::sqlmodel_core::Value::BigInt(now_us + 3)],
-        )
-        .expect("insert invalidating project message");
-
-        let (updated_reservations, _) =
-            build_reservations_with_snapshot_cache(&conn, 1, "proj", None, true, false, Some(10))
-                .expect("reservations rebuild after invalidation");
-        assert_eq!(updated_reservations.all_active.len(), 2);
-
-        let updated_agents = build_agents_with_snapshot_cache(&conn, 1, false, None, None, None)
-            .expect("agents rebuild after invalidation");
-        assert_eq!(updated_agents.len(), 4);
-
-        let fresh_conn = mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string())
-            .expect("reopen project cache sqlite db");
-        let updated_projects = build_projects_with_snapshot_cache(&fresh_conn)
-            .expect("projects rebuild after invalidation");
-        assert_eq!(updated_projects.len(), 1);
-        assert_eq!(updated_projects[0].messages, 1);
+        assert_eq!(shown, [("thread-1", 1), ("busy", 600), ("1001", 2)]);
     }
 
     #[test]
@@ -27048,7 +25725,7 @@ mod tests {
                     .expect("write pane 2");
                 mcp_agent_mail_core::write_identity(&project_key, "%3", "SilverCove")
                     .expect("write pane 3");
-                mcp_agent_mail_core::write_identity(&project_key, "%4", "bad name")
+                mcp_agent_mail_core::write_identity(&project_key, "%4", "unknown name")
                     .expect("write pane 4")
             },
         );
@@ -28916,11 +27593,7 @@ mod tests {
     }
 
     #[test]
-    fn robot_inbox_shared_receipts_and_policy_bypass_direct_snapshot_cache() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
+    fn robot_inbox_follows_shared_receipts_and_contact_policy() {
         let (_temp_dir, conn) = setup_robot_thread_message_test_db();
         let now = mcp_agent_mail_db::now_micros();
         conn.execute_raw(&format!(
@@ -28932,8 +27605,8 @@ mod tests {
         ))
         .expect("seed shared cache fixture");
         let fetch = |all: bool| {
-            build_inbox_with_snapshot_cache(
-                &conn, 1, "proj", 2, "Bob", false, false, !all, all, 20, false, None,
+            build_inbox(
+                &conn, 1, "proj", 2, "Bob", false, false, !all, all, 20, false,
             )
             .expect("read the current shared state")
         };
@@ -29058,11 +27731,7 @@ mod tests {
     }
 
     #[test]
-    fn robot_status_cache_observes_shared_receipts_and_viewer_visibility() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
+    fn robot_status_follows_shared_receipts_and_viewer_visibility() {
         let (_temp, conn) = setup_robot_thread_message_test_db();
         conn.execute_raw(
             "INSERT INTO messages
@@ -29071,14 +27740,9 @@ mod tests {
         )
         .unwrap();
         let read_counts = || {
-            let (status, _) = build_status_with_snapshot_cache(
-                &conn,
-                1,
-                "proj",
-                Some((2, "Bob".to_string())),
-                None,
-            )
-            .unwrap();
+            let (status, _) =
+                build_status_in_snapshot(&conn, 1, "proj", Some((2, "Bob".to_string())), None)
+                    .unwrap();
             (
                 status.unread,
                 status.urgent,
@@ -29165,9 +27829,8 @@ mod tests {
              UPDATE messages SET subject = 'Caller change before status error' WHERE id = 600;",
         )
         .unwrap();
-        let error =
-            build_status_with_snapshot_cache(&conn, 1, "proj", Some((2, "Bob".to_string())), None)
-                .expect_err("status must report missing shared receipt authority");
+        let error = build_status_in_snapshot(&conn, 1, "proj", Some((2, "Bob".to_string())), None)
+            .expect_err("status must report missing shared receipt authority");
         assert!(error.to_string().contains("project inbox counts failed"));
         assert_eq!(
             conn.query_sync("SELECT subject FROM messages WHERE id = 600", &[])
@@ -29206,11 +27869,7 @@ mod tests {
     }
 
     #[test]
-    fn robot_inbox_direct_cache_rejects_shared_rows_after_delivery_authority_changes() {
-        let _guard = ROBOT_COMMAND_TEST_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        clear_robot_snapshot_caches_for_tests();
+    fn robot_inbox_drops_shared_mail_after_its_delivery_authority_changes() {
         let (_temp_dir, conn) = setup_robot_thread_message_test_db();
         conn.execute_raw(
             "INSERT INTO projects (id, slug, human_key, created_at)
@@ -29225,34 +27884,16 @@ mod tests {
         let shared = build_inbox(
             &conn, 1, "proj", 2, "Bob", false, false, true, false, 20, false,
         )
-        .expect("build the result that can arrive after the cache eligibility probe");
+        .expect("read the shared mail while it is still delivered");
         assert_eq!(shared.entries.len(), 1);
         assert_eq!(shared.entries[0].via.as_deref(), Some("project"));
         assert!(!shared.alerts.is_empty());
-        let generation = robot_status_snapshot_generation(&conn, 1).unwrap();
-        let key = RobotInboxSnapshotKey {
-            db_identity: robot_db_identity(&conn),
-            project_id: 1,
-            project_slug: "proj".to_string(),
-            agent_id: 2,
-            agent_name: "Bob".to_string(),
-            urgent_only: false,
-            ack_overdue_only: false,
-            unread_only: true,
-            show_all: false,
-            limit: 20,
-        };
 
         conn.execute_raw(
             "UPDATE project_mailbox_deliveries SET project_id = 2 WHERE message_id = 650;
              UPDATE agents SET retired_at = 42 WHERE id = 2;",
         )
         .expect("change delivery authority without deleting the retained message");
-        assert_eq!(
-            robot_status_snapshot_generation(&conn, 1).unwrap(),
-            generation,
-            "the legacy stamp does not track shared delivery or retirement changes"
-        );
         assert!(
             conn.query_sync(
                 "SELECT message_id FROM project_mailbox_deliveries WHERE project_id = 1",
@@ -29261,25 +27902,11 @@ mod tests {
             .unwrap()
             .is_empty()
         );
-        // Model the reachable post-race cache state without timing hooks:
-        // the eligibility probe saw direct-only state, then a live read saw
-        // shared mail and was stored under the same legacy generation.
-        robot_inbox_snapshot_cache()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(
-                key,
-                RobotInboxSnapshotEntry {
-                    generation,
-                    cached_at: Instant::now(),
-                    result: shared,
-                },
-            );
 
-        let inbox = build_inbox_with_snapshot_cache(
-            &conn, 1, "proj", 2, "Bob", false, false, true, false, 20, false, None,
+        let inbox = build_inbox(
+            &conn, 1, "proj", 2, "Bob", false, false, true, false, 20, false,
         )
-        .expect("reject shared cache authority and rebuild the live inbox");
+        .expect("read the inbox after the change");
         assert!(inbox.entries.is_empty());
         assert!(inbox.alerts.is_empty());
         assert!(inbox.actions.is_empty());
