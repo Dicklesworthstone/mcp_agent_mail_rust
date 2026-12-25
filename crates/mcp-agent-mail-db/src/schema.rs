@@ -9401,21 +9401,21 @@ mod tests {
                 ),
                 [
                     vec![
-                        Value::BigInt(1),
+                        Value::Int(1),
                         text("python-thread"),
                         text("Python-era message"),
                         Value::Null,
                         Value::Null,
                     ],
                     vec![
-                        Value::BigInt(2),
+                        Value::Int(2),
                         text("python-thread"),
                         text("Re: Python-era message"),
                         text("Release"),
                         text("{\"reply_to\":1}"),
                     ],
                     vec![
-                        Value::BigInt(3),
+                        Value::Int(3),
                         text("77"),
                         text("Re: deleted"),
                         Value::Null,
