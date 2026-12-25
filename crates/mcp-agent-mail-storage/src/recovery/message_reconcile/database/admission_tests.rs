@@ -307,6 +307,8 @@ fn archive_lag_grace_does_not_hide_pre_restart_mail() {
 #[test]
 fn archive_lag_grace_does_not_hide_known_failed_writes() {
     fixture(|cx, pool, config| {
+        // It counts repairs, however long one takes on this disk.
+        super::tests::BATCH_TURN.set(Duration::MAX);
         let created = mcp_agent_mail_db::now_micros() - 60 * 1_000_000;
         let conn = outcome(block_on(pool.acquire(cx))).unwrap();
         conn.execute_raw(&format!("UPDATE messages SET created_ts = {created}"))
