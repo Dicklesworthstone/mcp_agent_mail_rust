@@ -212,7 +212,7 @@ asupersync = { git = "https://github.com/Dicklesworthstone/asupersync", rev = "2
 # guard that connection needs for its own COMMIT (upstream bd-39dla, bd-i0tn6);
 # such a pair stood still for the whole busy_timeout.
 # This core-only backport preserves the existing 0.4.14 package and dependencies;
-# except for the two packages below, the engine stays on its registry versions.
+# except for the three packages below, the engine stays on its registry versions.
 fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "5778c5a3832c105f13ac7ca7b53736973aa7dbb9" }
 # br-l8gax / GH#439: replacing a separator on an interior index page moved the
 # cells but kept the page's old freeblock pointer, so one release of 128
@@ -220,6 +220,12 @@ fsqlite-core = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev
 # exact registry 0.4.13 package plus the upstream fix. Drop it with the move to
 # fsqlite 0.5.
 fsqlite-btree = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "d5938125dad9be190c5972f4c755b76c2a1b37b1" }
+# br-kp1in.146: a writer kept a stale list of free pages after others had
+# committed. A single statement outside a transaction was then refused at every
+# retry (upstream bd-iay3d), and with two processes one page could end up in two
+# tables (bd-ivhow). This is the exact registry 0.4.13 package plus both
+# upstream fixes. Drop it with the move to fsqlite 0.5.
+fsqlite-pager = { git = "https://github.com/Dicklesworthstone/frankensqlite", rev = "034e28863729f978b960808c02cb7e7d5611f9cf" }
 # br-kp1in.33: the registry 0.4.13 VFS reuses a cached -shm mapping after the
 # file shrinks, and the server dies with SIGBUS. This is that exact package plus
 # the upstream fix (bd-7do1d). Drop it with the move to fsqlite 0.5.

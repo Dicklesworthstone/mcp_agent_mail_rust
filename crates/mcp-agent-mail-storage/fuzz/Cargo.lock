@@ -1800,8 +1800,7 @@ dependencies = [
 [[package]]
 name = "fsqlite-pager"
 version = "0.4.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98e9b3f0e492f23aae4706debac02b194020fd459e88a25b7f53d073b3f741d4"
+source = "git+https://github.com/Dicklesworthstone/frankensqlite?rev=034e28863729f978b960808c02cb7e7d5611f9cf#034e28863729f978b960808c02cb7e7d5611f9cf"
 dependencies = [
  "argon2",
  "asupersync",
