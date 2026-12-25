@@ -782,7 +782,7 @@ fn search_with_cost_quota_budget() {
     block_on_with_budget(
         Budget::new().with_deadline(Time::ZERO),
         move |cx| async move {
-            // An already-expired request must fail at connection admission,
+            // An already-expired request must end as cancelled by its deadline,
             // before synchronous SQLite search work can begin.
             match execute_search_simple(
                 &cx,
@@ -791,10 +791,11 @@ fn search_with_cost_quota_budget() {
             )
             .await
             {
-                Outcome::Err(mcp_agent_mail_db::DbError::Sqlite(message)) => {
-                    assert!(
-                        message.contains("acquire timeout: budget deadline reached"),
-                        "expected deadline admission failure, got: {message}"
+                Outcome::Cancelled(reason) => {
+                    assert_eq!(
+                        reason.kind,
+                        asupersync::CancelKind::Deadline,
+                        "expected the deadline as the reason: {reason:?}"
                     );
                 }
                 other => panic!("expired deadline search must be refused: {other:?}"),

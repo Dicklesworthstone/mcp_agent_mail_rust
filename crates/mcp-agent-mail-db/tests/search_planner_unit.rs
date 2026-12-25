@@ -579,7 +579,7 @@ fn ranking_like_orders_by_recency() {
     let plan = plan_search(&q);
     assert_eq!(plan.method, PlanMethod::FilterOnly);
     assert!(
-        plan.sql.contains("ORDER BY COALESCE(m.created_ts, 0) DESC"),
+        plan.sql.contains("ORDER BY m.created_ts DESC, m.id ASC"),
         "FilterOnly should order by recency: {}",
         plan.sql
     );
@@ -603,11 +603,7 @@ fn ranking_filter_only_both_modes_use_recency() {
     let plan1 = plan_search(&q1);
     let plan2 = plan_search(&q2);
     assert!(plan1.sql.contains("ORDER BY score ASC, m.id ASC"));
-    assert!(
-        plan2
-            .sql
-            .contains("ORDER BY COALESCE(m.created_ts, 0) DESC, m.id ASC")
-    );
+    assert!(plan2.sql.contains("ORDER BY m.created_ts DESC, m.id ASC"));
 }
 
 #[test]
@@ -1148,21 +1144,28 @@ fn scope_project_set_enforced_in_project_sql() {
 
 #[test]
 fn scope_empty_project_set_is_enforced_as_no_rows() {
-    // An empty allowlist grants nothing. The plan must say so in SQL, before
-    // LIMIT, instead of falling back to an unscoped query (the post-filter in
-    // `visibility_project_set_empty_ids_denies_all` agrees).
-    let mut q = msg_query("test", 1);
-    q.scope = ScopePolicy::ProjectSet {
-        allowed_project_ids: vec![],
-    };
-    let plan = plan_search(&q);
-    assert!(plan.scope_enforced);
-    assert!(
-        plan.facets_applied
-            .contains(&"scope_project_set".to_string())
-    );
-    assert!(plan.sql.contains(" AND 0 "), "{}", plan.sql);
-    assert!(!plan.sql.contains("m.project_id IN ("), "{}", plan.sql);
+    // An empty allowlist grants nothing. The plan must say so in SQL instead
+    // of falling back to an unscoped query (the post-filter in
+    // `visibility_project_set_empty_ids_denies_all` agrees), and without a
+    // placeholder: the engine loses count of those beside `AND 0`.
+    for mut q in [
+        msg_query("test", 1),
+        SearchQuery::agents("test", 1),
+        SearchQuery::projects("test"),
+    ] {
+        q.scope = ScopePolicy::ProjectSet {
+            allowed_project_ids: vec![],
+        };
+        let plan = plan_search(&q);
+        assert!(plan.scope_enforced);
+        assert!(
+            plan.facets_applied
+                .contains(&"scope_project_set".to_string())
+        );
+        assert!(plan.sql.ends_with(" WHERE 0"), "{}", plan.sql);
+        assert!(!plan.sql.contains('?'), "{}", plan.sql);
+        assert!(plan.params.is_empty());
+    }
 }
 
 #[test]
@@ -1601,8 +1604,7 @@ fn like_respects_recency_ranking_mode() {
     assert_eq!(plan.method, PlanMethod::Like);
     // Search V3 fallback SQL respects the requested ranking mode.
     assert!(
-        plan.sql
-            .contains("ORDER BY COALESCE(m.created_ts, 0) DESC, m.id ASC"),
+        plan.sql.contains("ORDER BY m.created_ts DESC, m.id ASC"),
         "LIKE fallback should order by recency: {}",
         plan.sql
     );

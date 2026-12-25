@@ -1208,6 +1208,24 @@ pub fn plan_search(query: &SearchQuery) -> SearchPlan {
         }
     }
 
+    deny_empty_project_set(query, plan)
+}
+
+/// An empty allowlist grants nothing, so its plan reads no table. The engine
+/// drops a condition that a literal decides before it numbers the
+/// placeholders: with `... LIKE ? AND 0 ... LIMIT ?` the limit was given the
+/// search text, and the search failed.
+fn deny_empty_project_set(query: &SearchQuery, mut plan: SearchPlan) -> SearchPlan {
+    if let ScopePolicy::ProjectSet {
+        allowed_project_ids,
+    } = &query.scope
+        && allowed_project_ids.is_empty()
+        && !plan.sql.is_empty()
+    {
+        plan.sql = empty_plan_sql(query.doc_kind).to_string();
+        plan.params.clear();
+    }
+
     plan
 }
 
@@ -1251,7 +1269,10 @@ const fn empty_plan_sql(kind: DocKind) -> &'static str {
 
 pub(crate) fn plan_legacy_message_search(query: &SearchQuery) -> crate::DbResult<SearchPlan> {
     match crate::queries::message_candidate_predicate(&query.text)? {
-        Some(predicate) => Ok(plan_message_search(query, Some(predicate))),
+        Some(predicate) => Ok(deny_empty_project_set(
+            query,
+            plan_message_search(query, Some(predicate)),
+        )),
         None => Ok(SearchPlan::empty(scope_policy_label(&query.scope))),
     }
 }

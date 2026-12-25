@@ -1243,7 +1243,7 @@ fn ranking_mode_comparison() {
     assert!(
         plan_rec
             .sql
-            .contains("ORDER BY COALESCE(m.created_ts, 0) DESC, m.id ASC"),
+            .contains("ORDER BY m.created_ts DESC, m.id ASC"),
         "recency/filter-only mode should sort by created_ts DESC"
     );
 }

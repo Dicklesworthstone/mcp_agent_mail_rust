@@ -8255,8 +8255,11 @@ mod tests {
         crate::search_v3::reset_bridge_for_tests();
         reset_lexical_bootstrap_tracking();
         let root = tempfile::tempdir().expect("foreign mailbox fixture");
+        // A new database is refused beside the recovery state of another one,
+        // so the foreign mailbox starts on its own.
+        let elsewhere = tempfile::tempdir().expect("foreign mailbox directory");
         let owner_pool = temp_file_pool(root.path(), "owner.sqlite3");
-        let foreign_pool = temp_file_pool(root.path(), "foreign.sqlite3");
+        let foreign_pool = temp_file_pool(elsewhere.path(), "foreign.sqlite3");
         let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
             .build()
             .expect("search runtime");
@@ -8305,6 +8308,16 @@ mod tests {
                 )
                 .expect("seed foreign messages with overlapping IDs");
             drop(foreign);
+            let foreign_url = format!("sqlite:///{}", foreign_pool.sqlite_path());
+            // A mailbox keeps the archive of its first pool as long as that
+            // pool lives.
+            drop(foreign_pool);
+            let foreign_pool = crate::DbPool::new_without_startup_init(&crate::DbPoolConfig {
+                database_url: foreign_url,
+                storage_root: Some(root.path().to_path_buf()),
+                ..Default::default()
+            })
+            .expect("foreign pool on the owner's archive");
 
             let options = SearchOptions {
                 search_engine: Some(SearchEngine::Lexical),
@@ -13086,7 +13099,8 @@ mod tests {
         }
         let root = tempfile::tempdir().unwrap();
         let pool = semantic_history_pool(root.path(), "execute-history.sqlite3", 3);
-        let foreign = semantic_history_pool(root.path(), "execute-foreign.sqlite3", 1);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let foreign = semantic_history_pool(elsewhere.path(), "execute-foreign.sqlite3", 1);
         let bridge = Arc::new(manual_semantic_history_bridge(Arc::new(
             FixedSemanticTestEmbedder::new(4),
         )));
@@ -13389,7 +13403,8 @@ mod tests {
     fn semantic_history_rejects_foreign_mailbox_and_private_snapshot_authority() {
         let root = tempfile::tempdir().unwrap();
         let owner = semantic_history_pool(root.path(), "owner-history.sqlite3", 2);
-        let foreign = semantic_history_pool(root.path(), "foreign-history.sqlite3", 2);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let foreign = semantic_history_pool(elsewhere.path(), "foreign-history.sqlite3", 2);
         let bridge = manual_semantic_history_bridge(Arc::new(FixedSemanticTestEmbedder::new(4)));
         assert!(bridge.source.bind_pool(&owner));
         assert_eq!(bridge.refresh_worker.run_cycle(), 2);

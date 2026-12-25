@@ -13,7 +13,9 @@
 #[cfg(feature = "tantivy-engine")]
 use tantivy::Term;
 #[cfg(feature = "tantivy-engine")]
-use tantivy::query::{AllQuery, BooleanQuery, Occur, Query, RangeQuery, TermQuery};
+use tantivy::query::{
+    AllQuery, BooleanQuery, ConstScoreQuery, Occur, Query, RangeQuery, TermQuery,
+};
 #[cfg(feature = "tantivy-engine")]
 use tantivy::schema::{Field, IndexRecordOption};
 
@@ -59,6 +61,11 @@ impl CompiledFilters {
     /// If there are no filters, returns the query unchanged.
     /// Otherwise, creates a `BooleanQuery` with the original query as `Must`
     /// and all filter clauses as `Must`.
+    ///
+    /// A filter adds nothing to the score. A page cursor holds the score of
+    /// its last hit, and a term's own score grows as messages leave its
+    /// project, thread or sender: every later hit then ranked before the
+    /// cursor, and the next page was empty.
     #[must_use]
     pub fn apply_to(self, query: Box<dyn Query>) -> Box<dyn Query> {
         if self.clauses.is_empty() {
@@ -67,7 +74,10 @@ impl CompiledFilters {
 
         let mut all_clauses = Vec::with_capacity(1 + self.clauses.len());
         all_clauses.push((Occur::Must, query));
-        all_clauses.extend(self.clauses);
+        all_clauses.extend(self.clauses.into_iter().map(|(occur, filter)| {
+            let filter: Box<dyn Query> = Box::new(ConstScoreQuery::new(filter, 0.0));
+            (occur, filter)
+        }));
         Box::new(BooleanQuery::new(all_clauses))
     }
 }
@@ -998,6 +1008,46 @@ mod tests {
             let doc: TantivyDocument = searcher.doc(hits[0].1).unwrap();
             let id = doc.get_first(handles.id).unwrap().as_u64().unwrap();
             assert_eq!(id, 1);
+        }
+
+        #[test]
+        fn filters_leave_the_score_alone() {
+            let (index, handles) = setup_index();
+            let searcher = index.reader().unwrap().searcher();
+            let text = || -> Box<dyn Query> {
+                Box::new(TermQuery::new(
+                    Term::from_field_text(handles.subject, "plan"),
+                    IndexRecordOption::WithFreqs,
+                ))
+            };
+            let score = |query: &dyn Query| {
+                let hits = searcher
+                    .search(query, &TopDocs::with_limit(2).order_by_score())
+                    .unwrap();
+                assert_eq!(hits.len(), 1);
+                hits[0].0
+            };
+            let filter = SearchFilter {
+                sender: Some("BlueLake".to_string()),
+                agent: None,
+                project_id: Some(1),
+                thread_id: Some("br-123".to_string()),
+                doc_kind: Some(DocKind::Message),
+                importance: Some(ImportanceFilter::High),
+                date_range: Some(DateRange {
+                    start: Some(0),
+                    end: None,
+                }),
+            };
+            let compiled = compile_filters(&filter, &handles);
+            assert_eq!(compiled.len(), 6);
+
+            let unfiltered = score(&*text());
+            assert!(unfiltered > 0.0);
+            assert_eq!(
+                score(&*compiled.apply_to(text())).to_bits(),
+                unfiltered.to_bits()
+            );
         }
 
         // ── CompiledFilters Debug ──

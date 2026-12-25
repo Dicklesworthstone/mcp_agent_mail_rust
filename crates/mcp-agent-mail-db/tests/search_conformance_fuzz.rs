@@ -532,7 +532,9 @@ fn conformance_ranking_modes() {
     };
     let plan_recency = plan_search(&q_rec);
     assert!(
-        plan_recency.sql.contains("COALESCE(m.created_ts, 0) DESC"),
+        plan_recency
+            .sql
+            .contains("ORDER BY m.created_ts DESC, m.id ASC"),
         "recency/filter plan should sort by created_ts DESC"
     );
 }
