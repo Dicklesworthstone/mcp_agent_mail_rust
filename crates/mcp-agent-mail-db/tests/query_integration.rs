@@ -2866,9 +2866,14 @@ fn live_read_lane_wrappers_share_engine_identity_not_cache_scope() {
 
 /// Live read-lane configuration for the mailbox behind a `make_pool` pool.
 fn live_read_lane_config(pool: &DbPool, dir: &tempfile::TempDir) -> DbPoolConfig {
+    // A running server has its storage root before the first read. The shared
+    // pool is keyed by the directories that exist, so a root that only the
+    // first read receipt creates would look like another mailbox.
+    let storage_root = dir.path().join("storage");
+    std::fs::create_dir_all(&storage_root).expect("create storage root");
     DbPoolConfig {
         database_url: format!("sqlite:///{}", pool.sqlite_path()),
-        storage_root: Some(dir.path().join("storage")),
+        storage_root: Some(storage_root),
         min_connections: 0,
         max_connections: 2,
         run_migrations: false,
