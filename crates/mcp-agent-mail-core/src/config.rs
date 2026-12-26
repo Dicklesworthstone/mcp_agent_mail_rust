@@ -1541,9 +1541,11 @@ fn unwritable_ephemeral_storage(root: &Path) -> io::Error {
     )
 }
 
-/// Refuse a temporary mailbox that this account cannot write. The folder for
-/// them belongs to whoever used it first, so every other account on the machine
-/// needs to hear which folder it is and how to choose another (br-w3fz3).
+/// Refuse a temporary mailbox that this account cannot write.
+///
+/// The folder for them belongs to whoever used it first, so every other account
+/// on the machine needs to hear which folder it is and how to choose another
+/// (br-w3fz3).
 ///
 /// Any other storage root passes unchecked. Nothing is created.
 pub fn check_ephemeral_storage_access(root: &Path, config: &Config) -> io::Result<()> {
