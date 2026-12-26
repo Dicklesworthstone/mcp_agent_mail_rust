@@ -73,6 +73,7 @@ extract_function() {
     echo 'COSIGN_BIN='
     echo 'MINISIGN_TRUST_MIN_VERSION=0.3.31'
     sed -n '/^MINISIGN_PUBLIC_KEY=/p' "$INSTALL_SH"
+    sed -n '/^GLIBC_BUILD_MIN_RELEASE=/p;/^GLIBC_BUILD_FLOOR=/p;/^LINUX_LIBC_CHOICE=/p' "$INSTALL_SH"
     echo 'RELEASE_TRUST_MODEL='
     echo 'BINARY_TRANSACTION_ACTIVE_INSTALL_DIR='
     echo 'BINARY_TRANSACTION_RECOVERY_ACTIVE=0'
@@ -102,6 +103,9 @@ extract_function() {
     echo 'verbose() { :; }'
     extract_function establish_release_contract
     extract_function establish_release_trust_model
+    extract_function dotted_version_at_least
+    extract_function host_glibc_version
+    extract_function select_linux_x86_64_target
     extract_function detect_platform
     extract_function capture_command_with_timeout
     extract_function set_artifact_url
@@ -2381,6 +2385,121 @@ step "GH#394 Rosetta Apple Silicon vs Intel macOS platform detection"
     detect_platform
     [ "$ARCH" = "x86_64" ] || { echo "FAIL: Intel Mac expected ARCH=x86_64, got $ARCH" >&2; exit 1; }
     [ "$TARGET" = "x86_64-apple-darwin" ] || { echo "FAIL: Intel Mac expected TARGET=x86_64-apple-darwin, got $TARGET" >&2; exit 1; }
+)
+
+# br-xl1pw: Linux x86_64 gets the faster glibc build only where it runs: a
+# release built against glibc 2.28 (v0.3.31 and later) on a host whose glibc is
+# 2.28 or newer. Alpine (musl), older glibc, an unreadable version and older
+# releases keep the static musl build; AM_INSTALL_LINUX_LIBC overrides.
+step "br-xl1pw Linux x86_64 glibc or musl build selection"
+# shellcheck disable=SC2034,SC2329 # the sourced installer functions call these mocks and read these variables.
+(
+    # shellcheck disable=SC1090
+    source "$extract"
+    FROM_SOURCE=0
+    ARTIFACT_URL=""
+    LINUX_LIBC_CHOICE=auto
+    OWNER=Dicklesworthstone
+    REPO=mcp_agent_mail_rust
+    host_arch="x86_64"
+    host_getconf=""
+    host_ldd=""
+    uname() {
+        case "${1:-}" in
+            -s) echo "Linux" ;;
+            -m) echo "$host_arch" ;;
+            *) command uname "$@" ;;
+        esac
+    }
+    getconf() {
+        [ "${1:-}" = "GNU_LIBC_VERSION" ] && [ -n "$host_getconf" ] || return 1
+        printf '%s\n' "$host_getconf"
+    }
+    ldd() {
+        [ "${1:-}" = "--version" ] && [ -n "$host_ldd" ] || return 1
+        printf '%s\n' "$host_ldd"
+    }
+    expect_target() {
+        local label="$1" release="$2" expected="$3"
+        EXPECTED_RELEASE_VERSION="$release"
+        VERSION="v$release"
+        if ! detect_platform >/dev/null 2>&1; then
+            echo "FAIL: $label: detect_platform failed" >&2
+            exit 1
+        fi
+        if [ "$TARGET" != "$expected" ]; then
+            echo "FAIL: $label: expected TARGET=$expected, got $TARGET" >&2
+            exit 1
+        fi
+    }
+    gnu=x86_64-unknown-linux-gnu
+    musl=x86_64-unknown-linux-musl
+
+    host_getconf="glibc 2.39"
+    expect_target "glibc 2.39 host" 0.3.41 "$gnu"
+    set_artifact_url
+    case "$URL" in
+        */v0.3.41/mcp-agent-mail-x86_64-unknown-linux-gnu.tar.xz) ;;
+        *) echo "FAIL: glibc host artifact URL is $URL" >&2; exit 1 ;;
+    esac
+    host_getconf="glibc 2.28"
+    expect_target "glibc 2.28 host (the floor itself)" 0.3.41 "$gnu"
+    host_getconf="glibc 2.27"
+    expect_target "glibc 2.27 host" 0.3.41 "$musl"
+    host_getconf="glibc 2.3"
+    expect_target "glibc 2.3 host (numeric, not text, comparison)" 0.3.41 "$musl"
+    host_getconf="glibc 2.39"
+    expect_target "first release built against glibc 2.28" 0.3.31 "$gnu"
+    expect_target "prerelease of a qualifying release" 0.3.42-rc.1 "$gnu"
+    expect_target "later major release" 1.0.0 "$gnu"
+    expect_target "release whose glibc build needs glibc 2.39" 0.3.30 "$musl"
+    expect_target "older release" 0.2.51 "$musl"
+
+    host_getconf=""
+    host_ldd="ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39"
+    expect_target "ldd-only glibc 2.39 host" 0.3.41 "$gnu"
+    host_ldd="ldd (GNU libc) 2.17"
+    expect_target "ldd-only glibc 2.17 host" 0.3.41 "$musl"
+    host_ldd="musl libc (x86_64)"
+    expect_target "Alpine (musl ldd)" 0.3.41 "$musl"
+    host_ldd="ldd (uClibc) 2.39"
+    expect_target "a version from a libc that is not glibc" 0.3.41 "$musl"
+    host_ldd=""
+    expect_target "no glibc version available" 0.3.41 "$musl"
+
+    host_getconf="glibc 2.39"
+    for choice in musl gnu bogus; do
+        # The extract carries install.sh's own LINUX_LIBC_CHOICE line, so
+        # sourcing it again reads the override exactly as the installer does.
+        AM_INSTALL_LINUX_LIBC="$choice"
+        # shellcheck disable=SC1090
+        source "$extract"
+        case "$choice" in
+            musl) expect_target "AM_INSTALL_LINUX_LIBC=musl on a glibc host" 0.3.41 "$musl" ;;
+            gnu)
+                host_getconf=""
+                expect_target "AM_INSTALL_LINUX_LIBC=gnu without glibc" 0.3.41 "$gnu"
+                host_getconf="glibc 2.39"
+                ;;
+            bogus)
+                EXPECTED_RELEASE_VERSION=0.3.41
+                if bogus_output=$(detect_platform 2>&1); then
+                    echo "FAIL: AM_INSTALL_LINUX_LIBC=bogus was accepted" >&2
+                    exit 1
+                fi
+                case "$bogus_output" in
+                    *"Invalid AM_INSTALL_LINUX_LIBC=bogus"*) ;;
+                    *) echo "FAIL: AM_INSTALL_LINUX_LIBC=bogus error: $bogus_output" >&2; exit 1 ;;
+                esac
+                ;;
+        esac
+    done
+    LINUX_LIBC_CHOICE=auto
+
+    host_arch="aarch64"
+    expect_target "Linux aarch64 with glibc" 0.3.41 aarch64-unknown-linux-gnu
+    host_getconf=""
+    expect_target "Linux aarch64 without a glibc version" 0.3.41 aarch64-unknown-linux-gnu
 )
 
 # GH#352: without minisign the installer stops, so its hint must name a route

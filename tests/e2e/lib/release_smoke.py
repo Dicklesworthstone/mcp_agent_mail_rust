@@ -155,8 +155,9 @@ ELF_MACHINES = {0x3E: "x86_64", 0xB7: "aarch64"}
 def elf_target(data: bytes) -> str | None:
     """`<arch>-static` or `<arch>-dynamic` for a little-endian ELF64 image.
 
-    install.sh ships the static musl archive on x86_64 and the glibc archive
-    elsewhere, so a receipt must say which one it measured. A PT_INTERP
+    On x86_64, install.sh ships the glibc archive where the host has glibc
+    2.28 or newer and the static musl archive elsewhere, so a receipt must say
+    which one it measured. A PT_INTERP
     program header means a dynamic loader is required.
     """
     if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:

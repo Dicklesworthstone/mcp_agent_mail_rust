@@ -100,8 +100,9 @@ that should also advance the published aliases, pass them explicitly. With
   Retain native execution receipts; cross-compilation alone is not native proof.
 - [ ] Run the bounded black-box release smoke (br-kp1in.14; about 20 minutes
   per arm since the 60-agent swarm phase, br-kp1in.34) on the exact packaged
-  Linux x86_64 `am` the installer serves (the static musl archive, plus the
-  glibc archive), with the previous release as the same-invocation control:
+  Linux x86_64 `am` the installer serves (the glibc archive on hosts with glibc
+  2.28 or newer, the static musl archive elsewhere), with the previous release
+  as the same-invocation control:
   `AM_RELEASE_SMOKE_BIN=<candidate am> AM_RELEASE_SMOKE_CONTROL_BIN=<previous am> tests/e2e/test_release_smoke.sh`.
   Attach `release_smoke_receipt.json` to the candidate record. Tag only when
   `candidate_verdict` is `PASS` at the default (release) bounds and the

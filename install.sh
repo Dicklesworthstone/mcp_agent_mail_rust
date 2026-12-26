@@ -74,6 +74,17 @@ MINISIGN_BIN=""
 # releases. Set by establish_release_contract.
 RELEASE_TRUST_MODEL=""
 EXPECTED_RELEASE_VERSION=""
+# On Linux x86_64 the glibc build of the same code serves more requests per
+# second than the static musl build: 13% more first contacts on 16 cores and 27
+# to 58% more on 8 virtual cores (br-xl1pw). Releases from GLIBC_BUILD_MIN_RELEASE
+# on build it against glibc GLIBC_BUILD_FLOOR: that is the newest GLIBC symbol
+# version their `am` and `mcp-agent-mail` need. Older releases' glibc builds
+# need glibc 2.39, so the installer keeps the musl build for them.
+GLIBC_BUILD_MIN_RELEASE='0.3.31'
+GLIBC_BUILD_FLOOR='2.28'
+# auto: the glibc build where the host's glibc is at least GLIBC_BUILD_FLOOR,
+# otherwise the static musl build. gnu or musl chooses one explicitly.
+LINUX_LIBC_CHOICE="${AM_INSTALL_LINUX_LIBC:-auto}"
 ARTIFACT_URL="${ARTIFACT_URL:-}"
 # A private directory within the destination carries the per-user kernel lock.
 # An explicit override adds an auxiliary lock; TMPDIR never selects authority.
@@ -407,6 +418,92 @@ establish_release_trust_model() {
   fi
 }
 
+# True when the dotted version $1 is at least $2. Components compare as numbers
+# (2.3 is older than 2.28); missing components count as 0.
+dotted_version_at_least() {
+  local have="$1" want="$2" i h w
+  local -a have_parts want_parts
+  [[ "$have" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+  [[ "$want" =~ ^[0-9]+(\.[0-9]+)*$ ]] || return 1
+  IFS=. read -r -a have_parts <<< "$have"
+  IFS=. read -r -a want_parts <<< "$want"
+  for i in 0 1 2; do
+    h=$((10#${have_parts[i]:-0}))
+    w=$((10#${want_parts[i]:-0}))
+    if [ "$h" -gt "$w" ]; then
+      return 0
+    fi
+    if [ "$h" -lt "$w" ]; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+# Print the host's glibc version (for example 2.39). Fails when the host has no
+# glibc (Alpine and other musl systems) or does not report one. Reads
+# `getconf GNU_LIBC_VERSION`, then the first line of `ldd --version`; neither
+# loads a program.
+host_glibc_version() {
+  local out=""
+  if command -v getconf >/dev/null 2>&1 && out=$(getconf GNU_LIBC_VERSION 2>/dev/null) &&
+     [[ "$out" =~ ^glibc[[:space:]]+([0-9]+\.[0-9]+) ]]; then
+    printf '%s\n' "${BASH_REMATCH[1]}"
+    return 0
+  fi
+  if command -v ldd >/dev/null 2>&1; then
+    out=$(ldd --version 2>&1 </dev/null || true)
+    out="${out%%$'\n'*}"
+    if [[ "$out" =~ (GLIBC|GNU[[:space:]]libc).*[[:space:]]([0-9]+\.[0-9]+)[[:space:]]*$ ]]; then
+      printf '%s\n' "${BASH_REMATCH[2]}"
+      return 0
+    fi
+  fi
+  return 1
+}
+
+# Choose the Linux x86_64 build. The static musl build runs on every x86_64
+# Linux. The glibc build is faster and is chosen when the release is
+# GLIBC_BUILD_MIN_RELEASE or newer and the host's glibc is at least
+# GLIBC_BUILD_FLOOR; a host whose glibc cannot be read gets musl. If the musl
+# asset is missing (older tags only shipped gnu), the download step falls back
+# to the gnu artifact.
+select_linux_x86_64_target() {
+  local glibc=""
+  case "$LINUX_LIBC_CHOICE" in
+    musl)
+      TARGET="x86_64-unknown-linux-musl"
+      verbose "linux_libc:musl requested by AM_INSTALL_LINUX_LIBC"
+      return 0
+      ;;
+    gnu)
+      TARGET="x86_64-unknown-linux-gnu"
+      verbose "linux_libc:gnu requested by AM_INSTALL_LINUX_LIBC"
+      return 0
+      ;;
+    auto|"") ;;
+    *)
+      err "Invalid AM_INSTALL_LINUX_LIBC=${LINUX_LIBC_CHOICE}; use auto, gnu or musl."
+      return 1
+      ;;
+  esac
+  TARGET="x86_64-unknown-linux-musl"
+  if ! dotted_version_at_least "${EXPECTED_RELEASE_VERSION%%-*}" "$GLIBC_BUILD_MIN_RELEASE"; then
+    verbose "linux_libc:musl release ${EXPECTED_RELEASE_VERSION:-<unset>} has no glibc ${GLIBC_BUILD_FLOOR} build"
+    return 0
+  fi
+  if ! glibc=$(host_glibc_version); then
+    verbose "linux_libc:musl host glibc version not found"
+    return 0
+  fi
+  if ! dotted_version_at_least "$glibc" "$GLIBC_BUILD_FLOOR"; then
+    verbose "linux_libc:musl host glibc ${glibc} is older than ${GLIBC_BUILD_FLOOR}"
+    return 0
+  fi
+  TARGET="x86_64-unknown-linux-gnu"
+  info "Using the glibc build (host glibc ${glibc}); AM_INSTALL_LINUX_LIBC=musl selects the static build"
+}
+
 detect_platform() {
   OS=$(uname -s | tr '[:upper:]' '[:lower:]')
   ARCH=$(uname -m)
@@ -429,13 +526,10 @@ detect_platform() {
   fi
 
   TARGET=""
-  # For linux x86_64 we prefer the statically-linked musl artifact so the
-  # binary runs on every modern Linux regardless of host glibc (Debian 12,
-  # Ubuntu 22.04, RHEL 9, Amazon Linux 2023, Alpine). If the musl asset is
-  # missing (e.g., installing an older release that only shipped gnu), the
-  # download step falls back to the gnu artifact automatically.
+  # Linux x86_64 chooses between the glibc and the static musl build; see
+  # select_linux_x86_64_target.
   case "${OS}-${ARCH}" in
-    linux-x86_64) TARGET="x86_64-unknown-linux-musl" ;;
+    linux-x86_64) select_linux_x86_64_target || return 1 ;;
     linux-aarch64) TARGET="aarch64-unknown-linux-gnu" ;;
     darwin-x86_64) TARGET="x86_64-apple-darwin" ;;
     darwin-aarch64) TARGET="aarch64-apple-darwin" ;;
@@ -8897,6 +8991,9 @@ Options:
 Environment:
   TMPDIR                Staging directory (default: /tmp)
   AM_INSTALL_LOCK_FILE  Optional additional private lock directory (adds .d)
+  AM_INSTALL_LINUX_LIBC Linux x86_64 build: auto (default; the glibc build
+                        where the host has glibc 2.28 or newer, otherwise the
+                        static musl build), gnu, or musl
   LOG_FILE              Installer diagnostic log path
   AM_LINK_DIR           Convenience symlink directory (default: ~/.local/bin)
 

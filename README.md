@@ -414,12 +414,18 @@ Asupersync is pinned to [revision `2946438a`](https://github.com/Dicklesworthsto
 
 | Platform | Architecture | Binary |
 |----------|-------------|--------|
-| Linux | x86_64 (static; the installer's default) | `mcp-agent-mail-x86_64-unknown-linux-musl` |
-| Linux | x86_64 (glibc 2.28+) | `mcp-agent-mail-x86_64-unknown-linux-gnu` |
+| Linux | x86_64 (glibc 2.28+; the installer's choice where the host has glibc 2.28 or newer) | `mcp-agent-mail-x86_64-unknown-linux-gnu` |
+| Linux | x86_64 (static; the installer's choice elsewhere, such as Alpine) | `mcp-agent-mail-x86_64-unknown-linux-musl` |
 | Linux | aarch64 | `mcp-agent-mail-aarch64-unknown-linux-gnu` |
 | macOS | x86_64 | `mcp-agent-mail-x86_64-apple-darwin` |
 | macOS | Apple Silicon | `mcp-agent-mail-aarch64-apple-darwin` |
 | Windows | x86_64 | `mcp-agent-mail-x86_64-pc-windows-msvc.zip` |
+
+On Linux x86_64 the installer picks the glibc build where the host has glibc 2.28 or newer, because it serves more requests per second, and the static build elsewhere. To choose one yourself, set `AM_INSTALL_LINUX_LIBC` to `gnu` or `musl` for the installer's shell:
+
+```bash
+curl -fsSL "https://raw.githubusercontent.com/Dicklesworthstone/mcp_agent_mail_rust/main/install.sh?$(date +%s)" | AM_INSTALL_LINUX_LIBC=musl bash
+```
 
 ---
 
