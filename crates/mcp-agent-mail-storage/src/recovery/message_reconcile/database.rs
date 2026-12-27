@@ -39,6 +39,7 @@ use super::read_surviving_message;
 use super::{
     ReconcileResult, RepairControl, read_surviving_message_bounded, reconcile_message_bundle,
 };
+use crate::recovery::{CommittedDirectories, CommittedEntry};
 use crate::{MessageBundleBatchEntry, ProjectArchive};
 
 const IDS_PER_LANE: i64 = 16;
@@ -562,7 +563,7 @@ pub(crate) fn reconcile_mailbox_message(
     }
     // Reuse canonical ordering, reply/topic metadata, BCC projections, collision
     // checks and independently verified Git durability from normal recovery.
-    reconcile_prepared_inner(config, &prepared, Some(control), true).map_err(|error| error.detail)
+    reconcile_prepared_inner(config, &prepared, Some(control), None).map_err(|error| error.detail)
 }
 
 fn interleave_ids(tail: &[i64], history: &[i64], history_first: bool) -> Vec<(i64, bool)> {
@@ -976,17 +977,26 @@ fn reconcile_prepared(
     config: &Config,
     prepared: &PreparedMessage,
 ) -> Result<ReconcileResult, String> {
-    reconcile_prepared_inner(config, prepared, None, false).map_err(|error| error.detail)
+    reconcile_prepared_inner(
+        config,
+        prepared,
+        None,
+        Some(&CommittedDirectories::default()),
+    )
+    .map_err(|error| error.detail)
 }
 
+/// With the directories of its pass, a bundle that is complete and committed
+/// may be reported unchanged from an observation alone. Without them only the
+/// guarded path answers.
 fn reconcile_prepared_inner(
     config: &Config,
     prepared: &PreparedMessage,
     control: Option<RepairControl<'_>>,
-    require_guarded_proof: bool,
+    observation: Option<&CommittedDirectories>,
 ) -> Result<ReconcileResult, ReconcileFailure> {
-    if !require_guarded_proof {
-        match verify_prepared_without_mutation(config, prepared, control) {
+    if let Some(directories) = observation {
+        match verify_prepared_without_mutation(config, prepared, control, directories) {
             Ok(true) => return Ok(ReconcileResult::default()),
             Ok(false) => {}
             // An optimistic observation unavailable or invalidated by a writer proves
@@ -1151,6 +1161,7 @@ fn verify_prepared_without_mutation(
     config: &Config,
     prepared: &PreparedMessage,
     control: Option<RepairControl<'_>>,
+    directories: &CommittedDirectories,
 ) -> Result<bool, ReconcileFailure> {
     super::checkpoint(control)?;
     let Some(archive) = crate::open_archive(config, &prepared.project_slug)? else {
@@ -1162,7 +1173,7 @@ fn verify_prepared_without_mutation(
         return Ok(false);
     };
     let changed = ReconcileFailure::optimistic_observation_changed;
-    let committed = CommittedMessages::open(&archive)?;
+    let committed = CommittedMessages::open_with(&archive, Some(directories))?;
     if before.generation.head != committed.head_id {
         return Err(changed());
     }
@@ -1199,7 +1210,7 @@ fn verify_prepared_without_mutation(
 fn canonical_identity_matches(
     archive: &ProjectArchive,
     prepared: &PreparedMessage,
-    committed: &CommittedMessages,
+    committed: &CommittedMessages<'_>,
     control: Option<RepairControl<'_>>,
     required_index_entries: &[(String, git2::Oid)],
 ) -> Result<bool, ReconcileFailure> {
@@ -1214,6 +1225,7 @@ fn canonical_identity_matches(
     let expected = committed.file_identity(archive, &paths.canonical)?.0;
     let mut budget = super::CanonicalScanBudget {
         control,
+        directories: committed.directories,
         ..Default::default()
     };
     Ok(super::identity::preflight(
@@ -1232,14 +1244,23 @@ fn canonical_identity_matches(
 
 /// Immutable Git observation for all surviving copies of one message.
 /// Holding the tree identity avoids mixing metadata from separate HEADs.
-struct CommittedMessages {
+struct CommittedMessages<'a> {
     repo: git2::Repository,
     head_id: Option<git2::Oid>,
     tree_id: Option<git2::Oid>,
+    /// Set only for an observation that authorizes nothing.
+    directories: Option<&'a CommittedDirectories>,
 }
 
-impl CommittedMessages {
+impl<'a> CommittedMessages<'a> {
     fn open(archive: &ProjectArchive) -> Result<Self, String> {
+        Self::open_with(archive, None)
+    }
+
+    fn open_with(
+        archive: &ProjectArchive,
+        directories: Option<&'a CommittedDirectories>,
+    ) -> Result<Self, String> {
         let repo = git2::Repository::open(
             crate::archive_repo_root_checked(archive).map_err(|error| error.to_string())?,
         )
@@ -1263,6 +1284,7 @@ impl CommittedMessages {
             repo,
             head_id,
             tree_id,
+            directories,
         })
     }
 
@@ -1271,24 +1293,41 @@ impl CommittedMessages {
         Ok(self.head_id == current.head_id && self.tree_id == current.tree_id)
     }
 
+    /// What this HEAD records at a path, `None` when nothing is there.
+    fn entry(&self, relative: &str) -> Result<Option<CommittedEntry>, String> {
+        let Some(tree_id) = self.tree_id else {
+            return Ok(None);
+        };
+        if let Some(directories) = self.directories {
+            return directories
+                .lookup(&self.repo, tree_id, relative)
+                .map_err(|error| error.to_string());
+        }
+        let tree = self
+            .repo
+            .find_tree(tree_id)
+            .map_err(|error| error.to_string())?;
+        match tree.get_path(std::path::Path::new(relative)) {
+            Ok(entry) => Ok(Some(CommittedEntry::of(&entry))),
+            Err(error) if error.code() == git2::ErrorCode::NotFound => Ok(None),
+            Err(error) => Err(error.to_string()),
+        }
+    }
+
     fn file_identity(
         &self,
         archive: &ProjectArchive,
         path: &std::path::Path,
     ) -> Result<(git2::Oid, usize), String> {
-        let tree_id = self
-            .tree_id
-            .ok_or("retention requires a committed archive")?;
+        if self.tree_id.is_none() {
+            return Err("retention requires a committed archive".into());
+        }
         let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)
             .map_err(|error| error.to_string())?;
-        let tree = self
-            .repo
-            .find_tree(tree_id)
-            .map_err(|error| error.to_string())?;
-        let entry = tree
-            .get_path(std::path::Path::new(&relative))
-            .map_err(|error| format!("retention archive is missing {relative}: {error}"))?;
-        if entry.kind() != Some(git2::ObjectType::Blob)
+        let entry = self
+            .entry(&relative)?
+            .ok_or_else(|| format!("retention archive is missing {relative}"))?;
+        if entry.kind() != git2::ObjectType::Blob
             || !matches!(entry.filemode(), 0o100644 | 0o100755)
         {
             return Err("retention archive evidence is not a regular-file blob".into());
@@ -1319,21 +1358,12 @@ impl CommittedMessages {
         path: &std::path::Path,
         remaining: &mut usize,
     ) -> Result<Option<(Value, String)>, String> {
-        let Some(tree_id) = self.tree_id else {
-            return Ok(None);
-        };
         let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)
             .map_err(|error| error.to_string())?;
-        let tree = self
-            .repo
-            .find_tree(tree_id)
-            .map_err(|error| error.to_string())?;
-        let entry = match tree.get_path(std::path::Path::new(&relative)) {
-            Ok(entry) => entry,
-            Err(error) if error.code() == git2::ErrorCode::NotFound => return Ok(None),
-            Err(error) => return Err(error.to_string()),
+        let Some(entry) = self.entry(&relative)? else {
+            return Ok(None);
         };
-        if entry.kind() != Some(git2::ObjectType::Blob)
+        if entry.kind() != git2::ObjectType::Blob
             || !matches!(entry.filemode(), 0o100644 | 0o100755)
         {
             return Err("committed message is not a regular-file blob".to_string());
@@ -1554,6 +1584,7 @@ fn reconcile_message_batch_with_clock(
         .into_iter();
     let mut selected = selected.ids.into_iter().map(|(id, lane)| (id, Some(lane)));
     let mut seen = HashSet::new();
+    let directories = CommittedDirectories::default();
     loop {
         // At saturation only a retained item can free capacity. Do not let
         // normal-lane priority pin a full queue before any due retry runs.
@@ -1655,7 +1686,7 @@ fn reconcile_message_batch_with_clock(
                         // proof, so even unchanged failed mail must retain the
                         // original guarded verification. The optimistic path
                         // is only an observation for ordinary maintenance.
-                        ticket.is_some(),
+                        ticket.is_none().then_some(&directories),
                     );
                     if result.is_ok() {
                         durability::confirm_repaired(
@@ -1794,7 +1825,7 @@ fn verify_retention_archive_at(
     archive: &ProjectArchive,
     prepared: &PreparedMessage,
     admitted_bytes: &mut usize,
-    committed: &CommittedMessages,
+    committed: &CommittedMessages<'_>,
     control: Option<RepairControl<'_>>,
     mut required_index_entries: Option<&mut Vec<(String, git2::Oid)>>,
 ) -> Result<Option<usize>, String> {
@@ -1884,7 +1915,7 @@ fn verify_retention_archive_at(
             return Err("retention attachment differs from its committed authority".into());
         }
     }
-    let current = CommittedMessages::open(archive)?;
+    let current = CommittedMessages::open_with(archive, committed.directories)?;
     for (path, oid) in expected {
         super::checkpoint(control).map_err(|error| error.to_string())?;
         if current.file_identity(archive, path)?.0 != oid {
@@ -2449,7 +2480,7 @@ mod tests {
                 cx: &cx,
                 stop: &stop,
             }),
-            true,
+            None,
         );
         let initialized = temp.path().join(".git").exists();
         let unchanged_epoch = crate::archive_mutation_epoch() == epoch;
@@ -2565,7 +2596,7 @@ mod tests {
                     cx: &cx,
                     stop: &stop,
                 }),
-                true,
+                None,
             );
             drop(observer);
             // Release and reap even if an older implementation refused before

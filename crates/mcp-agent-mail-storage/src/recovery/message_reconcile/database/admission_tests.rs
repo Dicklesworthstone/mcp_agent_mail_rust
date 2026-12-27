@@ -748,6 +748,86 @@ fn complete_failed_bundle_requires_guarded_verification_before_clearing_durabili
 }
 
 #[test]
+fn a_pass_reads_each_committed_directory_once_and_still_sees_every_change() {
+    fixture(|cx, pool, config| {
+        let prepared = prepare_message(cx, pool, 901).unwrap();
+        reconcile_prepared(config, &prepared).unwrap();
+        crate::flush_async_commits();
+        let archive = crate::open_archive(config, "project").unwrap().unwrap();
+        let paths = crate::message_paths_for_bundle(
+            &archive,
+            &prepared.message,
+            &prepared.sender,
+            &prepared.recipients,
+        )
+        .unwrap()
+        .0;
+        let relative =
+            |path: &Path| crate::rel_path_cached(&archive.canonical_repo_root, path).unwrap();
+        let repo = git2::Repository::open(&archive.repo_root).unwrap();
+        crate::sync_archive_index_to_head(repo.path()).unwrap();
+        let tree = repo.head().unwrap().peel_to_tree().unwrap();
+        let mut above = HashSet::from([tree.id()]);
+        for path in [&paths.canonical, &paths.outbox]
+            .into_iter()
+            .chain(&paths.inbox)
+        {
+            for directory in Path::new(&relative(path)).ancestors().skip(1) {
+                if !directory.as_os_str().is_empty() {
+                    above.insert(tree.get_path(directory).unwrap().id());
+                }
+            }
+        }
+
+        let directories = CommittedDirectories::default();
+        let unchanged =
+            || verify_prepared_without_mutation(config, &prepared, None, &directories).unwrap();
+        assert!(unchanged());
+        assert_eq!(directories.reads(), above.len());
+        assert!(unchanged());
+        assert_eq!(directories.reads(), above.len());
+
+        // Files on disk are looked at again for every message.
+        let retained = config.storage_root.join("retained-inbox.md");
+        fs::rename(&paths.inbox[0], &retained).unwrap();
+        assert!(!unchanged());
+        fs::rename(&retained, &paths.inbox[0]).unwrap();
+        assert!(unchanged());
+        assert_eq!(directories.reads(), above.len());
+
+        // So is HEAD, in both directions.
+        let original = fs::read(&paths.canonical).unwrap();
+        let commit = |bytes: &[u8]| {
+            fs::write(&paths.canonical, bytes).unwrap();
+            crate::commit_paths_with_retry(
+                &archive.repo_root,
+                config,
+                "fixture: another canonical copy",
+                &[relative(&paths.canonical).as_str()],
+            )
+            .unwrap();
+            fs::write(&paths.canonical, &original).unwrap();
+        };
+        let mut conflicting = prepared.message.clone();
+        conflicting["reply_to"] = json!(701);
+        commit(
+            crate::render_message_bundle_content(&conflicting, &prepared.body)
+                .unwrap()
+                .as_bytes(),
+        );
+        assert!(
+            !verify_prepared_without_mutation(config, &prepared, None, &directories)
+                .unwrap_or(false),
+            "HEAD holds another canonical copy"
+        );
+        commit(&original);
+        crate::sync_archive_index_to_head(repo.path()).unwrap();
+        assert!(unchanged());
+        assert_recovered(cx, pool, config, 901, false);
+    });
+}
+
+#[test]
 fn missing_committed_copy_cannot_be_reported_as_an_unchanged_bundle() {
     fixture(|cx, pool, config| {
         let prepared = prepare_message(cx, pool, 901).unwrap();
@@ -771,7 +851,7 @@ fn missing_committed_copy_cannot_be_reported_as_an_unchanged_bundle() {
                 config,
                 &prepared,
                 Some(RepairControl { cx, stop: &stop }),
-                false,
+                Some(&CommittedDirectories::default()),
             )
         })
         .unwrap_err();
@@ -820,7 +900,7 @@ fn uncommitted_complete_files_still_require_repair_publication_admission() {
                 config,
                 &prepared,
                 Some(RepairControl { cx, stop: &stop }),
-                false,
+                Some(&CommittedDirectories::default()),
             )
         })
         .unwrap_err();
@@ -870,13 +950,25 @@ fn read_only_verification_keeps_staged_conflicting_identity_visible() {
         fs::write(&paths.canonical, &original).unwrap();
         let before_index = fs::read(repo.path().join("index")).unwrap();
         let before_head = repo.head().unwrap().target();
-        let error = verify_prepared_without_mutation(config, &prepared, None).unwrap_err();
+        let error = verify_prepared_without_mutation(
+            config,
+            &prepared,
+            None,
+            &CommittedDirectories::default(),
+        )
+        .unwrap_err();
         assert!(
             error.detail.contains("staged canonical payload conflicts"),
             "{error:?}"
         );
         assert!(!error.transient);
-        let error = reconcile_prepared_inner(config, &prepared, None, false).unwrap_err();
+        let error = reconcile_prepared_inner(
+            config,
+            &prepared,
+            None,
+            Some(&CommittedDirectories::default()),
+        )
+        .unwrap_err();
         assert!(
             error.detail.contains("staged canonical payload conflicts"),
             "{error:?}"
@@ -907,10 +999,12 @@ fn read_only_verification_retries_when_archive_epoch_changes_during_its_reads() 
             }));
         });
         let stop = AtomicBool::new(false);
+        let directories = CommittedDirectories::default();
         let result = verify_prepared_without_mutation(
             config,
             &prepared,
             Some(RepairControl { cx, stop: &stop }),
+            &directories,
         );
         super::super::SCAN_HOOK.with(|slot| drop(slot.borrow_mut().take()));
         assert!(fired.load(Ordering::Acquire));
@@ -920,7 +1014,7 @@ fn read_only_verification_retries_when_archive_epoch_changes_during_its_reads() 
             crate::archive_epoch_read_stamp(&config.storage_root).unwrap(),
             before
         );
-        assert!(verify_prepared_without_mutation(config, &prepared, None).unwrap());
+        assert!(verify_prepared_without_mutation(config, &prepared, None, &directories).unwrap());
         assert_recovered(cx, pool, config, 901, false);
     });
 }
@@ -960,10 +1054,12 @@ fn read_only_verification_retries_when_head_changes_even_with_identical_tree() {
             }));
         });
         let stop = AtomicBool::new(false);
+        let directories = CommittedDirectories::default();
         let result = verify_prepared_without_mutation(
             config,
             &prepared,
             Some(RepairControl { cx, stop: &stop }),
+            &directories,
         );
         super::super::SCAN_HOOK.with(|slot| drop(slot.borrow_mut().take()));
         assert!(fired.load(Ordering::Acquire));
@@ -972,7 +1068,7 @@ fn read_only_verification_retries_when_head_changes_even_with_identical_tree() {
         let after = CommittedMessages::open(&archive).unwrap();
         assert_ne!(before.head_id, after.head_id);
         assert_eq!(before.tree_id, after.tree_id);
-        assert!(verify_prepared_without_mutation(config, &prepared, None).unwrap());
+        assert!(verify_prepared_without_mutation(config, &prepared, None, &directories).unwrap());
     });
 }
 
@@ -1176,7 +1272,7 @@ fn busy_index_stamp_still_refuses_conflicting_staged_authority() {
             config,
             &prepared,
             Some(RepairControl { cx, stop: &stop }),
-            false,
+            Some(&CommittedDirectories::default()),
         )
         .unwrap_err();
         assert!(!error.transient, "{error:?}");
@@ -1273,7 +1369,7 @@ fn optimistic_head_drift_still_requires_publication_admission() {
                 config,
                 &prepared,
                 Some(RepairControl { cx, stop: &stop }),
-                false,
+                Some(&CommittedDirectories::default()),
             )
         });
         super::super::SCAN_HOOK.with(|slot| drop(slot.borrow_mut().take()));

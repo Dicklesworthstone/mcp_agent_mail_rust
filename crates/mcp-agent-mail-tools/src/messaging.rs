@@ -11137,6 +11137,9 @@ mod tests {
                         .expect("real retained delivery page")
                     };
                     assert_eq!(expected.events.len(), 2);
+                    // Undo the block the previous ending's page reserved.
+                    std::fs::write(&witness_path, br#"{"schema_version":1,"issued_through":0}"#)
+                        .expect("reset cursor witness");
                     let witness_before = std::fs::read(&witness_path).expect("cursor witness");
                     let previous: Value = serde_json::from_slice(&witness_before).unwrap();
                     assert!(
@@ -11220,7 +11223,9 @@ mod tests {
                     let published: Value =
                         serde_json::from_slice(&std::fs::read(&witness_path).unwrap()).unwrap();
                     assert_eq!(
-                        published["issued_through"], expected.tail_cursor,
+                        published["issued_through"],
+                        expected.tail_cursor
+                            + mcp_agent_mail_db::reconstruct_state::POLLED_CURSOR_HEADROOM,
                         "{ending}"
                     );
                 }

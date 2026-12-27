@@ -28,6 +28,10 @@ const CURSOR_FILE: &str = "delivery-cursor.json";
 const CURSOR_LOCK: &str = "delivery-cursor.lock";
 const MAX_CURSOR_BYTES: u64 = 4096;
 
+/// How far beyond its own cursor a server's poll raises the ceiling. Recovery
+/// needs only an upper bound, so the unused rest costs nothing but numbers.
+pub const POLLED_CURSOR_HEADROOM: i64 = 1024;
+
 #[derive(Clone, Copy)]
 enum CursorLockPolicy {
     Request,
@@ -77,12 +81,30 @@ pub fn record_issued_cursor(storage_root: &Path, cursor: i64) -> DbResult<()> {
     if cursor == 0 {
         return Ok(());
     }
-    record_cursor_ceiling(storage_root, cursor, CursorLockPolicy::Request)
+    record_cursor_ceiling(storage_root, cursor, 0, CursorLockPolicy::Request)
+}
+
+/// [`record_issued_cursor`] for a server whose agents poll all the time.
+///
+/// Under traffic nearly every poll sees a new event. With an exact ceiling each
+/// one needs the exclusive lock and a synced file, and is refused when another
+/// poll is there first. Reserving a block ahead leaves them the shared lock.
+pub fn record_polled_cursor(storage_root: &Path, cursor: i64) -> DbResult<()> {
+    if cursor == 0 {
+        return Ok(());
+    }
+    record_cursor_ceiling(
+        storage_root,
+        cursor,
+        POLLED_CURSOR_HEADROOM,
+        CursorLockPolicy::Request,
+    )
 }
 
 fn record_cursor_ceiling(
     storage_root: &Path,
     cursor: i64,
+    headroom: i64,
     lock_policy: CursorLockPolicy,
 ) -> DbResult<()> {
     if cursor < 0 {
@@ -93,6 +115,10 @@ fn record_cursor_ceiling(
         .open_file(CURSOR_LOCK, JournalFileMode::Lock)
         .map_err(error)?;
     let started = Instant::now();
+    // Renew a block at half its length, while a busy lock costs no poll its
+    // answer: the cursor is still protected.
+    let suffices = |ceiling: i64| ceiling >= cursor && ceiling - cursor >= headroom / 2;
+    let mut protected = false;
     // Most polls repeat a cursor that an earlier call already made durable.
     // A shared lock admits these readers together, but never exposes a rename
     // while its writer is still syncing the directory. Do not upgrade in place:
@@ -100,9 +126,11 @@ fn record_cursor_ceiling(
     match fs2::FileExt::try_lock_shared(&lock) {
         Ok(()) => {
             directory.validate_file(CURSOR_LOCK, &lock).map_err(error)?;
-            if read_ceiling(&directory)?.is_some_and(|ceiling| ceiling >= cursor) {
+            let ceiling = read_ceiling(&directory)?;
+            if ceiling.is_some_and(suffices) {
                 return Ok(());
             }
+            protected = ceiling.is_some_and(|ceiling| ceiling >= cursor);
             fs2::FileExt::unlock(&lock).map_err(error)?;
         }
         Err(cause) if cursor_lock_contended(&cause) => {}
@@ -111,6 +139,7 @@ fn record_cursor_ceiling(
     loop {
         match lock.try_lock_exclusive() {
             Ok(()) => break,
+            Err(cause) if cursor_lock_contended(&cause) && protected => return Ok(()),
             Err(cause)
                 if cursor_lock_contended(&cause)
                     && matches!(lock_policy, CursorLockPolicy::Checkpoint)
@@ -128,12 +157,12 @@ fn record_cursor_ceiling(
         }
     }
     directory.validate_file(CURSOR_LOCK, &lock).map_err(error)?;
-    if read_ceiling(&directory)?.is_some_and(|ceiling| ceiling >= cursor) {
+    if read_ceiling(&directory)?.is_some_and(suffices) {
         return Ok(());
     }
     let ceiling = CursorCeiling {
         schema_version: 1,
-        issued_through: cursor,
+        issued_through: cursor.saturating_add(headroom),
     };
     directory
         .atomic_write(CURSOR_FILE, |file| {
@@ -175,7 +204,7 @@ pub fn checkpoint_cursor(conn: &impl SyncQuery, storage_root: &Path) -> DbResult
         .ok_or_else(|| error("delivery ceiling query returned no row"))?
         .get_named::<i64>("ceiling")
         .map_err(error)?;
-    record_cursor_ceiling(storage_root, ceiling, CursorLockPolicy::Checkpoint)?;
+    record_cursor_ceiling(storage_root, ceiling, 0, CursorLockPolicy::Checkpoint)?;
     // An earlier process may have synced the witness and exited before its
     // asynchronous Git publication. Requeue the existing file on startup even
     // when this database has no larger cursor to publish.
@@ -1323,6 +1352,42 @@ mod tests {
             record_issued_cursor(root.path(), cursor).unwrap();
             assert_eq!(read_ceiling(&state).unwrap(), Some(cursor));
         }
+    }
+
+    #[test]
+    fn polls_reserve_cursors_ahead_and_renew_the_block_without_refusing_anyone() {
+        let root = tempfile::tempdir().unwrap();
+        record_polled_cursor(root.path(), 500).unwrap();
+        let state = JournalDirectory::open(root.path(), CURSOR_DIRECTORY, false).unwrap();
+        let end = 500 + POLLED_CURSOR_HEADROOM;
+        assert_eq!(read_ceiling(&state).unwrap(), Some(end));
+
+        // Another poll at work: every cursor of the block is still served.
+        let other = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+        fs2::FileExt::lock_shared(&other).unwrap();
+        for cursor in [1, 501, 500 + POLLED_CURSOR_HEADROOM / 2 + 1, end] {
+            record_polled_cursor(root.path(), cursor).unwrap();
+            assert_eq!(read_ceiling(&state).unwrap(), Some(end), "{cursor}");
+        }
+        assert!(matches!(
+            record_polled_cursor(root.path(), end + 1),
+            Err(DbError::ResourceBusy(_))
+        ));
+        drop(other);
+
+        // Alone again: the first half changes nothing, the second renews.
+        let half = 500 + POLLED_CURSOR_HEADROOM / 2;
+        record_polled_cursor(root.path(), half).unwrap();
+        assert_eq!(read_ceiling(&state).unwrap(), Some(end));
+        record_polled_cursor(root.path(), half + 1).unwrap();
+        let renewed = half + 1 + POLLED_CURSOR_HEADROOM;
+        assert_eq!(read_ceiling(&state).unwrap(), Some(renewed));
+
+        // Recovery starts above everything a poll may have been given.
+        let floor = reset_archive_cursors(&mailbox(), root.path())
+            .unwrap()
+            .unwrap();
+        assert!(floor > renewed);
     }
 
     #[test]

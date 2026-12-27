@@ -20,8 +20,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha1::{Digest as _, Sha1};
 
-use super::agent_reconcile::{Artifact, committed_artifact, head_tree, read_artifact};
-use super::{ReservationArchiveState, reservation_artifact_state};
+use super::agent_reconcile::{
+    Artifact, committed_artifact, committed_artifact_in, head_tree, read_artifact,
+};
+use super::{CommittedDirectories, ReservationArchiveState, reservation_artifact_state};
 use crate::{ProjectArchive, StorageError};
 
 mod durability;
@@ -586,6 +588,7 @@ struct PreparedReleaseTargets {
     preserved_alias: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_target(
     archive: &ProjectArchive,
     repo: &Repository,
@@ -594,13 +597,14 @@ fn prepare_target(
     path: PathBuf,
     optional: bool,
     archive_state: &mut ReservationArchiveState,
+    verification: &PassVerification,
 ) -> crate::Result<PreparedTarget> {
     let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
     let working = read_artifact(&path)?;
     if !optional {
         archive_state.working = reservation_artifact_state(working.as_ref().map(|a| &a.value));
     }
-    let committed = committed_artifact(repo, tree, &relative)?;
+    let committed = verification.committed(repo, tree, &relative)?;
     if !optional {
         archive_state.committed = reservation_artifact_state(committed.as_ref().map(|a| &a.value));
     }
@@ -739,7 +743,16 @@ fn prepare_release_targets(
     let mut targets = Vec::new();
     let mut preserved_alias = false;
     for (path, optional) in paths {
-        match prepare_target(archive, repo, tree, original, path, optional, archive_state)? {
+        match prepare_target(
+            archive,
+            repo,
+            tree,
+            original,
+            path,
+            optional,
+            archive_state,
+            verification,
+        )? {
             PreparedTarget::Ready(target) => targets.push(target),
             PreparedTarget::AbsentAlias => {}
             PreparedTarget::PreservedAlias => preserved_alias = true,
@@ -766,6 +779,7 @@ struct PassVerification {
     #[cfg(unix)]
     repository: Option<PassRepository>,
     project: Option<VerifiedProject>,
+    directories: CommittedDirectories,
     #[cfg(test)]
     discoveries: usize,
     #[cfg(test)]
@@ -934,6 +948,20 @@ impl PassVerification {
         Self {
             reuse: true,
             ..Self::default()
+        }
+    }
+
+    /// The reservation file in HEAD.
+    fn committed(
+        &self,
+        repo: &Repository,
+        tree: Option<&git2::Tree<'_>>,
+        relative: &str,
+    ) -> crate::Result<Option<Artifact>> {
+        if self.reuse {
+            committed_artifact_in(&self.directories, repo, tree, relative)
+        } else {
+            committed_artifact(repo, tree, relative)
         }
     }
 

@@ -26,6 +26,12 @@ use mcp_agent_mail_storage::recovery::active_reservations::{
 
 const POLL_INTERVAL: Duration = Duration::from_secs(30);
 const CATCH_UP_INTERVAL: Duration = Duration::from_secs(1);
+/// A round that repaired nothing rests this many times as long as it worked.
+const ROUND_REST_FACTOR: u32 = 4;
+/// `am doctor health` calls this worker stuck after ten minutes without a pass
+/// (`RESERVATION_RECONCILE_PROGRESS_WINDOW_US`), so a rest stays well below.
+const MAX_ROUND_REST: Duration = Duration::from_secs(8 * 60);
+
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static WORKER: LazyLock<Mutex<Option<std::thread::JoinHandle<()>>>> =
     LazyLock::new(|| Mutex::new(None));
@@ -114,6 +120,43 @@ fn next_delay(report: &ActiveReservationReport) -> Duration {
     }
 }
 
+/// Spaces the rounds, each of which checks every active lease against the
+/// archive. Starting the next one 30 seconds after the last kept a mailbox with
+/// 10,000 active leases at most of a core for ever, with nothing to repair
+/// (br-kp1in.126). Small mailboxes keep the ordinary poll: a rest only exceeds
+/// it once a round works for more than 7.5 seconds. State is process-local, so a
+/// restart always begins with a round.
+#[derive(Debug, Default)]
+struct RoundPace {
+    worked: Duration,
+    unsettled: bool,
+    over: bool,
+}
+
+impl RoundPace {
+    /// A lost artifact or a busy archive earns a prompt second look. Conflicts
+    /// wait for an operator; looking again sooner does not change them.
+    const fn observe(&mut self, report: &ActiveReservationReport) {
+        self.unsettled |=
+            report.repaired > 0 || report.deferred_transient > 0 || report.interrupted;
+        self.over = !report.more && !report.interrupted;
+    }
+
+    /// The wait after a turn of this length that asked for `delay`.
+    fn after_turn(&mut self, worked: Duration, delay: Duration) -> Duration {
+        self.worked = self.worked.saturating_add(worked);
+        if !self.over {
+            return delay;
+        }
+        let round = std::mem::take(self);
+        if round.unsettled {
+            return delay;
+        }
+        let rest = round.worked.saturating_mul(ROUND_REST_FACTOR);
+        delay.max(rest.min(MAX_ROUND_REST))
+    }
+}
+
 fn restart_delay(previous: Duration, lived: Duration) -> Duration {
     if lived >= POLL_INTERVAL {
         CATCH_UP_INTERVAL
@@ -192,6 +235,7 @@ fn run_with(
 ) {
     let mut pool: Option<DbPool> = None;
     let mut cursor = ActiveReservationCursor::default();
+    let mut pace = RoundPace::default();
     let mut last_repair_us: Option<i64> = None;
     let mut progress_warned = false;
     if wait(CATCH_UP_INTERVAL) {
@@ -219,6 +263,7 @@ fn run_with(
         }
         let mut delay = POLL_INTERVAL;
         if let Some(live) = pool.as_ref() {
+            let started = Instant::now();
             let cx = fastmcp_core::block_on(async { Cx::current() });
             let result = cx.map_or_else(
                 || Err("active lease repair has no runtime context".to_string()),
@@ -226,6 +271,7 @@ fn run_with(
                     turn::run(
                         || cursor.reconcile_checkpointed(&cx, live, config, stop),
                         |report| {
+                            pace.observe(report);
                             if report.repaired > 0 || report.deferred > 0 || report.interrupted {
                                 tracing::info!(target: "maintenance", event = "active_reservation_reconcile",
                                     scanned = report.scanned, unchanged = report.unchanged,
@@ -266,7 +312,7 @@ fn run_with(
             );
             match result {
                 Ok(turn) => {
-                    delay = turn.delay;
+                    delay = pace.after_turn(started.elapsed(), turn.delay);
                     apply_successful_turn_pool_policy(pool.as_ref(), &turn);
                 }
                 Err(error) => {
@@ -569,6 +615,71 @@ mod tests {
         report.interrupted = true;
         assert_eq!(next_delay(&report), POLL_INTERVAL);
         assert!(pause(POLL_INTERVAL, &AtomicBool::new(true)));
+    }
+
+    #[test]
+    fn a_long_round_that_found_nothing_rests_in_proportion_to_its_work() {
+        let second = Duration::from_secs(1);
+        let clean = |more| ActiveReservationReport {
+            scanned: 32,
+            unchanged: 32,
+            discovery_advanced: true,
+            more,
+            ..Default::default()
+        };
+        // One round of `turns` turns, a second of work each; the last report
+        // ends the round. Every turn before it keeps the catch-up cadence.
+        let round = |pace: &mut RoundPace, turns: u32, last: &ActiveReservationReport| {
+            for _ in 1..turns {
+                let report = clean(true);
+                pace.observe(&report);
+                assert_eq!(
+                    pace.after_turn(second, next_delay(&report)),
+                    CATCH_UP_INTERVAL
+                );
+            }
+            pace.observe(last);
+            pace.after_turn(second, next_delay(last))
+        };
+        let mut pace = RoundPace::default();
+        assert_eq!(round(&mut pace, 1, &clean(false)), POLL_INTERVAL);
+        assert_eq!(round(&mut pace, 7, &clean(false)), POLL_INTERVAL);
+        assert_eq!(round(&mut pace, 20, &clean(false)), second * 80);
+        assert_eq!(round(&mut pace, 5_000, &clean(false)), MAX_ROUND_REST);
+        // Work is counted per round, never carried into the next one.
+        assert_eq!(round(&mut pace, 1, &clean(false)), POLL_INTERVAL);
+
+        // A repair anywhere in the round, here in its first pass, brings the
+        // next round at the ordinary poll. The one after that may rest again.
+        pace.observe(&ActiveReservationReport {
+            repaired: 1,
+            ..clean(true)
+        });
+        assert_eq!(round(&mut pace, 20, &clean(false)), POLL_INTERVAL);
+        assert_eq!(round(&mut pace, 20, &clean(false)), second * 80);
+
+        // A lasting conflict needs an operator and must not keep the scan busy.
+        let conflict = ActiveReservationReport {
+            deferred: 1,
+            ..clean(false)
+        };
+        assert_eq!(round(&mut pace, 20, &conflict), second * 80);
+
+        // A busy archive keeps the retry's short cadence; its round goes on.
+        let busy = ActiveReservationReport {
+            deferred: 1,
+            deferred_transient: 1,
+            retry_len: 1,
+            ..clean(true)
+        };
+        assert_eq!(round(&mut pace, 20, &busy), CATCH_UP_INTERVAL);
+        assert_eq!(round(&mut pace, 20, &clean(false)), POLL_INTERVAL);
+
+        let interrupted = ActiveReservationReport {
+            interrupted: true,
+            ..clean(false)
+        };
+        assert_eq!(round(&mut pace, 20, &interrupted), POLL_INTERVAL);
     }
 
     struct TestWorker {

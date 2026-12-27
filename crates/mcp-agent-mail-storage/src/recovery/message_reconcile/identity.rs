@@ -12,6 +12,7 @@ use git2::{ErrorCode, ObjectType, Oid, Repository, Tree};
 
 use super::{CanonicalScanBudget, MAX_MESSAGE_ARTIFACT_BYTES, invalid};
 use crate::ProjectArchive;
+use crate::recovery::CommittedEntry;
 
 /// An unborn branch is not proof that the archive has no recorded history.
 /// A damaged or redirected HEAD may coexist with branch, tag, or packed refs
@@ -57,13 +58,13 @@ pub(super) struct CommittedIdentityProof {
 /// ancestor exists but is not a directory. Only the former proves absence.
 /// Walk verified tree entries explicitly, without following symlinks or
 /// gitlinks, and propagate object-read failures instead of discarding them.
-/// Keep at most one additional native tree; a returned entry owns its data.
+/// Keep at most one additional native tree, or use the directories of the pass.
 pub(super) fn committed_path_entry(
     repo: &Repository,
     tree: Option<&Tree<'_>>,
     relative: &str,
     budget: &CanonicalScanBudget<'_>,
-) -> crate::Result<Option<git2::TreeEntry<'static>>> {
+) -> crate::Result<Option<CommittedEntry>> {
     budget.checkpoint("git path")?;
     let mut components = relative.split('/').peekable();
     if Path::new(relative).is_absolute()
@@ -78,27 +79,35 @@ pub(super) fn committed_path_entry(
         return Ok(None);
     };
     let mut parent: Option<Tree<'_>> = None;
+    let mut directory = root.id();
     while let Some(name) = components.next() {
         budget.checkpoint("git path component")?;
-        let next = {
+        let found = if let Some(kept) = budget.directories {
+            kept.entry(repo, directory, name)?
+        } else {
             let current = parent.as_ref().unwrap_or(root);
-            let Some(entry) = current.get_name(name) else {
-                return Ok(None);
-            };
-            if components.peek().is_none() {
-                return Ok(Some(entry.to_owned()));
-            }
-            if entry.kind() != Some(ObjectType::Tree) || entry.filemode() != 0o040000 {
-                return Err(invalid(format!(
-                    "committed archive ancestor {name} is not a directory; preserved"
-                )));
-            }
-            entry.id()
+            current
+                .get_name(name)
+                .map(|entry| CommittedEntry::of(&entry))
         };
+        let Some(entry) = found else {
+            return Ok(None);
+        };
+        if components.peek().is_none() {
+            return Ok(Some(entry));
+        }
+        if entry.kind() != ObjectType::Tree {
+            return Err(invalid(format!(
+                "committed archive ancestor {name} is not a directory; preserved"
+            )));
+        }
+        directory = entry.id();
         // An entry pointing at an unavailable object is not a missing name.
         // Do not downgrade this failure to the successful absence result.
-        drop(parent.take());
-        parent = Some(repo.find_tree(next)?);
+        if budget.directories.is_none() {
+            drop(parent.take());
+            parent = Some(repo.find_tree(directory)?);
+        }
     }
     Err(invalid("committed archive path has no terminal entry"))
 }
@@ -112,7 +121,7 @@ fn canonical_is_committed(
 ) -> crate::Result<bool> {
     match committed_path_entry(repo, tree, canonical, budget)? {
         Some(entry)
-            if entry.kind() == Some(ObjectType::Blob)
+            if entry.kind() == ObjectType::Blob
                 && matches!(entry.filemode(), 0o100644 | 0o100755)
                 && entry.id() == expected =>
         {
@@ -134,7 +143,7 @@ fn namespace_tree(
     let Some(entry) = committed_path_entry(repo, tree, relative, budget)? else {
         return Ok(None);
     };
-    if entry.kind() != Some(ObjectType::Tree) || entry.filemode() != 0o040000 {
+    if entry.kind() != ObjectType::Tree {
         return Err(invalid(
             "committed canonical namespace is not a directory; repair refused",
         ));
@@ -382,6 +391,7 @@ mod tests {
     use super::super::{ReconcileResult, reconcile_message_bundle};
     use super::*;
     use crate::Config;
+    use crate::recovery::CommittedDirectories;
     use serde_json::{Value, json};
     use std::path::PathBuf;
 
@@ -470,12 +480,19 @@ mod tests {
 
     #[test]
     fn committed_path_lookup_distinguishes_absence_from_nondirectory_ancestors() {
-        for mode in [0o100644, 0o100755, 0o120000, 0o160000] {
+        let directories = CommittedDirectories::default();
+        for (mode, directories) in [0o100644, 0o100755, 0o120000, 0o160000]
+            .into_iter()
+            .flat_map(|mode| [(mode, None), (mode, Some(&directories))])
+        {
             let dir = tempfile::TempDir::new().unwrap();
             let repo = Repository::init(dir.path()).unwrap();
             let (root, target) = tree_with_entry(&repo, "projects/project", mode);
             let tree = repo.find_tree(root).unwrap();
-            let budget = CanonicalScanBudget::default();
+            let budget = CanonicalScanBudget {
+                directories,
+                ..Default::default()
+            };
             let path = "projects/project/messages/2026/01/message.md";
             // This native error is exactly why a blanket NotFound => absent
             // conversion is insufficient, even with a fully readable ODB.
@@ -563,6 +580,12 @@ mod tests {
         let tree = repo.find_tree(root).unwrap();
         let budget = CanonicalScanBudget::default();
         assert!(committed_path_entry(&repo, Some(&tree), "projects/project", &budget).is_err());
+        let directories = CommittedDirectories::default();
+        let kept = CanonicalScanBudget {
+            directories: Some(&directories),
+            ..Default::default()
+        };
+        assert!(committed_path_entry(&repo, Some(&tree), "projects/project", &kept).is_err());
         assert!(!object.exists());
         assert_eq!(std::fs::read(&retained).unwrap(), before);
         drop(tree);
@@ -570,13 +593,15 @@ mod tests {
         std::fs::rename(&retained, &object).unwrap();
         let repo = Repository::open(dir.path()).unwrap();
         let tree = repo.find_tree(root).unwrap();
-        assert_eq!(
-            committed_path_entry(&repo, Some(&tree), "projects/project", &budget)
-                .unwrap()
-                .unwrap()
-                .id(),
-            target
-        );
+        for budget in [budget, kept] {
+            assert_eq!(
+                committed_path_entry(&repo, Some(&tree), "projects/project", &budget)
+                    .unwrap()
+                    .unwrap()
+                    .id(),
+                target
+            );
+        }
     }
 
     #[test]

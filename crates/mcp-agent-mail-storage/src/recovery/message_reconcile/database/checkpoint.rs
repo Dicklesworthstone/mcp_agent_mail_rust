@@ -1889,7 +1889,7 @@ mod tests {
                     config,
                     &prepared,
                     Some(super::super::RepairControl { cx, stop: &stop }),
-                    true,
+                    None,
                 )
                 .unwrap_err()
             };

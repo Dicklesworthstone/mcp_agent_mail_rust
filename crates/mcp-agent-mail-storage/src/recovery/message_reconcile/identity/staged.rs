@@ -118,7 +118,7 @@ fn synced_index_stages_nothing(
     for (path, expected) in required.chain([canonical_entry]) {
         if let Some(entry) = super::committed_path_entry(repo, Some(synced), path, budget)?
             && (entry.id() != expected
-                || entry.kind() != Some(ObjectType::Blob)
+                || entry.kind() != ObjectType::Blob
                 || !matches!(entry.filemode(), 0o100644 | 0o100755))
         {
             return Ok(false);
@@ -132,8 +132,21 @@ fn synced_index_stages_nothing(
     let Some(committed) = super::namespace_tree(repo, head, &relative, budget)? else {
         return Ok(false);
     };
-    // HEAD is usually some commits ahead. Only directories changed since the
-    // sync differ, and they normally gained files without losing any.
+    let compare = || holds_every_file(repo, committed, staged, budget);
+    budget
+        .directories
+        .map_or_else(compare, |kept| kept.compared((committed, staged), compare))
+}
+
+/// Whether everything in `staged` is in `committed`, unchanged. HEAD is usually
+/// some commits ahead of the index. Only directories changed since the sync
+/// differ, and they normally gained files without losing any.
+fn holds_every_file(
+    repo: &Repository,
+    committed: Oid,
+    staged: Oid,
+    budget: &CanonicalScanBudget<'_>,
+) -> crate::Result<bool> {
     let mut changed = vec![(staged, committed)];
     while let Some((staged, committed)) = changed.pop() {
         if staged == committed {
@@ -429,17 +442,29 @@ mod tests {
         let canonical =
             crate::rel_path_cached(&archive.canonical_repo_root, &paths.canonical).unwrap();
         let expected = Oid::hash_object(ObjectType::Blob, b"new").unwrap();
+        let directories = crate::recovery::CommittedDirectories::default();
         let check = |id: i64, required: &[(String, Oid)]| {
             let head = repo.head().unwrap().peel_to_tree().unwrap();
-            preflight_bundle(
-                &repo,
-                &archive,
-                id,
-                (&canonical, expected),
-                required,
-                Some(&head),
-                &mut CanonicalScanBudget::default(),
-            )
+            let [fresh, kept] = [None, Some(&directories)].map(|directories| {
+                preflight_bundle(
+                    &repo,
+                    &archive,
+                    id,
+                    (&canonical, expected),
+                    required,
+                    Some(&head),
+                    &mut CanonicalScanBudget {
+                        directories,
+                        ..Default::default()
+                    },
+                )
+            });
+            // The directories kept through this whole test change no answer.
+            assert_eq!(
+                fresh.as_ref().map_err(ToString::to_string),
+                kept.as_ref().map_err(ToString::to_string)
+            );
+            fresh
         };
 
         let (before, first, first_blob) = commit(98);

@@ -417,6 +417,7 @@ fn attempt(
         tests::observe_boundary(tests::Boundary::Verification {
             discoveries: control.verification.discoveries,
             project_decodes: control.verification.project_decodes,
+            directory_reads: control.verification.directories.reads(),
         });
         tests::observe_boundary(tests::Boundary::Attempt(id));
     }
@@ -805,6 +806,7 @@ mod tests {
         Verification {
             discoveries: usize,
             project_decodes: usize,
+            directory_reads: usize,
         },
     }
 
@@ -936,7 +938,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn healthy_batch_discovers_repository_and_decodes_project_once() {
+    fn healthy_batch_reads_repository_project_and_directories_once() {
         use std::cell::RefCell;
         use std::rc::Rc;
 
@@ -958,9 +960,12 @@ mod tests {
                 if let Boundary::Verification {
                     discoveries,
                     project_decodes,
+                    directory_reads,
                 } = boundary
                 {
-                    observed.borrow_mut().push((discoveries, project_decodes));
+                    observed
+                        .borrow_mut()
+                        .push((discoveries, project_decodes, directory_reads));
                 }
             });
             // Independent passes cannot inherit discovery or identity proof,
@@ -986,7 +991,13 @@ mod tests {
                 observations.borrow().len(),
                 usize::try_from(2 * IDS_PER_BATCH).unwrap()
             );
-            assert!(observations.borrow().iter().all(|entry| *entry == (1, 1)));
+            // Root, `projects`, the project and its reservations.
+            assert!(
+                observations
+                    .borrow()
+                    .iter()
+                    .all(|entry| *entry == (1, 1, 4))
+            );
             assert_eq!(
                 paths
                     .iter()

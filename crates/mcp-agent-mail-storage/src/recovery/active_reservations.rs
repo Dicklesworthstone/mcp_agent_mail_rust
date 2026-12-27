@@ -25,8 +25,8 @@ use mcp_agent_mail_db::{DbConn, DbError, DbPool, FileReservationRow, corruption_
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::agent_reconcile::{committed_artifact, head_tree, read_artifact};
-use super::{ReservationArchiveState, reservation_artifact_state};
+use super::agent_reconcile::{committed_artifact_in, head_tree, read_artifact};
+use super::{CommittedDirectories, ReservationArchiveState, reservation_artifact_state};
 use retry::RetryQueue;
 
 const IDS_PER_PASS: i64 = 32;
@@ -520,6 +520,96 @@ fn validate_evidence(source: &Source, value: &Value) -> crate::Result<()> {
     Ok(())
 }
 
+/// Whether an archived lease records the source's expiry and intent revision.
+fn is_current(source: &Source, value: &Value) -> crate::Result<bool> {
+    Ok(
+        timestamp(&value["expires_ts"]) == timestamp(&source.artifact["expires_ts"])
+            && crate::reservation_publication_revision(source.id, value)?
+                == crate::reservation_publication_revision(source.id, &source.artifact)?,
+    )
+}
+
+/// A first look at the leases of one pass, nearly all of which are in order.
+///
+/// It takes neither the publication fence nor the project lock, so it never
+/// makes a writer wait or waits for one. The only thing it can establish is that
+/// the file and HEAD both hold a lease as the source has just described it. Any
+/// doubt, an unreadable file included, leaves the lease to [`repair_one`].
+#[derive(Default)]
+struct Observation {
+    directories: CommittedDirectories,
+    /// Opened once per pass. A pass reads the blob of each lease at most once,
+    /// so objects libgit2 keeps cannot hide one that was lost in the meantime.
+    repository: Option<(PathBuf, Repository)>,
+}
+
+impl Observation {
+    fn holds(
+        &mut self,
+        config: &Config,
+        source: &Source,
+        archive_state: &mut ReservationArchiveState,
+    ) -> bool {
+        let held = self.compare(config, source).ok().flatten();
+        if let Some(value) = &held {
+            archive_state.working = reservation_artifact_state(Some(value));
+            archive_state.committed = reservation_artifact_state(Some(value));
+        }
+        held.is_some()
+    }
+
+    /// The lease both copies agree on, if it is the one the source describes.
+    fn compare(&mut self, config: &Config, source: &Source) -> crate::Result<Option<Value>> {
+        let Some(archive) = crate::open_archive(config, &source.slug)? else {
+            return Ok(None);
+        };
+        let root = crate::archive_project_root_checked(&archive)?;
+        let repo_root = crate::archive_repo_root_checked(&archive)?;
+        if self
+            .repository
+            .as_ref()
+            .is_none_or(|(opened, _)| opened != repo_root)
+        {
+            self.repository = Some((repo_root.to_path_buf(), Repository::open(repo_root)?));
+        }
+        let Some((_, repo)) = &self.repository else {
+            return Ok(None);
+        };
+        let tree = head_tree(repo)?;
+        let copies = |path: &Path| -> crate::Result<_> {
+            let relative = crate::rel_path_cached(&archive.canonical_repo_root, path)?;
+            Ok([
+                read_artifact(path)?,
+                committed_artifact_in(&self.directories, repo, tree.as_ref(), &relative)?,
+            ])
+        };
+        let foreign_project = copies(&root.join("project.json"))?
+            .iter()
+            .flatten()
+            .any(|project| {
+                project.value["slug"] != source.slug
+                    || project.value["human_key"] != source.artifact["project"]
+            });
+        if foreign_project {
+            return Ok(None);
+        }
+        let path = root
+            .join("file_reservations")
+            .join(reservation_artifact_filename(
+                Some(&source.generation),
+                source.id,
+            ));
+        let [Some(working), Some(committed)] = copies(&path)? else {
+            return Ok(None);
+        };
+        if working.bytes != committed.bytes || !is_current(source, &working.value)? {
+            return Ok(None);
+        }
+        validate_evidence(source, &working.value)?;
+        Ok(Some(working.value))
+    }
+}
+
 /// Publish complete bytes only to an absent destination. A competing writer, including
 /// one that publishes a release after our last DB read, always keeps its file.
 fn publish_missing(path: &Path, bytes: &[u8]) -> crate::Result<()> {
@@ -544,6 +634,7 @@ fn publish_missing(path: &Path, bytes: &[u8]) -> crate::Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn repair_one(
     cx: &Cx,
     pool: &DbPool,
@@ -552,6 +643,7 @@ fn repair_one(
     attempted: &mut bool,
     stop: &AtomicBool,
     archive_state: &mut ReservationArchiveState,
+    directories: &CommittedDirectories,
 ) -> Result<bool, RepairFailure> {
     checkpoint(cx, stop)?;
     // An exhausted pool may be owned by a borrower that needs this archive
@@ -607,7 +699,7 @@ fn repair_one(
         let project_rel = crate::rel_path_cached(&archive.canonical_repo_root, &project_path)?;
         for artifact in [
             read_artifact(&project_path)?,
-            committed_artifact(&repo, tree.as_ref(), &project_rel)?,
+            committed_artifact_in(directories, &repo, tree.as_ref(), &project_rel)?,
         ]
         .into_iter()
         .flatten()
@@ -629,7 +721,7 @@ fn repair_one(
         let relative = crate::rel_path_cached(&archive.canonical_repo_root, &path)?;
         let working = read_artifact(&path)?;
         archive_state.working = reservation_artifact_state(working.as_ref().map(|a| &a.value));
-        let committed = committed_artifact(&repo, tree.as_ref(), &relative)?;
+        let committed = committed_artifact_in(directories, &repo, tree.as_ref(), &relative)?;
         archive_state.committed = reservation_artifact_state(committed.as_ref().map(|a| &a.value));
         for artifact in [working.as_ref(), committed.as_ref()].into_iter().flatten() {
             validate_evidence(original, &artifact.value)?;
@@ -638,11 +730,7 @@ fn repair_one(
             // A newer durable revision orders intent changes even when the
             // expiry stayed fixed. Preserve unknown surviving fields while
             // restoring every authoritative field from the same DB snapshot.
-            if timestamp(&working.value["expires_ts"])
-                == timestamp(&original.artifact["expires_ts"])
-                && crate::reservation_publication_revision(original.id, &working.value)?
-                    == crate::reservation_publication_revision(original.id, &original.artifact)?
-            {
+            if is_current(original, &working.value)? {
                 working.bytes.clone()
             } else {
                 // validate_evidence checked both working and committed
@@ -863,6 +951,7 @@ pub(crate) fn reconcile_mailbox_reservation(
         &mut false,
         &stop,
         &mut ReservationArchiveState::default(),
+        &CommittedDirectories::default(),
     )
     .map(Some)
     .map_err(|error| error.detail)
@@ -1007,6 +1096,7 @@ pub fn reconcile_active_reservations(
     let mut scan = selected.ids.into_iter().peekable();
     let mut retries = cursor.retries.due(Instant::now()).into_iter();
     let mut seen = HashSet::new();
+    let mut observation = Observation::default();
     loop {
         // At capacity only retained IDs can free space. Otherwise alternate
         // lanes so sustained contention cannot starve unrelated discoveries.
@@ -1066,15 +1156,20 @@ pub fn reconcile_active_reservations(
         let mut archive_state = ReservationArchiveState::default();
         let (source, result) = match read_source(cx, pool, id) {
             Ok(Some(source)) => {
-                let result = repair_one(
-                    cx,
-                    pool,
-                    config,
-                    &source,
-                    &mut attempted,
-                    stop,
-                    &mut archive_state,
-                );
+                let result = if observation.holds(config, &source, &mut archive_state) {
+                    Ok(false)
+                } else {
+                    repair_one(
+                        cx,
+                        pool,
+                        config,
+                        &source,
+                        &mut attempted,
+                        stop,
+                        &mut archive_state,
+                        &observation.directories,
+                    )
+                };
                 (Some(source), result)
             }
             Ok(None) => (None, Ok(false)),
@@ -1160,6 +1255,7 @@ pub fn reconcile_active_reservations(
 #[cfg(test)]
 mod tests {
     use super::super::RESERVATION_SOURCE_SQL as SOURCE_SQL;
+    use super::super::agent_reconcile::committed_artifact;
     use super::*;
     use mcp_agent_mail_db::sqlmodel_core::Value as SqlValue;
     use std::sync::mpsc;
@@ -1251,6 +1347,7 @@ mod tests {
                     &mut attempted,
                     &worker_stop,
                     &mut ReservationArchiveState::default(),
+                    &CommittedDirectories::default(),
                 );
                 (result, attempted)
             });
@@ -1712,9 +1809,9 @@ mod tests {
                 assert_eq!(repaired, if round == 0 { active.len() } else { 0 });
                 assert_eq!(unchanged, if round == 0 { 0 } else { active.len() });
                 // Initial observation plus two fresh publication rechecks for
-                // repairs; already committed rows need only the first recheck.
+                // repairs; already committed rows need no recheck at all.
                 // Expired history must never cause a source payload lookup.
-                assert_eq!(queries, active.len() * if round == 0 { 3 } else { 2 });
+                assert_eq!(queries, active.len() * if round == 0 { 3 } else { 1 });
                 eprintln!(
                     "GH354 active round={round} reservations=9482 passes={passes} \
                      source_queries={queries} repaired={repaired} unchanged={unchanged} \
@@ -1757,6 +1854,7 @@ mod tests {
                         &mut attempted,
                         &AtomicBool::new(false),
                         &mut ReservationArchiveState::default(),
+                        &CommittedDirectories::default(),
                     )
                     .unwrap_err()
                 } else {
@@ -1879,6 +1977,118 @@ mod tests {
     }
 
     #[test]
+    fn a_pass_reads_each_committed_directory_once_and_still_sees_a_lost_lease() {
+        fixture(|cx, pool, config| {
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            let archive = crate::ensure_archive(config, &source.slug).unwrap();
+            let repo = Repository::open(&archive.repo_root).unwrap();
+            let before = repo.head().unwrap().target().unwrap();
+            let directories = CommittedDirectories::default();
+            let check = || {
+                let mut attempted = false;
+                let repaired = repair_one(
+                    cx,
+                    pool,
+                    config,
+                    &source,
+                    &mut attempted,
+                    &AtomicBool::new(false),
+                    &mut ReservationArchiveState::default(),
+                    &directories,
+                )
+                .unwrap();
+                (repaired, attempted)
+            };
+            assert_eq!(check(), (true, true));
+            assert_eq!(check(), (false, false));
+            let reads = directories.reads();
+            assert_eq!(check(), (false, false));
+            assert_eq!(directories.reads(), reads);
+            // HEAD is looked at again for every lease.
+            repo.head()
+                .unwrap()
+                .set_target(before, "lose the lease")
+                .unwrap();
+            assert_eq!(check(), (true, true));
+            assert_committed(cx, pool, config, 401);
+            assert_eq!(check(), (false, false));
+        });
+    }
+
+    #[test]
+    fn a_healthy_lease_needs_no_lock_and_any_damage_takes_the_locked_path() {
+        fixture(|cx, pool, config| {
+            assert_eq!(pass(cx, pool, config).repaired, 1);
+            // Another writer owns the archive during the whole pass.
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+            let owner = std::thread::spawn(move || {
+                crate::with_archive_snapshot_publication_fence(|| {
+                    ready_tx.send(()).unwrap();
+                    release_rx.recv_timeout(Duration::from_secs(10))
+                })
+            });
+            ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let healthy = pass(cx, pool, config);
+            let path = target(config);
+            let bytes = fs::read(&path).unwrap();
+            fs::remove_file(&path).unwrap();
+            let lost = pass(cx, pool, config);
+            let _ = release_tx.send(());
+            assert!(owner.join().unwrap().is_ok(), "a check waited for the lock");
+            assert_eq!(
+                (healthy.scanned, healthy.unchanged, healthy.deferred),
+                (1, 1, 0)
+            );
+            assert_eq!(
+                (lost.unchanged, lost.deferred_transient, lost.repaired),
+                (0, 1, 0)
+            );
+            fs::write(&path, &bytes).unwrap();
+
+            // One observation notices every change made after it began.
+            let source = read_source(cx, pool, 401).unwrap().unwrap();
+            let mut observation = Observation::default();
+            let mut holds = |source: &Source| {
+                observation.holds(config, source, &mut ReservationArchiveState::default())
+            };
+            assert!(holds(&source));
+            let mut longer = bytes.clone();
+            longer.push(b'\n');
+            fs::write(&path, &longer).unwrap();
+            assert!(!holds(&source), "the file differs from HEAD");
+            fs::write(&path, &bytes).unwrap();
+            assert!(holds(&source));
+
+            let repo = Repository::open(&config.storage_root).unwrap();
+            let head = repo.head().unwrap().peel_to_commit().unwrap();
+            let before = head.parent_id(0).unwrap();
+            let point_to = |commit| {
+                let mut branch = repo.head().unwrap();
+                branch.set_target(commit, "move HEAD").unwrap();
+            };
+            point_to(before);
+            assert!(!holds(&source), "HEAD lost the lease");
+            point_to(head.id());
+            assert!(holds(&source));
+
+            let project = config.storage_root.join("projects/project/project.json");
+            fs::write(&project, br#"{"slug":"project","human_key":"/other"}"#).unwrap();
+            assert!(!holds(&source), "the folder belongs to another project");
+            fs::write(&project, br#"{"slug":"project","human_key":"/project"}"#).unwrap();
+            assert!(holds(&source));
+
+            let conn = outcome(block_on(pool.acquire(cx))).unwrap();
+            conn.execute_raw("UPDATE file_reservations SET revision=revision+1 WHERE id=401")
+                .unwrap();
+            drop(conn);
+            assert!(!holds(&read_source(cx, pool, 401).unwrap().unwrap()));
+            assert_eq!(pass(cx, pool, config).repaired, 1);
+            assert_committed(cx, pool, config, 401);
+        });
+    }
+
+    #[test]
     fn released_expired_and_in_flight_grants_are_not_recreated() {
         for change in [
             "UPDATE file_reservations SET released_ts=5000000 WHERE id=401",
@@ -1924,6 +2134,7 @@ mod tests {
                         &mut attempted,
                         &AtomicBool::new(false),
                         &mut ReservationArchiveState::default(),
+                        &CommittedDirectories::default(),
                     )
                     .is_err()
                 );
@@ -2399,6 +2610,7 @@ mod tests {
                     &mut attempted,
                     &stop,
                     &mut ReservationArchiveState::default(),
+                    &CommittedDirectories::default(),
                 );
                 assert!(
                     result.is_err(),

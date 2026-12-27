@@ -30,6 +30,8 @@ pub mod message_reconcile;
 pub mod ref_backup;
 pub mod reservation_reconcile;
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
 
 use git2::{ErrorCode, ObjectType, Oid, Repository};
@@ -57,6 +59,157 @@ fn with_competing_publisher<T>(publish: impl FnOnce() -> T) -> T {
     owner.join().unwrap();
     assert_eq!(crate::REPAIR_FENCE_WAITERS.load(Ordering::Acquire), 0);
     result
+}
+
+/// What a committed directory says about one name.
+#[derive(Clone, Copy)]
+struct CommittedEntry {
+    id: Oid,
+    filemode: i32,
+}
+
+impl CommittedEntry {
+    fn of(entry: &git2::TreeEntry<'_>) -> Self {
+        Self {
+            id: entry.id(),
+            filemode: entry.filemode(),
+        }
+    }
+
+    const fn id(&self) -> Oid {
+        self.id
+    }
+
+    const fn filemode(&self) -> i32 {
+        self.filemode
+    }
+
+    const fn kind(&self) -> ObjectType {
+        match self.filemode {
+            0o040000 => ObjectType::Tree,
+            0o160000 => ObjectType::Commit,
+            _ => ObjectType::Blob,
+        }
+    }
+}
+
+type Listing = HashMap<Box<[u8]>, CommittedEntry>;
+
+/// A pass keeps about this many directory entries at most, some 20 MiB. A
+/// larger directory is kept alone.
+const MAX_KEPT_ENTRIES: usize = 1 << 17;
+
+/// The committed directories one bounded pass has read, each read once.
+///
+/// libgit2 keeps no directory object above 4 KiB. Every path lookup reads,
+/// inflates and hashes the whole month of messages or all leases of a project
+/// again, and checking one healthy message takes about eleven of them
+/// (br-p13nt).
+///
+/// An object ID fixes the listing, so a kept one cannot be out of date. HEAD,
+/// blobs, the index and the files on disk are still read for every item. Only
+/// a directory object that becomes unreadable after its first use goes
+/// unnoticed until the next pass. So this finds what may need repair; what
+/// confirms a repair or authorizes a deletion reads the objects itself.
+#[derive(Default)]
+struct CommittedDirectories(RefCell<KeptDirectories>);
+
+#[derive(Default)]
+struct KeptDirectories {
+    listings: HashMap<Oid, Listing>,
+    entries: usize,
+    compared: HashMap<(Oid, Oid), bool>,
+    #[cfg(test)]
+    reads: usize,
+}
+
+impl KeptDirectories {
+    fn keep(&mut self, directory: Oid, listing: Listing) {
+        if self.entries.saturating_add(listing.len()) > MAX_KEPT_ENTRIES {
+            self.listings.clear();
+            self.entries = 0;
+        }
+        self.entries += listing.len();
+        self.listings.insert(directory, listing);
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+    }
+}
+
+impl CommittedDirectories {
+    /// What one directory lists under this name.
+    fn entry(
+        &self,
+        repo: &Repository,
+        directory: Oid,
+        name: &str,
+    ) -> crate::Result<Option<CommittedEntry>> {
+        let mut kept = self.0.borrow_mut();
+        if let Some(listing) = kept.listings.get(&directory) {
+            return Ok(listing.get(name.as_bytes()).copied());
+        }
+        let tree = repo.find_tree(directory)?;
+        let mut listing = Listing::with_capacity(tree.len());
+        for listed in &tree {
+            let entry = CommittedEntry::of(&listed);
+            if listing.insert(listed.name_bytes().into(), entry).is_some() {
+                return Err(crate::StorageError::InvalidPath(
+                    "committed archive directory lists one name twice; preserved".into(),
+                ));
+            }
+        }
+        let found = listing.get(name.as_bytes()).copied();
+        kept.keep(directory, listing);
+        Ok(found)
+    }
+
+    /// What is recorded at a path below a tree. Like `Tree::get_path`, this
+    /// finds nothing below something that is not a directory.
+    fn lookup(
+        &self,
+        repo: &Repository,
+        root: Oid,
+        path: &str,
+    ) -> crate::Result<Option<CommittedEntry>> {
+        let mut directory = Some(root);
+        let mut found = None;
+        for name in path.split('/') {
+            let Some(parent) = directory else {
+                return Ok(None);
+            };
+            let Some(entry) = self.entry(repo, parent, name)? else {
+                return Ok(None);
+            };
+            directory = if entry.kind() == ObjectType::Tree {
+                Some(entry.id())
+            } else {
+                None
+            };
+            found = Some(entry);
+        }
+        Ok(found)
+    }
+
+    /// The answer about two fixed directories, worked out once.
+    fn compared(
+        &self,
+        pair: (Oid, Oid),
+        compare: impl FnOnce() -> crate::Result<bool>,
+    ) -> crate::Result<bool> {
+        if let Some(known) = self.0.borrow().compared.get(&pair) {
+            return Ok(*known);
+        }
+        let answer = compare()?;
+        self.0.borrow_mut().compared.insert(pair, answer);
+        Ok(answer)
+    }
+
+    #[cfg(test)]
+    fn reads(&self) -> usize {
+        self.0.borrow().reads
+    }
 }
 
 /// Observed canonical artifact state, never publication authority. Keep missing
@@ -297,32 +450,41 @@ fn descriptor_exhaustion_source_inspection_is_bounded() {
 
 /// A reservation and both release authorities from one database snapshot.
 ///
-/// Keep the point lookups inside their own SELECTs. In FrankenSQLite 0.4.13,
-/// the cross-table byte predicate prevents the outer WHERE from narrowing a
-/// joined table, making an otherwise single-ID read scan reservation history
-/// (GH #354). Both growing tables must be narrowed before joining identities.
-/// The outer predicate still rejects oversized source values before they cross
-/// the connection boundary; neither the byte limit nor release authority is
+/// Look every other table up by its key, one value at a time. In FrankenSQLite
+/// 0.4.13 a join reads the joined table whole: first the reservation history
+/// (GH #354), then every agent, which cost 22 ms per lease with 1,400 agents
+/// against 1 ms this way. The holder is found by ID alone and its project
+/// compared apart, because with both conditions in one lookup the engine walks
+/// the project index instead of seeking the key.
+///
+/// `fr.id * 0` is the key 0 of the only identity row, tied to this reservation
+/// on purpose. The engine evaluates a subquery without an outer column while it
+/// prepares the statement, and that value can be older than the row it is
+/// returned with: the generation of a database that was just replaced.
+///
+/// A missing project or agent, or a holder from another project, leaves the
+/// predicate NULL or false, so there is no row, as with an inner join. The
+/// predicate also rejects oversized source values before they cross the
+/// connection boundary; neither the byte limit nor release authority is
 /// inferred from a separately observed row.
 pub(super) const RESERVATION_SOURCE_SQL: &str = "SELECT fr.id, fr.project_id, fr.agent_id, fr.path_pattern, fr.\"exclusive\", fr.reason, \
             fr.created_ts, fr.expires_ts, CAST(fr.released_ts AS TEXT) AS hot_release, \
-            rr.released_ts AS ledger_release, p.slug, p.human_key, a.name, d.generation_id, fr.revision \
-     FROM (SELECT id, project_id, agent_id, path_pattern, \"exclusive\", reason, \
-                  created_ts, expires_ts, released_ts, revision \
-           FROM file_reservations WHERE id = ?1) fr \
-     JOIN projects p ON p.id = fr.project_id \
-     JOIN agents a ON a.id = fr.agent_id AND a.project_id = fr.project_id \
-     LEFT JOIN (SELECT reservation_id, released_ts \
-                FROM file_reservation_releases WHERE reservation_id = ?1) rr \
-       ON rr.reservation_id = fr.id \
-     LEFT JOIN db_identity d ON d.singleton = 0 \
-     WHERE length(CAST(fr.path_pattern AS BLOB)) + length(CAST(fr.reason AS BLOB)) + \
-           length(CAST(p.slug AS BLOB)) + length(CAST(p.human_key AS BLOB)) + length(CAST(a.name AS BLOB)) + \
+            (SELECT released_ts FROM file_reservation_releases WHERE reservation_id = fr.id) AS ledger_release, \
+            (SELECT slug FROM projects WHERE id = fr.project_id) AS slug, \
+            (SELECT human_key FROM projects WHERE id = fr.project_id) AS human_key, \
+            (SELECT name FROM agents WHERE id = fr.agent_id) AS name, \
+            (SELECT generation_id FROM db_identity WHERE singleton = fr.id * 0) AS generation_id, fr.revision \
+     FROM file_reservations fr \
+     WHERE fr.id = ?1 AND fr.project_id = (SELECT project_id FROM agents WHERE id = fr.agent_id) AND \
+           length(CAST(fr.path_pattern AS BLOB)) + length(CAST(fr.reason AS BLOB)) + \
+           (SELECT length(CAST(slug AS BLOB)) + length(CAST(human_key AS BLOB)) FROM projects WHERE id = fr.project_id) + \
+           (SELECT length(CAST(name AS BLOB)) FROM agents WHERE id = fr.agent_id) + \
            length(CAST(fr.created_ts AS BLOB)) + length(CAST(fr.expires_ts AS BLOB)) + \
            length(CAST(fr.\"exclusive\" AS BLOB)) + length(CAST(fr.revision AS BLOB)) + \
            COALESCE(length(CAST(fr.released_ts AS BLOB)), 0) + \
-           COALESCE(length(CAST(rr.released_ts AS BLOB)), 0) + \
-           COALESCE(length(CAST(d.generation_id AS BLOB)), 0) <= ?2";
+           COALESCE((SELECT length(CAST(released_ts AS BLOB)) FROM file_reservation_releases \
+                     WHERE reservation_id = fr.id), 0) + \
+           COALESCE((SELECT length(CAST(generation_id AS BLOB)) FROM db_identity WHERE singleton = fr.id * 0), 0) <= ?2";
 
 fn query_reservation_source(
     conn: &mcp_agent_mail_db::DbConn,
@@ -615,6 +777,72 @@ mod tests {
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
+    #[test]
+    fn a_pass_keeps_a_bounded_number_of_directory_entries() {
+        let entry = CommittedEntry {
+            id: Oid::hash_object(ObjectType::Blob, b"entry").unwrap(),
+            filemode: 0o100644,
+        };
+        let listing = |names: usize| {
+            (0..names)
+                .map(|name| (name.to_string().into_bytes().into_boxed_slice(), entry))
+                .collect::<Listing>()
+        };
+        let [first, second, third] = [b"1", b"2", b"3"]
+            .map(|directory| Oid::hash_object(ObjectType::Blob, directory).unwrap());
+        let mut kept = KeptDirectories::default();
+        kept.keep(first, listing(MAX_KEPT_ENTRIES / 2));
+        kept.keep(second, listing(MAX_KEPT_ENTRIES / 2));
+        assert_eq!(kept.entries, MAX_KEPT_ENTRIES);
+        assert_eq!(kept.listings.len(), 2);
+        kept.keep(third, listing(1));
+        assert_eq!(kept.entries, 1);
+        assert!(kept.listings.len() == 1 && kept.listings.contains_key(&third));
+        // A larger one is still worth keeping, alone.
+        kept.keep(first, listing(MAX_KEPT_ENTRIES + 1));
+        assert_eq!(kept.entries, MAX_KEPT_ENTRIES + 1);
+        assert!(kept.listings.len() == 1 && kept.listings.contains_key(&first));
+    }
+
+    #[test]
+    fn kept_directories_answer_like_the_tree_itself() {
+        let dir = TempDir::new().unwrap();
+        let repo = Repository::init(dir.path()).unwrap();
+        let blob = repo.blob(b"content").unwrap();
+        let mut inner = repo.treebuilder(None).unwrap();
+        inner.insert("file.md", blob, 0o100644).unwrap();
+        inner.insert("run.sh", blob, 0o100755).unwrap();
+        inner.insert("link", blob, 0o120000).unwrap();
+        let inner = inner.write().unwrap();
+        let mut root = repo.treebuilder(None).unwrap();
+        root.insert("a", inner, 0o040000).unwrap();
+        root.insert("a.md", blob, 0o100644).unwrap();
+        let root = root.write().unwrap();
+        let tree = repo.find_tree(root).unwrap();
+        let directories = CommittedDirectories::default();
+        for path in [
+            "a",
+            "a.md",
+            "a/file.md",
+            "a/run.sh",
+            "a/link",
+            "a/missing",
+            "b",
+            "b/file.md",
+            "a.md/below",
+            "a/link/below",
+        ] {
+            let native = tree.get_path(Path::new(path)).ok();
+            let kept = directories.lookup(&repo, root, path).unwrap();
+            assert_eq!(
+                kept.map(|entry| (entry.id(), entry.filemode(), Some(entry.kind()))),
+                native.map(|entry| (entry.id(), entry.filemode(), entry.kind())),
+                "{path}"
+            );
+        }
+        assert_eq!(directories.reads(), 2);
+    }
+
     thread_local! {
         static RESERVATION_SOURCE_QUERIES: Cell<usize> = const { Cell::new(0) };
     }
@@ -902,6 +1130,14 @@ mod tests {
             "file_reservation_releases",
             "SELECT reservation_id, released_ts FROM file_reservation_releases WHERE reservation_id = ?1",
         );
+        // The holder and its project are looked up by key as well: joined, the
+        // engine read every agent for every lease (br-kp1in.126).
+        assert_primary_key_source_seek(
+            &conn,
+            "projects",
+            "SELECT slug FROM projects WHERE id = ?1",
+        );
+        assert_primary_key_source_seek(&conn, "agents", "SELECT name FROM agents WHERE id = ?1");
         println!(
             "GH354_RESERVATION_PLANS {}",
             serde_json::json!({

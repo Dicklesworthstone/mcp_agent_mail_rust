@@ -1476,14 +1476,55 @@ fn wbq_sender_clone(wbq: &WriteBehindQueue) -> Option<std::sync::mpsc::SyncSende
         .clone()
 }
 
-fn wbq_sender_for_enqueue(wbq: &WriteBehindQueue) -> Option<std::sync::mpsc::SyncSender<WbqMsg>> {
+/// The time one operation may spend on its admission to the queue, whether a
+/// full channel or the lifecycle gate holds it up.
+struct WbqAdmissionWait {
+    deadline: Instant,
+    backoff: Duration,
+}
+
+impl WbqAdmissionWait {
+    fn start() -> Self {
+        Self {
+            deadline: Instant::now() + Duration::from_millis(Config::get().wbq_enqueue_timeout_ms),
+            backoff: Duration::from_millis(1),
+        }
+    }
+
+    /// Sleep before the next attempt. `false` means that the time is used up.
+    fn pause(&mut self) -> bool {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return false;
+        }
+        std::thread::sleep(self.backoff.min(remaining));
+        self.backoff = self
+            .backoff
+            .saturating_mul(2)
+            .min(Duration::from_millis(WBQ_ENQUEUE_MAX_BACKOFF_MS));
+        true
+    }
+}
+
+fn wbq_sender_for_enqueue(
+    wbq: &WriteBehindQueue,
+    wait: &mut WbqAdmissionWait,
+) -> Option<std::sync::mpsc::SyncSender<WbqMsg>> {
     // Startup shares the same lifecycle gate as restart, shutdown, and counted
-    // publication. Request admission must not wait behind a shutdown flush or
-    // restart salvage before reaching its bounded channel-send path.
-    let lifecycle = match wbq.lifecycle.try_lock() {
-        Ok(guard) => guard,
-        Err(std::sync::TryLockError::Poisoned(error)) => error.into_inner(),
-        Err(std::sync::TryLockError::WouldBlock) => return None,
+    // publication. Every producer holds it for an instant while it publishes,
+    // so a gate that is taken does not mean that the queue is unavailable.
+    // The wait is bounded: a request must not stay behind a shutdown flush or
+    // restart salvage.
+    let lifecycle = loop {
+        match wbq.lifecycle.try_lock() {
+            Ok(guard) => break guard,
+            Err(std::sync::TryLockError::Poisoned(error)) => break error.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if !wait.pause() {
+                    return None;
+                }
+            }
+        }
     };
     wbq_start_locked(wbq, &lifecycle);
     wbq_sender_clone(wbq)
@@ -1647,11 +1688,22 @@ fn wbq_enqueue_with_sender(
     wbq_enqueue_with_sender_admission(sender, op_depth, op, None)
 }
 
+#[cfg(any(test, fuzzing))]
 fn wbq_enqueue_with_sender_admission(
     sender: &std::sync::mpsc::SyncSender<WbqMsg>,
     op_depth: &AtomicU64,
     op: WriteOp,
     queue: Option<&WriteBehindQueue>,
+) -> WbqEnqueueResult {
+    wbq_admit(sender, op_depth, op, queue, &mut WbqAdmissionWait::start())
+}
+
+fn wbq_admit(
+    sender: &std::sync::mpsc::SyncSender<WbqMsg>,
+    op_depth: &AtomicU64,
+    op: WriteOp,
+    queue: Option<&WriteBehindQueue>,
+    wait: &mut WbqAdmissionWait,
 ) -> WbqEnqueueResult {
     let envelope = WbqOpEnvelope {
         enqueued_at: Instant::now(),
@@ -1671,11 +1723,7 @@ fn wbq_enqueue_with_sender_admission(
                 .inc();
             // std::sync::mpsc::SyncSender does not expose a stable send_timeout; emulate with
             // try_send + bounded exponential backoff until a deadline.
-            let deadline =
-                Instant::now() + Duration::from_millis(Config::get().wbq_enqueue_timeout_ms);
             let mut cur = msg;
-            let mut backoff = Duration::from_millis(1);
-            let max_backoff = Duration::from_millis(WBQ_ENQUEUE_MAX_BACKOFF_MS);
             loop {
                 match wbq_try_send_counted(sender, op_depth, cur, queue) {
                     Ok(()) => break WbqEnqueueResult::Enqueued,
@@ -1683,16 +1731,9 @@ fn wbq_enqueue_with_sender_admission(
                         break WbqEnqueueResult::QueueUnavailable;
                     }
                     Err(std::sync::mpsc::TrySendError::Full(returned)) => {
-                        let now = Instant::now();
-                        if now >= deadline {
+                        if !wait.pause() {
                             break WbqEnqueueResult::QueueUnavailable;
                         }
-                        let remaining = deadline.saturating_duration_since(now);
-                        std::thread::sleep(backoff.min(remaining));
-                        backoff = backoff
-                            .checked_mul(2)
-                            .unwrap_or(max_backoff)
-                            .min(max_backoff);
                         cur = returned;
                     }
                 }
@@ -1727,10 +1768,11 @@ pub fn wbq_enqueue(op: WriteOp) -> WbqEnqueueResult {
     }
 
     let wbq = WBQ.get_or_init(new_write_behind_queue);
-    let Some(sender) = wbq_sender_for_enqueue(wbq) else {
+    let mut wait = WbqAdmissionWait::start();
+    let Some(sender) = wbq_sender_for_enqueue(wbq, &mut wait) else {
         return WbqEnqueueResult::QueueUnavailable;
     };
-    wbq_enqueue_with_sender_admission(&sender, wbq.op_depth.as_ref(), op, Some(wbq))
+    wbq_admit(&sender, wbq.op_depth.as_ref(), op, Some(wbq), &mut wait)
 }
 
 /// Execute a write op synchronously on the caller thread.
@@ -38706,6 +38748,76 @@ mod tests {
     }
 
     #[test]
+    fn wbq_public_enqueue_outlasts_a_short_hold_of_the_lifecycle_gate() {
+        const CHILD: &str = "AM_TEST_WBQ_SHORT_GATE_HOLD";
+        const COMPLETED: &str = "WBQ public enqueue short gate hold verified";
+        if std::env::var_os(CHILD).is_none() {
+            let isolated = TempDir::new().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::wbq_public_enqueue_outlasts_a_short_hold_of_the_lifecycle_gate",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .env("STORAGE_ROOT", isolated.path())
+                .env("AM_WBQ_ENQUEUE_TIMEOUT_MS", "10000")
+                .output()
+                .expect("isolated public WBQ admission");
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            assert!(String::from_utf8_lossy(&output.stdout).contains(COMPLETED));
+            return;
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let mut config = test_config(tmp.path());
+        config.notifications_enabled = true;
+        config.notifications_signals_dir = tmp.path().join("signals");
+        let op = WriteOp::NotificationSignal {
+            config: config.clone(),
+            project_slug: "short-gate".to_string(),
+            agent_name: "PatientOtter".to_string(),
+            metadata: None,
+        };
+        let wbq = WBQ.get_or_init(new_write_behind_queue);
+
+        // Every producer takes the gate for its own publication. One that
+        // finds it taken must wait for its turn, not report a queue with room
+        // for thousands of operations as unavailable.
+        let lifecycle = wbq.lifecycle.lock().unwrap();
+        let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+        let producer = std::thread::spawn(move || done_tx.send(wbq_enqueue(op)));
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            "a producer must not give up while its time is not used up"
+        );
+        drop(lifecycle);
+        assert_eq!(
+            done_rx.recv_timeout(Duration::from_secs(10)),
+            Ok(WbqEnqueueResult::Enqueued)
+        );
+        producer
+            .join()
+            .expect("public enqueue producer")
+            .expect("publish enqueue result");
+        assert_eq!(wbq_flush_status(), WbqFlushOutcome::Drained);
+        assert!(
+            config
+                .notifications_signals_dir
+                .join("projects/short-gate/agents/PatientOtter.signal")
+                .is_file()
+        );
+        wbq_shutdown();
+        println!("{COMPLETED}");
+    }
+
+    #[test]
     fn wbq_shutdown_reports_stop_delivery_failure_after_successful_flush() {
         for disconnected in [false, true] {
             let wbq = new_write_behind_queue();
@@ -38855,7 +38967,8 @@ mod tests {
                 WbqEnqueueResult::Enqueued,
             );
         }
-        let mut captured_sender = Some(wbq_sender_for_enqueue(wbq).unwrap());
+        let mut captured_sender =
+            Some(wbq_sender_for_enqueue(wbq, &mut WbqAdmissionWait::start()).unwrap());
         drop(sender);
         let inflight_since = WBQ_INFLIGHT_SINCE_US.load(Ordering::Relaxed);
         let inflight_oldest = WBQ_INFLIGHT_OLDEST_ENQUEUED_US.load(Ordering::Relaxed);

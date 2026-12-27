@@ -1087,11 +1087,12 @@ fn stress_wbq_saturation_and_backpressure() {
         total_ops,
         "operation accounting mismatch"
     );
-    // No panics, no data loss — just graceful backpressure
-    // Most should have been enqueued (some may be skipped under disk pressure)
+    // The queue has room for all of them, so producers that arrive together
+    // must not turn each other away. Only one that finds no turn within the
+    // whole enqueue budget may be refused.
     assert!(
-        total_enqueued > total_ops / 2,
-        "less than half enqueued ({total_enqueued}/{total_ops}) — unexpected"
+        total_enqueued > total_ops / 10 * 9,
+        "only {total_enqueued} of {total_ops} operations were enqueued"
     );
 }
 

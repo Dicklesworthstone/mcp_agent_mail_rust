@@ -227,7 +227,7 @@ fn archive_issued_delivery_cursor(pool: &DbPool, cursor: i64) -> crate::DbResult
         return Ok(());
     }
     let root = pool.validated_storage_root("issued delivery cursor")?;
-    crate::reconstruct_state::record_issued_cursor(root, cursor)
+    crate::reconstruct_state::record_polled_cursor(root, cursor)
 }
 
 /// Finish recovery publication before replaying a previously committed ACK.
@@ -16903,6 +16903,13 @@ pub const MESSAGE_PRUNE_MAX_CANDIDATES: usize = 32;
 /// prevents the primary-key lookup and repeatedly scans unrelated mailbox rows
 /// (GH#354). The derived tables retain one statement/snapshot and leave the
 /// complete byte bound, missing-identity witnesses, and retention projection intact.
+///
+/// The recipients are ordered inside their table and read their agent by key.
+/// Without the order the engine walks an index of all deliveries, and a join
+/// reads every agent: 35 ms for one message of 55,000, now 3. The message part
+/// keeps its joins. In the pinned runtime a subquery that refers to a table two
+/// levels out yields NULL, so the sender's project looked up that way hides
+/// every message.
 pub const MESSAGE_ARCHIVE_SOURCE_SQL: &str = "\
 SELECT 0 AS row_kind, m.id, m.project_id, m.subject, m.body_md, m.thread_id, m.topic, \
        m.importance, m.ack_required, m.created_ts, m.recipients_json, m.attachments, \
@@ -16932,8 +16939,9 @@ WHERE length(CAST(m.body_md AS BLOB)) + length(CAST(m.subject AS BLOB)) + \
       COALESCE(length(CAST(ta.assignment_json AS BLOB)), 0) <= ?2 \
 UNION ALL \
 SELECT 1, mr.message_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
-       NULL, NULL, NULL, mr.agent_id, a.project_id, \
-       CASE WHEN length(CAST(a.name AS BLOB)) <= ?3 THEN a.name ELSE NULL END, \
+       NULL, NULL, NULL, mr.agent_id, (SELECT project_id FROM agents WHERE id = mr.agent_id), \
+       (SELECT CASE WHEN length(CAST(name AS BLOB)) <= ?3 THEN name ELSE NULL END \
+        FROM agents WHERE id = mr.agent_id), \
        CASE WHEN length(CAST(mr.kind AS BLOB)) <= 3 THEN mr.kind ELSE NULL END, \
        NULL, NULL, \
        CASE WHEN mr.read_ts IS NULL OR typeof(mr.read_ts) = 'integer' \
@@ -16942,8 +16950,7 @@ SELECT 1, mr.message_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, N
             THEN mr.ack_ts ELSE 'invalid_receipt' END, \
        NULL, NULL, NULL \
 FROM (SELECT message_id, agent_id, kind, read_ts, ack_ts \
-      FROM message_recipients WHERE message_id = ?1) mr \
-LEFT JOIN agents a ON a.id = mr.agent_id \
+      FROM message_recipients WHERE message_id = ?1 ORDER BY agent_id) mr \
 UNION ALL \
 SELECT 2, d.message_id, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, \
        NULL, NULL, NULL, NULL, d.project_id, \
@@ -26829,7 +26836,8 @@ mod tests {
             let witness_after = std::fs::read(&witness_path).unwrap();
             let published: serde_json::Value = serde_json::from_slice(&witness_after).unwrap();
             assert_eq!(
-                published["issued_through"], 2,
+                published["issued_through"],
+                2 + crate::reconstruct_state::POLLED_CURSOR_HEADROOM,
                 "{case}: cancellation must retain the conservative durable ceiling"
             );
             drop(conn);
@@ -27115,7 +27123,10 @@ mod tests {
         assert_eq!(retry, expected);
         let witness: serde_json::Value =
             serde_json::from_slice(&std::fs::read(witness_path).unwrap()).unwrap();
-        assert_eq!(witness["issued_through"], retry.tail_cursor);
+        assert_eq!(
+            witness["issued_through"],
+            retry.tail_cursor + crate::reconstruct_state::POLLED_CURSOR_HEADROOM
+        );
     }
 
     #[test]
@@ -27221,7 +27232,8 @@ mod tests {
         assert!(page.tail_cursor > 0);
         let ceiling: serde_json::Value =
             serde_json::from_slice(&std::fs::read(ceiling_path).unwrap()).unwrap();
-        assert_eq!(ceiling["issued_through"], page.tail_cursor);
+        let reserved = page.tail_cursor + crate::reconstruct_state::POLLED_CURSOR_HEADROOM;
+        assert_eq!(ceiling["issued_through"], reserved);
         runtime.block_on(async {
             let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
             conn.execute_raw("DELETE FROM inbox_delivery_events")
@@ -27239,7 +27251,10 @@ mod tests {
             &std::fs::read(storage_root.join("recovery-state/delivery-cursor.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(ceiling["issued_through"], page.tail_cursor + 1);
+        assert_eq!(
+            ceiling["issued_through"], reserved,
+            "the restart cursor lies within the block the page reserved"
+        );
         assert_eq!(crate::write_barrier::active_writer_count(), 0);
     }
 

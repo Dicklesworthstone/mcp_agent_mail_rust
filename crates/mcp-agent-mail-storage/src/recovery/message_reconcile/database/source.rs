@@ -1482,6 +1482,25 @@ ORDER BY row_kind, recipient_id";
             assert_eq!(production_queries, 1);
             assert_eq!(prepared.message["id"], 18_239);
             assert_eq!(prepared.recipients.len(), 3);
+            // The timings below prove nothing, so ask the engine: one message's
+            // recipients are found by key, not by a walk over all deliveries.
+            let recipients = SOURCE_SQL
+                .split_once("FROM (SELECT message_id, agent_id")
+                .and_then(|(_, rest)| rest.split_once(") mr"))
+                .unwrap()
+                .0;
+            let program = conn
+                .query_sync(
+                    &format!("EXPLAIN SELECT message_id, agent_id{recipients}"),
+                    &params(901)[..1],
+                )
+                .unwrap();
+            let does = |step: &str| {
+                program
+                    .iter()
+                    .any(|row| row.get_as::<String>(1).unwrap() == step)
+            };
+            assert!(does("SeekGE") && !does("Rewind"), "{program:?}");
             eprintln!(
                 "GH354_MESSAGE_SOURCE {}",
                 json!({

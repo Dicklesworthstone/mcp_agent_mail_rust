@@ -27,6 +27,7 @@ use serde_json::{Value, json};
 
 use self::retry::{Candidate, ConflictCache, Failure, RetryQueue};
 use super::reservation_reconcile::HistoryPace;
+use super::{CommittedDirectories, CommittedEntry};
 use crate::{ProjectArchive, StorageError};
 
 const IDS_PER_BATCH: i64 = 32;
@@ -446,11 +447,32 @@ pub(super) fn committed_artifact(
 ) -> crate::Result<Option<Artifact>> {
     let Some(tree) = tree else { return Ok(None) };
     let entry = match tree.get_path(Path::new(path)) {
-        Ok(entry) => entry,
+        Ok(entry) => CommittedEntry::of(&entry),
         Err(error) if error.code() == ErrorCode::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     };
-    if entry.kind() != Some(ObjectType::Blob) || !matches!(entry.filemode(), 0o100644 | 0o100755) {
+    listed_artifact(repo, entry).map(Some)
+}
+
+/// The same through the directories of a pass, which lists each one once: with
+/// thousands of leases, reading theirs again was most of a check. The file
+/// itself is read every time.
+pub(super) fn committed_artifact_in(
+    directories: &CommittedDirectories,
+    repo: &Repository,
+    tree: Option<&Tree<'_>>,
+    path: &str,
+) -> crate::Result<Option<Artifact>> {
+    let Some(tree) = tree else { return Ok(None) };
+    directories
+        .lookup(repo, tree.id(), path)?
+        .map(|entry| listed_artifact(repo, entry))
+        .transpose()
+}
+
+/// The metadata file a committed directory lists.
+fn listed_artifact(repo: &Repository, entry: CommittedEntry) -> crate::Result<Artifact> {
+    if entry.kind() != ObjectType::Blob || !matches!(entry.filemode(), 0o100644 | 0o100755) {
         return Err(invalid("committed agent metadata is not a regular file"));
     }
     let (size, kind) = repo.odb()?.read_header(entry.id())?;
@@ -459,7 +481,7 @@ pub(super) fn committed_artifact(
             "committed agent metadata exceeds the artifact byte bound",
         ));
     }
-    decode_artifact(repo.find_blob(entry.id())?.content().to_vec()).map(Some)
+    decode_artifact(repo.find_blob(entry.id())?.content().to_vec())
 }
 
 fn profile_timestamp(value: &Value) -> Option<i64> {

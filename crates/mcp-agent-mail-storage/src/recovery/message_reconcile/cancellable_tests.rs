@@ -1065,6 +1065,7 @@ fn stopped_scan_consumes_no_entry_or_byte_admission() {
             cx: &cx,
             stop: &stop,
         }),
+        ..Default::default()
     };
     assert_scan_interrupted(&budget.visit().unwrap_err(), "entry");
     assert_eq!((budget.entries_left, budget.bytes_left), (7, 2048));

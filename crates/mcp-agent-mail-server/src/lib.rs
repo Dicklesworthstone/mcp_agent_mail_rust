@@ -6070,8 +6070,14 @@ async fn run_http_server_supervisor(
         // interval; the supervisor never waits for it. Stopping after the
         // initial notification made every first poll after six idle seconds
         // fail with database_probe_stale on an otherwise healthy mailbox.
-        let readiness = instance.state.mail_readiness().result();
-        if !ready_notified {
+        // Between refreshes a ready server has nothing to look at here: asking
+        // on every wake of this loop cost an idle one about 1% of a core.
+        if ready_notified {
+            if instance.state.mail_readiness_refresh_is_due() {
+                let _ = instance.state.mail_readiness();
+            }
+        } else {
+            let readiness = instance.state.mail_readiness().result();
             match readiness {
                 Ok(()) => {
                     sd_notify_ready();
@@ -6428,6 +6434,16 @@ struct MailReadinessCache {
     last_attempt: Option<Instant>,
     refreshing: bool,
     sample: Option<HealthSample<MailReadinessProbe>>,
+}
+
+impl MailReadinessCache {
+    /// Whether the next observation starts a new probe of the serving pool.
+    fn refresh_is_due(&self) -> bool {
+        !self.refreshing
+            && self
+                .last_attempt
+                .is_none_or(|attempt| attempt.elapsed() >= MAIL_READINESS_REFRESH_INTERVAL)
+    }
 }
 
 struct MailReadinessProbe {
@@ -8497,8 +8513,9 @@ fn build_atc_experience_row(effect: &atc::AtcEffectPlan) -> Result<ExperienceRow
         "explicit_message_present": atc_effect_has_explicit_message(effect),
         "fallback_used": decision.fallback_reason.is_some(),
     }));
-    if let Some(project_key) = effect.project_key.as_ref() {
-        builder = builder.project_key(project_key.clone());
+    if let Some(project_key) = effect.project_key.clone() {
+        // The slug, as in every other learning row: the store holds no paths.
+        builder = builder.project_key(normalize_project_value(project_key));
     }
     if let Some(policy_id) = effect
         .policy_id
@@ -13020,6 +13037,11 @@ impl HttpState {
         }
     }
 
+    /// Whether [`Self::mail_readiness`] would start a new probe now.
+    fn mail_readiness_refresh_is_due(&self) -> bool {
+        lock_mutex(&self.mail_readiness).refresh_is_due()
+    }
+
     #[allow(clippy::too_many_lines)]
     fn mail_readiness(&self) -> MailReadinessSnapshot {
         let durability_degraded = mcp_agent_mail_storage::durability_degraded();
@@ -13088,11 +13110,7 @@ impl HttpState {
                 cache.sample = None;
                 cache.last_attempt = None;
             }
-            let refresh = self.health_refresh_scheduler.is_some()
-                && !cache.refreshing
-                && cache
-                    .last_attempt
-                    .is_none_or(|attempt| attempt.elapsed() >= MAIL_READINESS_REFRESH_INTERVAL);
+            let refresh = self.health_refresh_scheduler.is_some() && cache.refresh_is_due();
             if refresh {
                 cache.refreshing = true;
             }
@@ -15482,9 +15500,12 @@ fn extract_arg_str(arguments: Option<&serde_json::Value>, keys: &[&str]) -> Opti
     None
 }
 
+/// The slug under which the mailbox stores a project named by its folder.
+/// `ensure_project` derives it the same way, so links to the folder and Git
+/// identity modes give the stored slug too.
 fn normalize_project_value(value: String) -> String {
     if std::path::Path::new(&value).is_absolute() {
-        mcp_agent_mail_db::queries::generate_slug(&value)
+        mcp_agent_mail_core::resolve_project_identity(&value).slug
     } else {
         value
     }
@@ -16505,6 +16526,9 @@ fn record_send_message_observation(
     else {
         return;
     };
+    // A delivery names its project by folder path. The other learning rows
+    // carry the slug, and the store is not meant to hold paths.
+    let project = normalize_project_value(project);
     let (from, thread_id) = match &sent_event {
         tui_events::MailEvent::MessageSent {
             from, thread_id, ..
@@ -26605,6 +26629,19 @@ first body
             );
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_readiness_refresh_is_due_only_when_a_probe_would_start() {
+        let mut cache = MailReadinessCache::default();
+        assert!(cache.refresh_is_due(), "nothing was ever sampled");
+        cache.refreshing = true;
+        assert!(!cache.refresh_is_due(), "one probe is already running");
+        cache.refreshing = false;
+        cache.last_attempt = Some(Instant::now());
+        assert!(!cache.refresh_is_due(), "the last attempt just ended");
+        cache.last_attempt = Instant::now().checked_sub(MAIL_READINESS_REFRESH_INTERVAL);
+        assert!(cache.refresh_is_due(), "the interval has passed");
     }
 
     fn isolated_health_config() -> mcp_agent_mail_core::Config {

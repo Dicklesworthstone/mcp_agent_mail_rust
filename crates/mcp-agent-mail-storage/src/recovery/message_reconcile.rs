@@ -423,6 +423,8 @@ struct CanonicalScanBudget<'a> {
     entries_left: usize,
     bytes_left: u64,
     control: Option<RepairControl<'a>>,
+    /// Set only for an observation that authorizes nothing.
+    directories: Option<&'a super::CommittedDirectories>,
 }
 
 impl Default for CanonicalScanBudget<'_> {
@@ -431,6 +433,7 @@ impl Default for CanonicalScanBudget<'_> {
             entries_left: MAX_CANONICAL_SCAN_ENTRIES,
             bytes_left: MAX_CANONICAL_SCAN_BYTES,
             control: None,
+            directories: None,
         }
     }
 }
@@ -666,7 +669,7 @@ fn reject_committed_message_conflicts(
         let Some(entry) = identity::committed_path_entry(repo, Some(&tree), path, &budget)? else {
             continue;
         };
-        if entry.kind() != Some(ObjectType::Blob)
+        if entry.kind() != ObjectType::Blob
             || !matches!(entry.filemode(), 0o100644 | 0o100755)
             || entry.id() != *expected
         {
