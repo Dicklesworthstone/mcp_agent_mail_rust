@@ -80905,12 +80905,23 @@ startup_timeout_sec = 42
             ],
             || {
                 let parsed = run_doctor_check_json(&db_url, dir.path());
+                let checks = parsed["checks"].as_array().expect("checks array");
+                let failed: Vec<&str> = checks
+                    .iter()
+                    .filter(|check| check["status"] == "fail")
+                    .filter_map(|check| check["check"].as_str())
+                    .collect();
+                // `mcp_config` judges the client configs in the home folder of
+                // the account that runs the tests, not this mailbox.
+                assert!(
+                    failed.iter().all(|check| *check == "mcp_config"),
+                    "preserved missing-agent recipients should not fail a check: {failed:?}"
+                );
                 assert_eq!(
                     parsed["healthy"],
-                    serde_json::Value::Bool(true),
+                    serde_json::Value::Bool(failed.is_empty()),
                     "preserved missing-agent recipients should not make doctor check unhealthy"
                 );
-                let checks = parsed["checks"].as_array().expect("checks array");
                 let fk_check = checks
                     .iter()
                     .find(|c| c["check"].as_str() == Some("foreign_key_integrity"))

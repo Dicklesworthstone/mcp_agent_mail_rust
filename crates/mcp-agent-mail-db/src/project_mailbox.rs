@@ -2889,6 +2889,7 @@ mod tests {
         });
     }
 
+    /// The columns `receipt_fixture` leaves out and the inbox readers need.
     fn add_reader_columns(conn: &DbConn) {
         for addition in [
             "agents ADD COLUMN name TEXT NOT NULL DEFAULT 'Viewer'",
@@ -2896,8 +2897,6 @@ mod tests {
             "messages ADD COLUMN topic TEXT",
             "messages ADD COLUMN subject TEXT NOT NULL DEFAULT 'shared'",
             "messages ADD COLUMN body_md TEXT NOT NULL DEFAULT 'body'",
-            "messages ADD COLUMN importance TEXT NOT NULL DEFAULT 'normal'",
-            "messages ADD COLUMN ack_required INTEGER NOT NULL DEFAULT 1",
             "messages ADD COLUMN recipients_json TEXT NOT NULL DEFAULT '{}'",
             "messages ADD COLUMN attachments TEXT NOT NULL DEFAULT '[]'",
             "project_mailbox_deliveries ADD COLUMN kind TEXT NOT NULL DEFAULT 'to'",

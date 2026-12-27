@@ -6617,8 +6617,9 @@ fn doctor_check_on_migrated_db_passes() {
     let env = TestEnv::new();
     init_cli_schema(&env.db_path);
 
+    // The check reads the client configs in the home folder, so it gets its own.
     let out = run_am(
-        &env.base_env(),
+        &env.isolated_env(),
         Some(env.tmp.path()),
         &["doctor", "check"],
         None,
@@ -6728,7 +6729,7 @@ fn doctor_check_json_mode() {
     init_cli_schema(&env.db_path);
 
     let out = run_am(
-        &env.base_env(),
+        &env.isolated_env(),
         Some(env.tmp.path()),
         &["doctor", "check", "--json"],
         None,
@@ -6810,12 +6811,17 @@ fn doctor_check_verbose_shows_details() {
     init_cli_schema(&env.db_path);
 
     let out = run_am(
-        &env.base_env(),
+        &env.isolated_env(),
         Some(env.tmp.path()),
         &["doctor", "check", "--verbose"],
         None,
     );
-    assert!(out.status.success(), "expected success");
+    assert!(
+        out.status.success(),
+        "expected success\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
         stdout.contains("Primary issue:") || stdout.contains("Summary:"),
@@ -7604,13 +7610,18 @@ fn reservation_history_real_server_reads_over_snapshot_row_limit_without_local_a
 fn reservation_history_real_server_byte_pages_remain_immutable_between_requests() {
     let reason = "x".repeat(20_000);
     let (env, project, slug) = reservation_history_fixture(301, &reason);
-    let writer = mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap()).unwrap();
+    let open_writer =
+        || mcp_agent_mail_db::DbConn::open_file(env.db_path.to_str().unwrap()).unwrap();
     // Put the two leases that will change after page zero near the end of the
     // captured order, beyond both the byte boundary and the usual row boundary.
-    writer.execute_raw(
+    // Closed again before the server starts: its first start empties the
+    // write-ahead file, and the pinned engine then waits for everybody else.
+    let preparer = open_writer();
+    preparer.execute_raw(
         "BEGIN; UPDATE file_reservations SET agent_id=1, released_ts=NULL WHERE id IN (300,301); \
          DELETE FROM file_reservation_releases WHERE reservation_id IN (300,301); COMMIT",
     ).unwrap();
+    preparer.close_sync().unwrap();
     let port = unused_loopback_port();
     let _server = reservation_read_start_server(&env, port);
     reservation_read_assert_snapshot_limit(port, &slug);
@@ -7647,6 +7658,7 @@ fn reservation_history_real_server_byte_pages_remain_immutable_between_requests(
 
     // Same total count, different membership and lease state: a count check or
     // independent offset reads would silently mix these two database versions.
+    let writer = open_writer();
     writer.execute_raw(
         "BEGIN IMMEDIATE; \
          INSERT INTO file_reservation_releases (reservation_id, released_ts) VALUES (300,1800000000000000); \
@@ -9164,7 +9176,8 @@ fn reservation_server_reads_escape_project_paths_and_use_explicit_client_token()
                     "project component lost {encoded}: {uri}"
                 );
             }
-            assert!(uri.ends_with("?format=json"));
+            // AGENT_NAME selects the agent, so only that identity is asked for.
+            assert!(uri.ends_with("?format=json&agent=RusticGlen"), "{uri}");
             assert_eq!(
                 uri.matches('?').count(),
                 1,
