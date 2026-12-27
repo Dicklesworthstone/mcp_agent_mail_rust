@@ -31929,6 +31929,41 @@ first body
         );
     }
 
+    /// The example of RUSTSEC-2026-0650: every layer is a string that holds
+    /// JSON text again, so the parser's nesting limit started over each time.
+    /// With `serde_json` 1.0.151, 40 layers in a 27 KB request overflowed the
+    /// stack and ended the server. An overflow here ends the test process too.
+    #[test]
+    fn http_post_refuses_json_nested_inside_raw_value_strings() {
+        let mut nested = "1".to_string();
+        for _ in 0..80 {
+            let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let post = |body: String| {
+            let state = build_state(mcp_agent_mail_core::Config::default());
+            let mut req = make_request(
+                Http1Method::Post,
+                "/api",
+                &[("Content-Type", "application/json")],
+            );
+            req.body = body.into_bytes();
+            block_on(state.handle(req))
+        };
+
+        let refused = post(format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{{"name":"health_check","arguments":{{"x":{nested}}}}}}}"#
+        ));
+        assert_eq!(refused.status, 400);
+        let body: serde_json::Value = serde_json::from_slice(&refused.body).expect("json response");
+        assert!(body["error"]["code"].is_i64(), "{body}");
+
+        let listed = post(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#.into());
+        assert_eq!(listed.status, 200);
+    }
+
     #[test]
     fn http_get_api_returns_method_not_allowed() {
         let config = mcp_agent_mail_core::Config::default();
@@ -37772,6 +37807,21 @@ first body
             with_ready_health_state(isolated_health_config(), |state, archive| {
                 let pool = lock_mutex(&state.mail_readiness).pool.clone().unwrap();
                 assert!(state.mail_readiness().result().is_ok());
+                // What the health_check tool tells agents about refused mail.
+                let refusal = || {
+                    let ctx = McpContext::new(Cx::for_testing(), 1);
+                    let answer = mcp_agent_mail_tools::health_check(&ctx).expect("health_check");
+                    let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+                    let entry = answer["health_level_contributors"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|entry| entry["name"] == "mail_refused")
+                        .cloned();
+                    (answer["health_level"].clone(), entry)
+                };
+                assert_eq!(refusal().1, None);
+
                 let blocked_root = archive.join("not-a-directory");
                 std::fs::write(&blocked_root, b"block archive creation").expect("real I/O failure");
                 let mut failing_config = state.config.clone();
@@ -37798,6 +37848,16 @@ first body
                 );
                 mcp_agent_mail_storage::wbq_shutdown();
                 assert!(mcp_agent_mail_storage::durability_degraded());
+                let (level, entry) = refusal();
+                let entry = entry.expect("health_check names the refusal");
+                assert_eq!(level, "red");
+                assert_eq!(entry["level"], "red");
+                assert!(
+                    entry["detail"]
+                        .as_str()
+                        .is_some_and(|detail| detail.contains("DURABILITY_DEGRADED")),
+                    "{entry}"
+                );
                 // Re-probe reads so a slow CI filesystem cannot turn this into
                 // a sample-expiry test. This never clears the real write latch.
                 prime_health_admission(state, &pool);
