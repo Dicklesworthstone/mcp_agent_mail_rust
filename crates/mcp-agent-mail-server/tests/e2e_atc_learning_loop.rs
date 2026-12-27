@@ -986,7 +986,7 @@ fn e2e_opt_in_atc_stores_no_content_on_real_http_observation_path() {
             let server = RunningServer::spawn(config);
             wait_for_readiness(port, &server.result_rx);
             let pool = get_or_create_pool(&DbPoolConfig::from_env()).expect("fixture mailbox pool");
-            tool_payload(
+            let project = tool_payload(
                 "ensure_project",
                 &call_tool(
                     port,
@@ -1053,6 +1053,8 @@ fn e2e_opt_in_atc_stores_no_content_on_real_http_observation_path() {
             assert_eq!(observation.context.as_ref().unwrap()["recipient_count"], 1);
             assert!(observation.context.as_ref().unwrap()["subject_hash"].is_string());
             assert!(observation.validate_content().is_ok());
+            // The project's stored slug, never the path of its folder.
+            assert_eq!(observation.project_key.as_deref(), project["slug"].as_str());
             assert!(
                 !serde_json::to_string(&observation)
                     .expect("observation JSON")

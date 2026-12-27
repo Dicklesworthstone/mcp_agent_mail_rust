@@ -40,7 +40,7 @@ checks before either the file-backed sidecar or in-memory backend writes.
 | `subsystem` | enum | A | ATC subsystem (5 fixed variants) |
 | `decision_class` | String | B | Constrained vocabulary (e.g. "liveness.check") |
 | `subject` | String | **C** | Agent name (pseudonymous: adjective+noun) |
-| `project_key` | Option\<String\> | **C** | Project path — may reveal org structure |
+| `project_key` | Option\<String\> | **C** | Project slug, never the path — may reveal org structure |
 | `policy_id` | Option\<String\> | B | Policy artifact reference |
 | `effect_kind` | enum | A | Effect taxonomy (7 fixed variants) |
 | `action` | String | B | Action label from constrained vocabulary |

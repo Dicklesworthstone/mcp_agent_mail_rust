@@ -29,6 +29,43 @@ struct WebUiParityRow {
 const START_MARKER: &str = "<!-- WEB_UI_PARITY_CONTRACT_JSON_START -->";
 const END_MARKER: &str = "<!-- WEB_UI_PARITY_CONTRACT_JSON_END -->";
 
+/// The routes the contract has to list, each exactly once.
+const CONTRACT_ROUTES: [&str; 30] = [
+    "GET /mail",
+    "GET /mail/api/locks",
+    "GET /mail/api/projects/{project}/agents",
+    "GET /mail/api/unified-inbox",
+    "GET /mail/archive/activity",
+    "GET /mail/archive/browser",
+    "GET /mail/archive/browser/{project}/file",
+    "GET /mail/archive/commit/{sha}",
+    "GET /mail/archive/guide",
+    "GET /mail/archive/network",
+    "GET /mail/archive/time-travel",
+    "GET /mail/archive/time-travel/snapshot",
+    "GET /mail/archive/timeline",
+    "GET /mail/projects",
+    "GET /mail/unified-inbox",
+    "GET /mail/{project}",
+    "GET /mail/{project}/attachments",
+    "GET /mail/{project}/file_reservations",
+    "GET /mail/{project}/inbox/{agent}",
+    "GET /mail/{project}/message/{mid}",
+    "GET /mail/{project}/overseer/compose",
+    "GET /mail/{project}/search",
+    "GET /mail/{project}/search?q=<script>...",
+    "GET /mail/{project}/thread/{thread_id}",
+    "GET /mail/{project}/threads",
+    "N/A http://127.0.0.1:8765/mcp/",
+    "POST /mail/api/projects/{project_id}/siblings/{other_id}",
+    "POST /mail/{project}/inbox/{agent}/mark-all-read",
+    "POST /mail/{project}/inbox/{agent}/mark-read",
+    "POST /mail/{project}/overseer/send",
+];
+
+/// The only route that may differ from the Python server.
+const APPROVED_DIFFERENCE: &str = "GET /mail/{project}";
+
 fn repo_root_from_manifest_dir() -> PathBuf {
     // crates/mcp-agent-mail-server -> crates -> repo root
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -180,6 +217,39 @@ fn web_ui_parity_contract_has_owners_and_known_status() {
                 row.id
             );
         }
+    }
+}
+
+#[test]
+fn web_ui_parity_contract_lists_every_route_once() {
+    let contract_path = repo_root_from_manifest_dir().join("docs/SPEC-web-ui-parity-contract.md");
+    let markdown = fs::read_to_string(&contract_path).expect("read parity contract markdown");
+    let contract: WebUiParityContract =
+        serde_json::from_str(&extract_json_block(&markdown)).expect("parse parity contract JSON");
+
+    let mut listed: Vec<String> = contract
+        .rows
+        .iter()
+        .map(|row| format!("{} {}", row.method, row.python_path))
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(
+        listed, CONTRACT_ROUTES,
+        "the contract omits, repeats or adds a route"
+    );
+
+    for row in &contract.rows {
+        let route = format!("{} {}", row.method, row.python_path);
+        let expected = if route == APPROVED_DIFFERENCE {
+            "approved_difference"
+        } else {
+            "must_match"
+        };
+        assert_eq!(row.policy, expected, "policy of {route}");
+        assert_eq!(
+            row.status, "implemented",
+            "{route} went back to an unfinished state"
+        );
     }
 }
 
