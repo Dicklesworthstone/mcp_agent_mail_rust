@@ -13,13 +13,16 @@ acknowledgements and lease releases at chosen points:
            acknowledgement but before it recorded that
   release  the same two cuts, with another agent holding the path afterwards;
            the leases are also read from Git and the guard is asked
+  together one outage queues all three, one crash falls after all three took
+           effect and before any was recorded; meanwhile a new session of the
+           same agent has taken the path again
   refused  acknowledgements that can never be applied: two share one key, the
            message is gone, the record was altered or has a newer version
 
 Every outcome is read back from SQLite, Git and the journals with this script's
 own code, not from what the program printed.
 
-Usage: queued_work_once.py <am> <new work directory> [send|hangup|ack|release|refused ...]
+Usage: queued_work_once.py <am> <new work directory> [send|hangup|ack|release|together|refused ...]
 Exit 0: every check passed. 1: a check failed. 2: usage.
 """
 
@@ -39,7 +42,7 @@ import subprocess
 import sys
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -477,12 +480,118 @@ def phase_release(b: Bench, c: list) -> None:
               and in_git[1]["path_pattern"] == in_git[2]["path_pattern"] == path
               and in_git[2].get("released_ts") is None,
               in_git or b.committed_leases(lease, newer))
+        generation = b.rows("SELECT generation_id FROM db_identity WHERE singleton = 0")[0][0]
+        check(c, f"{label}: both name the generation of this database",
+              bool(in_git and generation)
+              and [each.get("db_generation") for each in in_git[1:]] == [generation] * 2,
+              (generation, in_git))
         code, said = b.guard(SENDER, path)
         check(c, f"{label}: the guard stops the former holder and names the newer one",
               code == 1 and OTHER in said, f"exit={code} {said[:300]}")
         code, said = b.guard(OTHER, path)
         check(c, f"{label}: the guard lets the newer holder through", code == 0,
               f"exit={code} {said[:300]}")
+
+
+def effects(b: Bench) -> dict[str, set]:
+    """Everything queued work can change, as sets to subtract from each other."""
+    return {
+        "messages": {r[0] for r in b.rows("SELECT id FROM messages")},
+        "acknowledged": set(b.rows("SELECT message_id, agent_id, ack_ts FROM message_recipients "
+                                   "WHERE ack_ts IS NOT NULL")),
+        "leases": {r[0] for r in b.rows("SELECT id FROM file_reservations")},
+        "released": set(b.rows(
+            "SELECT f.id, COALESCE(r.released_ts, f.released_ts) FROM file_reservations f "
+            "LEFT JOIN file_reservation_releases r ON r.reservation_id = f.id "
+            "WHERE COALESCE(r.released_ts, f.released_ts) IS NOT NULL")),
+    }
+
+
+def phase_together(b: Bench, c: list) -> None:
+    acks, releases = "acknowledge_message.jsonl", "release_file_reservations.jsonl"
+    kinds = ("send_message", "acknowledge_message", "release_file_reservations")
+    path = "src/together.rs"
+
+    def session() -> None:
+        is_error, payload = b.arm.call("register_agent", {
+            "project_key": b.arm.proj1, "program": "codex", "model": "gpt-5", "name": SENDER})
+        if is_error:
+            raise RuntimeError(f"register {SENDER}: {payload}")
+
+    def reserve() -> int:
+        is_error, payload = b.arm.call("file_reservation_paths", {
+            "project_key": b.arm.proj1, "agent_name": SENDER, "paths": [path],
+            "ttl_seconds": 3600, "exclusive": True, "reason": "br-kp1in.148"})
+        granted = payload.get("granted", []) if isinstance(payload, dict) else []
+        if is_error or len(granted) != 1:
+            raise RuntimeError(f"could not reserve {path}: {str(payload)[:400]}")
+        return granted[0]["id"]
+
+    def waiting() -> list[int]:
+        return [len(b.listed(kind)) for kind in kinds]
+
+    log("together: one outage, one crash, and a new session of the same agent")
+    message_id, lease = to_acknowledge(b, "together, to acknowledge"), reserve()
+    # Another phase may have left a torn send behind on purpose.
+    before, waiting_before = effects(b), waiting()
+    with ExitStack() as journals:
+        with b.database_locked():
+            known = {name: len(b.journal(name)) for name in (acks, releases)}
+            b.arm.call("acknowledge_message", {
+                "project_key": b.arm.proj1, "agent_name": READER, "message_id": message_id},
+                timeout=120)
+            b.arm.call("release_file_reservations", {
+                "project_key": b.arm.proj1, "agent_name": SENDER, "paths": [path]}, timeout=120)
+            artifact = b.queue_send("together", "refuse")
+            queued = {name: b.journal(name)[count:] for name, count in known.items()}
+            now = waiting()
+            check(c, "together: all three are queued", now == [n + 1 for n in waiting_before]
+                  and [len(records) for records in queued.values()] == [1, 1],
+                  (waiting_before, now, queued))
+            check(c, "together: nothing took effect while they are", effects(b) == before)
+            for name in known:
+                journals.enter_context(b.journal_locked(name))
+        done = b.until(lambda: acked(b, message_id)
+                       and lease in {row[0] for row in effects(b)["released"]})
+        b.proxy.set("lose")
+        b.replay(artifact)
+        b.proxy.set("pass")
+        session()
+        newer = reserve()
+        cut = effects(b)
+        b.arm.kill(signal.SIGKILL)
+    intents = {name: records[0] for name, records in queued.items()}
+    new = {what: cut[what] - before[what] for what in cut}
+    check(c, "together: the crash fell after all three effects and before any record of them",
+          bool(done) and newer != lease and b.delivered("together") == 1
+          and not artifact.with_name(artifact.stem + ".sent.json").exists()
+          and not any(markers(b, name, intent) for name, intent in intents.items()),
+          f"done={done} leases={lease},{newer} new={new}")
+    check(c, "together: exactly one message, one acknowledgement, one release and one new lease",
+          len(new["messages"]) == 1 and [r[0] for r in new["acknowledged"]] == [message_id]
+          and [r[0] for r in new["released"]] == [lease] and new["leases"] == {newer}, new)
+
+    b.arm.start(wait_for_readiness=True)
+    clients = [b.spawn("mail", "replay-queued", "--artifact", str(artifact), "--format", "json")
+               for _ in range(2)]
+    codes = []
+    for client in clients:
+        _, err = client.communicate(timeout=150)
+        codes.append((client.returncode, err[-200:]))
+    recorded = b.until(lambda: all("replayed" in markers(b, name, intent)
+                                   for name, intent in intents.items()))
+    after = effects(b)
+    check(c, "together: both replays of the send succeed", all(code == 0 for code, _ in codes), codes)
+    check(c, "together: doing it all again changed nothing", after == cut,
+          {what: (after[what] ^ cut[what]) for what in cut})
+    check(c, "together: the new session of the same agent keeps the path it took",
+          newer not in {row[0] for row in after["released"]})
+    check(c, "together: each is recorded once and none is queued any more",
+          bool(recorded) and all(markers(b, name, intent) == ["replayed"]
+                                 for name, intent in intents.items())
+          and waiting() == waiting_before,
+          (waiting_before, waiting(),
+           {name: markers(b, name, intent) for name, intent in intents.items()}))
 
 
 def phase_refused(b: Bench, c: list) -> None:
@@ -574,7 +683,7 @@ def signed(record: dict) -> dict:
 
 
 PHASES = {"hangup": phase_hangup, "send": phase_send, "ack": phase_ack,
-          "release": phase_release, "refused": phase_refused}
+          "release": phase_release, "together": phase_together, "refused": phase_refused}
 
 
 def main() -> int:

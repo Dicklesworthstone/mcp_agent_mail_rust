@@ -1116,13 +1116,26 @@ fn update_path_identity_digest(hasher: &mut Sha256, path: &Path) {
 }
 
 fn stable_direct_surface_index_root() -> PathBuf {
-    let owner = std::env::var("USER")
-        .or_else(|_| std::env::var("LOGNAME"))
-        .ok()
-        .map(|value| sanitize_search_index_owner(&value))
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| std::process::id().to_string());
+    let owner = search_index_owner(|name| std::env::var(name).ok());
     std::env::temp_dir().join(format!("mcp-agent-mail-search-index-{owner}"))
+}
+
+/// Whose index this is, by a name that the next call finds again: a new name
+/// means a full rebuild and one more directory left behind. Windows sets only
+/// `USERNAME`; containers and services often set none of these.
+fn search_index_owner(variable: impl Fn(&str) -> Option<String>) -> String {
+    ["USER", "LOGNAME", "USERNAME"]
+        .into_iter()
+        .filter_map(variable)
+        .map(|value| sanitize_search_index_owner(&value))
+        .find(|value| !value.is_empty())
+        .unwrap_or_else(|| {
+            #[cfg(unix)]
+            let unnamed = format!("uid-{}", rustix::process::geteuid().as_raw());
+            #[cfg(not(unix))]
+            let unnamed = std::process::id().to_string();
+            unnamed
+        })
 }
 
 fn sanitize_search_index_owner(value: &str) -> String {
@@ -7347,6 +7360,25 @@ mod tests {
             .expect("search index root name");
         assert!(name.starts_with("mcp-agent-mail-search-index-"));
         assert_ne!(name, "mcp-agent-mail-search-index");
+    }
+
+    #[test]
+    fn the_search_index_owner_does_not_change_from_one_call_to_the_next() {
+        for variable in ["USER", "LOGNAME", "USERNAME"] {
+            let owner =
+                search_index_owner(|name| (name == variable).then(|| "Ada Lovelace".to_string()));
+            assert_eq!(owner, "Ada_Lovelace", "{variable}");
+        }
+        let owner =
+            search_index_owner(|name| Some(if name == "LOGNAME" { "ada" } else { "" }.to_string()));
+        assert_eq!(owner, "ada", "an empty name is no name");
+
+        // A process id would be new in every call.
+        #[cfg(unix)]
+        assert_eq!(
+            search_index_owner(|_| None),
+            format!("uid-{}", rustix::process::geteuid().as_raw())
+        );
     }
 
     fn write_backfill_health_state(

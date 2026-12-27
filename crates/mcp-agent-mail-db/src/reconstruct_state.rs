@@ -133,7 +133,16 @@ fn record_cursor_ceiling(
             protected = ceiling.is_some_and(|ceiling| ceiling >= cursor);
             fs2::FileExt::unlock(&lock).map_err(error)?;
         }
-        Err(cause) if cursor_lock_contended(&cause) => {}
+        Err(cause) if cursor_lock_contended(&cause) => {
+            // Another poll renews the block. Its rename may not be durable yet,
+            // but its contents are: once this poll has synced the directory
+            // itself, whichever ceiling it read protects the cursor.
+            if headroom > 0 && read_ceiling(&directory)?.is_some_and(|ceiling| ceiling >= cursor) {
+                directory.sync().map_err(error)?;
+                directory.validate_file(CURSOR_LOCK, &lock).map_err(error)?;
+                return Ok(());
+            }
+        }
         Err(cause) => return Err(error(cause)),
     }
     loop {
@@ -1362,18 +1371,25 @@ mod tests {
         let end = 500 + POLLED_CURSOR_HEADROOM;
         assert_eq!(read_ceiling(&state).unwrap(), Some(end));
 
-        // Another poll at work: every cursor of the block is still served.
-        let other = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
-        fs2::FileExt::lock_shared(&other).unwrap();
-        for cursor in [1, 501, 500 + POLLED_CURSOR_HEADROOM / 2 + 1, end] {
-            record_polled_cursor(root.path(), cursor).unwrap();
-            assert_eq!(read_ceiling(&state).unwrap(), Some(end), "{cursor}");
+        // Another poll at work, reading or renewing: every cursor of the block
+        // is still served.
+        for renewing in [false, true] {
+            let other = state.open_file(CURSOR_LOCK, JournalFileMode::Lock).unwrap();
+            if renewing {
+                other.lock_exclusive().unwrap();
+            } else {
+                fs2::FileExt::lock_shared(&other).unwrap();
+            }
+            for cursor in [1, 501, 500 + POLLED_CURSOR_HEADROOM / 2 + 1, end] {
+                record_polled_cursor(root.path(), cursor)
+                    .unwrap_or_else(|error| panic!("{cursor}, renewing={renewing}: {error}"));
+                assert_eq!(read_ceiling(&state).unwrap(), Some(end), "{cursor}");
+            }
+            assert!(matches!(
+                record_polled_cursor(root.path(), end + 1),
+                Err(DbError::ResourceBusy(_))
+            ));
         }
-        assert!(matches!(
-            record_polled_cursor(root.path(), end + 1),
-            Err(DbError::ResourceBusy(_))
-        ));
-        drop(other);
 
         // Alone again: the first half changes nothing, the second renews.
         let half = 500 + POLLED_CURSOR_HEADROOM / 2;

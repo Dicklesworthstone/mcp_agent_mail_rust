@@ -31425,13 +31425,19 @@ fn doctor_open_canonical_source_for_diagnostic(
             };
             // Each branch's real cause is bounded separately so none of them
             // can crowd the others out of the operator-facing detail.
+            // Whether recovery is allowed is read from these clauses. The path stands in front of them
+            // once; repeated in each, a long one would push the cause itself past the bound.
+            let path = db_path.display().to_string();
+            let clause = |error: &str| {
+                truncate_doctor_open_source_clause(&error.replace(&path, "the database"))
+            };
             Err(DoctorCanonicalDiagnosticOpenFailure {
                 detail: format!(
                     "cannot open {} for canonical {operation}: guarded live snapshot failed: {}; staged family copy failed: {}; guarded offline canonical open failed: {}",
                     db_path.display(),
-                    truncate_doctor_open_source_clause(&live_error),
-                    truncate_doctor_open_source_clause(&staged_error),
-                    truncate_doctor_open_source_clause(&offline_authority_error)
+                    clause(&live_error),
+                    clause(&staged_error),
+                    clause(&offline_authority_error)
                 ),
                 offline_authority_error: Some(offline_authority_error),
                 source_unavailable: false,
@@ -54045,6 +54051,29 @@ http_headers = { Authorization = "Bearer secret" }
         assert!(matches!(&events, Err(InboxEventsReadError::Other(error))
                 if error.to_string().contains("Server overloaded")));
 
+        // The same for a poll that is refused only by the tool itself.
+        let refusal = json!({"error": {
+            "type": "RESOURCE_BUSY", "message": "delivery cursor publication is busy"
+        }});
+        let (events, requests) = with_test_server(
+            |_| {
+                vec![
+                    TestReply::Raw(200, json!({"jsonrpc": "2.0", "result": {}})),
+                    TestReply::Raw(
+                        200,
+                        json!({"jsonrpc": "2.0", "result": {
+                            "isError": true,
+                            "content": [{"type": "text", "text": refusal.to_string()}]
+                        }}),
+                    ),
+                ]
+            },
+            |config| inbox_events_test_read(&inbox_events_test_rpc(config), None, Some(4)),
+        );
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(&events, Err(InboxEventsReadError::Other(error))
+                if error.to_string().contains("RESOURCE_BUSY delivery cursor publication is busy")));
+
         let (marked, requests) = with_test_server(
             |_| busy(),
             |config| {
@@ -70807,9 +70836,18 @@ startup_timeout_sec = 42
     #[test]
     fn doctor_read_only_probe_still_fails_on_unopenable_file() {
         let dir = tempfile::tempdir().expect("tempdir");
+        for folder in ["box".to_string(), "long-mailbox-path".repeat(6)] {
+            let root = dir.path().join(folder);
+            std::fs::create_dir(&root).expect("mailbox folder");
+            assert_unopenable_file_still_reconstructs(&root);
+        }
+    }
+
+    #[cfg(unix)]
+    fn assert_unopenable_file_still_reconstructs(root: &Path) {
         let slug = "hot-wal-truncated";
-        seed_matching_archive_project(dir.path(), slug);
-        let db_path = dir.path().join("storage.sqlite3");
+        seed_matching_archive_project(root, slug);
+        let db_path = root.join("storage.sqlite3");
         let writer = seed_hot_franken_wal_family_with_live_owner(&db_path, slug);
         // Truncate the main file in place (same inode) to less than a SQLite
         // header while the family shape (ns sidecars, hot WAL) stays intact.
@@ -70821,7 +70859,7 @@ startup_timeout_sec = 42
             .expect("truncate main file");
 
         let db_url = format!("sqlite:///{}", db_path.display());
-        let strategy = doctor_database_fix_strategy_read_only(&db_url, dir.path())
+        let strategy = doctor_database_fix_strategy_read_only(&db_url, root)
             .expect("read-only doctor strategy");
         assert!(
             matches!(strategy, DoctorDatabaseFixStrategy::Reconstruct(_)),
@@ -70830,10 +70868,10 @@ startup_timeout_sec = 42
 
         // The open-probe layer reports the composite cause with every branch
         // readable instead of truncating it down to the first clause.
-        let archive_root = dir.path().join("projects");
+        let archive_root = root.join("projects");
         let probe = doctor_database_fix_strategy_read_only_probes(
             &db_url,
-            dir.path(),
+            root,
             true,
             &archive_root,
             false,
@@ -105683,7 +105721,7 @@ async fn fetch_pinned_inbox_events(
             )));
         }
         Err(error)
-    } else if response.get("error").is_some() {
+    } else if ServerResourceSession::is_tool_rejection(&response) {
         return Err(InboxEventsReadError::Other(
             session.tool_rejection(&response),
         ));

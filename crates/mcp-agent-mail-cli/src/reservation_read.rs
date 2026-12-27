@@ -253,7 +253,7 @@ impl ServerResourceSession {
         let response = self
             .call_tool_response(tool, arguments, timeout_seconds)
             .await?;
-        if response.get("error").is_some() {
+        if Self::is_tool_rejection(&response) {
             return Err(self.tool_rejection(&response));
         }
         Self::tool_payload(&response)
@@ -303,7 +303,32 @@ impl ServerResourceSession {
         Ok(response)
     }
 
+    /// A server refuses a tool call with a JSON-RPC error or with a result
+    /// marked `isError`.
+    pub(crate) fn is_tool_rejection(response: &Value) -> bool {
+        response.get("error").is_some() || matches!(Self::tool_error_payload(response), Ok(Some(_)))
+    }
+
     pub(crate) fn tool_rejection(&self, response: &Value) -> CliError {
+        let secrets = [
+            self.bearer.as_deref().unwrap_or(""),
+            self.server_url.as_str(),
+        ];
+        if let Ok(Some(refused)) = Self::tool_error_payload(response) {
+            let reason = ["type", "message"]
+                .iter()
+                .filter_map(|part| refused["error"][part].as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            return CliError::Other(if reason.is_empty() {
+                "server rejected tool read without a reason".to_string()
+            } else {
+                format!(
+                    "server rejected tool read: {}",
+                    resource_error_detail(&reason, &secrets)
+                )
+            });
+        }
         let error = &response["error"];
         let code = error.get("code").and_then(Value::as_i64).unwrap_or(-32603);
         let message = error
@@ -314,10 +339,6 @@ impl ServerResourceSession {
             .pointer("/data/error/type")
             .and_then(Value::as_str)
             .unwrap_or("");
-        let secrets = [
-            self.bearer.as_deref().unwrap_or(""),
-            self.server_url.as_str(),
-        ];
         CliError::Other(format!(
             "server rejected tool read (JSON-RPC error {code}): {} {}",
             resource_error_detail(reason, &secrets),
