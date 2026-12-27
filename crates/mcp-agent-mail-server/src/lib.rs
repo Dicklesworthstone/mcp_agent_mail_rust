@@ -13434,11 +13434,20 @@ impl HttpState {
         };
 
         let http_req = to_mcp_http_request(&req, &effective_path);
-        let json_rpc = match self.handler.parse_request(&http_req) {
+        let parsed = if has_raw_value_key(&http_req.body) {
+            Err((
+                fastmcp_transport::http::HttpStatus::BAD_REQUEST,
+                "JSON object key reserved by the server's JSON parser".to_string(),
+            ))
+        } else {
+            self.handler
+                .parse_request(&http_req)
+                .map_err(|err| (http_error_status(&err), err.to_string()))
+        };
+        let json_rpc = match parsed {
             Ok(req) => req,
-            Err(err) => {
-                let status = http_error_status(&err);
-                let resp = self.handler.error_response(status, &err.to_string());
+            Err((status, message)) => {
+                let resp = self.handler.error_response(status, &message);
                 return to_http1_response(
                     resp,
                     self.cors_origin(&req),
@@ -19706,6 +19715,39 @@ fn maybe_inject_localhost_authorization_for_base_passthrough(
         req.headers
             .push(("authorization".to_string(), format!("Bearer {token}")));
     }
+}
+
+/// Whether an object in `json` has the key under which `serde_json` 1.0.151 reads a
+/// string as further JSON, each time with a fresh nesting limit (RUSTSEC-2026-0650).
+///
+/// A few dozen such levels overflow the stack and end the process, so text from others
+/// that has this key must not be parsed into a `Value`. fastmcp 0.13 requires exactly
+/// that `serde_json`; the check can go once a fastmcp with 1.0.157 or later is in use.
+pub(crate) fn has_raw_value_key(json: &[u8]) -> bool {
+    const KEY: &str = "$serde_json::private::RawValue";
+    let mut rest = json;
+    while let Some(start) = rest.iter().position(|&byte| byte == b'"') {
+        rest = &rest[start..];
+        let mut end = 1;
+        loop {
+            match rest.get(end) {
+                Some(b'"') => break,
+                Some(b'\\') => end += 2,
+                Some(_) => end += 1,
+                None => return false,
+            }
+        }
+        let (string, after) = rest.split_at(end + 1);
+        rest = after;
+        // Quoted, and with at most six bytes for an escaped character.
+        if (KEY.len() + 2..=6 * KEY.len() + 2).contains(&string.len())
+            && after.trim_ascii_start().first() == Some(&b':')
+            && serde_json::from_slice::<String>(string).is_ok_and(|key| key == KEY)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn to_mcp_http_request(req: &Http1Request, path: &str) -> HttpRequest {
@@ -31927,6 +31969,28 @@ first body
             message.contains("body too large"),
             "unexpected oversized-body transport error message: {message}"
         );
+    }
+
+    #[test]
+    fn raw_value_key_is_found_in_every_spelling_and_only_as_a_key() {
+        for json in [
+            r#"{"$serde_json::private::RawValue":"1"}"#,
+            r#"{"a":[{"b":1,"$serde_json::private::RawValue" : "1"}]}"#,
+            r#"{"say \"hi\"":"\\","\u0024serde_json::private::Raw\u0056alue":"1"}"#,
+        ] {
+            assert!(has_raw_value_key(json.as_bytes()), "{json}");
+        }
+        for json in [
+            r#"{"body_md":"$serde_json::private::RawValue"}"#,
+            r#"{"body_md":"{\"$serde_json::private::RawValue\":\"1\"}"}"#,
+            r#"["$serde_json::private::RawValue"]"#,
+            r#"{"$serde_json::private::RawValues":"1"}"#,
+            r#"{"unfinished"#,
+            r#"{"unfinished\"#,
+            "",
+        ] {
+            assert!(!has_raw_value_key(json.as_bytes()), "{json}");
+        }
     }
 
     /// The example of RUSTSEC-2026-0650: every layer is a string that holds

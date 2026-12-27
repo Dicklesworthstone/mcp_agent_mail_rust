@@ -194,7 +194,12 @@ impl JsonTreeViewState {
         }
 
         self.body_hash = Some(body_hash);
-        self.parsed_value = serde_json::from_str::<serde_json::Value>(body.trim()).ok();
+        // The body is another agent's text: see `has_raw_value_key`.
+        self.parsed_value = if crate::has_raw_value_key(body.as_bytes()) {
+            None
+        } else {
+            serde_json::from_str::<serde_json::Value>(body.trim()).ok()
+        };
         self.expanded_paths.clear();
         self.cursor = 0;
         if self.parsed_value.is_some() {
@@ -1379,6 +1384,20 @@ Thanks!";
         let mut state = JsonTreeViewState::default();
         assert!(!state.sync_body("not-json"));
         assert!(state.selected_copy_payload().is_none());
+    }
+
+    #[test]
+    fn json_tree_leaves_a_body_nested_inside_raw_value_strings_as_text() {
+        let mut body = "1".to_string();
+        for _ in 0..80 {
+            let text = format!("{}{body}{}", "[".repeat(120), "]".repeat(120))
+                .replace('\\', "\\u005c")
+                .replace('"', "\\u0022");
+            body = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+        }
+        let mut state = JsonTreeViewState::default();
+        assert!(!state.sync_body(&body));
+        assert!(state.sync_body(r#"{"quoted":"$serde_json::private::RawValue"}"#));
     }
 
     #[test]
