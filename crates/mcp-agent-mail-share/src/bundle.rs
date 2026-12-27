@@ -929,20 +929,6 @@ pub fn package_directory_as_zip(source_dir: &Path, destination: &Path) -> ShareR
     }
     entries.sort();
 
-    let staging_parent = dest.parent().unwrap_or(&source);
-    let staging_dir = tempfile::Builder::new()
-        .prefix(".bundle-zip.")
-        .tempdir_in(staging_parent)?;
-    let staged_zip_name = dest
-        .file_name()
-        .unwrap_or_else(|| std::ffi::OsStr::new("bundle.zip"));
-    let staged_zip_path = staging_dir.path().join(staged_zip_name);
-
-    let file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&staged_zip_path)?;
-    let mut zip = zip::ZipWriter::new(file);
     let fixed_time = DateTime::from_date_and_time(1980, 1, 1, 0, 0, 0)
         .map_err(|e| ShareError::Io(std::io::Error::other(e.to_string())))?;
     let options = SimpleFileOptions::default()
@@ -950,37 +936,50 @@ pub fn package_directory_as_zip(source_dir: &Path, destination: &Path) -> ShareR
         .compression_level(Some(9))
         .last_modified_time(fixed_time);
 
-    for relative_path in &entries {
-        let full_path = source.join(relative_path);
-        let resolved = full_path.canonicalize().map_err(|e| {
-            ShareError::Io(std::io::Error::other(format!(
-                "Failed to canonicalize ZIP source path {}: {e}",
-                full_path.display()
-            )))
-        })?;
-        if !resolved.starts_with(&source) {
-            return Err(ShareError::Io(std::io::Error::other(format!(
-                "Refusing to include path outside ZIP source: {relative_path}"
-            ))));
+    crate::publish_new_file(&dest, |file| {
+        let mut zip = zip::ZipWriter::new(file);
+        for relative_path in &entries {
+            let full_path = source.join(relative_path);
+            let resolved = full_path.canonicalize().map_err(|e| {
+                std::io::Error::other(format!(
+                    "Failed to canonicalize ZIP source path {}: {e}",
+                    full_path.display()
+                ))
+            })?;
+            if !resolved.starts_with(&source) {
+                return Err(std::io::Error::other(format!(
+                    "Refusing to include path outside ZIP source: {relative_path}"
+                )));
+            }
+            if !resolved.is_file() {
+                return Err(std::io::Error::other(format!(
+                    "Refusing to include non-file ZIP entry: {relative_path}"
+                )));
+            }
+
+            let mode = file_mode(&resolved);
+            let file_options = options.unix_permissions(mode);
+
+            zip.start_file(relative_path.clone(), file_options)
+                .map_err(|e| std::io::Error::other(e.to_string()))?;
+            let mut f = std::fs::File::open(&resolved)?;
+            std::io::copy(&mut f, &mut zip)?;
         }
-        if !resolved.is_file() {
-            return Err(ShareError::Io(std::io::Error::other(format!(
-                "Refusing to include non-file ZIP entry: {relative_path}"
-            ))));
+
+        zip.finish()
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        Ok(())
+    })
+    .map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            std::io::Error::other(format!(
+                "Cannot overwrite existing archive {}",
+                dest.display()
+            ))
+        } else {
+            error
         }
-
-        let mode = file_mode(&resolved);
-        let file_options = options.unix_permissions(mode);
-
-        zip.start_file(relative_path.clone(), file_options)
-            .map_err(|e| ShareError::Io(std::io::Error::other(e.to_string())))?;
-        let mut f = std::fs::File::open(&resolved)?;
-        std::io::copy(&mut f, &mut zip)?;
-    }
-
-    zip.finish()
-        .map_err(|e| ShareError::Io(std::io::Error::other(e.to_string())))?;
-    std::fs::rename(&staged_zip_path, &dest)?;
+    })?;
     Ok(dest)
 }
 
@@ -1456,7 +1455,7 @@ fn write_output_bytes(output_dir: &Path, relative_path: &str, data: &[u8]) -> st
             destination.display()
         )));
     }
-    std::fs::write(destination, data)
+    crate::replace_file(&destination, |file| std::io::Write::write_all(file, data))
 }
 
 fn copy_file_into_output(
@@ -1479,7 +1478,11 @@ fn copy_file_into_output(
             destination.display()
         )));
     }
-    std::fs::copy(source, destination).map(|_| ())
+    crate::replace_file(&destination, |file| {
+        let mut source = std::fs::File::open(source)?;
+        std::io::copy(&mut source, file)?;
+        file.set_permissions(source.metadata()?.permissions())
+    })
 }
 
 fn hex_sha256(data: &[u8]) -> String {

@@ -141,7 +141,9 @@ pub fn sign_manifest(
 
         Ok(sig_meta)
     })();
-    result.map_err(|error| publication.retained_error(error))
+    let sig_meta = result.map_err(|error| publication.retained_error(error))?;
+    publication.discard_stage()?;
+    Ok(sig_meta)
 }
 
 /// Verify SRI hashes and Ed25519 signature for a bundle.
@@ -701,6 +703,7 @@ pub fn encrypt_with_age(input: &Path, recipients: &[String]) -> ShareResult<std:
         publication.publish()
     })();
     result.map_err(|error| publication.retained_error(error))?;
+    publication.discard_stage()?;
     Ok(output)
 }
 
@@ -768,7 +771,8 @@ pub fn decrypt_with_age(
 
         publication.publish()
     })();
-    result.map_err(|error| publication.retained_error(error))
+    result.map_err(|error| publication.retained_error(error))?;
+    publication.discard_stage()
 }
 
 fn decrypt_age_passphrase_to_staging(
@@ -1060,9 +1064,10 @@ fn absolute_crypto_output(path: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// All mutation stays under these retained directory/file handles. No destructor
-/// removes artifacts by pathname. A late parent substitution can leave a complete
-/// output in the original directory; it returns publication-unconfirmed and never
-/// touches the substitute directory or retries there.
+/// removes artifacts by pathname; only [`Self::discard_stage`] removes one, after
+/// a confirmed publication. A late parent substitution can leave a complete output
+/// in the original directory; it returns publication-unconfirmed and never touches
+/// the substitute directory or retries there.
 struct CryptoOutput {
     output: PathBuf,
     parent_path: PathBuf,
@@ -1182,6 +1187,48 @@ impl CryptoOutput {
             _ => std::io::ErrorKind::Other,
         };
         std::io::Error::new(kind, format!("{error}; crypto artifacts for {} retained under {} (under the original parent if it moved)", self.output.display(), self.stage_path.display())).into()
+    }
+
+    /// Remove the stage's own name for the output that was just published. After
+    /// a decryption that name is the complete plaintext, in a hidden directory
+    /// that would outlive the output a user deletes (br-uk8qn).
+    ///
+    /// Only `payload` goes, through the retained handle, and then its directory
+    /// if nothing else is in it. An overwritten signature stays for recovery, as
+    /// does everything after a refused or unconfirmed publication.
+    fn discard_stage(self) -> ShareResult<()> {
+        if self.expected.is_some() {
+            return Ok(());
+        }
+        let Self {
+            output,
+            parent,
+            stage,
+            stage_path,
+            file,
+            ..
+        } = self;
+        let removed = (|| -> std::io::Result<()> {
+            let name = stage_path
+                .file_name()
+                .ok_or_else(|| crypto_refusal("invalid staging name"))?;
+            // Windows does not remove what still has an open handle.
+            drop(file);
+            stage.remove_file("payload")?;
+            drop(stage);
+            parent.remove_dir(name)?;
+            #[cfg(unix)]
+            sync_crypto_directory(&parent)?;
+            Ok(())
+        })();
+        removed.map_err(|error| {
+            let message = format!(
+                "{} is complete, but its private copy under {} could not be removed ({error}); remove that directory yourself",
+                output.display(),
+                stage_path.display()
+            );
+            std::io::Error::new(error.kind(), message).into()
+        })
     }
 
     fn unconfirmed(&self) -> std::io::Error {
@@ -2573,6 +2620,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_finished_operation_leaves_no_second_copy_beside_its_output() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        let passphrase = "fixture passphrase";
+        let sealed = dir.path().join("note.age");
+        let opened = dir.path().join("note.txt");
+        std::fs::write(
+            &sealed,
+            passphrase_ciphertext(b"private note", passphrase, false),
+        )
+        .unwrap();
+        decrypt_with_age(&sealed, &opened, None, Some(passphrase)).unwrap();
+        assert_eq!(std::fs::read(&opened).unwrap(), b"private note");
+        assert_eq!(names(), ["note.age", "note.txt"]);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+            assert_eq!(std::fs::metadata(&opened).unwrap().nlink(), 1);
+        }
+
+        let manifest = dir.path().join("manifest.json");
+        let signature = dir.path().join("manifest.sig.json");
+        let key = dir.path().join("signing.key");
+        std::fs::write(&manifest, r#"{"test": true}"#).unwrap();
+        std::fs::write(&key, test_key_bytes()).unwrap();
+        sign_manifest(&manifest, &key, &signature, true).unwrap();
+        let after_signing = names();
+        assert_eq!(after_signing.len(), 5, "{after_signing:?}");
+        assert!(after_signing.iter().all(|name| !name.starts_with('.')));
+        // Replacing it keeps the earlier signature in a stage, as documented.
+        sign_manifest(&manifest, &key, &signature, true).unwrap();
+        assert_eq!(names().len(), 6);
     }
 
     #[test]
@@ -4338,12 +4427,17 @@ mod tests {
                 assert_publication_collision(result);
                 let after = winning_output.assert_unchanged(&fixture.output);
                 for (index, path, candidate) in &stages {
-                    candidate.assert_unchanged(path);
                     if *index == winner {
                         assert!(
                             candidate.identity == winning_output.identity,
                             "published object must be the complete winning stage"
                         );
+                        assert!(
+                            !path.parent().unwrap().exists(),
+                            "the winner keeps no second copy of its output"
+                        );
+                    } else {
+                        candidate.assert_unchanged(path);
                     }
                 }
                 let source_after = source_before.assert_unchanged(&fixture.input);

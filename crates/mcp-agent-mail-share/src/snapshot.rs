@@ -1438,8 +1438,8 @@ pub struct SnapshotOptions<'a> {
     pub purpose: SnapshotPurpose,
     /// Existing caller-owned directory outside snapshot staging and published
     /// payloads. Unique metadata-only children are retained with mode 0700 on
-    /// Unix. `None` uses the process temp root only if outside the snapshot
-    /// directory; its lifetime remains controlled by that root's owner.
+    /// Unix. `None` uses the directory that holds the snapshot directory; its
+    /// lifetime remains controlled by that directory's owner.
     /// Retirement uses same-filesystem rename and propagates cross-device
     /// errors; it never substitutes copy-and-delete.
     pub namespace_retention_root: Option<&'a Path>,

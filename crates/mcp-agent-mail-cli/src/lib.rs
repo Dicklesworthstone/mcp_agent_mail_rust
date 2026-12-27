@@ -7229,16 +7229,11 @@ fn run_share_static_export(args: &ShareStaticExportArgs) -> CliResult<()> {
     let scrub_preset = share::normalize_scrub_preset(&args.scrub_preset)?;
     // The site is rendered from this private copy, never from the mailbox, so
     // it can only show what the preset allows. A failure takes the copy with it.
-    let stage = tempfile::tempdir()?;
-    // GH#230: resolve macOS firmlinks in both paths before the
-    // symlink-refusing guards walk them.
-    let stage_path = canonicalize_existing_prefix(stage.path());
-    let snapshot_dir = stage_path.join("snapshot");
-    let engine_files = stage_path.join("engine-files");
-    std::fs::create_dir(&snapshot_dir)?;
-    std::fs::create_dir(&engine_files)?;
+    let stage = ShareSnapshotStage::create(&std::env::temp_dir())?;
     let config = static_export::ExportConfig {
-        snapshot: snapshot_dir.join("snapshot.sqlite3"),
+        snapshot: stage.snapshot.clone(),
+        // GH#230: as in the stage, macOS firmlinks are resolved before the
+        // symlink-refusing guards walk the path.
         output_dir: canonicalize_existing_prefix(&args.output),
         include_archive: args.include_archive,
         include_search_index: args.include_search_index,
@@ -7264,7 +7259,7 @@ fn run_share_static_export(args: &ShareStaticExportArgs) -> CliResult<()> {
             &args.projects,
             scrub_preset,
             share::SnapshotPurpose::Publish,
-            &engine_files,
+            &stage.engine_files,
             &mut |_| Ok(()),
         )?
     };
@@ -10666,11 +10661,12 @@ async fn mark_all_read_via_jsonrpc(
             }
             Err(error) => return Err(error),
         };
-        if response["jsonrpc"] != "2.0"
-            || response["id"] != probe["id"]
-            || response.get("error").is_some()
-            || !response["result"].is_object()
-        {
+        let answers_probe = response["jsonrpc"] == "2.0" && response["id"] == probe["id"];
+        // A server without a free slot refuses even the probe: pass its reason on.
+        if answers_probe && let Some(error) = parse_jsonrpc_error(&response) {
+            return Err(CliError::Other(format!("nothing was marked read: {error}")));
+        }
+        if !answers_probe || !response["result"].is_object() {
             return Err(CliError::Other(
                 "invalid MCP ping response before mark-all-read".into(),
             ));
@@ -17593,35 +17589,6 @@ impl CanonicalSnapshotSource {
             // the next fallback rebuild expire the cursor we just returned.
             CanonicalSnapshotSourceKind::ArchiveSnapshot => {
                 Err(delivery_cursor_state_unavailable())
-            }
-        }
-    }
-
-    fn create_share_snapshot_context(
-        &self,
-        snapshot_path: &Path,
-        project_filters: &[String],
-        scrub_preset: share::ScrubPreset,
-        purpose: share::SnapshotPurpose,
-    ) -> Result<share::SnapshotContext, share::ShareError> {
-        match self.kind {
-            CanonicalSnapshotSourceKind::LiveSqlite => share::create_snapshot_context(
-                &self.actual_path,
-                snapshot_path,
-                project_filters,
-                scrub_preset,
-                purpose,
-            ),
-            CanonicalSnapshotSourceKind::LiveSnapshot
-            | CanonicalSnapshotSourceKind::ArchiveSnapshot
-            | CanonicalSnapshotSourceKind::StagedFamilyCopy => {
-                share::create_private_canonical_snapshot_context(
-                    &self.actual_path,
-                    snapshot_path,
-                    project_filters,
-                    scrub_preset,
-                    purpose,
-                )
             }
         }
     }
@@ -24740,22 +24707,6 @@ fn stage_standalone_sqlite_main(
             "{operation}: companion state appeared beside staged destination {}; the staged family was preserved for inspection",
             destination.display()
         )));
-    }
-    Ok(())
-}
-
-fn remove_sqlite_artifact_file_if_exists(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-fn cleanup_sqlite_artifact_family(path: &Path) -> std::io::Result<()> {
-    remove_sqlite_artifact_file_if_exists(path)?;
-    for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES {
-        remove_sqlite_artifact_file_if_exists(&sqlite_sidecar_path(path, suffix))?;
     }
     Ok(())
 }
@@ -54070,6 +54021,52 @@ http_headers = { Authorization = "Bearer secret" }
         }
     }
 
+    /// A server whose slots are all taken refuses the route probe too. Both
+    /// commands must name that reason, send nothing else and try no other route.
+    #[test]
+    fn a_probe_refused_by_a_busy_server_keeps_the_servers_reason() {
+        use crate::reservation_read::tests::{TestReply, with_test_server};
+        use serde_json::json;
+
+        let busy = || {
+            vec![TestReply::Raw(
+                200,
+                json!({"jsonrpc": "2.0", "error": {
+                    "code": -32603,
+                    "message": "Server overloaded, too many concurrent requests (limit=128, method=ping)"
+                }}),
+            )]
+        };
+        let (events, requests) = with_test_server(
+            |_| busy(),
+            |config| inbox_events_test_read(&inbox_events_test_rpc(config), None, Some(4)),
+        );
+        assert_eq!(requests.len(), 1);
+        assert!(matches!(&events, Err(InboxEventsReadError::Other(error))
+                if error.to_string().contains("Server overloaded")));
+
+        let (marked, requests) = with_test_server(
+            |_| busy(),
+            |config| {
+                asupersync::runtime::RuntimeBuilder::current_thread()
+                    .build()
+                    .unwrap()
+                    .block_on(mark_all_read_via_jsonrpc(
+                        &inbox_events_test_rpc(config),
+                        None,
+                        2,
+                    ))
+            },
+        );
+        assert_eq!(requests.len(), 1);
+        assert!(
+            marked
+                .unwrap_err()
+                .to_string()
+                .contains("Server overloaded")
+        );
+    }
+
     /// GH#273 agreement test (the GH#269 lesson applied to the new verb): the
     /// daemon path and the direct-SQLite path must mark the same rows. Two
     /// projects are seeded with identical inboxes; the direct path runs
@@ -77288,24 +77285,6 @@ startup_timeout_sec = 42
     }
 
     #[test]
-    fn cleanup_sqlite_artifact_family_removes_main_file_and_sidecars() {
-        let tmp = tempfile::tempdir().unwrap();
-        let snapshot_path = tmp.path().join("_snapshot.sqlite3");
-        std::fs::write(&snapshot_path, b"snapshot").unwrap();
-        for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES {
-            std::fs::write(sqlite_sidecar_path(&snapshot_path, suffix), b"sidecar").unwrap();
-        }
-
-        cleanup_sqlite_artifact_family(&snapshot_path).expect("cleanup snapshot family");
-        cleanup_sqlite_artifact_family(&snapshot_path).expect("cleanup should be idempotent");
-
-        assert!(!snapshot_path.exists());
-        for suffix in SQLITE_RECOVERY_SIDECAR_SUFFIXES {
-            assert!(!sqlite_sidecar_path(&snapshot_path, suffix).exists());
-        }
-    }
-
-    #[test]
     fn doctor_backups_inventory_accepts_legacy_and_created_backup_names() {
         assert!(is_doctor_backup_inventory_file_name(OsStr::new(
             "pre_repair_20260101_120000.sqlite3"
@@ -95489,6 +95468,42 @@ fn validate_share_archive_options(zip_enabled: bool, age_recipients: &[String]) 
     Ok(())
 }
 
+/// The private snapshot a share is built from and, beside it, the database
+/// engine's own files for that snapshot. Those files mean nothing without it, so
+/// they go when the stage goes, and whoever keeps the stage after a failure
+/// keeps both. One directory also means one filesystem (br-kp1in.120).
+struct ShareSnapshotStage {
+    directory: tempfile::TempDir,
+    snapshot: PathBuf,
+    engine_files: PathBuf,
+}
+
+impl ShareSnapshotStage {
+    fn create(parent: &Path) -> CliResult<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".share-export-private.");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir_in(parent)?;
+        // GH#230: resolve macOS firmlinks before the symlink-refusing guards
+        // walk the path.
+        let root = canonicalize_existing_prefix(directory.path());
+        let snapshot_dir = root.join("snapshot");
+        let engine_files = root.join("engine-files");
+        std::fs::create_dir(&snapshot_dir)?;
+        std::fs::create_dir(&engine_files)?;
+        Ok(Self {
+            directory,
+            snapshot: snapshot_dir.join("_snapshot.sqlite3"),
+            engine_files,
+        })
+    }
+}
+
 fn validate_share_signing_options(
     signing_key: Option<&Path>,
     signing_public_out: Option<&Path>,
@@ -95536,7 +95551,9 @@ fn ensure_share_zip_target_absent(
     age_encryption_enabled: bool,
 ) -> CliResult<Option<PathBuf>> {
     let zip_path = zip_archive_path_for_dir(bundle_dir);
-    if zip_path.exists() {
+    // Whatever has the name occupies it, also a link that leads nowhere.
+    let occupied = |path: &Path| std::fs::symlink_metadata(path).is_ok();
+    if occupied(&zip_path) {
         return Err(CliError::Other(format!(
             "refusing to overwrite existing ZIP archive {}; remove it first or choose a different bundle path",
             zip_path.display()
@@ -95544,7 +95561,7 @@ fn ensure_share_zip_target_absent(
     }
     if age_encryption_enabled {
         let encrypted_path = age_archive_path_for_input(&zip_path);
-        if encrypted_path.exists() {
+        if occupied(&encrypted_path) {
             return Err(CliError::Other(format!(
                 "refusing to overwrite existing encrypted archive {}; remove it first or choose a different bundle path",
                 encrypted_path.display()
@@ -95581,7 +95598,17 @@ fn package_share_archive(
     share::package_directory_as_zip(bundle_dir, &staged_zip)?;
     let staged_age = share::encrypt_with_age(&staged_zip, age_recipients)?;
     let final_age = age_archive_path_for_input(zip_path);
-    std::fs::rename(&staged_age, &final_age)?;
+    // One step, and only onto a free name: an archive or link that appeared
+    // there meanwhile stays.
+    tempfile::TempPath::try_from_path(staged_age)?
+        .persist_noclobber(&final_age)
+        .map_err(|error| {
+            CliError::Other(format!(
+                "cannot publish encrypted archive {}: {}",
+                final_age.display(),
+                error.error
+            ))
+        })?;
     Ok(final_age)
 }
 
@@ -96204,13 +96231,14 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
     if params.dry_run {
         ftui_runtime::ftui_println!("Dry run - validating export in a temp directory.");
 
-        let tmp = tempfile::tempdir()?;
-        let snapshot_path = tmp.path().join("_snapshot.sqlite3");
-        let snap_ctx = source.create_share_snapshot_context(
-            &snapshot_path,
+        let stage = ShareSnapshotStage::create(&std::env::temp_dir())?;
+        let snap_ctx = source.create_share_snapshot_context_with_progress(
+            &stage.snapshot,
             &params.projects,
             params.scrub_preset,
             share::SnapshotPurpose::Publish,
+            &stage.engine_files,
+            &mut |_| Ok(()),
         )?;
 
         ftui_runtime::ftui_println!("\nSummary:");
@@ -96266,29 +96294,19 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
     let staging_parent = output_path.parent().ok_or_else(|| {
         CliError::Other("share export requires a bundle directory with a parent".to_string())
     })?;
-    // The finalizer renames private namespace files into its retention root.
-    // Keep both beside the bundle on one filesystem, even if TMPDIR is elsewhere.
-    let mut builder = tempfile::Builder::new();
-    builder.prefix(".share-export-private.");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        builder.permissions(std::fs::Permissions::from_mode(0o700));
-    }
-    let snapshot_stage = builder.tempdir_in(staging_parent)?;
-    let snapshot_path = snapshot_stage.path().join("_snapshot.sqlite3");
+    // Beside the bundle, so on its filesystem even if TMPDIR is elsewhere.
+    let stage = ShareSnapshotStage::create(staging_parent)?;
     let snap_ctx = match source.create_share_snapshot_context_with_progress(
-        &snapshot_path,
+        &stage.snapshot,
         &params.projects,
         params.scrub_preset,
         share::SnapshotPurpose::Publish,
-        staging_parent,
+        &stage.engine_files,
         &mut |_| Ok(()),
     ) {
         Ok(context) => context,
         Err(error) => {
-            let retained = snapshot_stage.keep();
+            let retained = stage.directory.keep();
             return Err(CliError::Other(format!(
                 "{error}; failed private share snapshot retained at {}",
                 retained.display()
@@ -96354,13 +96372,13 @@ fn run_share_export(params: ShareExportParams) -> CliResult<()> {
         )?;
         ftui_runtime::ftui_println!("  Algorithm: {}", sig.algorithm);
         if let Some(ref pub_out) = params.signing_public_out {
-            std::fs::write(pub_out, &sig.public_key)?;
+            share::write_public_key(pub_out, &sig.public_key)?;
             ftui_runtime::ftui_println!("  Public key written to: {}", pub_out.display());
         }
     }
 
     // 11. Clean up snapshot
-    snapshot_stage.close()?;
+    stage.directory.close()?;
 
     let zip_path = if params.zip {
         ensure_share_zip_target_absent(output, !params.age_recipients.is_empty())?
@@ -96426,8 +96444,8 @@ fn run_share_update(params: ShareUpdateParams) -> CliResult<()> {
         None
     };
 
-    let tmp = tempfile::tempdir()?;
-    let temp_bundle = tmp.path().join("bundle");
+    let stage = ShareSnapshotStage::create(&std::env::temp_dir())?;
+    let temp_bundle = stage.directory.path().join("bundle");
     std::fs::create_dir_all(&temp_bundle)?;
 
     // Build updated bundle assets into a temp directory.
@@ -96435,15 +96453,13 @@ fn run_share_update(params: ShareUpdateParams) -> CliResult<()> {
 
     // 1. Snapshot + scope + scrub + finalize
     ftui_runtime::ftui_println!("Creating snapshot...");
-    let snapshot_path = temp_bundle.join("_snapshot.sqlite3");
-    if snapshot_path.exists() {
-        std::fs::remove_file(&snapshot_path)?;
-    }
-    let snap_ctx = source.create_share_snapshot_context(
-        &snapshot_path,
+    let snap_ctx = source.create_share_snapshot_context_with_progress(
+        &stage.snapshot,
         &params.projects,
         params.scrub_preset,
         share::SnapshotPurpose::Publish,
+        &stage.engine_files,
+        &mut |_| Ok(()),
     )?;
 
     ftui_runtime::ftui_println!("  Projects: {} kept", snap_ctx.scope.projects.len());
@@ -96495,7 +96511,6 @@ fn run_share_update(params: ShareUpdateParams) -> CliResult<()> {
         );
     }
 
-    let mut signature_metadata = None;
     if let Some(ref key_path) = params.signing_key {
         ftui_runtime::ftui_println!("Signing manifest...");
         let sig = share::sign_manifest(
@@ -96505,11 +96520,12 @@ fn run_share_update(params: ShareUpdateParams) -> CliResult<()> {
             false,
         )?;
         ftui_runtime::ftui_println!("  Algorithm: {}", sig.algorithm);
-        signature_metadata = Some(sig);
+        // Before the bundle is touched: a refusal here leaves it as it was.
+        if let Some(ref pub_out) = params.signing_public_out {
+            share::write_public_key(pub_out, &sig.public_key)?;
+            ftui_runtime::ftui_println!("  Public key written to: {}", pub_out.display());
+        }
     }
-
-    // 10. Clean up snapshot
-    let _ = cleanup_sqlite_artifact_family(&snapshot_path);
 
     ftui_runtime::ftui_println!(
         "Synchronizing updated bundle into: {}",
@@ -96518,17 +96534,16 @@ fn run_share_update(params: ShareUpdateParams) -> CliResult<()> {
 
     share_update_publish_generated_outputs(&temp_bundle, &params.bundle)?;
 
-    if let Some(ref sig) = signature_metadata
-        && let Some(ref pub_out) = params.signing_public_out
-    {
-        std::fs::write(pub_out, &sig.public_key)?;
-        ftui_runtime::ftui_println!("  Public key written to: {}", pub_out.display());
-    } else if existing_signature {
+    if existing_signature && params.signing_key.is_none() {
         share_update_remove_file_if_exists(&params.bundle.join("manifest.sig.json"))?;
         ftui_runtime::ftui_eprintln!(
             "warning: removed stale manifest signature; re-run with --signing-key to generate a fresh signature."
         );
     }
+
+    // The private copy can hold what the bundle does not show, so a stage that
+    // cannot be removed is reported.
+    stage.directory.close()?;
 
     // Package ZIP (optional; encrypted, only the `.age` archive is left).
     if params.zip {
@@ -105601,11 +105616,14 @@ async fn fetch_inbox_events_via_jsonrpc_with_fallback(
                 });
             }
         };
-        if payload["jsonrpc"] != "2.0"
-            || payload["id"] != probe["id"]
-            || payload.get("error").is_some()
-            || !payload["result"].is_object()
-        {
+        let answers_probe = payload["jsonrpc"] == "2.0" && payload["id"] == probe["id"];
+        // A server without a free slot refuses even the probe: pass its reason on.
+        if answers_probe && payload.get("error").is_some() {
+            return Err(InboxEventsReadError::Other(
+                session.tool_rejection(&payload),
+            ));
+        }
+        if !answers_probe || !payload["result"].is_object() {
             return Err(InboxEventsReadError::Other(CliError::Other(
                 "invalid MCP ping response before inbox-events; no cursor accepted".into(),
             )));
@@ -112398,15 +112416,18 @@ fn run_share_export_removes_snapshot_when_signing_fails() {
     );
 
     assert!(result.is_err(), "missing signing key should fail export");
-    assert!(
-        std::fs::read_dir(temp.path())
-            .expect("list export staging parent")
-            .all(|entry| !entry
-                .expect("read staging entry")
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".share-export-private.")),
-        "successful snapshot handoff should clean up the private stage after a signing failure"
+    let hidden = std::fs::read_dir(temp.path())
+        .expect("list export staging parent")
+        .map(|entry| {
+            let name = entry.expect("read staging entry").file_name();
+            name.to_string_lossy().into_owned()
+        })
+        .filter(|name| name.starts_with('.'))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        hidden,
+        Vec::<String>::new(),
+        "neither the private stage nor the engine's files stay beside the bundle"
     );
     assert!(
         !output.join("_snapshot.sqlite3").exists(),
@@ -113013,6 +113034,112 @@ fn run_share_update_uses_archive_snapshot_when_live_db_is_missing() {
     assert_eq!(
         max_id, 1,
         "updated bundle should preserve archive message ids"
+    );
+}
+
+#[test]
+fn run_share_update_keeps_the_signature_it_makes_and_the_pinned_public_key() {
+    let _lock = SHARE_EXPORT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|err| err.into_inner());
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let source_db = temp.path().join("share-update-source.sqlite3");
+    let storage_root = temp.path().join("storage");
+    let bundle = temp.path().join("bundle");
+    let first_key = temp.path().join("first.key");
+    let second_key = temp.path().join("second.key");
+    let public_key = temp.path().join("signing.pub");
+    std::fs::create_dir_all(&storage_root).expect("create storage root");
+    std::fs::create_dir_all(&bundle).expect("create bundle dir");
+    std::fs::write(bundle.join("manifest.json"), b"{\"old\":true}\n").expect("seed manifest");
+    std::fs::write(bundle.join("manifest.sig.json"), b"{\"stale\":true}\n")
+        .expect("seed earlier signature");
+    std::fs::write(&first_key, [7_u8; 32]).expect("first synthetic key");
+    std::fs::write(&second_key, [9_u8; 32]).expect("second synthetic key");
+    seed_share_export_source_db(&source_db);
+
+    let database_url = format!("sqlite:///{}", source_db.display());
+    let storage_root_text = storage_root.to_string_lossy().to_string();
+    let update = |signing_key: &Path, signing_public_out: Option<&Path>| {
+        mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[
+                ("DATABASE_URL", database_url.as_str()),
+                ("STORAGE_ROOT", storage_root_text.as_str()),
+            ],
+            || {
+                run_share_update(ShareUpdateParams {
+                    bundle: bundle.clone(),
+                    projects: vec![],
+                    inline_threshold: share::INLINE_ATTACHMENT_THRESHOLD,
+                    detach_threshold: share::DETACH_ATTACHMENT_THRESHOLD,
+                    scrub_preset: share::ScrubPreset::Standard,
+                    chunk_threshold: share::DEFAULT_CHUNK_THRESHOLD,
+                    chunk_size: share::DEFAULT_CHUNK_SIZE,
+                    zip: false,
+                    signing_key: Some(signing_key.to_path_buf()),
+                    signing_public_out: signing_public_out.map(Path::to_path_buf),
+                    age_recipients: vec![],
+                })
+            },
+        )
+    };
+    let verified = |pinned: Option<&str>| {
+        share::verify_bundle_crypto(&bundle, pinned)
+            .expect("verify bundle")
+            .signature_verified
+    };
+
+    // Without --signing-public-out the fresh signature used to be removed as
+    // stale (br-csziu).
+    update(&first_key, None).expect("signed update");
+    assert!(bundle.join("manifest.sig.json").is_file());
+    assert!(verified(None));
+
+    update(&first_key, Some(&public_key)).expect("signed update that writes the key");
+    let pinned = std::fs::read_to_string(&public_key).expect("public key");
+    assert!(verified(Some(&pinned)));
+    update(&first_key, Some(&public_key)).expect("the same key again");
+
+    // Another key neither replaces the pinned one nor touches the bundle.
+    let signature = std::fs::read(bundle.join("manifest.sig.json")).expect("signature");
+    let error = update(&second_key, Some(&public_key)).expect_err("another signing key");
+    assert!(error.to_string().contains("signing.pub"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(&public_key).expect("public key"),
+        pinned
+    );
+    assert_eq!(
+        std::fs::read(bundle.join("manifest.sig.json")).expect("signature"),
+        signature
+    );
+    assert!(verified(Some(&pinned)));
+}
+
+#[cfg(unix)]
+#[test]
+fn ensure_share_zip_target_absent_rejects_a_link_that_leads_nowhere() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let bundle = temp.path().join("bundle");
+    std::fs::create_dir_all(&bundle).expect("create bundle dir");
+    let zip_path = zip_archive_path_for_dir(&bundle);
+    let encrypted = age_archive_path_for_input(&zip_path);
+    std::os::unix::fs::symlink(temp.path().join("nowhere"), &encrypted).expect("dangling link");
+
+    assert!(ensure_share_zip_target_absent(&bundle, false).is_ok());
+    let error =
+        ensure_share_zip_target_absent(&bundle, true).expect_err("the encrypted name is taken");
+    assert!(
+        error
+            .to_string()
+            .contains("refusing to overwrite existing encrypted archive")
+    );
+    std::os::unix::fs::symlink(temp.path().join("nowhere"), &zip_path).expect("dangling link");
+    let error = ensure_share_zip_target_absent(&bundle, false).expect_err("the ZIP name is taken");
+    assert!(
+        error
+            .to_string()
+            .contains("refusing to overwrite existing ZIP archive")
     );
 }
 

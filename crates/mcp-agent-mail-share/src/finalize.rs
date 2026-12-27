@@ -672,9 +672,10 @@ fn create_performance_indexes_with_conn(conn: &Conn) -> Result<Vec<String>, Shar
 /// page size, then applies the final journal mode and statistics pragmas.
 /// The caller must exclusively own the closed private snapshot; this is never
 /// an entry point for a live mailbox or a database with other owning handles.
-/// Namespace metadata is retained outside the snapshot directory under the
-/// process temp root. An unsafe/default destination or cross-device rename
-/// fails explicitly; snapshot options can supply a suitable retention root.
+/// Namespace metadata is retained in a private directory beside the snapshot
+/// directory, so on the same filesystem unless the snapshot directory is itself
+/// a mount point. Snapshot options can name another retention root; a root on
+/// another filesystem fails explicitly.
 pub fn finalize_snapshot_for_export(snapshot_path: &Path) -> Result<(), ShareError> {
     finalize_snapshot_with_progress(snapshot_path, &mut |_| Ok(()))
 }
@@ -1107,18 +1108,22 @@ fn quarantine_private_snapshot_namespace(
         ))
     })?;
     let snapshot_directory = std::fs::canonicalize(parent)?;
-    let default_root = std::env::temp_dir();
-    let retention_root = std::fs::canonicalize(namespace_retention_root.unwrap_or(&default_root))?;
-    if retention_root.starts_with(&snapshot_directory) {
+    // Never the process temp root: it may be on another filesystem than a
+    // snapshot staged beside its bundle (br-kp1in.120).
+    let retention_root = namespace_retention_root
+        .or_else(|| snapshot_directory.parent())
+        .map(std::fs::canonicalize)
+        .transpose()?
+        .filter(|root| !root.starts_with(&snapshot_directory));
+    let Some(retention_root) = retention_root else {
         return Err(ShareError::Validation {
             message: "private snapshot namespace retention must be outside the snapshot directory; supply an explicit retention root"
                 .to_string(),
         });
-    }
+    };
     // Retain only engine metadata, outside the snapshot/bundle directory.
-    // Explicit callers own this root's lifetime. The default temp root is
-    // accepted only outside the snapshot directory, never as an inner keep
-    // that disappears when the caller disposes the outer snapshot stage.
+    // Explicit callers own this root's lifetime. The default is never an inner
+    // keep that disappears when the caller disposes the snapshot directory.
     let mut builder = tempfile::Builder::new();
     builder.prefix(".snapshot-namespace.");
     #[cfg(unix)]
@@ -1794,6 +1799,44 @@ mod tests {
             assert_eq!(
                 std::fs::metadata(retained).unwrap().permissions().mode() & 0o777,
                 0o700
+            );
+        }
+    }
+
+    #[test]
+    fn namespace_quarantine_stays_on_the_snapshot_filesystem_by_default() {
+        let mut roots = vec![tempfile::tempdir().unwrap()];
+        // The case that failed with "Invalid cross-device link": a snapshot that
+        // is not on the filesystem of the process temp root.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt as _;
+
+            let shared_memory = Path::new("/dev/shm");
+            if let (Ok(there), Ok(here)) = (
+                std::fs::metadata(shared_memory),
+                std::fs::metadata(std::env::temp_dir()),
+            ) && there.dev() != here.dev()
+                && let Ok(root) = tempfile::tempdir_in(shared_memory)
+            {
+                roots.push(root);
+            }
+        }
+        for root in roots {
+            let stage = root.path().join("stage");
+            std::fs::create_dir(&stage).unwrap();
+            let db = create_test_db(&stage);
+            finalize_snapshot_for_export(&db).expect("no retention root was named");
+            let beside = std::fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .filter(|name| name.starts_with(".snapshot-namespace."))
+                .count();
+            assert_eq!(
+                beside,
+                1,
+                "kept beside the snapshot directory, under {}",
+                root.path().display()
             );
         }
     }

@@ -364,8 +364,14 @@ def encrypt_passphrase(age, source, destination, secret, armored=False):
     require(status == 0, "real age passphrase encryption failed; terminal output suppressed")
 
 
+def decrypt_stages(directory):
+    return sorted(entry.name for entry in directory.iterdir()
+                  if entry.name.startswith(".age-decrypt."))
+
+
 def perform_case(name, encrypted, destination, identity=None, secret=None,
                  expect_success=True, default_output=False, terminal_input=False):
+    stages_before = decrypt_stages(destination.parent)
     identity_before = identity.read_bytes() if identity is not None else None
     before = {"original": witness(original), "ciphertext": witness(encrypted),
               "destination": witness(destination)}
@@ -397,6 +403,8 @@ def perform_case(name, encrypted, destination, identity=None, secret=None,
                 name + ": plaintext bytes differ")
         require(after["destination"]["mode"] == 0o600,
                 name + ": plaintext is not private (0600)")
+        require(decrypt_stages(destination.parent) == stages_before,
+                name + ": a second copy of the plaintext was left behind")
     else:
         require(status == 1, name + ": expected decryption refusal (exit 1)")
         require(before["destination"] == after["destination"],
@@ -505,6 +513,8 @@ def perform_publication_case(name, wrapper_dir):
             require(second_status == 1, "second concurrent publisher did not refuse")
             require(witness(destination) == first_winner,
                     "losing concurrent publisher changed the winner's bytes or inode")
+            require(len(decrypt_stages(parent)) == 1,
+                    "only the losing publisher may keep its private stage")
         elif name == "race-parent":
             retained_output = witness(retained_destination)
             case["retained_parent_output"] = retained_output
@@ -1551,6 +1561,57 @@ e2e_save_artifact "case_13_verify_signed.txt" "${VERIFY_SIGN_OUT}"
 
 e2e_assert_exit_code "verify signed bundle exits 0" "0" "${VERIFY_SIGN_RC}"
 e2e_assert_contains "signature valid true" "${VERIFY_SIGN_OUT}" "true"
+
+# Neither the signing stage nor the engine's snapshot files may stay (br-kp1in.120).
+share_leftovers() {
+    find "${WORK}" \( -name '.age-*' -o -name '.am-share*' -o -name '.share-*' \
+        -o -name '.snapshot-namespace.*' \) -print | sort
+}
+e2e_assert_eq "exports, updates and signing leave no hidden files" "" "$(share_leftovers)"
+
+# An update with the key keeps the signature it makes (br-csziu).
+set +e
+RESIGN_OUT="$(am_env "${AM_BIN}" share update "${BUNDLE_SIGNED}" --scrub-preset archive --signing-key "${SIGNING_KEY}" 2>&1)"
+RESIGN_RC=$?
+set -e
+e2e_save_artifact "case_13_signed_update.txt" "${RESIGN_OUT}"
+e2e_assert_exit_code "signed update exits 0" "0" "${RESIGN_RC}"
+e2e_assert_file_exists "signed update keeps its signature" "${BUNDLE_SIGNED}/manifest.sig.json"
+set +e
+VERIFY_RESIGN_OUT="$(am_env "${AM_BIN}" share verify "${BUNDLE_SIGNED}" --public-key "${PUB_KEY}" 2>&1)"
+VERIFY_RESIGN_RC=$?
+set -e
+e2e_save_artifact "case_13_verify_signed_update.txt" "${VERIFY_RESIGN_OUT}"
+e2e_assert_exit_code "updated bundle verifies with the pinned key" "0" "${VERIFY_RESIGN_RC}"
+
+# Another signing key must not take the place of the pinned public key.
+OTHER_KEY="${WORK}/ed25519_other_key.bin"
+python3 -c "import os; open('${OTHER_KEY}', 'wb').write(os.urandom(32))"
+SIGNATURE_SHA="$(e2e_sha256 "${BUNDLE_SIGNED}/manifest.sig.json")"
+set +e
+OTHER_OUT="$(am_env "${AM_BIN}" share update "${BUNDLE_SIGNED}" --scrub-preset archive --signing-key "${OTHER_KEY}" --signing-public-out "${PUBLIC_KEY_OUT}" 2>&1)"
+OTHER_RC=$?
+set -e
+e2e_save_artifact "case_13_other_key.txt" "${OTHER_OUT}"
+e2e_assert_exit_code "another key for the same public key file is refused" "1" "${OTHER_RC}"
+e2e_assert_eq "pinned public key unchanged" "${PUB_KEY}" "$(cat "${PUBLIC_KEY_OUT}")"
+e2e_assert_eq "bundle signature unchanged" "${SIGNATURE_SHA}" "$(e2e_sha256 "${BUNDLE_SIGNED}/manifest.sig.json")"
+
+# A link at the public key's or the archive's name is refused, not followed.
+printf 'keep me' > "${WORK}/link_sentinel"
+ln -s "${WORK}/link_sentinel" "${WORK}/linked_pub.txt"
+ln -s "${WORK}/link_sentinel" "${WORK}/bundle_linked.zip"
+set +e
+LINKED_KEY_OUT="$(am_env "${AM_BIN}" share update "${BUNDLE_SIGNED}" --scrub-preset archive --signing-key "${SIGNING_KEY}" --signing-public-out "${WORK}/linked_pub.txt" 2>&1)"
+LINKED_KEY_RC=$?
+LINKED_ZIP_OUT="$(am_env "${AM_BIN}" share export -o "${WORK}/bundle_linked" --zip 2>&1)"
+LINKED_ZIP_RC=$?
+set -e
+e2e_save_artifact "case_13_linked_outputs.txt" "${LINKED_KEY_OUT}"$'\n'"${LINKED_ZIP_OUT}"
+e2e_assert_exit_code "linked public key file is refused" "1" "${LINKED_KEY_RC}"
+e2e_assert_exit_code "linked ZIP name is refused" "1" "${LINKED_ZIP_RC}"
+e2e_assert_eq "link target unchanged" "keep me" "$(cat "${WORK}/link_sentinel")"
+e2e_assert_eq "refusals leave no hidden files" "" "$(share_leftovers)"
 
 # ---------------------------------------------------------------------------
 # Case 14: Verify fails on tampered manifest with valid signature

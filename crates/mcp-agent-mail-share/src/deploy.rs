@@ -2511,10 +2511,18 @@ pub(crate) fn bundle_path_relative_to_repo(
 }
 
 fn write_text_file_if_absent_or_identical(path: &Path, content: &str) -> ShareResult<()> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent() {
         ensure_real_directory(parent)?;
         validate_real_directory_if_present(parent)?;
     }
+    let occupied = || ShareError::Validation {
+        message: format!(
+            "refusing to overwrite existing file {}; move it aside or reconcile it manually first",
+            path.display()
+        ),
+    };
     match std::fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() {
@@ -2537,21 +2545,23 @@ fn write_text_file_if_absent_or_identical(path: &Path, content: &str) -> ShareRe
             if existing == content {
                 return Ok(());
             }
-            return Err(ShareError::Validation {
-                message: format!(
-                    "refusing to overwrite existing file {}; move it aside or reconcile it manually first",
-                    path.display()
-                ),
-            });
+            return Err(occupied());
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(ShareError::Io(err)),
     }
-    write_text_file(path, content)?;
-    Ok(())
+    crate::publish_new_file(path, |file| file.write_all(content.as_bytes())).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            occupied()
+        } else {
+            ShareError::Io(error)
+        }
+    })
 }
 
 fn write_text_file(path: &Path, content: &str) -> ShareResult<()> {
+    use std::io::Write as _;
+
     if let Some(parent) = path.parent() {
         ensure_real_directory(parent)?;
     }
@@ -2563,7 +2573,13 @@ fn write_text_file(path: &Path, content: &str) -> ShareResult<()> {
             ),
         });
     }
-    std::fs::write(path, content).map_err(ShareError::Io)
+    crate::replace_file(path, |file| {
+        if let Ok(existing) = std::fs::symlink_metadata(path) {
+            file.set_permissions(existing.permissions())?;
+        }
+        file.write_all(content.as_bytes())
+    })
+    .map_err(ShareError::Io)
 }
 
 fn read_text_file_if_regular(path: &Path) -> ShareResult<Option<String>> {
@@ -2818,8 +2834,8 @@ pub fn write_deploy_tooling(repo_root: &Path, bundle_dir: &Path) -> ShareResult<
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755))
-            .map_err(ShareError::Io)?;
+        mcp_agent_mail_core::disk::open_regular_file_for_permission_change_no_follow(&script_path)?
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
     }
     written.push("scripts/validate_deploy.sh".to_string());
 

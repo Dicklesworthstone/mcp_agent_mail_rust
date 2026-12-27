@@ -305,6 +305,89 @@ pub(crate) fn is_real_dir(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
 }
 
+/// A finished file beside `destination`, waiting to take its name.
+fn staged_beside(
+    destination: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    let parent = destination
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".am-share.");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        // What `std::fs::write` asks for; the umask still applies.
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    let mut staged = builder.tempfile_in(parent)?;
+    write(staged.as_file_mut())?;
+    Ok(staged)
+}
+
+/// Create `destination` complete or not at all.
+///
+/// The file system decides in one step whether the name is free, so a file or
+/// link that appears there meanwhile is neither replaced nor followed; the
+/// result is then `AlreadyExists` (br-kp1in.120).
+pub(crate) fn publish_new_file(
+    destination: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let staged = staged_beside(destination, write)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(destination)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Replace `destination` in one step. A link that appears there meanwhile is
+/// itself replaced; what it points to is never written (br-kp1in.120).
+pub(crate) fn replace_file(
+    destination: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    staged_beside(destination, write)?
+        .persist(destination)
+        .map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Write a bundle's public key to a file of its own.
+///
+/// The same key may be written there again. Anything else at `path` stays as it
+/// is: whoever pinned that key must not find another one in its place.
+///
+/// # Errors
+///
+/// Refuses a link, a non-file, and a file that holds something else.
+pub fn write_public_key(path: &Path, public_key: &str) -> ShareResult<()> {
+    use std::io::{Read as _, Write as _};
+
+    match publish_new_file(path, |file| file.write_all(public_key.as_bytes())) {
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        published => return published.map_err(ShareError::Io),
+    }
+    let mut existing = Vec::new();
+    mcp_agent_mail_core::disk::open_regular_file_no_follow(path)?
+        .take(4096)
+        .read_to_end(&mut existing)?;
+    if existing.trim_ascii() == public_key.as_bytes() {
+        return Ok(());
+    }
+    Err(ShareError::Validation {
+        message: format!(
+            "{} already exists and does not hold this signing key's public key; \
+             choose another file or move it aside",
+            path.display()
+        ),
+    })
+}
+
 pub(crate) fn load_bundle_manifest_json(bundle_dir: &Path) -> ShareResult<Value> {
     if !is_real_dir(bundle_dir) {
         return Err(ShareError::BundleNotFound {
@@ -1181,6 +1264,126 @@ mod tests {
             .expect_err("invalid chunk config json should fail validation");
         assert!(matches!(err, ShareError::Validation { .. }));
         assert!(err.to_string().contains("mailbox.sqlite3.config.json"));
+    }
+
+    #[test]
+    fn a_published_file_never_replaces_or_follows_what_appeared_meanwhile() {
+        use std::io::Write as _;
+
+        let dir = tempdir().expect("tempdir");
+        let entries = || {
+            std::fs::read_dir(dir.path())
+                .expect("list directory")
+                .count()
+        };
+        let output = dir.path().join("bundle.zip");
+        publish_new_file(&output, |file| file.write_all(b"first")).expect("free name");
+        assert_eq!(std::fs::read(&output).expect("published"), b"first");
+        assert_eq!(entries(), 1, "nothing is left beside the output");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            let ordinary = tempdir().expect("tempdir");
+            std::fs::write(ordinary.path().join("file"), b"x").expect("ordinary file");
+            let mode = |path: &Path| {
+                std::fs::metadata(path)
+                    .expect("metadata")
+                    .permissions()
+                    .mode()
+            };
+            assert_eq!(mode(&output), mode(&ordinary.path().join("file")));
+        }
+
+        // The name was free when writing began and is taken when it ends.
+        let raced = dir.path().join("raced.zip");
+        let error = publish_new_file(&raced, |file| {
+            std::fs::write(&raced, b"theirs")?;
+            file.write_all(b"ours")
+        })
+        .expect_err("another writer's file must survive");
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&raced).expect("theirs"), b"theirs");
+        assert_eq!(entries(), 2);
+
+        // A failed writer publishes nothing and leaves nothing.
+        let failed = dir.path().join("failed.zip");
+        publish_new_file(&failed, |file| {
+            file.write_all(b"half")?;
+            Err(std::io::Error::other("disk full"))
+        })
+        .expect_err("writer failed");
+        assert_eq!(entries(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_planted_at_an_output_is_never_written_through() {
+        use std::io::Write as _;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().expect("tempdir");
+        let sentinel = dir.path().join("sentinel");
+        std::fs::write(&sentinel, b"keep me").expect("sentinel");
+        for (name, target) in [("to-file", "sentinel"), ("dangling", "nowhere")] {
+            let output = dir.path().join(name);
+            let error = publish_new_file(&output, |file| {
+                symlink(target, &output)?;
+                file.write_all(b"ours")
+            })
+            .expect_err("a planted link occupies the name");
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(
+                std::fs::read_link(&output).expect("link kept"),
+                Path::new(target)
+            );
+
+            let replaced = dir.path().join(format!("{name}-replaced"));
+            replace_file(&replaced, |file| {
+                symlink(target, &replaced)?;
+                file.write_all(b"ours")
+            })
+            .expect("the link itself is replaced");
+            assert!(is_real_file(&replaced));
+            assert_eq!(std::fs::read(&replaced).expect("replacement"), b"ours");
+        }
+        assert_eq!(std::fs::read(&sentinel).expect("sentinel"), b"keep me");
+        assert!(!dir.path().join("nowhere").exists());
+    }
+
+    #[test]
+    fn a_public_key_file_keeps_the_key_it_holds() {
+        let dir = tempdir().expect("tempdir");
+        let path = dir.path().join("signing.pub");
+        write_public_key(&path, "first-key").expect("new file");
+        write_public_key(&path, "first-key").expect("the same key again");
+        assert_eq!(std::fs::read(&path).expect("key"), b"first-key");
+        std::fs::write(&path, b"first-key\n").expect("edited by hand");
+        write_public_key(&path, "first-key").expect("a trailing newline is the same key");
+
+        let error = write_public_key(&path, "second-key").expect_err("another key");
+        assert!(error.to_string().contains("signing.pub"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("key"), b"first-key\n");
+
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target");
+            std::fs::write(&target, b"first-key").expect("target");
+            let link = dir.path().join("link.pub");
+            std::os::unix::fs::symlink(&target, &link).expect("link");
+            write_public_key(&link, "first-key").expect_err("a link is refused");
+            write_public_key(&link, "second-key").expect_err("a link is refused");
+            assert_eq!(std::fs::read(&target).expect("target"), b"first-key");
+        }
+        let names = std::fs::read_dir(dir.path())
+            .expect("list directory")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        assert!(
+            names
+                .iter()
+                .all(|name| !name.to_string_lossy().starts_with('.'))
+        );
     }
 
     #[test]

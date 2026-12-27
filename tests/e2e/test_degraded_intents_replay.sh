@@ -28,7 +28,9 @@
 # failure that fails the verb closed without dragging in repair/reconstruct.
 #
 # SCOPED OUT (honest SKIPs):
-#   * Abandoning an ack intent whose message is gone is covered in-process only:
+#   * An ack intent whose message is gone: queued_work_once.py shows that the
+#     server's worker keeps it. The next foreground acknowledgement abandons it
+#     (br-amqm5), covered in-process only:
 #       mcp-agent-mail-tools  messaging::tests::replay_abandons_ack_intent_for_missing_message
 #   * `am doctor repair`/`reconstruct` are NOT invoked: under a live owner they
 #     broadcast a process-group signal that destabilises a non-interactive

@@ -4341,8 +4341,9 @@ fn build_recovery_status_for_robot() -> Option<RecoveryStatus> {
 ///
 /// Aggregates the three durable-intent surfaces: queued acknowledgements and
 /// reservation releases (auto-replayed on the next successful call) and queued
-/// UNSENT messages (replayed via an explicit command). Best-effort: any
-/// unreadable surface is skipped rather than failing the status command.
+/// UNSENT messages (replayed via an explicit command). An unreadable surface
+/// does not fail the status command; it is listed as unresolved, because an
+/// empty queue would be a claim nobody can make.
 fn build_queued_intents_for_robot() -> Vec<QueuedIntentSummary> {
     build_queued_intents_for_config(&mcp_agent_mail_core::Config::get())
 }
@@ -4356,52 +4357,68 @@ fn build_queued_intents_for_config(
     let mut out: Vec<QueuedIntentSummary> = Vec::new();
 
     // 1. Queued acknowledgements (auto-replay on next successful ack).
-    if let Ok(acks) = di::read_queued_ack_intents(config) {
-        let path = di::log_path(config, di::ACK_INTENT_LOG_FILE)
-            .display()
-            .to_string();
-        for intent in acks {
-            out.push(QueuedIntentSummary {
-                kind: "acknowledge_message".to_string(),
-                id: intent.intent_id,
-                agent: Some(intent.agent_name.clone()),
-                summary: format!(
-                    "ack of message {} by {} queued ({})",
-                    intent.message_id, intent.agent_name, intent.failure.stage
-                ),
-                replay: "automatic on next successful acknowledge_message".to_string(),
-                discard: None,
-                path: Some(path.clone()),
-            });
+    let path = di::log_path(config, di::ACK_INTENT_LOG_FILE)
+        .display()
+        .to_string();
+    match di::read_queued_ack_intents(config) {
+        Ok(acks) => {
+            for intent in acks {
+                out.push(QueuedIntentSummary {
+                    kind: "acknowledge_message".to_string(),
+                    id: intent.intent_id,
+                    agent: Some(intent.agent_name.clone()),
+                    summary: format!(
+                        "ack of message {} by {} queued ({})",
+                        intent.message_id, intent.agent_name, intent.failure.stage
+                    ),
+                    replay: "automatic on next successful acknowledge_message".to_string(),
+                    discard: None,
+                    path: Some(path.clone()),
+                });
+            }
         }
+        Err(error) => out.push(unreadable_intent_journal(
+            "acknowledge_message",
+            path,
+            &error,
+        )),
     }
 
     // 2. Queued reservation releases (auto-replay on next successful release).
-    if let Ok(releases) = di::read_queued_release_intents(config) {
-        let path = di::log_path(config, di::RELEASE_INTENT_LOG_FILE)
-            .display()
-            .to_string();
-        for intent in releases {
-            let target = match (&intent.paths, &intent.file_reservation_ids) {
-                (Some(paths), _) if !paths.is_empty() => paths.join(", "),
-                (_, Some(ids)) if !ids.is_empty() => format!(
-                    "reservation ids {}",
-                    ids.iter()
-                        .map(i64::to_string)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                _ => "all reservations".to_string(),
-            };
-            out.push(QueuedIntentSummary {
-                kind: "release_file_reservations".to_string(),
-                id: intent.intent_id,
-                agent: Some(intent.agent_name.clone()),
-                summary: format!("release of {target} by {} queued", intent.agent_name),
-                replay: "automatic on next successful release_file_reservations".to_string(),
-                discard: None,
-                path: Some(path.clone()),
-            });
+    let path = di::log_path(config, di::RELEASE_INTENT_LOG_FILE)
+        .display()
+        .to_string();
+    match di::read_queued_release_intents(config) {
+        Ok(releases) => {
+            for intent in releases {
+                let target = match (&intent.paths, &intent.file_reservation_ids) {
+                    (Some(paths), _) if !paths.is_empty() => paths.join(", "),
+                    (_, Some(ids)) if !ids.is_empty() => format!(
+                        "reservation ids {}",
+                        ids.iter()
+                            .map(i64::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                    _ => "all reservations".to_string(),
+                };
+                out.push(QueuedIntentSummary {
+                    kind: "release_file_reservations".to_string(),
+                    id: intent.intent_id,
+                    agent: Some(intent.agent_name.clone()),
+                    summary: format!("release of {target} by {} queued", intent.agent_name),
+                    replay: "automatic on next successful release_file_reservations".to_string(),
+                    discard: None,
+                    path: Some(path.clone()),
+                });
+            }
+        }
+        Err(error) => {
+            out.push(unreadable_intent_journal(
+                "release_file_reservations",
+                path,
+                &error,
+            ));
         }
     }
 
@@ -4409,6 +4426,25 @@ fn build_queued_intents_for_config(
     out.extend(scan_pending_send_intents(config));
 
     out
+}
+
+/// The entry for a journal whose replay has stopped because it cannot be read.
+fn unreadable_intent_journal(
+    kind: &str,
+    path: String,
+    error: &std::io::Error,
+) -> QueuedIntentSummary {
+    QueuedIntentSummary {
+        kind: kind.to_string(),
+        id: "unreadable-journal".to_string(),
+        agent: None,
+        summary: format!(
+            "UNREADABLE journal of queued {kind} calls, what waits in it is unknown: {error}"
+        ),
+        replay: "none until the journal can be read again".to_string(),
+        discard: None,
+        path: Some(path),
+    }
 }
 
 /// Scan `<storage_root>/pending_sends/` for UNSENT message artifacts that have
@@ -18099,6 +18135,59 @@ mod tests {
             send.replay,
             "am mail replay-queued --artifact /tmp/deadbeef.json"
         );
+    }
+
+    /// A record from a newer version stops the replay of its whole journal.
+    /// The queue behind it must not read as empty.
+    #[test]
+    fn build_queued_intents_lists_a_journal_that_cannot_be_read() {
+        use mcp_agent_mail_tools::degraded_intents as di;
+        use std::io::Write as _;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let config = queued_intents_test_config(tmp.path());
+        di::append_ack_intent(
+            &config,
+            "/abs/project",
+            "BlueLake",
+            1234,
+            "acknowledge_message",
+            "database is locked",
+            None,
+        )
+        .expect("append ack intent");
+        assert_eq!(build_queued_intents_for_config(&config).len(), 1);
+
+        for (file, kind) in [
+            (di::ACK_INTENT_LOG_FILE, di::ACK_INTENT_KIND),
+            (di::RELEASE_INTENT_LOG_FILE, di::RELEASE_INTENT_KIND),
+        ] {
+            let mut journal = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(di::log_path(&config, file))
+                .expect("open journal");
+            writeln!(
+                journal,
+                "{}",
+                serde_json::json!({ "kind": kind, "schema_version": 999 })
+            )
+            .expect("append a record of a newer version");
+        }
+
+        let intents = build_queued_intents_for_config(&config);
+        let kinds: Vec<_> = intents.iter().map(|intent| intent.kind.as_str()).collect();
+        assert_eq!(kinds, ["acknowledge_message", "release_file_reservations"]);
+        for intent in &intents {
+            assert!(
+                intent.summary.starts_with("UNREADABLE journal")
+                    && intent.summary.contains("unsupported schema_version"),
+                "{}",
+                intent.summary
+            );
+            assert!(intent.replay.starts_with("none"), "{}", intent.replay);
+            assert!(intent.path.is_some());
+        }
     }
 
     /// GH#305: a healthy supervised `am serve-http` owning its own mailbox is

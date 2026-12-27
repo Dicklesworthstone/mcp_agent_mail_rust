@@ -11,18 +11,22 @@ acknowledgements and lease releases at chosen points:
   hangup   the server closes the connection in the middle of its answer
   ack      the database is locked; the server is killed after it applied the
            acknowledgement but before it recorded that
-  release  the same two cuts, with another agent holding the path afterwards
+  release  the same two cuts, with another agent holding the path afterwards;
+           the leases are also read from Git and the guard is asked
+  refused  acknowledgements that can never be applied: two share one key, the
+           message is gone, the record was altered or has a newer version
 
-Every outcome is read back from SQLite and the journals with this script's own
-code, not from what the program printed.
+Every outcome is read back from SQLite, Git and the journals with this script's
+own code, not from what the program printed.
 
-Usage: queued_work_once.py <am> <new work directory> [send|hangup|ack|release ...]
+Usage: queued_work_once.py <am> <new work directory> [send|hangup|ack|release|refused ...]
 Exit 0: every check passed. 1: a check failed. 2: usage.
 """
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import http.client
 import http.server
 import json
@@ -214,6 +218,28 @@ class Bench:
             fcntl.flock(lock, fcntl.LOCK_EX)
             yield
 
+    # -- the archive and the guard -------------------------------------------
+    def git(self, *args: str) -> str:
+        return subprocess.run(["git", "-C", str(self.arm.root / "storage"), *args], check=True,
+                              capture_output=True, text=True, timeout=60).stdout
+
+    def committed_leases(self, *leases: int) -> tuple[str, list[dict]]:
+        """The leases as one commit records them; {} for one it does not hold."""
+        commit = self.git("rev-parse", "HEAD").strip()
+        names = self.git("ls-tree", "-r", "--name-only", commit, "projects").splitlines()
+        found = []
+        for lease in leases:
+            mine = [n for n in names if f"/file_reservations/id-{lease}-g" in n]
+            found.append(json.loads(self.git("show", f"{commit}:{mine[0]}"))
+                         if len(mine) == 1 else {})
+        return commit, found
+
+    def guard(self, agent: str, path: str) -> tuple[int, str]:
+        done = subprocess.run([str(self.arm.binary), "guard", "check", "--repo", self.arm.proj1],
+                              input=path + "\n", env=self.arm.env() | {"AGENT_NAME": agent},
+                              capture_output=True, text=True, timeout=60, check=False)
+        return done.returncode, done.stdout + done.stderr
+
     def crash_and_restart(self) -> None:
         self.arm.kill(signal.SIGKILL)
         self.arm.start(wait_for_readiness=True)
@@ -346,42 +372,43 @@ def new_intent(b: Bench, name: str, tool: str, args: dict, c: list) -> dict:
     return found[0]
 
 
+def to_acknowledge(b: Bench, subject: str) -> int:
+    is_error, payload = b.arm.call("send_message", {
+        "project_key": b.arm.proj1, "sender_name": SENDER, "to": [READER],
+        "subject": subject, "body_md": "please confirm", "ack_required": True})
+    if is_error:
+        raise RuntimeError(f"send failed: {payload}")
+    return b.rows("SELECT id FROM messages WHERE subject = ?", subject)[0][0]
+
+
+def acked(b: Bench, message_id: int):
+    return b.rows("SELECT ack_ts FROM message_recipients WHERE message_id = ?", message_id)[0][0]
+
+
 def phase_ack(b: Bench, c: list) -> None:
     name = "acknowledge_message.jsonl"
-
-    def message(subject: str) -> int:
-        is_error, payload = b.arm.call("send_message", {
-            "project_key": b.arm.proj1, "sender_name": SENDER, "to": [READER],
-            "subject": subject, "body_md": "please confirm", "ack_required": True})
-        if is_error:
-            raise RuntimeError(f"send failed: {payload}")
-        return b.rows("SELECT id FROM messages WHERE subject = ?", subject)[0][0]
-
-    def acked(message_id: int):
-        return b.rows("SELECT ack_ts FROM message_recipients WHERE message_id = ?",
-                      message_id)[0][0]
 
     for cut in (False, True):
         for key in (None, f"ack-key-{cut}"):
             label = f"{'killed before its marker' if cut else 'plain'}, {'keyed' if key else 'unkeyed'}"
             log(f"ack: {label}")
-            message_id = message(f"ack {label}")
+            message_id = to_acknowledge(b, f"ack {label}")
             args = {"project_key": b.arm.proj1, "agent_name": READER, "message_id": message_id}
             if key:
                 args["idempotency_key"] = key
             intent = new_intent(b, name, "acknowledge_message", args, c)
             check(c, f"{label}: nothing is acknowledged while it is queued",
-                  acked(message_id) is None)
+                  acked(b, message_id) is None)
             if cut:
                 with b.journal_locked(name):
-                    first = b.until(lambda: acked(message_id))
+                    first = b.until(lambda: acked(b, message_id))
                     check(c, f"{label}: the cut fell after the effect and before the marker",
                           bool(first) and "replayed" not in markers(b, name, intent),
                           f"ack_ts={first} markers={markers(b, name, intent)}")
                     b.arm.kill(signal.SIGKILL)
                 b.arm.start(wait_for_readiness=True)
             done = b.until(lambda: "replayed" in markers(b, name, intent))
-            after = acked(message_id)
+            after = acked(b, message_id)
             check(c, f"{label}: it is applied and recorded", bool(done) and after is not None,
                   f"ack_ts={after} markers={markers(b, name, intent)}")
             if cut:
@@ -440,9 +467,114 @@ def phase_release(b: Bench, c: list) -> None:
         check(c, f"{label}: the newer holder keeps the path", released(newer) is None,
               released(newer))
 
+        def committed():
+            commit, (old, new) = b.committed_leases(lease, newer)
+            return (commit, old, new) if old.get("released_ts") and new else None
+
+        in_git = b.until(committed)
+        check(c, f"{label}: one commit holds the released lease and the newer one",
+              bool(in_git) and in_git[1]["agent"] == SENDER and in_git[2]["agent"] == OTHER
+              and in_git[1]["path_pattern"] == in_git[2]["path_pattern"] == path
+              and in_git[2].get("released_ts") is None,
+              in_git or b.committed_leases(lease, newer))
+        code, said = b.guard(SENDER, path)
+        check(c, f"{label}: the guard stops the former holder and names the newer one",
+              code == 1 and OTHER in said, f"exit={code} {said[:300]}")
+        code, said = b.guard(OTHER, path)
+        check(c, f"{label}: the guard lets the newer holder through", code == 0,
+              f"exit={code} {said[:300]}")
+
+
+def phase_refused(b: Bench, c: list) -> None:
+    name = "acknowledge_message.jsonl"
+
+    def args(message_id: int, key: str | None = None) -> dict:
+        given = {"project_key": b.arm.proj1, "agent_name": READER, "message_id": message_id}
+        return given | ({"idempotency_key": key} if key else {})
+
+    log("refused: one key for two acknowledgements")
+    first, second = to_acknowledge(b, "shared key, first"), to_acknowledge(b, "shared key, second")
+    known = len(b.journal(name))
+    with b.database_locked():
+        for message_id in (first, second):
+            b.arm.call("acknowledge_message", args(message_id, "shared"), timeout=120)
+        queued = [r for r in b.journal(name)[known:] if r["kind"].endswith("_intent")]
+    if [r["message_id"] for r in queued] != [first, second]:
+        raise RuntimeError(f"not queued in order: {queued}")
+    b.until(lambda: all(markers(b, name, r) for r in queued))
+    reasons = [r.get("error_detail") for r in b.journal(name)
+               if r["kind"].endswith("_replay") and r["intent_id"] == queued[1]["intent_id"]]
+    check(c, "shared key: the first is applied, the second given up with the reason",
+          [markers(b, name, r) for r in queued] == [["replayed"], ["abandoned"]]
+          and "IDEMPOTENCY_KEY_CONFLICT" in str(reasons),
+          ([markers(b, name, r) for r in queued], reasons))
+    check(c, "shared key: only the first message is acknowledged",
+          acked(b, first) is not None and acked(b, second) is None,
+          (acked(b, first), acked(b, second)))
+    check(c, "shared key: no longer queued", not b.listed("acknowledge_message"))
+    known = len(b.journal(name))
+    with b.database_locked():
+        is_error, payload = b.arm.call("acknowledge_message", args(second, "shared"), timeout=120)
+    check(c, "shared key: a third call is refused at once and not queued",
+          is_error and "IDEMPOTENCY_KEY_CONFLICT" in json.dumps(payload)
+          and len(b.journal(name)) == known, payload)
+
+    log("refused: the message is gone, and a record was altered")
+    # The server refuses an unknown message at once, so such a record only
+    # meets a database that has lost the message since.
+    real, other = to_acknowledge(b, "altered, original"), to_acknowledge(b, "altered, target")
+    path = b.journals / name
+    with b.database_locked():
+        b.arm.call("acknowledge_message", args(real), timeout=120)
+        b.arm.kill(signal.SIGKILL)
+    lines = path.read_text().splitlines()
+    record = json.loads(lines[-1])
+    if record.get("message_id") != real or signed(record) != record:
+        raise RuntimeError(f"not the queued record, or another checksum: {lines[-1][:300]}")
+    missing = b.rows("SELECT MAX(id) FROM messages")[0][0] + 1_000_000
+    hopeless = signed(record | {"message_id": missing})
+    altered = record | {"message_id": other}
+    path.write_text("\n".join([*lines[:-1], json.dumps(hopeless), json.dumps(altered)]) + "\n")
+    b.arm.start(wait_for_readiness=True)
+    behind = to_acknowledge(b, "behind both")
+    good = new_intent(b, name, "acknowledge_message", args(behind), c)
+    done = b.until(lambda: "replayed" in markers(b, name, good))
+    check(c, "gone or altered: a later acknowledgement is still applied",
+          bool(done) and acked(b, behind) is not None, markers(b, name, good))
+    b.crash_and_restart()
+    time.sleep(35)  # one more round of the server
+    left = b.listed("acknowledge_message")
+    check(c, "gone message: it stays queued and visible, also after a crash",
+          not markers(b, name, hopeless) and [i["id"] for i in left] == [hopeless["intent_id"]],
+          f"markers={markers(b, name, hopeless)} listed={left}")
+    check(c, "gone message: no row was made up for it",
+          b.rows("SELECT COUNT(*) FROM message_recipients WHERE message_id = ?",
+                 missing)[0][0] == 0)
+    check(c, "altered record: it acknowledged neither message",
+          acked(b, real) is None and acked(b, other) is None and not markers(b, name, altered),
+          f"{acked(b, real)} {acked(b, other)} {markers(b, name, altered)}")
+
+    log("refused: a record of a newer version")
+    # From here on this journal stays stopped, so nothing may follow.
+    with path.open("a") as journal:
+        journal.write(json.dumps({"kind": "acknowledge_message_intent",
+                                  "schema_version": 999}) + "\n")
+    left = b.listed("acknowledge_message")
+    check(c, "newer version: the status names the unreadable journal, not an empty queue",
+          len(left) == 1 and left[0]["summary"].startswith("UNREADABLE journal"), left)
+
+
+def signed(record: dict) -> dict:
+    """The acknowledgement with the checksum the program gives it."""
+    fields = ["schema_version", "kind", "created_ts", "project_key", "agent_name", "message_id",
+              "failure"] + (["idempotency"] if record["schema_version"] == 2 else [])
+    digest = hashlib.sha256(json.dumps({f: record[f] for f in fields}, separators=(",", ":"),
+                                       ensure_ascii=False).encode()).hexdigest()
+    return record | {"intent_id": digest[:16], "content_sha256": digest}
+
 
 PHASES = {"hangup": phase_hangup, "send": phase_send, "ack": phase_ack,
-          "release": phase_release}
+          "release": phase_release, "refused": phase_refused}
 
 
 def main() -> int:
