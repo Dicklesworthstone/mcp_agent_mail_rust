@@ -81,7 +81,6 @@ Recent releases; the earlier version history continues below.
 - `health_check` stays green after an ordinary send (br-z6tn5). It counted the second for which the archive writer deliberately collects messages as pressure, so on an idle machine all of 40 checks made right after a send were red. A commit that waits longer than that still counts.
 - A server or command that cannot write the shared folder for temporary mailboxes says so (br-w3fz3). Mailboxes below `/tmp` are kept in `/tmp/.am-ephemeral`, which belongs to the account that used it first. Another account got a bare "Permission denied", or an error about a file it had never named. The message now names the folder and `AM_EPHEMERAL_ROOT`, which selects another one.
 - The server log no longer repeats the database engine's notice "WAL-FEC requires a caller-owned native runtime" (br-kp1in.26). It describes normal operation and came about 140 times a day on a busy server. Other warnings of the engine still appear.
-- Security: a small, deeply nested JSON request no longer ends the server (RUSTSEC-2026-0650, br-kp1in.119). Any client that may call tools could send it, over HTTP or stdio; requests without a required token were already refused. v0.3.41 is affected. `serde_json` is now 1.0.157, which refuses such a request. `ammonia` 4.2.7 and `curve25519-dalek` 5.1.0 replace versions with advisories that did not apply here: the web view allows neither `math` nor `set`, and the releases do not select the AVX-512 code.
 
 ---
 
