@@ -1,14 +1,14 @@
  1◈ Dashboard ╎ 2✉ Messages · 3◍ Threads ╎ 4⚙ Agents ╎ 5⌕ Search ╎ 6⚿ Reservations ╎ 7◴ Tool Metrics                   >
-Messages    Ack Pend    Locks       Agents      Contacts    Projects    Requests    Avg Lat     Error %     4xx         
-Ring Fill                               Drops                                   Uptime                                  
-0% ─                                    0 ─                                     0s ─                                    
+Messages         Ack Pend         Locks            Agents           Contacts         Projects         Requests          
+0 ─              0 ─              0 ─              0 ─              0 ─              0 ─              0 ─               
+Avg Lat             Error %             4xx                 Ring Fill           Drops               Uptime              
+0ms ─               0.0% ─              0 ─                 0% ─                0 ─                 0s ─                
 ╭Events (0/0) [FOLLOW] [Verbose] [filter: All]─────────────────────────────────────────────────────────────────────────╮
-│                                                                                                                      │
-│  [A:All]  [M:Ms╭ Help & Keybindings (j/k to scroll) (F1/Esc close) ─────────────────────────────────╮                │
-│ No events yet. │                                                                                    │                │
-│ Waiting for HTT│/t Dashboard                                                                        │                │
-│ Enter opens Tim│linOverview of projects, agents, and live request counters.                         │                │
-│                │   Use this screen for first-pass operational triage before drilling into a narrow  │                │
+│                ╭ Help & Keybindings (j/k to scroll) (F1/Esc close) ─────────────────────────────────╮                │
+│  [A:All]  [M:Ms│]  [O:Tools]  [R:Resv]                                                              │                │
+│ No events yet. │   Dashboard                                                                        │                │
+│ Waiting for HTT│/toOverview of projects, agents, and live request counters.                         │                │
+│ Enter opens Tim│linUse this screen for first-pass operational triage before drilling into a narrow  │                │
 │                │                                                                                    │                │
 │                │   Bindings on this screen are rendered live below from the registry, so the overl  │                │
 │                │                                                                                    │                │

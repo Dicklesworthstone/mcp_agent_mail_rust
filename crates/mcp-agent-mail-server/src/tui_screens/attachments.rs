@@ -632,7 +632,12 @@ impl AttachmentExplorerScreen {
     }
 
     /// Build table rows with responsive column selection.
-    fn build_table_rows_responsive(&self, wide: bool, narrow: bool) -> Vec<Row> {
+    fn build_table_rows_responsive(
+        &self,
+        wide: bool,
+        narrow: bool,
+        project_width: usize,
+    ) -> Vec<Row> {
         self.display_indices
             .iter()
             .enumerate()
@@ -669,7 +674,7 @@ impl AttachmentExplorerScreen {
                         e.sender_name.clone(),
                         subject_trunc,
                         date_short.to_string(),
-                        e.project_slug.clone(),
+                        super::end_of_name(&e.project_slug, project_width),
                     ])
                     .style(style)
                 } else {
@@ -830,8 +835,6 @@ impl AttachmentExplorerScreen {
         };
 
         let header_row = Row::new(header_cells).style(Style::default().bold());
-        let rows = self.build_table_rows_responsive(wide, narrow);
-
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Attachments")
@@ -839,6 +842,8 @@ impl AttachmentExplorerScreen {
             .border_style(Style::default().fg(tp.panel_border));
 
         let inner = block.inner(table_area);
+        let project_width = super::table_column_width(&col_widths, inner, 5);
+        let rows = self.build_table_rows_responsive(wide, narrow, project_width);
         let table = Table::new(rows, col_widths)
             .header(header_row)
             .block(block)

@@ -61,11 +61,15 @@ const STAT_REFRESH_TICKS: u64 = 10;
 
 // ── Panel budgets ────────────────────────────────────────────────────
 
-/// Summary band height (`MetricTile` row) by terminal class.
-const fn summary_band_height(tc: TerminalClass) -> u16 {
+/// Width from which all summary tiles of a wide terminal stand in one row.
+const SUMMARY_SINGLE_ROW_WIDTH: u16 = 13 * summary_tile_min_width(DensityHint::Detailed);
+
+/// Summary band height (`MetricTile` rows) by terminal class.
+const fn summary_band_height(tc: TerminalClass, width: u16) -> u16 {
     match tc {
         TerminalClass::Tiny => 1,
         TerminalClass::UltraWide => 4,
+        TerminalClass::Wide if width < SUMMARY_SINGLE_ROW_WIDTH => 4,
         TerminalClass::Wide => 3,
         _ => 2,
     }
@@ -1687,9 +1691,9 @@ impl MailScreen for DashboardScreen {
         // ── Panel budgets (explicit per terminal class) ──────────
         let title_h = title_band_height(tc);
         let summary_h = if mega_dense_surface {
-            summary_band_height(tc).min(2)
+            summary_band_height(tc, area.width).min(2)
         } else {
-            summary_band_height(tc)
+            summary_band_height(tc, area.width)
         };
         let anomaly_h = if mega_dense_surface && !self.anomalies.is_empty() {
             anomaly_rail_height(tc, self.anomalies.len()).min(2)
@@ -2676,11 +2680,13 @@ fn render_gradient_title(frame: &mut Frame<'_>, area: Rect, effects_enabled: boo
 const fn summary_tile_min_width(density: DensityHint) -> u16 {
     match density {
         DensityHint::Minimal | DensityHint::Compact => 9,
-        DensityHint::Normal => 11,
+        DensityHint::Normal => 10,
         DensityHint::Detailed => 12,
     }
 }
 
+/// Columns, rows and number of tiles that fit. A row of tiles needs a line for
+/// the labels and one for the figures, so only a taller band gets a second row.
 fn summary_tile_grid_plan(
     area: Rect,
     tile_count: usize,
@@ -2692,12 +2698,10 @@ fn summary_tile_grid_plan(
 
     let min_tile_w = summary_tile_min_width(density).max(1);
     let max_cols = usize::from((area.width / min_tile_w).max(1));
-    let cols = max_cols.min(tile_count).max(1);
-    let row_budget = usize::from(area.height.max(1));
-    let mut rows = tile_count.div_ceil(cols);
-    if rows > row_budget {
-        rows = row_budget;
-    }
+    let row_budget = usize::from((area.height / 2).max(1));
+    let rows = tile_count.div_ceil(max_cols).min(row_budget);
+    // Rows of about the same length, not one full row and a rest.
+    let cols = tile_count.div_ceil(rows).min(max_cols);
 
     let visible_tiles = cols.saturating_mul(rows).min(tile_count);
     (cols, rows, visible_tiles)
@@ -7634,11 +7638,13 @@ mod tests {
 
     #[test]
     fn panel_budget_heights_match_terminal_classes() {
-        assert_eq!(summary_band_height(TerminalClass::Tiny), 1);
-        assert_eq!(summary_band_height(TerminalClass::Compact), 2);
-        assert_eq!(summary_band_height(TerminalClass::Normal), 2);
-        assert_eq!(summary_band_height(TerminalClass::Wide), 3);
-        assert_eq!(summary_band_height(TerminalClass::UltraWide), 4);
+        assert_eq!(summary_band_height(TerminalClass::Tiny, 38), 1);
+        assert_eq!(summary_band_height(TerminalClass::Compact, 60), 2);
+        assert_eq!(summary_band_height(TerminalClass::Normal, 80), 2);
+        assert_eq!(summary_band_height(TerminalClass::Wide, 120), 4);
+        assert_eq!(summary_band_height(TerminalClass::Wide, 155), 4);
+        assert_eq!(summary_band_height(TerminalClass::Wide, 156), 3);
+        assert_eq!(summary_band_height(TerminalClass::UltraWide, 200), 4);
 
         assert_eq!(anomaly_rail_height(TerminalClass::Tiny, 2), 0);
         assert_eq!(anomaly_rail_height(TerminalClass::Compact, 2), 2);
@@ -9407,12 +9413,66 @@ mod tests {
     }
 
     #[test]
-    fn summary_tile_grid_plan_wraps_when_width_is_tight() {
-        let (cols, rows, visible) =
-            summary_tile_grid_plan(Rect::new(0, 0, 40, 2), 8, DensityHint::Detailed);
-        assert_eq!(cols, 3);
-        assert_eq!(rows, 2);
-        assert_eq!(visible, 6);
+    fn summary_tile_grid_plan_wraps_only_where_both_lines_of_a_tile_fit() {
+        let plan = |width, height, tiles, density| {
+            summary_tile_grid_plan(Rect::new(0, 0, width, height), tiles, density)
+        };
+        assert_eq!(plan(40, 4, 8, DensityHint::Detailed), (3, 2, 6));
+        assert_eq!(plan(40, 2, 8, DensityHint::Detailed), (3, 1, 3));
+        assert_eq!(plan(80, 2, 8, DensityHint::Normal), (8, 1, 8));
+        assert_eq!(plan(120, 4, 13, DensityHint::Detailed), (7, 2, 13));
+        assert_eq!(plan(156, 3, 13, DensityHint::Detailed), (13, 1, 13));
+    }
+
+    /// Every figure of the summary band is on screen, whatever the size.
+    #[test]
+    fn the_summary_band_shows_a_figure_with_every_label() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let figures = DbStatSnapshot {
+            messages: 203_565,
+            ack_pending: 207_480,
+            file_reservations: 6_101,
+            agents: 12_238,
+            contact_links: 712,
+            projects: 243,
+            timestamp_micros: 1,
+            ..DbStatSnapshot::default()
+        };
+        for (width, height) in [
+            (36, 9),
+            (40, 12),
+            (79, 24),
+            (80, 24),
+            (100, 30),
+            (120, 40),
+            (155, 40),
+            (156, 40),
+            (160, 48),
+            (179, 48),
+            (200, 50),
+        ] {
+            let area = Rect::new(0, 0, width, height);
+            let tc = TerminalClass::from_rect(area);
+            let density = DensityHint::from_terminal_class(tc);
+            let band = Rect::new(0, 0, width, summary_band_height(tc, width));
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = Frame::new(width, height, &mut pool);
+            render_summary_band(&mut frame, band, &state, &figures, &figures, density);
+            let text = frame_text(&frame);
+            let mut wanted = vec!["203565", "207480", "6101"];
+            if density >= DensityHint::Normal {
+                wanted.extend(["12238", "712", "0ms", "0.0%"]);
+            }
+            if density >= DensityHint::Detailed {
+                wanted.extend(["243", "0%", "Uptime", "Drops"]);
+            }
+            for figure in wanted {
+                assert!(
+                    text.contains(figure),
+                    "{figure} at {width}x{height}:\n{text}"
+                );
+            }
+        }
     }
 
     #[test]

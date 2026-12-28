@@ -1055,6 +1055,26 @@ pub mod tool_util {
                     }),
                 ),
             ),
+            // Nothing but a person can end this state. The text names the file
+            // and the cure; it comes first because the path in it may contain
+            // words that the classification below looks for.
+            DbError::Sqlite(ref message)
+            | DbError::Schema(ref message)
+            | DbError::Pool(ref message)
+            | DbError::Internal(ref message)
+                if message.contains(mcp_agent_mail_core::journal_io::LINKED_JOURNAL) =>
+            {
+                legacy_tool_error(
+                    "DATABASE_ERROR",
+                    format!("The mailbox cannot be opened: {message}."),
+                    false,
+                    db_error_data(
+                        classification,
+                        &failure_envelope,
+                        json!({ "error_detail": message }),
+                    ),
+                )
+            }
             DbError::Sqlite(ref message)
             | DbError::Schema(ref message)
             | DbError::Pool(ref message)
@@ -3845,6 +3865,28 @@ body
                     data["error"]["data"]["error_detail"],
                     "QueuePool limit reached"
                 );
+            }
+        }
+
+        #[test]
+        fn a_linked_recovery_journal_is_reported_with_its_cure_and_not_as_transient() {
+            let refusal = format!(
+                "sqlite init stage=archive_recovery_checkpoint failed: \
+                 /mail/locked/recovery-state/delivery-cursor.json {}, so writing it would \
+                 change that file as well. Stop the server, copy the folder",
+                mcp_agent_mail_core::journal_io::LINKED_JOURNAL
+            );
+            for error in [
+                DbError::Sqlite(refusal.clone()),
+                DbError::Pool(refusal.clone()),
+                DbError::Internal(refusal.clone()),
+            ] {
+                let error = db_error_to_mcp_error(error);
+                assert!(error.message.contains(&refusal), "{}", error.message);
+                assert!(!error.message.contains("try again"), "{}", error.message);
+                let data = error.data.expect("expected data payload");
+                assert_eq!(data["error"]["type"], "DATABASE_ERROR");
+                assert_eq!(data["error"]["recoverable"], false);
             }
         }
 

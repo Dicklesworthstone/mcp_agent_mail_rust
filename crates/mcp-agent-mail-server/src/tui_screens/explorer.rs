@@ -5,7 +5,7 @@
 //! definitions from [`mcp_agent_mail_db::mail_explorer`] for consistency
 //! with the MCP tool surface.
 
-pub(super) mod deliveries;
+pub(crate) mod deliveries;
 
 use asupersync::Outcome;
 use ftui::layout::{Breakpoint, Constraint, Flex, Rect, ResponsiveLayout};
@@ -2372,7 +2372,7 @@ fn render_pressure_board(
             let line = format!(
                 "{marker} {:<16} {:<20} {:>3} overdue  {}m ago (since {oldest_time})",
                 truncate_str(&card.agent_name, 16),
-                truncate_str(&card.project_slug, 20),
+                super::end_of_name(&card.project_slug, 20),
                 card.count,
                 card.age_minutes,
             );
@@ -2408,7 +2408,7 @@ fn render_pressure_board(
             let line = format!(
                 "{marker} {:<16} {:<20} {:>3} unread / {} total ({}%)",
                 truncate_str(&card.agent_name, 16),
-                truncate_str(&card.project_slug, 20),
+                super::end_of_name(&card.project_slug, 20),
                 card.unread_count,
                 card.total_inbound,
                 pct,
@@ -2450,7 +2450,7 @@ fn render_pressure_board(
             let line = format!(
                 "{marker}{urgency}{:<16} {:<20} {excl} {:>4}m  {}",
                 truncate_str(&card.agent_name, 16),
-                truncate_str(&card.project_slug, 20),
+                super::end_of_name(&card.project_slug, 20),
                 card.ttl_remaining_minutes,
                 truncate_str(&card.path_pattern, 30),
             );

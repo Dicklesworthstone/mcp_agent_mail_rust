@@ -1356,9 +1356,17 @@ impl Widget for MetricTile<'_> {
             return;
         }
 
+        // With one line between the borders the name stands in the border.
+        let mut named_by_border = false;
         let inner = self.block.as_ref().map_or(area, |block| {
             let inner = block.inner(area);
-            block.clone().render(area, frame);
+            named_by_border = inner.height == 1;
+            let block = block.clone();
+            if named_by_border {
+                block.title(self.label).render(area, frame);
+            } else {
+                block.render(area, frame);
+            }
             inner
         });
 
@@ -1379,34 +1387,41 @@ impl Widget for MetricTile<'_> {
             .style(Style::new().fg(tp.text_primary).bg(tile_bg))
             .render(inner, frame);
 
-        // Line 1: label.
-        let label_truncated = truncate_width(self.label, inner.width);
-        let label_line = Line::styled(
-            label_truncated,
-            Style::new().fg(tp.text_secondary).bg(tile_bg),
-        );
-        Paragraph::new(label_line).render(
-            Rect {
-                x: inner.x,
-                y: inner.y,
-                width: inner.width,
-                height: 1,
-            },
-            frame,
-        );
-
-        if inner.height < 2 {
+        let value_style = Style::new().fg(self.value_color).bg(tile_bg).bold();
+        let label_style = Style::new().fg(tp.text_secondary).bg(tile_bg);
+        if inner.height == 1 && !named_by_border {
+            // The figure first: a name can be cut and still be understood.
+            let room = usize::from(inner.width)
+                .saturating_sub(display_width(self.value).saturating_add(1));
+            let label = truncate_width(self.label, u16::try_from(room).unwrap_or(u16::MAX));
+            Paragraph::new(Line::from_spans(vec![
+                Span::styled(self.value.to_string(), value_style),
+                Span::styled(format!(" {label}"), label_style),
+            ]))
+            .render(inner, frame);
             return;
         }
 
-        // Line 2: value + trend.
+        // Line 1: label.
+        if !named_by_border {
+            let label_truncated = truncate_width(self.label, inner.width);
+            Paragraph::new(Line::styled(label_truncated, label_style)).render(
+                Rect {
+                    x: inner.x,
+                    y: inner.y,
+                    width: inner.width,
+                    height: 1,
+                },
+                frame,
+            );
+        }
+
+        // Next line: value + trend.
+        let value_y = inner.y + u16::from(!named_by_border);
         let trend_str = self.trend.indicator();
 
         let spans = vec![
-            Span::styled(
-                self.value.to_string(),
-                Style::new().fg(self.value_color).bg(tile_bg).bold(),
-            ),
+            Span::styled(self.value.to_string(), value_style),
             Span::styled(" ", Style::new().fg(tp.text_primary).bg(tile_bg)),
             Span::styled(
                 trend_str.to_string(),
@@ -1426,7 +1441,7 @@ impl Widget for MetricTile<'_> {
         Paragraph::new(value_line).render(
             Rect {
                 x: inner.x,
-                y: inner.y + 1,
+                y: value_y,
                 width: inner.width,
                 height: 1,
             },
@@ -1446,7 +1461,7 @@ impl Widget for MetricTile<'_> {
                     .saturating_add(u16::try_from(used_width).unwrap_or(u16::MAX));
                 let spark_rect = Rect::new(
                     spark_x,
-                    inner.y + 1,
+                    value_y,
                     u16::try_from(spark_width).unwrap_or(u16::MAX),
                     1,
                 );
@@ -6092,6 +6107,22 @@ mod tests {
         let out = render_widget(&widget, 50, 3);
         assert!(out.contains("Throughput"));
         assert!(out.contains("250"));
+    }
+
+    #[test]
+    fn a_metric_tile_shows_its_figure_however_low_it_is() {
+        let tile = || MetricTile::new("Ack Pend", "207480", MetricTrend::Up);
+        let bordered = Block::new().borders(ftui::widgets::borders::Borders::ALL);
+        for (height, tile) in [
+            (1, tile()),
+            (2, tile()),
+            (3, tile().block(bordered.clone())),
+            (4, tile().block(bordered)),
+        ] {
+            let text = render_widget(&tile, 18, height);
+            assert!(text.contains("207480"), "height {height}:\n{text}");
+            assert!(text.contains("Ack Pend"), "height {height}:\n{text}");
+        }
     }
 
     #[test]

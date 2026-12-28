@@ -737,6 +737,8 @@ pub struct TuiSharedState {
     db_stats_gen: AtomicU64,
     /// Whether the DB poller most recently observed a usable MCP Agent Mail DB context.
     db_context_available: AtomicBool,
+    /// Whether its last look failed. Neither is set until it has looked once.
+    db_context_lost: AtomicBool,
     /// What the poller found when it looked for a readable mailbox. `None`
     /// while no poller runs beside this state.
     observed_mailbox: Mutex<Option<crate::TerminalMailbox>>,
@@ -804,6 +806,7 @@ impl TuiSharedState {
             boot_archive_preflight: Mutex::new(None),
             db_stats_gen: AtomicU64::new(0),
             db_context_available: AtomicBool::new(false),
+            db_context_lost: AtomicBool::new(false),
             observed_mailbox: Mutex::new(None),
             agent_message_counts: Mutex::new(None),
             urgent_ack_pending: AtomicBool::new(false),
@@ -1101,16 +1104,25 @@ impl TuiSharedState {
     }
 
     pub fn mark_db_context_available(&self) {
+        self.db_context_lost.store(false, Ordering::Relaxed);
         self.db_context_available.store(true, Ordering::Relaxed);
     }
 
     pub fn mark_db_context_unavailable(&self) {
         self.db_context_available.store(false, Ordering::Relaxed);
+        self.db_context_lost.store(true, Ordering::Relaxed);
     }
 
     #[must_use]
     pub fn db_context_available(&self) -> bool {
         self.db_context_available.load(Ordering::Relaxed)
+    }
+
+    /// Whether the poller looked and could not read the mailbox. Before its
+    /// first look the mailbox is neither available nor lost.
+    #[must_use]
+    pub fn db_context_lost(&self) -> bool {
+        self.db_context_lost.load(Ordering::Relaxed)
     }
 
     /// Tell the screens what the poller found; `None` once no poller runs.
@@ -2117,12 +2129,15 @@ mod tests {
         let config = Config::default();
         let state = TuiSharedState::new(&config);
         assert!(!state.db_context_available());
+        assert!(!state.db_context_lost());
 
         state.mark_db_context_available();
         assert!(state.db_context_available());
+        assert!(!state.db_context_lost());
 
         state.mark_db_context_unavailable();
         assert!(!state.db_context_available());
+        assert!(state.db_context_lost());
     }
 
     #[test]

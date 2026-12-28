@@ -2245,6 +2245,7 @@ impl MailScreen for ReservationsScreen {
             .and_then(|snapshot| usize::try_from(snapshot.file_reservations).ok())
             .unwrap_or(0);
 
+        let project_width = super::table_column_width(&col_widths, table_area, COL_PROJECT);
         let mut ttl_overlay_rows: Vec<TtlOverlayRow> = Vec::new();
         let rows: Vec<Row> = self
             .sorted_keys
@@ -2296,7 +2297,7 @@ impl MailScreen for ReservationsScreen {
                             format!("{checkbox} {}", res.path_pattern),
                             excl_str.to_string(),
                             ttl_text,
-                            res.project.clone(),
+                            super::end_of_name(&res.project, project_width),
                         ])
                         .style(style),
                     )

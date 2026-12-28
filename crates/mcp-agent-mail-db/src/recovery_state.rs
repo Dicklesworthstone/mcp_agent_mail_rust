@@ -9,7 +9,7 @@
 use crate::error::{DbError, DbResult};
 use crate::pool::SyncQuery;
 use crate::turn_queue::{Place, SQLITE_WRITER_WAIT, SharedLine, SharedLines, SharedTurn, Turn};
-use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode};
+use mcp_agent_mail_core::journal_io::{JournalDirectory, JournalFileMode, LINKED_JOURNAL};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use sqlmodel_core::{Row, Value};
@@ -3321,6 +3321,28 @@ fn upgrade_product_checkpoint(
         .map_err(|error| state_error("product checkpoint publication", error))?;
     note_pending_archive_paths(root, [relative]);
     state.validate()
+}
+
+/// Refuse a mailbox whose recovery journals are also linked under another
+/// name, for example by a snapshot with `cp -al`. [`ensure_checkpoint`] opens
+/// the same files and reports every other fault in them.
+pub(crate) fn refuse_linked_journals(root: &Path) -> DbResult<()> {
+    let Ok(directory) = JournalDirectory::open(root, DIRECTORY, false) else {
+        return Ok(());
+    };
+    for name in [
+        LOCK_FILE,
+        MANIFEST_FILE,
+        crate::reconstruct_state::CURSOR_FILE,
+        crate::reconstruct_state::CURSOR_LOCK,
+    ] {
+        if let Err(error) = directory.open_file(name, JournalFileMode::Read)
+            && error.to_string().contains(LINKED_JOURNAL)
+        {
+            return Err(state_error("journal", error));
+        }
+    }
+    Ok(())
 }
 
 /// Publish the initial consistent baseline unless this generation already has
@@ -10013,6 +10035,47 @@ mod tests {
                 .len(),
             MAX_GIT_PENDING_BYTES + 1
         );
+    }
+
+    #[test]
+    fn a_linked_journal_is_refused_by_name_and_a_copy_of_it_is_not() {
+        let root = tempfile::tempdir().unwrap();
+        refuse_linked_journals(root.path()).expect("a mailbox without journals");
+        let conn = database();
+        conn.execute_raw(
+            "CREATE TABLE inbox_delivery_events (seq INTEGER PRIMARY KEY AUTOINCREMENT);
+             CREATE TABLE inbox_delivery_cursor_state (tail_seq INTEGER);",
+        )
+        .unwrap();
+        crate::reconstruct_state::checkpoint_cursor(&conn, root.path()).unwrap();
+        ensure_checkpoint(&conn, root.path()).unwrap();
+        refuse_linked_journals(root.path()).expect("journals of their own");
+
+        for name in [
+            LOCK_FILE,
+            MANIFEST_FILE,
+            crate::reconstruct_state::CURSOR_FILE,
+            crate::reconstruct_state::CURSOR_LOCK,
+        ] {
+            let journal = root.path().join(DIRECTORY).join(name);
+            let bytes = std::fs::read(&journal).unwrap();
+            let snapshot = root.path().join("snapshot");
+            std::fs::hard_link(&journal, &snapshot).unwrap();
+            let refusal = refuse_linked_journals(root.path()).unwrap_err().to_string();
+            assert!(refusal.contains(LINKED_JOURNAL), "{refusal}");
+            assert!(
+                refusal.contains(&journal.display().to_string()),
+                "{refusal}"
+            );
+            assert_eq!(std::fs::read(&journal).unwrap(), bytes, "{name}");
+
+            std::fs::rename(&snapshot, root.path().join(format!("moved-{name}"))).unwrap();
+            let own = root.path().join("own");
+            std::fs::copy(&journal, &own).unwrap();
+            std::fs::rename(&own, &journal).unwrap();
+            refuse_linked_journals(root.path()).expect("a copy is a file of its own");
+        }
+        ensure_checkpoint(&conn, root.path()).expect("the copies serve");
     }
 
     #[cfg(unix)]

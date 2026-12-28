@@ -11546,6 +11546,16 @@ async fn initialize_sqlite_file_once_with_authorities(
     // Explicit nonmigrating/diagnostic pools can expose only a historical base
     // schema. They do not authorize startup writes to migration-only tables.
     let publish_checkpoint = run_migrations && is_mailbox;
+    // A linked journal would stop the start in the end anyway. Asked first, it
+    // does not cost every call a check of the whole database before that.
+    if publish_checkpoint
+        && sqlite_path != ":memory:"
+        && let Err(error) = crate::recovery_state::refuse_linked_journals(storage_root)
+    {
+        return Outcome::Err(SqlError::Custom(format!(
+            "sqlite init stage=archive_recovery_checkpoint failed: {error}"
+        )));
+    }
     let path = Path::new(sqlite_path);
     if sqlite_path != ":memory:" {
         if let Some(authority) = sqlite_authority

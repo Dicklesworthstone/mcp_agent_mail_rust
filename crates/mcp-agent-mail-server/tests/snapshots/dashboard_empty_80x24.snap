@@ -1,5 +1,5 @@
-Messages   Ack Pend   Locks      Agents     Contacts   Requests   Avg Lat       
-Error %                                                                         
+Messages  Ack Pend  Locks     Agents    Contacts  Requests  Avg Lat   Error %   
+0 ─       0 ─       0 ─       0 ─       0 ─       0 ─       0ms ─     0.0% ─    
 ╭Events (0/0) [FOLLOW] [Verbose] [filter: All]─────────────────────────────────╮
 │                                                                              │
 │  [A:All]  [M:Msg]  [O:Tools]  [R:Resv]                                       │

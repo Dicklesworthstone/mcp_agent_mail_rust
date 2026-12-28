@@ -73,25 +73,39 @@ fn receipt_time(row: &Row, column: &str) -> Result<Option<i64>, String> {
 }
 
 /// A shared delivery as one of its viewers left it.
-pub(in crate::tui_screens) struct SharedReceipt {
-    pub(in crate::tui_screens) message_id: i64,
-    pub(in crate::tui_screens) viewer_id: i64,
-    pub(in crate::tui_screens) read_ts: Option<i64>,
-    pub(in crate::tui_screens) ack_ts: Option<i64>,
+pub struct SharedReceipt {
+    pub message_id: i64,
+    pub viewer_id: i64,
+    pub read_ts: Option<i64>,
+    pub ack_ts: Option<i64>,
 }
 
 /// The shared deliveries among `message_ids`, one entry for each eligible
 /// viewer, or for those of them in `agent_ids`.
-///
-/// This is the rule of `shared_delivery_visibility_sql`, taken apart. In one
-/// statement the engine reads all messages and agents: 4 s for one page of a
-/// large mailbox instead of some milliseconds.
 pub(in crate::tui_screens) fn shared_receipts(
     conn: &impl SyncQuery,
     message_ids: &[i64],
     agent_ids: Option<&BTreeSet<i64>>,
 ) -> Result<Vec<SharedReceipt>, String> {
     let mut receipts = Vec::new();
+    visit_shared_receipts(conn, message_ids, agent_ids, |receipt| {
+        receipts.push(receipt);
+    })?;
+    Ok(receipts)
+}
+
+/// Shows `visit` what [`shared_receipts`] lists, without holding more than one
+/// batch of messages at a time.
+///
+/// This is the rule of `shared_delivery_visibility_sql`, taken apart. In one
+/// statement the engine reads all messages and agents: 4 s for one page of a
+/// large mailbox instead of some milliseconds.
+pub fn visit_shared_receipts(
+    conn: &impl SyncQuery,
+    message_ids: &[i64],
+    agent_ids: Option<&BTreeSet<i64>>,
+    mut visit: impl FnMut(SharedReceipt),
+) -> Result<(), String> {
     let mut viewers: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
     for chunk in message_ids.chunks(LOOKUP_BATCH) {
         let mut projects = HashMap::new();
@@ -163,7 +177,7 @@ pub(in crate::tui_screens) fn shared_receipts(
                     continue;
                 }
                 let (read_ts, ack_ts) = known.get(&slot).copied().unwrap_or_default();
-                receipts.push(SharedReceipt {
+                visit(SharedReceipt {
                     message_id,
                     viewer_id,
                     read_ts,
@@ -172,7 +186,7 @@ pub(in crate::tui_screens) fn shared_receipts(
             }
         }
     }
-    Ok(receipts)
+    Ok(())
 }
 
 /// Agents of a project that read its shared mail, with their first moment.

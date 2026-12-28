@@ -24,8 +24,8 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 const CURSOR_DIRECTORY: &str = "recovery-state";
-const CURSOR_FILE: &str = "delivery-cursor.json";
-const CURSOR_LOCK: &str = "delivery-cursor.lock";
+pub(crate) const CURSOR_FILE: &str = "delivery-cursor.json";
+pub(crate) const CURSOR_LOCK: &str = "delivery-cursor.lock";
 const MAX_CURSOR_BYTES: u64 = 4096;
 
 /// How far beyond its own cursor a server's poll raises the ceiling. Recovery

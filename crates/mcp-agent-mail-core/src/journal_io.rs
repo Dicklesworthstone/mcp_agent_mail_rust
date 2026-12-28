@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::sync::{Mutex, PoisonError};
 
+/// Part of every refusal of a journal that has a second hard link. Only a
+/// person can end that state, so no caller should advise to try again.
+pub const LINKED_JOURNAL: &str = "is also linked under another name";
+
 /// Access to one journal entry. No mode truncates existing contents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JournalFileMode {
@@ -142,7 +146,7 @@ impl JournalDirectory {
                 return Err(error);
             }
         };
-        check_regular_single_link(&file)?;
+        self.check_own_file(name, &file)?;
         self.validate_file(name, &file)?;
         if mode != JournalFileMode::Read {
             crate::disk::set_private_writable_file_permissions(&file)?;
@@ -155,11 +159,32 @@ impl JournalDirectory {
     pub fn validate_file(&self, name: &str, file: &File) -> io::Result<()> {
         validate_entry_name(name)?;
         self.validate_binding()?;
-        check_regular_single_link(file)?;
+        self.check_own_file(name, file)?;
         let named = open_file_at(&self.directory, name, JournalFileMode::Read)
             .map_err(|error| binding_error(&error))?;
-        check_regular_single_link(&named)?;
+        self.check_own_file(name, &named)?;
         require_same_file(file, &named)
+    }
+
+    /// A journal must be a regular file with no second name: a write or a
+    /// changed permission would reach whatever the other name belongs to.
+    fn check_own_file(&self, name: &str, file: &File) -> io::Result<()> {
+        match links_of_regular_file(file)? {
+            1 => Ok(()),
+            0 => Err(invalid(
+                "journal entry does not have exactly one filesystem link",
+            )),
+            _ => {
+                let folder = self.root_path.join(&self.directory_name);
+                Err(invalid(&format!(
+                    "{} {LINKED_JOURNAL}, so writing it would change that file as well. \
+                     Stop the server, copy the folder {} so that every file in it is one of \
+                     its own (`cp -a` does that), and put the copy in its place",
+                    folder.join(name).display(),
+                    folder.display()
+                )))
+            }
+        }
     }
 
     /// Sync the retained Unix directory handles, not a freshly resolved path.
@@ -419,7 +444,8 @@ pub(crate) fn prepare_mailbox_tree(
     require_same_file(&leaf, &open_root(path)?)
 }
 
-fn check_regular_single_link(file: &File) -> io::Result<()> {
+/// How many names `file` has. It must be a regular one.
+fn links_of_regular_file(file: &File) -> io::Result<u64> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(invalid("journal entry is not a regular file"));
@@ -438,13 +464,8 @@ fn check_regular_single_link(file: &File) -> io::Result<()> {
         crate::disk::windows_file_link_count(file)?
     };
     #[cfg(not(any(unix, windows)))]
-    let links = 0;
-    if links != 1 {
-        return Err(invalid(
-            "journal entry does not have exactly one filesystem link",
-        ));
-    }
-    Ok(())
+    let links: u64 = 0;
+    Ok(links)
 }
 
 #[cfg(unix)]
@@ -798,7 +819,13 @@ mod tests {
             JournalFileMode::Lock,
             JournalFileMode::Append,
         ] {
-            assert!(journal.open_file("alias", mode).is_err());
+            let refusal = journal.open_file("alias", mode).unwrap_err().to_string();
+            let alias = root.path().join(DIRECTORY).join("alias");
+            assert!(refusal.contains(LINKED_JOURNAL), "{refusal}");
+            assert!(
+                refusal.starts_with(&alias.display().to_string()),
+                "{refusal}"
+            );
         }
         assert_eq!(std::fs::read(&outside).unwrap(), b"must remain unchanged");
     }

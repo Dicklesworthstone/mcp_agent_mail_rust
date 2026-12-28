@@ -359,6 +359,10 @@ fn is_system_message_subject(subject: &str) -> bool {
         .any(|prefix| trimmed.starts_with(prefix))
 }
 
+/// Columns a message list keeps for the subject before anything else but the
+/// markers and the sender.
+const MIN_SUBJECT_WIDTH: usize = 20;
+
 impl RenderItem for MessageEntry {
     fn render(&self, area: Rect, frame: &mut Frame, selected: bool, _skip_rows: u16) {
         self.render_row(
@@ -478,7 +482,7 @@ impl MessageEntry {
         };
 
         // Compact timestamp (HH:MM:SS from ISO string)
-        let time_short: String = if self.timestamp_iso.len() >= 19 {
+        let mut time_short: String = if self.timestamp_iso.len() >= 19 {
             self.timestamp_iso[11..19].to_string()
         } else {
             self.timestamp_iso.clone()
@@ -491,33 +495,47 @@ impl MessageEntry {
         let sender_style = Style::default().fg(tp.text_secondary).bg(row_bg);
 
         // Project badge (only in Global mode)
-        let project_badge = if self.show_project && !self.project_slug.is_empty() {
-            let slug_end = char_index_to_byte_offset(&self.project_slug, 8);
-            let slug = &self.project_slug[..slug_end];
-            format!("[{slug:>8}] ")
+        let mut project_badge = if self.show_project && !self.project_slug.is_empty() {
+            format!("[{:>8}] ", super::end_of_name(&self.project_slug, 8))
         } else {
             String::new()
         };
         let moving_badge = if keyboard_marked { " [MOVING]" } else { "" };
+        let mut id_cell = format!("{id_str:>6} ");
 
-        // Calculate how much space remains for subject
-        // Format: marker + badge(2) + ack(1) + space + id(6) + space + time(8) + space + sender(<=12) + space + project + subject
+        // Format: marker + badge(2) + ack(1) + space + id(6) + space + time(8) + space + sender(12) + space + project + subject
         let fixed_len = ftui::text::display_width(marker)
             + batch_marker.chars().count()
             + 1 // spacer
             + 2  // badge
             + 1  // ack
             + 1  // space
-            + id_str.len().max(6)
+            + 1  // space after the time
+            + sender.chars().count().max(12)
             + 1  // space
-            + 8  // time
-            + 1  // space
-            + sender.chars().count()
-            + 1  // space
-            + project_badge.chars().count()
             + moving_badge.chars().count();
-        let remaining = inner_w.saturating_sub(fixed_len);
-        let subj = truncate_str(&self.subject, remaining);
+        let room = |project: &str, time: &str, id: &str| {
+            inner_w.saturating_sub(
+                fixed_len
+                    + ftui::text::display_width(project)
+                    + time.chars().count()
+                    + id.chars().count(),
+            )
+        };
+        // A short line gives up what the pane beside the list says as well,
+        // so that a list of messages never goes without their subjects.
+        if room(&project_badge, &time_short, &id_cell) < MIN_SUBJECT_WIDTH {
+            project_badge.clear();
+        }
+        if room(&project_badge, &time_short, &id_cell) < MIN_SUBJECT_WIDTH
+            && time_short.is_char_boundary(5)
+        {
+            time_short.truncate(5);
+        }
+        if room(&project_badge, &time_short, &id_cell) < MIN_SUBJECT_WIDTH {
+            id_cell.clear();
+        }
+        let subj = truncate_str(&self.subject, room(&project_badge, &time_short, &id_cell));
 
         let project_style = Style::default()
             .fg(tp.status_accent)
@@ -530,8 +548,7 @@ impl MessageEntry {
             Span::styled(format!("{badge:>2}"), badge_style),
             Span::styled(ack_badge, ack_style),
             Span::styled(" ", Style::default().fg(tp.text_primary).bg(row_bg)),
-            Span::styled(format!("{id_str:>6}"), id_style),
-            Span::styled(" ", Style::default().fg(tp.text_primary).bg(row_bg)),
+            Span::styled(id_cell, id_style),
             Span::styled(time_short, time_style),
             Span::styled(" ", Style::default().fg(tp.text_primary).bg(row_bg)),
             Span::styled(format!("{sender:<12}"), sender_style),
@@ -8162,7 +8179,7 @@ first body
                 let mut screen = MessageBrowserScreen::new();
                 screen.search_dirty = false;
                 screen.results = (0..count)
-                    .map(|id| test_message_entry(id, "thread-a", "Subject"))
+                    .map(|id| test_message_entry(id, "thread-a", &format!("@{id} subject")))
                     .collect();
                 // A long list has scrolled.
                 screen.cursor = screen.results.len() * 8 / 9;
@@ -8183,7 +8200,7 @@ first body
                         .take(usize::from(list.width))
                         .collect();
                     let hit: Option<usize> = row
-                        .split_once('#')
+                        .split_once('@')
                         .and_then(|(_, rest)| rest.split_whitespace().next())
                         .and_then(|number| number.parse().ok());
                     screen.cursor = usize::MAX;
@@ -8869,6 +8886,51 @@ first body
             None,
             &selection,
         );
+    }
+
+    #[test]
+    fn every_list_width_shows_the_subject_and_tells_projects_apart() {
+        let entry = |id, project: &str| MessageEntry {
+            id,
+            subject: "please review the parser".to_string(),
+            topic: None,
+            from_agent: "BlueLake".to_string(),
+            to_agents: "GreenStone".to_string(),
+            project_slug: project.to_string(),
+            thread_id: format!("thread-{id}"),
+            timestamp_iso: "2026-02-06T12:34:56Z".to_string(),
+            timestamp_micros: 0,
+            body_md: String::new(),
+            importance: "normal".to_string(),
+            ack_required: false,
+            show_project: true,
+        };
+        let entries = [
+            entry(41, "data-projects-beads-rust"),
+            entry(42, "data-projects-frankentui"),
+        ];
+        // The list beside the message on screens of 80, 100, 120 and 160 columns.
+        for (width, shown) in [
+            (48, vec!["12:34 "]),
+            (60, vec!["12:34:56", "#41"]),
+            (72, vec!["12:34:56", "#41", "[…ds-rust]", "[…nkentui]"]),
+            (96, vec!["12:34:56", "#41", "[…ds-rust]", "[…nkentui]"]),
+        ] {
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = Frame::new(width, 2, &mut pool);
+            for (y, entry) in (0..).zip(&entries) {
+                entry.render(Rect::new(0, y, width, 1), &mut frame, false, 0);
+            }
+            let text = ftui_harness::buffer_to_text(&frame.buffer);
+            assert_eq!(
+                text.matches("please review").count(),
+                2,
+                "at {width}:\n{text}"
+            );
+            for part in shown.into_iter().chain(["BlueLake"]) {
+                assert!(text.contains(part), "{part} at {width}:\n{text}");
+            }
+        }
     }
 
     #[test]

@@ -25,7 +25,7 @@ pub mod tool_metrics;
 use asupersync::Cx;
 use fastmcp::prelude::McpContext;
 use fastmcp_core::block_on;
-use ftui::layout::Rect;
+use ftui::layout::{Constraint, Flex, Rect};
 use ftui_runtime::program::Cmd;
 use mcp_agent_mail_db::sqlmodel_core::Value;
 use std::collections::HashSet;
@@ -246,6 +246,34 @@ impl<R: Clone + Send + 'static, T: Send + 'static> BackgroundRead<R, T> {
         let (request, _) = self.running.take()?;
         Some((request, result))
     }
+}
+
+/// A name cut at its beginning if it does not fit. The projects of one machine
+/// mostly begin alike, as in `data-projects-…`, and differ at the end.
+pub(super) fn end_of_name(name: &str, width: usize) -> String {
+    use ftui::text::display_width;
+    if display_width(name) <= width {
+        return name.to_string();
+    }
+    let Some(room) = width.checked_sub(1) else {
+        return String::new();
+    };
+    let start = name
+        .char_indices()
+        .map(|(start, _)| start)
+        .find(|&start| display_width(&name[start..]) <= room)
+        .unwrap_or(name.len());
+    format!("…{}", &name[start..])
+}
+
+/// Width of one column of a table with the usual gap of one cell.
+pub(super) fn table_column_width(columns: &[Constraint], area: Rect, column: usize) -> usize {
+    Flex::horizontal()
+        .constraints(columns.to_vec())
+        .gap(1)
+        .split(area)
+        .get(column)
+        .map_or(0, |cell| usize::from(cell.width))
 }
 
 /// Names by key, without the rows that have none. Joined to other rows, the
@@ -974,8 +1002,7 @@ pub const fn dirty_since(prev: &DataGeneration, current: &DataGeneration) -> Dir
     }
 }
 
-pub(super) const POLLER_DB_WAITING_BANNER: &str =
-    " Database context unavailable. Waiting for poller data...";
+pub(super) const POLLER_DB_WAITING_BANNER: &str = " Reading the mailbox...";
 pub(super) const POLLER_DB_UNAVAILABLE_BANNER: &str =
     " Database context unavailable. Check DB URL/project scope and refresh.";
 const POLLER_DB_GRACE_TICKS: u64 = 30;
@@ -986,7 +1013,6 @@ pub(super) fn poller_db_context_banner(
     applied_db_stats_gen: u64,
     tick_count: u64,
 ) -> Option<&'static str> {
-    let warmup_state = state.db_warmup_state();
     // During startup, suppress the "waiting for data" banner entirely
     // while the poller is still warming up.  The banner adds no
     // actionable information — the data arrives automatically within
@@ -995,21 +1021,18 @@ pub(super) fn poller_db_context_banner(
         return None;
     }
     if state.db_context_available() {
-        return if applied_db_stats_gen == 0 {
-            Some(POLLER_DB_WAITING_BANNER)
-        } else {
-            None
-        };
+        return (applied_db_stats_gen == 0).then_some(POLLER_DB_WAITING_BANNER);
     }
-    if applied_db_stats_gen > 0 {
-        return Some(POLLER_DB_UNAVAILABLE_BANNER);
-    }
-    match warmup_state {
-        crate::tui_bridge::DbWarmupState::Pending => Some(POLLER_DB_WAITING_BANNER),
-        crate::tui_bridge::DbWarmupState::Ready | crate::tui_bridge::DbWarmupState::Failed => {
-            Some(POLLER_DB_UNAVAILABLE_BANNER)
-        }
-    }
+    // A database that is open but not read yet is no reason to check the URL:
+    // the first look takes a while on a large mailbox.
+    let unreadable = applied_db_stats_gen > 0
+        || state.db_context_lost()
+        || state.db_warmup_state() == crate::tui_bridge::DbWarmupState::Failed;
+    Some(if unreadable {
+        POLLER_DB_UNAVAILABLE_BANNER
+    } else {
+        POLLER_DB_WAITING_BANNER
+    })
 }
 
 /// Messages produced by individual screens, wrapped by `MailMsg`.
@@ -2153,6 +2176,16 @@ mod tests {
     }
 
     #[test]
+    fn a_long_project_name_keeps_the_end_that_tells_it_apart() {
+        assert_eq!(end_of_name("alpha", 8), "alpha");
+        assert_eq!(end_of_name("data-projects-beads-rust", 10), "…eads-rust");
+        assert_eq!(end_of_name("data-projects-frankentui", 10), "…rankentui");
+        assert_eq!(end_of_name("proj—超長slug", 7), "…長slug");
+        assert_eq!(end_of_name("alpha", 1), "…");
+        assert_eq!(end_of_name("alpha", 0), "");
+    }
+
+    #[test]
     fn poller_db_context_banner_waits_while_warmup_is_pending() {
         let state = TuiSharedState::new(&Config::default());
         assert_eq!(
@@ -2188,9 +2221,14 @@ mod tests {
     }
 
     #[test]
-    fn poller_db_context_banner_escalates_after_successful_warmup_without_snapshot() {
+    fn poller_db_context_banner_escalates_only_once_the_first_look_failed() {
         let state = TuiSharedState::new(&Config::default());
         state.mark_db_ready();
+        assert_eq!(
+            poller_db_context_banner(&state, 0, POLLER_DB_GRACE_TICKS),
+            Some(POLLER_DB_WAITING_BANNER)
+        );
+        state.mark_db_context_unavailable();
         assert_eq!(
             poller_db_context_banner(&state, 0, POLLER_DB_GRACE_TICKS),
             Some(POLLER_DB_UNAVAILABLE_BANNER)

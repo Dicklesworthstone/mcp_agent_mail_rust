@@ -3704,7 +3704,7 @@ fn render_thread_list(
         let project_text = if thread.project_slug.is_empty() {
             String::new()
         } else {
-            format!("[{}] ", truncate_display_width(&thread.project_slug, 12))
+            format!("[{}] ", super::end_of_name(&thread.project_slug, 12))
         };
         let unread_text = if thread.unread_count > 0 {
             format!(" {}", thread.unread_count)
