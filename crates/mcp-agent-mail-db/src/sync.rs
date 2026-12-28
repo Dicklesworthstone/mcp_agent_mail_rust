@@ -8127,8 +8127,11 @@ mod tests {
             let (path, archive) = (conn.path(), root.path());
             let publish = |requests: &[(i64, Refuse)]| {
                 publish_together(path, archive, requests, |conn, to| {
-                    crate::recovery_state::persist_contact_with_waiting(
-                        conn, path, archive, from, to,
+                    crate::recovery_state::persist_contacts_with_waiting(
+                        conn,
+                        path,
+                        archive,
+                        &[(from, to)],
                     )
                 })
             };

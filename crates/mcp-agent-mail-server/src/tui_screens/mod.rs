@@ -24,8 +24,10 @@ pub mod tool_metrics;
 
 use asupersync::Cx;
 use fastmcp::prelude::McpContext;
-use fastmcp_core::block_on;
+use fastmcp_core::{McpError, block_on};
 use ftui::layout::{Constraint, Flex, Rect};
+use ftui::widgets::block::Block;
+use ftui::widgets::borders::Borders;
 use ftui_runtime::program::Cmd;
 use mcp_agent_mail_db::sqlmodel_core::Value;
 use std::collections::HashSet;
@@ -266,6 +268,21 @@ pub(super) fn end_of_name(name: &str, width: usize) -> String {
     format!("…{}", &name[start..])
 }
 
+/// The borders of a pane: a line on top that carries its title, unless the
+/// pane is too low to spare a row.
+pub(crate) const fn title_line(area: Rect) -> Borders {
+    if area.height > 3 {
+        Borders::TOP
+    } else {
+        Borders::NONE
+    }
+}
+
+/// What a pane with a [`title_line`] leaves for its content.
+pub(crate) fn below_title_line(area: Rect) -> Rect {
+    Block::default().borders(title_line(area)).inner(area)
+}
+
 /// Width of one column of a table with the usual gap of one cell.
 pub(super) fn table_column_width(columns: &[Constraint], area: Rect, column: usize) -> usize {
     Flex::horizontal()
@@ -374,6 +391,20 @@ pub(crate) fn operator_tool_context() -> McpContext {
         Cx::current().expect("Runtime::block_on installs an ambient Cx for the polled future")
     });
     mcp_agent_mail_tools::tool_util::operator_context(cx)
+}
+
+/// Why a tool refused an operator's action. For a busy mailbox the message
+/// says only that; which part was busy stands in the error's details.
+pub(crate) fn operator_reason(error: &McpError) -> String {
+    let detail = error
+        .data
+        .as_ref()
+        .filter(|_| error.message.starts_with("Resource is temporarily busy."))
+        .and_then(|data| data["error"]["data"]["error_detail"].as_str());
+    detail.map_or_else(
+        || error.to_string(),
+        |detail| format!("Busy, try again: {detail}"),
+    )
 }
 
 /// An operator task's human-readable outcome and screen-specific result data.
@@ -1390,6 +1421,20 @@ mod tests {
     use super::*;
     use mcp_agent_mail_core::Config;
     use std::collections::HashSet;
+
+    #[test]
+    fn a_busy_mailbox_says_what_was_busy() {
+        use mcp_agent_mail_db::DbError;
+        use mcp_agent_mail_tools::tool_util::db_error_to_mcp_error;
+
+        let busy = "database pool initialization is already in progress; retry the operation";
+        assert_eq!(
+            operator_reason(&db_error_to_mcp_error(DbError::ResourceBusy(busy.into()))),
+            format!("Busy, try again: {busy}")
+        );
+        let missing = db_error_to_mcp_error(DbError::not_found("Agent", "BlueLake"));
+        assert_eq!(operator_reason(&missing), missing.to_string());
+    }
 
     fn answer_of<R, T>(read: &mut BackgroundRead<R, T>) -> (R, Result<T, String>)
     where

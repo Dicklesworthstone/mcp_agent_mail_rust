@@ -398,6 +398,7 @@ pub fn render_inspector(
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Inspector")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         let p = Paragraph::new("(select an event)").block(block);
@@ -473,6 +474,7 @@ pub fn render_inspector(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border));
     let p = Paragraph::new(full_text).block(block);

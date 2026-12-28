@@ -4142,7 +4142,17 @@ mod tests {
                     ("AM_BACKUP_KEEP_COUNT", "3"),
                     ("AM_BACKUP_ROTATION_DELETE", "0"),
                 ],
-                || run_automatic_backup(&pool, &storage_root, &mut schedule),
+                || {
+                    // Fifty images may not fit into the usual second of a busy machine.
+                    let policy = PeriodicBackupPolicy {
+                        rotation_budget: Duration::from_secs(3600),
+                        ..PeriodicBackupPolicy::new(
+                            &storage_root,
+                            crate::backup_rotation::resolved_keep_per_kind(),
+                        )
+                    };
+                    run_automatic_backup_under(&pool, policy, &mut schedule)
+                },
             );
             assert!(published);
             let backup = mcp_agent_mail_db::snapshot::snapshot_bak_path(&primary);

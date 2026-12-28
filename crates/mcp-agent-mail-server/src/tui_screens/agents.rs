@@ -1463,7 +1463,6 @@ impl AgentsScreen {
             .collect();
 
         let block = Block::default()
-            .title("Agents")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         let inner = block.inner(area);

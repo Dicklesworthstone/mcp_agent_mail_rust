@@ -1064,7 +1064,6 @@ impl ProjectsScreen {
             .collect();
 
         let block = Block::default()
-            .title("Projects")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 

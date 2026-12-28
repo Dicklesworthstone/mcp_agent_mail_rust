@@ -39,7 +39,8 @@ use crate::tui_bridge::{
 };
 use crate::tui_screens::{
     BackgroundRead, DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg,
-    OperatorTaskResult, SearchMailbox, operator_result, operator_task, operator_tool_context,
+    OperatorTaskResult, SearchMailbox, operator_reason, operator_result, operator_task,
+    operator_tool_context,
 };
 use crate::tui_widgets::{MermaidThreadMessage, generate_thread_flow_mermaid};
 use fastmcp_core::block_on;
@@ -1710,7 +1711,7 @@ impl ThreadExplorerScreen {
                 None,
                 None,
             ))
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| operator_reason(&err))?;
             let response: mcp_agent_mail_tools::SingleThreadResponse =
                 serde_json::from_str(&raw).map_err(|err| format!("unexpected summary: {err}"))?;
             if response.thread_id != thread_id {

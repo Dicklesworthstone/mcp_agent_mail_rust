@@ -30,7 +30,7 @@ use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
 use crate::tui_events::{ContactSummary, MailEvent};
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    operator_result, operator_task, operator_tool_context,
+    operator_reason, operator_result, operator_task, operator_tool_context,
 };
 use crate::tui_widgets::fancy::SummaryFooter;
 use crate::tui_widgets::generate_contact_graph_mermaid;
@@ -689,7 +689,7 @@ impl ContactsScreen {
                 accept,
                 None,
             ))
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| operator_reason(&err))?;
             let status = if accept { "approved" } else { "blocked" };
             let summary = format!("{} → {} {status}", link.from_agent, link.to_agent);
             let data = serde_json::to_value(ContactResponseUpdate { link, accept })

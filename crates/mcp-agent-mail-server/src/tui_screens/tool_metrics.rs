@@ -899,7 +899,6 @@ impl ToolMetricsScreen {
         ];
 
         let block = Block::default()
-            .title("Tool Metrics")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
@@ -1083,6 +1082,7 @@ impl ToolMetricsScreen {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Latency Distribution (p50/p95/p99)")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
@@ -1158,6 +1158,7 @@ impl ToolMetricsScreen {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Top Tools by Call Count")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
@@ -1177,6 +1178,7 @@ impl ToolMetricsScreen {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Change Points (BOCPD)")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         let inner = block.inner(area);

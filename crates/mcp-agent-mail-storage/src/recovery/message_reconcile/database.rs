@@ -248,17 +248,23 @@ impl ReconcileCursor {
 
     fn advance_scan(&mut self, id: i64, lane: ScanLane) {
         match lane {
-            ScanLane::Tail => self.advance(id, true),
+            ScanLane::Tail => {
+                self.advance(id, true);
+                // The forward scan passes no row unseen, so the startup scan
+                // ends where the two meet.
+                if let Some(range) = &mut self.startup_tail {
+                    range.after = range.after.max(id);
+                }
+            }
             ScanLane::History => self.advance(id, false),
             ScanLane::StartupTail => {
                 if let Some(range) = &mut self.startup_tail {
                     range.ceiling = id.saturating_sub(1);
-                    if range.ceiling <= range.after {
-                        self.startup_tail = None;
-                    }
                 }
             }
         }
+        self.startup_tail
+            .take_if(|range| range.ceiling <= range.after);
         self.next_lane_is_startup = lane != ScanLane::StartupTail;
     }
 
@@ -4192,6 +4198,39 @@ mod tests {
             }
             assert_eq!(forward, (906..942).collect());
             assert_eq!(cursor.tail_after, Some(941));
+        });
+    }
+
+    #[test]
+    fn the_startup_scan_ends_where_the_forward_scan_has_been() {
+        retention_fixture(40, |cx, pool, _config| {
+            let anchor = 2_000_000;
+            let mut cursor = ReconcileCursor::settled_before(anchor);
+            cursor.source_identity = pool.sqlite_identity_key();
+            cursor.tail_after = Some(900);
+            cursor.backfill_ceiling = Some(900);
+            let mut forward = HashSet::new();
+            let mut startup = HashSet::new();
+            for _ in 0..4 {
+                let ids = select_ids(cx, pool, &mut cursor, anchor).unwrap().ids;
+                assert!(
+                    ids.iter()
+                        .all(|(id, lane)| *lane != ScanLane::StartupTail || !forward.contains(id)),
+                    "an earlier pass has checked some of these: {ids:?}"
+                );
+                for (id, lane) in ids {
+                    match lane {
+                        ScanLane::Tail => assert!(forward.insert(id)),
+                        ScanLane::StartupTail => assert!(startup.insert(id)),
+                        ScanLane::History => {}
+                    }
+                    cursor.advance_scan(id, lane);
+                }
+            }
+            assert!(cursor.startup_tail.is_none());
+            assert_eq!(cursor.tail_after, Some(940));
+            assert_eq!(forward, (901..941).collect());
+            assert_eq!(startup, (917..941).collect());
         });
     }
 

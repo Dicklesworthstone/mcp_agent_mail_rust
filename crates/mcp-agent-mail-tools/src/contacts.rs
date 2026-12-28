@@ -649,32 +649,14 @@ impl ContactEnds {
         .await
     }
 
-    /// Tell the target that a request was approved on the requester's behalf,
-    /// naming the exact approved link tuple.
-    ///
-    /// GH#313: the ack-required "Contact request from X" intro looked pending
-    /// after the link was already approved, and answering it with the
-    /// requester's home project instead of the approved tuple returned
-    /// `NOT_FOUND`. The notice is informational (`ack_required=false`) and
-    /// spells out the tuple so a client can revoke the link without inferring
-    /// projects from reply routing.
+    /// Tell the target that a request was approved on the requester's behalf.
     async fn send_approved_notice(&self, ctx: &McpContext) -> McpResult<()> {
         // Mirror the pending intro: a target that accepts no mail gets none.
         if self.to.contact_policy == "block_all" {
             return Ok(());
         }
-        let from = &self.from.name;
-        let to = &self.to.name;
-        let from_project = &self.project.human_key;
-        let to_project = &self.target_project.human_key;
-        let subject = format!("Contact approved: {from} -> {to}");
-        let body_md = format!(
-            "{from} requested permission to contact {to}; the request was approved on {from}'s \
-             behalf (auto_accept), so no action is required.\n\n\
-             Approved link: {from} (project {from_project}) -> {to} (project {to_project}).\n\n\
-             To revoke it, call respond_contact(project_key='{to_project}', to_agent='{to}', \
-             from_agent='{from}', from_project='{from_project}', accept=false)."
-        );
+        let (subject, body_md) =
+            approved_notice(&self.from, &self.project, &self.to, &self.target_project);
         self.send_notice(
             ctx,
             &subject,
@@ -684,6 +666,34 @@ impl ContactEnds {
         )
         .await
     }
+}
+
+/// Subject and body of the notice that a request was approved on the
+/// requester's behalf, naming the exact approved link tuple.
+///
+/// GH#313: the ack-required "Contact request from X" intro looked pending
+/// after the link was already approved, and answering it with the
+/// requester's home project instead of the approved tuple returned
+/// `NOT_FOUND`. The notice is informational (`ack_required=false`) and
+/// spells out the tuple so a client can revoke the link without inferring
+/// projects from reply routing.
+fn approved_notice(
+    from: &mcp_agent_mail_db::AgentRow,
+    from_project: &mcp_agent_mail_db::ProjectRow,
+    to: &mcp_agent_mail_db::AgentRow,
+    to_project: &mcp_agent_mail_db::ProjectRow,
+) -> (String, String) {
+    let (from, to) = (&from.name, &to.name);
+    let (from_project, to_project) = (&from_project.human_key, &to_project.human_key);
+    let subject = format!("Contact approved: {from} -> {to}");
+    let body_md = format!(
+        "{from} requested permission to contact {to}; the request was approved on {from}'s \
+         behalf (auto_accept), so no action is required.\n\n\
+         Approved link: {from} (project {from_project}) -> {to} (project {to_project}).\n\n\
+         To revoke it, call respond_contact(project_key='{to_project}', to_agent='{to}', \
+         from_agent='{from}', from_project='{from_project}', accept=false)."
+    );
+    (subject, body_md)
 }
 
 /// Persist, index, and archive a system notice from `from_row` to `to_row`
@@ -732,8 +742,20 @@ async fn send_contact_notice(
         );
     }
     let message = db_outcome_to_mcp_result(message_out)?;
+    record_contact_notice(&message, from_row, to_row, source_project, target_project);
+    Ok(())
+}
+
+/// Index and archive a stored notice from `from_row` to `to_row`.
+fn record_contact_notice(
+    message: &mcp_agent_mail_db::MessageRow,
+    from_row: &mcp_agent_mail_db::AgentRow,
+    to_row: &mcp_agent_mail_db::AgentRow,
+    source_project: &mcp_agent_mail_db::ProjectRow,
+    target_project: &mcp_agent_mail_db::ProjectRow,
+) {
     enqueue_message_semantic_index(
-        target_project_id,
+        target_project.id.unwrap_or(0),
         message.id.unwrap_or(0),
         &message.subject,
         &message.body_md,
@@ -745,7 +767,7 @@ async fn send_contact_notice(
     let all_recipient_names = vec![to_row.name.clone()];
 
     let msg_json = crate::messaging::notice_archive_json(
-        &message,
+        message,
         &from_row.name,
         &all_recipient_names,
         &target_project.human_key,
@@ -765,7 +787,193 @@ async fn send_contact_notice(
     );
     // No .signal file: send_message's auto-handshake sends these notices to
     // BCC recipients too, and a BCC recipient is never signalled by a send.
-    Ok(())
+}
+
+/// The most agents a send introduces its sender to in one turn at the database
+/// writer. A message to more of them introduces them one by one, which leaves
+/// other senders their turns in between.
+const MAX_INTRODUCTIONS_AT_ONCE: usize = 8;
+
+/// An agent whose contact with a sender was approved on its behalf, and the
+/// notice that tells it so.
+struct Introduction {
+    to: mcp_agent_mail_db::AgentRow,
+    subject: String,
+    body_md: String,
+}
+
+/// Contacts that a send has approved for its sender, while their notices are
+/// still to go out.
+///
+/// Each introduction used to take two turns at the database writer, one for the
+/// approval and one for the notice, before the message took its own. With sixty
+/// agents in line that is most of what a first message to somebody waits for
+/// (br-kp1in.13). So the approvals share one turn, and the notices go with the
+/// message.
+pub(crate) struct Introductions {
+    project: mcp_agent_mail_db::ProjectRow,
+    from: mcp_agent_mail_db::AgentRow,
+    made: Vec<Introduction>,
+}
+
+impl Introductions {
+    /// Ask agents of the sender's project for contact and approve each request
+    /// on its recipient's behalf, as `macro_contact_handshake(auto_accept=true)`
+    /// does for one of them. A block stays.
+    ///
+    /// `None` if they are too many, or if one of them may not be introduced
+    /// this way: a handshake with each then decides, and names the reason.
+    pub(crate) async fn make(
+        ctx: &McpContext,
+        pool: &mcp_agent_mail_db::DbPool,
+        project: &mcp_agent_mail_db::ProjectRow,
+        from: &mcp_agent_mail_db::AgentRow,
+        to: Vec<mcp_agent_mail_db::AgentRow>,
+        reason: &str,
+        ttl_seconds: i64,
+    ) -> McpResult<Option<Self>> {
+        let (Some(project_id), Some(from_id)) = (project.id, from.id) else {
+            return Ok(None);
+        };
+        let to_ids: Vec<i64> = to.iter().filter_map(|agent| agent.id).collect();
+        if to_ids.is_empty()
+            || to_ids.len() != to.len()
+            || to.len() > MAX_INTRODUCTIONS_AT_ONCE
+            || !may_introduce(ctx, project, from, &to)?
+        {
+            return Ok(None);
+        }
+        let ttl_seconds = if ttl_seconds > 0 {
+            ttl_seconds.clamp(60, 31_536_000)
+        } else {
+            604_800
+        };
+        let contacts = db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::request_and_approve_contacts(
+                ctx.cx(),
+                pool,
+                project_id,
+                from_id,
+                project_id,
+                &to_ids,
+                reason,
+                ttl_seconds,
+            )
+            .await,
+        )?;
+        let made = to
+            .into_iter()
+            .zip(contacts)
+            .filter(|(_, contact)| contact.link.status.eq_ignore_ascii_case("approved"))
+            .map(|(to, _)| {
+                let (subject, body_md) = approved_notice(from, project, &to, project);
+                Introduction {
+                    to,
+                    subject,
+                    body_md,
+                }
+            })
+            .collect();
+        Ok(Some(Self {
+            project: project.clone(),
+            from: from.clone(),
+            made,
+        }))
+    }
+
+    /// The notices, for the transaction that stores the sender's message.
+    pub(crate) fn leading_notices(&self) -> Vec<mcp_agent_mail_db::queries::LeadingNotice<'_>> {
+        self.made
+            .iter()
+            .filter_map(|made| {
+                Some(mcp_agent_mail_db::queries::LeadingNotice {
+                    recipient_id: made.to.id?,
+                    subject: &made.subject,
+                    body_md: &made.body_md,
+                })
+            })
+            .collect()
+    }
+
+    /// Index and archive the notices, which were stored as `messages` together
+    /// with the sender's message.
+    pub(crate) fn record(self, messages: &[mcp_agent_mail_db::MessageRow]) {
+        for (made, message) in self.made.iter().zip(messages) {
+            record_contact_notice(message, &self.from, &made.to, &self.project, &self.project);
+        }
+    }
+
+    /// Send the notices by themselves, because the message that they were to go
+    /// with was not stored. An approval that has ended by now needs none.
+    pub(crate) async fn send_alone(self, ctx: &McpContext) {
+        if self.made.is_empty() || ctx.ensure_live().is_err() {
+            return;
+        }
+        if let Err(error) = self.try_send_alone(ctx).await {
+            tracing::warn!(
+                from_agent = %self.from.name,
+                project = %self.project.slug,
+                error = %error.message,
+                "a notice of an approved contact could not be sent"
+            );
+        }
+    }
+
+    async fn try_send_alone(&self, ctx: &McpContext) -> McpResult<()> {
+        let pool = get_db_pool_for_request(ctx)?;
+        let to_ids: Vec<i64> = self.made.iter().filter_map(|made| made.to.id).collect();
+        let approved = db_outcome_to_mcp_result(
+            mcp_agent_mail_db::queries::list_approved_contact_ids(
+                ctx.cx(),
+                &pool,
+                self.project.id.unwrap_or(0),
+                self.from.id.unwrap_or(0),
+                &to_ids,
+            )
+            .await,
+        )?;
+        for made in &self.made {
+            if made.to.id.is_some_and(|id| approved.contains(&id)) {
+                send_contact_notice(
+                    ctx,
+                    &pool,
+                    &self.from,
+                    &made.to,
+                    &self.project,
+                    &self.project,
+                    &made.subject,
+                    &made.body_md,
+                    false,
+                    "contact approved notice insert failed",
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether this session may ask for contact as `from` and answer for each of
+/// `to`, all of them active. The checks of a handshake, in the same order.
+fn may_introduce(
+    ctx: &McpContext,
+    project: &mcp_agent_mail_db::ProjectRow,
+    from: &mcp_agent_mail_db::AgentRow,
+    to: &[mcp_agent_mail_db::AgentRow],
+) -> McpResult<bool> {
+    let authorization = crate::session_identity::ActorAuthorizationSnapshot::capture(ctx)?;
+    let allowed = authorization
+        .authorize(ctx, from, "request contacts")
+        .and_then(|()| require_active_contact_participant(from, "requester"))
+        .and_then(|()| {
+            to.iter().try_for_each(|agent| {
+                authorization.authorize(ctx, agent, "respond to contact requests")?;
+                require_active_contact_participant(agent, "target")?;
+                require_distinct_contact_participants(from, agent, &project.human_key)
+            })
+        });
+    ctx.ensure_live()?;
+    Ok(allowed.is_ok())
 }
 
 /// Approve or deny a contact request.

@@ -688,7 +688,21 @@ mod tests {
             map2.execute_or_join("panic-key".to_string(), || Ok::<_, String>(77))
         });
 
-        thread::sleep(Duration::from_millis(10));
+        // The joiner has to wait on the leader's slot before the leader panics.
+        let key = "panic-key".to_string();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while map.shards[map.shard_index(&key)]
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_none_or(|slot| Arc::strong_count(slot) < 3)
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the joiner never joined"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
         panic_now_tx
             .send(())
             .expect("leader should receive panic signal");

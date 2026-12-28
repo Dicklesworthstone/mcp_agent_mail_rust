@@ -15,7 +15,7 @@ use ftui::layout::Rect;
 use ftui::text::{Line, Span, Text};
 use ftui::widgets::Widget;
 use ftui::widgets::block::Block;
-use ftui::widgets::borders::BorderType;
+use ftui::widgets::borders::{BorderType, Borders};
 use ftui::widgets::paragraph::Paragraph;
 use ftui::{Event, Frame, KeyCode, KeyEventKind, Modifiers, MouseButton, MouseEventKind, Style};
 use ftui_runtime::program::Cmd;
@@ -2346,6 +2346,7 @@ fn render_save_preset_dialog(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Save Timeline Preset")
+        .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border))
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay));
@@ -2390,6 +2391,7 @@ fn render_load_preset_dialog(frame: &mut Frame<'_>, area: Rect, names: &[String]
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Load Timeline Preset")
+        .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border))
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay));
@@ -2489,6 +2491,7 @@ fn render_timeline(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border));
     let inner_area = block.inner(area);
@@ -2646,6 +2649,7 @@ fn render_virtualized_rows<T: RenderItem>(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title(title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border));
     let inner_area = block.inner(area);
@@ -2824,6 +2828,7 @@ fn render_timeline_log_viewer(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border));
     let inner = block.inner(area);

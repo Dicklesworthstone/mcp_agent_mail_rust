@@ -306,6 +306,7 @@ impl AtcScreen {
 
         let block = Block::default()
             .title(title.as_str())
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .style(Style::default().fg(border_color));
 
@@ -382,6 +383,7 @@ impl AtcScreen {
         let title = format!(" Evidence Ledger [{}] ", decisions.len());
         let block = Block::default()
             .title(title.as_str())
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .style(Style::default().fg(border_color));
 
@@ -454,6 +456,7 @@ impl AtcScreen {
                 DetailMode::Selection => " Detail ",
                 DetailMode::Retention => " Retention Report ",
             })
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .style(Style::default().fg(tp.panel_border));
         let inner = block.inner(area);

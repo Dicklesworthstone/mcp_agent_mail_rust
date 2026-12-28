@@ -23,6 +23,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::contacts::Introductions;
 #[cfg(test)]
 use crate::tool_util::get_db_pool;
 use crate::tool_util::{
@@ -3159,7 +3160,8 @@ pub async fn send_message(
     sender_token: Option<String>,
     idempotency_key: Option<String>,
 ) -> McpResult<String> {
-    send_message_routed(
+    let mut introductions = None;
+    let sent = send_message_routed(
         ctx,
         project_key,
         sender_name,
@@ -3179,8 +3181,14 @@ pub async fn send_message(
         sender_token,
         idempotency_key,
         None,
+        &mut introductions,
     )
-    .await
+    .await;
+    // Whatever became of the message, whoever was introduced hears of it.
+    if let Some(introductions) = introductions {
+        introductions.send_alone(ctx).await;
+    }
+    sent
 }
 
 /// Encode message-list arguments without ambiguous separator boundaries.
@@ -3251,6 +3259,9 @@ struct ReplyDelivery {
 
 /// `send_message`, plus the reply form used by `reply_message` for a reply
 /// delivered into another project.
+///
+/// Leaves in `introductions` the contacts that it approved for the sender if
+/// their notices did not go out with the message.
 #[allow(
     clippy::too_many_arguments,
     clippy::similar_names,
@@ -3276,6 +3287,7 @@ async fn send_message_routed(
     sender_token: Option<String>,
     idempotency_key: Option<String>,
     reply: Option<ReplyDelivery>,
+    introductions: &mut Option<Introductions>,
 ) -> McpResult<String> {
     // Normalize names
     let sender_name = normalize_agent_name_or_original(sender_name);
@@ -3800,11 +3812,68 @@ effective_free_bytes={free}"
             let effective_auto_contact =
                 auto_contact_if_blocked.unwrap_or(config.messaging_auto_handshake_on_block);
             if effective_auto_contact {
-                for (name, _) in &blocked {
+                // Introduce the sender to all of them in one turn at the
+                // database writer. Not with attachments: their processing can
+                // take long, and an approval should not go without its notice
+                // for that time.
+                let mut first_attempt = 0;
+                if attachment_paths.as_deref().is_none_or(<[_]>::is_empty) {
+                    ensure_request_live(ctx)?;
+                    let mut strangers: Vec<_> = blocked
+                        .iter()
+                        .filter_map(|(name, _)| recipient_map.get(&name.to_lowercase()).cloned())
+                        .collect();
+                    strangers.sort_unstable_by_key(|agent| agent.id);
+                    strangers.dedup_by_key(|agent| agent.id);
+                    let made = Box::pin(Introductions::make(
+                        ctx,
+                        &pool,
+                        &project,
+                        &sender,
+                        strangers,
+                        "auto-handshake by send_message",
+                        ttl_seconds,
+                    ))
+                    .await;
+                    #[cfg(test)]
+                    if !matches!(made, Ok(None)) {
+                        tests::run_after_auto_handshake_attempt_hook();
+                    }
+                    match made {
+                        Ok(made) => *introductions = made,
+                        Err(error) if error.code == McpErrorCode::RequestCancelled => {
+                            return Err(error);
+                        }
+                        Err(error) if handshake_error_is_transient(&error) => {
+                            ensure_request_live(ctx)?;
+                            tracing::warn!(
+                                recipients = blocked.len(),
+                                error = %error.message,
+                                "auto-handshake hit transient contention; retrying once"
+                            );
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            first_attempt = 1;
+                        }
+                        // It may concern only one of them: ask each by itself.
+                        Err(error) => tracing::debug!(
+                            recipients = blocked.len(),
+                            error = %error.message,
+                            "joint auto-handshake refused"
+                        ),
+                    }
+                    ensure_request_live(ctx)?;
+                }
+                let one_by_one = if introductions.is_some() {
+                    attempted.extend(blocked.iter().map(|(name, _)| name.clone()));
+                    &[][..]
+                } else {
+                    &blocked[..]
+                };
+                for (name, _) in one_by_one {
                     // Retry once on transient store contention: the handshake
                     // failing on a busy/recovery/validation blip must not
                     // silently become a "Contact approval required" refusal.
-                    for attempt in 0..2_u32 {
+                    for attempt in first_attempt..2_u32 {
                         ensure_request_live(ctx)?;
                         let result = Box::pin(crate::macros::macro_contact_handshake(
                             ctx,
@@ -3997,9 +4066,13 @@ effective_free_bytes={free}"
             fingerprint,
         }
     });
+    let notices = introductions
+        .as_ref()
+        .map(Introductions::leading_notices)
+        .unwrap_or_default();
     // A replay returns before checking current contact permission and skips
     // indexing, notification and archive side effects below: no new mail is sent.
-    let (message, idempotent_replay) = match db_outcome_to_mcp_result(
+    let (sent, idempotent_replay) = match db_outcome_to_mcp_result(
         mcp_agent_mail_db::queries::create_message_with_recipients_with_sender_proof(
             ctx.cx(),
             &pool,
@@ -4014,6 +4087,7 @@ effective_free_bytes={free}"
             ack_required.unwrap_or(false),
             &attachments_json,
             &recipient_refs,
+            &notices,
             project_mailbox.as_ref().map(|mailbox| mailbox.kind),
             contacts,
             sender_admission_proof(&sender, sender_token.as_deref(), sender_proof),
@@ -4021,12 +4095,17 @@ effective_free_bytes={free}"
         )
         .await,
     )? {
-        mcp_agent_mail_db::IdempotentOutcome::Fresh(row) => (row, false),
-        mcp_agent_mail_db::IdempotentOutcome::Replayed(row) => (row, true),
+        mcp_agent_mail_db::IdempotentOutcome::Fresh(sent) => (sent, false),
+        mcp_agent_mail_db::IdempotentOutcome::Replayed(sent) => (sent, true),
         mcp_agent_mail_db::IdempotentOutcome::Conflict(info) => {
             return Err(crate::idempotency::idempotency_conflict_error(&info));
         }
     };
+
+    let mcp_agent_mail_db::queries::SentMessage { message, notices } = sent;
+    if !idempotent_replay && let Some(introductions) = introductions.take() {
+        introductions.record(&notices);
+    }
 
     if idempotent_replay {
         return recorded_message_response(
@@ -4607,6 +4686,7 @@ effective_free_bytes={free}"
                 parent_id: message_id,
                 fingerprint: idempotency_fingerprint,
             }),
+            &mut None,
         ))
         .await;
     }
@@ -5007,6 +5087,7 @@ effective_free_bytes={free}"
             ack_required.unwrap_or(original.ack_required != 0),
             &attachments_json,
             &recipient_refs,
+            &[],
             None,
             config
                 .contact_enforcement_enabled
@@ -5016,8 +5097,8 @@ effective_free_bytes={free}"
         )
         .await,
     )? {
-        mcp_agent_mail_db::IdempotentOutcome::Fresh(row) => (row, false),
-        mcp_agent_mail_db::IdempotentOutcome::Replayed(row) => (row, true),
+        mcp_agent_mail_db::IdempotentOutcome::Fresh(sent) => (sent.message, false),
+        mcp_agent_mail_db::IdempotentOutcome::Replayed(sent) => (sent.message, true),
         mcp_agent_mail_db::IdempotentOutcome::Conflict(info) => {
             return Err(crate::idempotency::idempotency_conflict_error(&info));
         }
@@ -9728,6 +9809,192 @@ mod tests {
                     .expect("read the actual delivery");
                     assert_eq!(inbox.len(), 1);
                     assert_eq!(inbox[0].message.id, Some(message_id));
+                }
+            });
+        });
+    }
+
+    /// A first message to several agents stores the approvals' notices with
+    /// itself. If the message is refused after an approval, the notice still
+    /// goes out, by itself.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn auto_handshake_notices_go_out_with_the_message_or_without_it() {
+        with_messaging_mailbox(AUTO_HANDSHAKE_TEST_OVERRIDES, |mailbox| {
+            let rt = RuntimeBuilder::current_thread().build().expect("runtime");
+            rt.block_on(async {
+                let cx = Cx::current().expect("fixture context");
+                prepare_receipt_schema(&cx, &mailbox.database_path).await;
+                let pool = get_db_pool().expect("private mailbox");
+                let ctx = McpContext::new(cx.clone(), 1);
+                let project = ensure_project_row(&cx, &pool, "/introductions-at-once").await;
+                let project_id = project.id.unwrap();
+                let sender = register_agent_row(&cx, &pool, project_id, "BlueLake").await;
+                let mut others = Vec::new();
+                for name in [
+                    "GreenStone",
+                    "RedFox",
+                    "WhiteHill",
+                    "GoldPeak",
+                    "GreenCastle",
+                    "GoldHill",
+                    "RedStone",
+                    "GreenHill",
+                    "SageCastle",
+                    "PurpleBear",
+                    "CrimsonLake",
+                    "AmberRiver",
+                    "GoldLake",
+                ] {
+                    let agent = register_agent_row(&cx, &pool, project_id, name).await;
+                    let agent = queries::set_agent_contact_policy(
+                        &cx,
+                        &pool,
+                        agent.id.unwrap(),
+                        "contacts_only",
+                    )
+                    .await
+                    .into_result()
+                    .expect("require approval");
+                    others.push(agent);
+                }
+                let send = async |to: &[&AgentRow]| {
+                    send_message(
+                        &ctx,
+                        project.human_key.clone(),
+                        sender.name.clone(),
+                        vec![to[0].name.clone()],
+                        "Hello".to_string(),
+                        "A first message".to_string(),
+                        None,
+                        Some(to[1..].iter().map(|agent| agent.name.clone()).collect()),
+                        None,
+                        Some(false),
+                        None,
+                        Some(false),
+                        None,
+                        None,
+                        None,
+                        Some(true),
+                        None,
+                        None,
+                    )
+                    .await
+                };
+                let inbox = async |agent: &AgentRow| {
+                    queries::fetch_inbox(&cx, &pool, project_id, agent.id.unwrap(), false, None, 10)
+                        .await
+                        .into_result()
+                        .expect("inbox")
+                        .into_iter()
+                        .map(|mail| mail.message)
+                        .collect::<Vec<_>>()
+                };
+                let subjects = |mail: &[mcp_agent_mail_db::MessageRow]| {
+                    mail.iter()
+                        .map(|message| message.subject.clone())
+                        .collect::<Vec<_>>()
+                };
+                let archived = |id: i64| {
+                    mcp_agent_mail_storage::wbq_flush();
+                    let suffix = format!("__{id}.md");
+                    let mut folders = vec![
+                        mailbox
+                            .storage_root
+                            .join("projects")
+                            .join(&project.slug)
+                            .join("messages"),
+                    ];
+                    let mut found = 0;
+                    while let Some(folder) = folders.pop() {
+                        for entry in std::fs::read_dir(folder).expect("message archive") {
+                            let path = entry.expect("archive entry").path();
+                            if path.is_dir() {
+                                folders.push(path);
+                            } else if path.to_string_lossy().ends_with(&suffix) {
+                                found += 1;
+                            }
+                        }
+                    }
+                    found
+                };
+                let notice = |to: &AgentRow| format!("Contact approved: BlueLake -> {}", to.name);
+
+                send(&[&others[0], &others[1]])
+                    .await
+                    .expect("a first message to two agents");
+                for agent in &others[..2] {
+                    let mail = inbox(agent).await;
+                    assert_eq!(subjects(&mail), ["Hello".to_string(), notice(agent)]);
+                    assert_eq!(
+                        mail[0].created_ts, mail[1].created_ts,
+                        "one transaction stored both"
+                    );
+                    assert!(
+                        mail[1].body_md.contains("To revoke it"),
+                        "{}",
+                        mail[1].body_md
+                    );
+                    for message in &mail {
+                        assert_eq!(archived(message.id.unwrap()), 1, "{}", message.subject);
+                    }
+                }
+
+                // The second message is no introduction any more.
+                send(&[&others[0], &others[1]])
+                    .await
+                    .expect("a second message");
+                assert_eq!(
+                    subjects(&inbox(&others[0]).await),
+                    ["Hello".to_string(), "Hello".to_string(), notice(&others[0])]
+                );
+
+                queries::request_contact(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    project_id,
+                    others[3].id.unwrap(),
+                    "earlier",
+                    3600,
+                )
+                .await
+                .into_result()
+                .expect("earlier request");
+                queries::respond_contact(
+                    &cx,
+                    &pool,
+                    project_id,
+                    sender.id.unwrap(),
+                    project_id,
+                    others[3].id.unwrap(),
+                    false,
+                    3600,
+                )
+                .await
+                .into_result()
+                .expect("a block");
+                let refused = send(&[&others[2], &others[3]])
+                    .await
+                    .expect_err("one of them has blocked the sender");
+                assert_eq!(
+                    crate::tool_util::tool_error_code(&refused),
+                    Some("CONTACT_REQUIRED")
+                );
+                let mail = inbox(&others[2]).await;
+                assert_eq!(subjects(&mail), [notice(&others[2])]);
+                assert_eq!(archived(mail[0].id.unwrap()), 1);
+                assert!(inbox(&others[3]).await.is_empty());
+
+                // So many of them are introduced one by one, each with a notice
+                // that is stored before the message.
+                let crowd: Vec<_> = others[4..].iter().collect();
+                send(&crowd).await.expect("a first message to a crowd");
+                for agent in crowd {
+                    let mail = inbox(agent).await;
+                    assert_eq!(subjects(&mail), ["Hello".to_string(), notice(agent)]);
+                    assert!(mail[1].created_ts < mail[0].created_ts);
                 }
             });
         });

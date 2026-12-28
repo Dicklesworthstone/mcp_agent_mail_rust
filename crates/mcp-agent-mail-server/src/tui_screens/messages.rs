@@ -19,7 +19,7 @@ use ftui::layout::Rect;
 use ftui::text::{Line, Span, Text};
 use ftui::widgets::Widget;
 use ftui::widgets::block::Block;
-use ftui::widgets::borders::BorderType;
+use ftui::widgets::borders::{BorderType, Borders};
 use ftui::widgets::paragraph::Paragraph;
 use ftui::{Event, Frame, KeyCode, KeyEventKind, Modifiers, MouseButton, MouseEventKind, Style};
 use ftui_extras::image::{
@@ -55,8 +55,8 @@ use crate::tui_persist::{
 };
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    PendingOperatorTask, SearchDebounce, SelectionState, operator_result, operator_task,
-    operator_tool_context,
+    PendingOperatorTask, SearchDebounce, SelectionState, operator_reason, operator_result,
+    operator_task, operator_tool_context,
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -1886,7 +1886,7 @@ impl MessageBrowserScreen {
                     None,
                     None, // idempotency_key
                 ))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| operator_reason(&error))?;
                 let to_summary = if payload.to.is_empty() {
                     if let Some(first) = payload.cc.first() {
                         if payload.cc.len() == 1 {
@@ -1983,7 +1983,8 @@ impl MessageBrowserScreen {
                         };
                         result.map_err(|err| {
                             format!(
-                                "#{id} for {agent}: {err} ({receipts} receipt(s) already recorded)"
+                                "#{id} for {agent}: {} ({receipts} receipt(s) already recorded)",
+                                operator_reason(&err)
                             )
                         })?;
                         receipts += 1;
@@ -2117,7 +2118,7 @@ impl MessageBrowserScreen {
                     None, // sender_token
                     None, // idempotency_key
                 ))
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| operator_reason(&error))?;
                 let thread = context.thread_id.as_deref().unwrap_or("derived");
                 let ack = if ack_required == Some(true) {
                     "required"
@@ -2604,9 +2605,9 @@ impl MessageBrowserScreen {
         }
     }
 
-    /// The result drawn in screen row `y`. The list fills its whole pane.
+    /// The result drawn in screen row `y`.
     fn result_index_at_y(&self, y: u16) -> Option<usize> {
-        let area = self.last_results_area.get();
+        let area = super::below_title_line(self.last_results_area.get());
         if y < area.y || y >= area.bottom() {
             return None;
         }
@@ -3857,7 +3858,6 @@ impl MailScreen for MessageBrowserScreen {
         if area.height < 3 || area.width < 12 {
             let tp = crate::tui_theme::TuiThemePalette::current();
             Block::default()
-                .title("Messages")
                 .border_type(BorderType::Rounded)
                 .border_style(crate::tui_theme::text_meta(&tp))
                 .render(area, frame);
@@ -5052,6 +5052,7 @@ fn render_search_bar(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::lerp_color(
             crate::tui_theme::focus_border_color(&tp, focused),
@@ -5135,6 +5136,7 @@ fn render_results_list(
     };
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(
@@ -5556,7 +5558,7 @@ fn live_message_event_matches_query(
 
 /// Where the detail panel draws its text, and where its scrollbar.
 fn detail_panel_layout(area: Rect) -> (Rect, Option<Rect>) {
-    let inner = Block::default().inner(area);
+    let inner = super::below_title_line(area);
     let (text, scrollbar) = if inner.width > 6 {
         let width = inner.width - 1;
         (
@@ -5719,6 +5721,7 @@ fn render_detail_panel(
     };
     let block = Block::default()
         .title(&detail_title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(
@@ -5861,6 +5864,7 @@ fn render_save_preset_dialog(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Save Message Preset")
+        .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border))
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay));
@@ -5905,6 +5909,7 @@ fn render_load_preset_dialog(frame: &mut Frame<'_>, area: Rect, names: &[String]
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Load Message Preset")
+        .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border))
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay));
@@ -5962,7 +5967,14 @@ fn render_compose_modal(frame: &mut Frame<'_>, area: Rect, form: &ComposeFormSta
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay))
         .render(area, frame);
 
-    let inner = compose_modal_rect(area);
+    let modal = compose_modal_rect(area);
+    let block = Block::default()
+        .title("New Message")
+        .borders(super::title_line(modal))
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(tp.selection_indicator));
+    let inner = block.inner(modal);
+    block.render(modal, frame);
     if inner.height < 8 || inner.width < 16 {
         return;
     }
@@ -6199,6 +6211,7 @@ fn render_quick_reply_modal(frame: &mut Frame<'_>, area: Rect, form: &QuickReply
     let modal_title = format!("Quick Reply · message #{}", form.context.message_id);
     let block = Block::default()
         .title(&modal_title)
+        .borders(super::title_line(modal))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.selection_indicator));
     let inner = block.inner(modal);
@@ -8003,6 +8016,50 @@ first body
     }
 
     #[test]
+    fn panes_and_windows_say_what_they_are() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (width, height) in [(80, 22), (120, 38)] {
+            let mut screen = MessageBrowserScreen::new();
+            screen.search_dirty = false;
+            screen.results = (1..=3)
+                .map(|id| test_message_entry(id, "thread-a", "subject"))
+                .collect();
+            screen.total_results = 3;
+            let shows = |screen: &MessageBrowserScreen, wanted: &str| {
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(width, height, &mut pool);
+                screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+                let text = buffer_to_text(&frame.buffer);
+                assert!(text.contains(wanted), "{width}x{height}, {wanted}:\n{text}");
+            };
+
+            shows(&screen, "Results (3)");
+            shows(&screen, "Detail ·");
+            screen.focus = Focus::SearchBar;
+            shows(&screen, "Search (3 results) [EDITING]");
+            screen.focus = Focus::ResultList;
+            shows(&screen, "Search (3 results)");
+
+            screen.preset_dialog_mode = PresetDialogMode::Save;
+            shows(&screen, "╭Save Message Preset─");
+            screen.preset_dialog_mode = PresetDialogMode::Load;
+            shows(&screen, "╭Load Message Preset─");
+            screen.preset_dialog_mode = PresetDialogMode::None;
+
+            let entry = screen.results[0].clone();
+            screen.open_quick_reply_modal_for_entry(&entry).unwrap();
+            shows(&screen, "Quick Reply · message #1");
+            screen.quick_reply_form = None;
+            screen.compose_form = Some(ComposeFormState::new(
+                "alpha".to_string(),
+                None,
+                vec!["BlueLake".to_string()],
+            ));
+            shows(&screen, "New Message");
+        }
+    }
+
+    #[test]
     fn a_click_selects_the_message_drawn_under_the_mouse() {
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
         for (width, height) in [(200, 58), (120, 38), (80, 22), (40, 8)] {
@@ -8055,7 +8112,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
         let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
@@ -8080,7 +8137,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
         let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
@@ -8105,7 +8162,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
         let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
@@ -8134,7 +8191,7 @@ first body
             test_message_entry(10, "thread-a", "Subject A"),
             test_message_entry(11, "thread-b", "Subject B"),
         ];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
         let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
@@ -8170,7 +8227,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.search_dirty = false;
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
 
         let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
@@ -8350,7 +8407,7 @@ first body
         let mut target = test_message_entry(11, "thread-b", "Subject B");
         target.project_slug = "other-project".to_string();
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A"), target];
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
+        screen.last_results_area.set(Rect::new(0, 3, 40, 11));
         screen.begin_pending_message_drag_for_result(0, 2, 4);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             pending.started_at = Instant::now()
@@ -8644,9 +8701,10 @@ first body
                     tree.cursor()
                 );
             }
+            let rows = picture(&screen);
             assert!(
-                picture(&screen)[0].starts_with("From:"),
-                "on the first row the header shows again"
+                rows[0].contains("Detail") && rows[1].starts_with("From:"),
+                "on the first row the header shows again, below the title: {rows:#?}"
             );
         }
     }

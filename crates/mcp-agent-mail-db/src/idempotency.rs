@@ -134,6 +134,16 @@ pub enum IdempotentOutcome<T> {
 }
 
 impl<T> IdempotentOutcome<T> {
+    /// Change what a fresh or replayed call returns.
+    #[must_use]
+    pub fn map<U>(self, change: impl FnOnce(T) -> U) -> IdempotentOutcome<U> {
+        match self {
+            Self::Fresh(value) => IdempotentOutcome::Fresh(change(value)),
+            Self::Replayed(value) => IdempotentOutcome::Replayed(change(value)),
+            Self::Conflict(conflict) => IdempotentOutcome::Conflict(conflict),
+        }
+    }
+
     /// Whether this outcome replayed a previously stored result.
     #[must_use]
     pub const fn is_replayed(&self) -> bool {

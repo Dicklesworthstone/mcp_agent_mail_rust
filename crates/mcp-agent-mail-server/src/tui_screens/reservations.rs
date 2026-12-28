@@ -11,7 +11,7 @@ use ftui::text::display_width;
 use ftui::widgets::StatefulWidget;
 use ftui::widgets::Widget;
 use ftui::widgets::block::Block;
-use ftui::widgets::borders::BorderType;
+use ftui::widgets::borders::{BorderType, Borders};
 use ftui::widgets::paragraph::Paragraph;
 use ftui::widgets::table::{Row, Table, TableState};
 use ftui::{Event, Frame, KeyCode, KeyEventKind, Modifiers, PackedRgba, Style};
@@ -31,7 +31,8 @@ use crate::tui_persist::{
 };
 use crate::tui_screens::{
     DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    PendingOperatorTask, SelectionState, operator_result, operator_task, operator_tool_context,
+    PendingOperatorTask, SelectionState, operator_reason, operator_result, operator_task,
+    operator_tool_context,
 };
 use crate::tui_widgets::fancy::SummaryFooter;
 use crate::tui_widgets::{MetricTile, MetricTrend};
@@ -1435,7 +1436,7 @@ impl ReservationsScreen {
             payload.reason,
             None,
         ))
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| operator_reason(&err))?;
 
         let parsed = serde_json::from_str::<ReservationCreateToolResponse>(&raw_json).ok();
         let (status, summary) = if let Some(resp) = parsed {
@@ -1666,7 +1667,7 @@ impl ReservationsScreen {
                     Some(ids.clone()),
                 ))
             };
-            let raw = result.map_err(|err| format!("{agent}: {err}"))?;
+            let raw = result.map_err(|err| format!("{agent}: {}", operator_reason(&err)))?;
             let response: serde_json::Value = serde_json::from_str(&raw)
                 .map_err(|err| format!("{agent}: invalid reservation response: {err}"))?;
             if response["queued"].as_bool() == Some(true) {
@@ -1735,7 +1736,7 @@ impl ReservationsScreen {
                 Some(true),
             ),
         )
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| operator_reason(&err))?;
         Ok(OperatorTaskResult {
             summary: format!("released {holder}'s reservation #{id}"),
             data: serde_json::json!({ "reservation_ids": [id] }),
@@ -2306,7 +2307,6 @@ impl MailScreen for ReservationsScreen {
             .collect();
 
         let block = Block::default()
-            .title("Reservations")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         let inner = block.inner(table_area);
@@ -2679,6 +2679,7 @@ fn render_reservation_create_modal(
     let title = "Create Reservation";
     let block = Block::default()
         .title(title)
+        .borders(super::title_line(modal))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.selection_indicator));
     let inner = block.inner(modal);
@@ -2867,6 +2868,7 @@ fn render_save_preset_dialog(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Save Reservation Preset")
+        .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border))
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay));
@@ -2911,6 +2913,7 @@ fn render_load_preset_dialog(frame: &mut Frame<'_>, area: Rect, names: &[String]
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Load Reservation Preset")
+        .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(tp.panel_border))
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay));

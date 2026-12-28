@@ -2010,6 +2010,7 @@ fn render_header(
     let title = format!("Explorer {dir} ({count}){focus_label}{mode_label}");
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)));
     let inner = block.inner(area);
@@ -2063,6 +2064,7 @@ fn render_filter_rail(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Filters")
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)));
     let inner = block.inner(area);
@@ -2156,6 +2158,7 @@ fn render_results(
     };
     let block = Block::default()
         .title(&title)
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)));
     let inner = block.inner(area);
@@ -2197,6 +2200,7 @@ fn render_detail(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Detail")
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)));
     let inner = block.inner(area);
@@ -2313,6 +2317,7 @@ fn render_pressure_board(
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
         .title("Pressure Board")
+        .borders(super::title_line(area))
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)));
     let inner = block.inner(area);

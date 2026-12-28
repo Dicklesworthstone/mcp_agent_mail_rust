@@ -4725,21 +4725,27 @@ pub fn persist_contact(
     publish_committed_contacts(&state, conn, root, &[&(from_agent_id, to_agent_id)])
 }
 
-/// [`persist_contact`] for the database at `sqlite_path`, together with other
-/// committed contact decisions that are waiting for the same lock.
-pub(crate) fn persist_contact_with_waiting(
+/// [`persist_contact`] for several contacts of the database at `sqlite_path`,
+/// together with other committed contact decisions that are waiting for the same
+/// lock.
+pub(crate) fn persist_contacts_with_waiting(
     conn: &impl SyncQuery,
     sqlite_path: &str,
     root: &Path,
-    from_agent_id: i64,
-    to_agent_id: i64,
+    contacts: &[(i64, i64)],
 ) -> DbResult<()> {
-    static WAITING: LazyLock<SharedLines<(i64, i64), ()>> = LazyLock::new(Mutex::default);
+    static WAITING: LazyLock<SharedLines<Vec<(i64, i64)>, ()>> = LazyLock::new(Mutex::default);
 
-    let own = (from_agent_id, to_agent_id);
-    publish_with_waiting(&WAITING, sqlite_path, root, own, |state, contacts| {
-        publish_committed_contacts(state, conn, root, contacts)
-    })
+    publish_with_waiting(
+        &WAITING,
+        sqlite_path,
+        root,
+        contacts.to_vec(),
+        |state, callers| {
+            let contacts: Vec<_> = callers.iter().flat_map(|own| own.iter()).collect();
+            publish_committed_contacts(state, conn, root, &contacts)
+        },
+    )
 }
 
 fn publish_committed_contacts(

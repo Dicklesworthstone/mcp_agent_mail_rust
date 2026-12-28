@@ -837,7 +837,6 @@ impl AttachmentExplorerScreen {
         let header_row = Row::new(header_cells).style(Style::default().bold());
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
-            .title("Attachments")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
 
@@ -979,6 +978,7 @@ impl AttachmentExplorerScreen {
         let tp = crate::tui_theme::TuiThemePalette::current();
         let block = Block::default()
             .title("Attachment Detail")
+            .borders(super::title_line(area))
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         let p = Paragraph::new(text).block(block);

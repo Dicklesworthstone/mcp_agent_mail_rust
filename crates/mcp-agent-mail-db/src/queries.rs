@@ -121,18 +121,20 @@ fn archive_contact_after_commit(
     from_agent_id: i64,
     to_agent_id: i64,
 ) -> crate::DbResult<()> {
+    archive_contacts_after_commit(pool, conn, &[(from_agent_id, to_agent_id)])
+}
+
+fn archive_contacts_after_commit(
+    pool: &DbPool,
+    conn: &crate::DbConn,
+    contacts: &[(i64, i64)],
+) -> crate::DbResult<()> {
     if pool.sqlite_path() == ":memory:" {
         return Ok(());
     }
     pool.verify_sqlite_authority("contact recovery publication")?;
     let root = pool.validated_storage_root("contact recovery publication")?;
-    crate::recovery_state::persist_contact_with_waiting(
-        conn,
-        pool.sqlite_path(),
-        root,
-        from_agent_id,
-        to_agent_id,
-    )
+    crate::recovery_state::persist_contacts_with_waiting(conn, pool.sqlite_path(), root, contacts)
 }
 
 fn archive_product_after_commit(
@@ -10021,6 +10023,17 @@ async fn elect_message_id_in_tx(
     tracked: &TrackedConnection<'_>,
     archive_seed: i64,
 ) -> Outcome<i64, DbError> {
+    elect_message_ids_in_tx(cx, tracked, archive_seed, 1).await
+}
+
+/// [`elect_message_id_in_tx`] for `count` messages: the first of as many ids in
+/// a row.
+async fn elect_message_ids_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    archive_seed: i64,
+    count: i64,
+) -> Outcome<i64, DbError> {
     let max_id_rows = try_in_tx!(
         cx,
         tracked,
@@ -10092,12 +10105,8 @@ async fn elect_message_id_in_tx(
         }
     }
 
-    let Some(elected) = durable_seq
-        .max(max_id)
-        .max(archive_seed)
-        .max(0)
-        .checked_add(1)
-    else {
+    let floor = durable_seq.max(max_id).max(archive_seed).max(0);
+    let Some(last) = floor.checked_add(count) else {
         rollback_tx(cx, tracked).await;
         return Outcome::Err(DbError::Internal(
             "message id election exhausted the positive i64 row-id range".to_string(),
@@ -10112,7 +10121,7 @@ async fn elect_message_id_in_tx(
                 cx,
                 tracked,
                 "UPDATE sqlite_sequence SET seq = ?1 WHERE name = 'messages'",
-                &[Value::BigInt(elected)],
+                &[Value::BigInt(last)],
             )
             .await
         )
@@ -10123,7 +10132,7 @@ async fn elect_message_id_in_tx(
             "message id election: allocator row update matched {updated} rows"
         )));
     }
-    Outcome::Ok(elected)
+    Outcome::Ok(floor + 1)
 }
 
 /// Create a message AND insert all recipients in a single `SQLite` transaction.
@@ -10668,12 +10677,30 @@ pub async fn create_message_with_recipients_authorized(
         ack_required,
         attachments,
         recipients,
+        &[],
         project_mailbox,
         contacts,
         credential.map(MessageSenderProof::Token),
         idempotency,
     )
     .await
+    .map(|outcome| outcome.map(|sent| sent.message))
+}
+
+/// A plain notice to one recipient of a message, from the message's sender.
+#[derive(Debug, Clone, Copy)]
+pub struct LeadingNotice<'a> {
+    pub recipient_id: i64,
+    pub subject: &'a str,
+    pub body_md: &'a str,
+}
+
+/// What a send stored.
+#[derive(Debug, Clone)]
+pub struct SentMessage {
+    pub message: MessageRow,
+    /// The notices that went ahead of the message; none if it was replayed.
+    pub notices: Vec<MessageRow>,
 }
 
 /// Create a message with transaction-bound sender and contact authorization.
@@ -10683,6 +10710,9 @@ pub async fn create_message_with_recipients_authorized(
 /// Local sends use `SameProject` when contact enforcement is enabled; qualified
 /// sends always use `CrossProject`. An existing idempotency result is returned
 /// before checking current contact permission: replay creates no mail.
+///
+/// The `notices` are stored ahead of the message, in its transaction: they and
+/// the message take one turn at the database writer.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub async fn create_message_with_recipients_with_sender_proof(
     cx: &Cx,
@@ -10698,11 +10728,12 @@ pub async fn create_message_with_recipients_with_sender_proof(
     ack_required: bool,
     attachments: &str,
     recipients: &[(i64, &str)], // (agent_id, kind)
+    notices: &[LeadingNotice<'_>],
     project_mailbox: Option<&str>,
     contacts: Option<MessageContactScope>,
     sender_proof: Option<MessageSenderProof<'_>>,
     idempotency: Option<IdempotencyClaim<'_>>,
-) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+) -> Outcome<IdempotentOutcome<SentMessage>, DbError> {
     create_message_with_recipients_authorized_impl(
         cx,
         pool,
@@ -10717,6 +10748,7 @@ pub async fn create_message_with_recipients_with_sender_proof(
         ack_required,
         attachments,
         recipients,
+        notices,
         project_mailbox,
         contacts,
         sender_proof.map(MessageAdmissionProof::Sender),
@@ -10874,13 +10906,16 @@ async fn create_mailbox_message_with_actor_proof(
         ack_required,
         "[]",
         recipients,
+        &[],
         None,
         Some(MessageContactScope::SameProject),
         Some(MessageAdmissionProof::MailboxActor(proof)),
         idempotency,
     )
     .await
-    .map(|outcome| restore_mailbox_idempotency_scope(outcome, public_claim))
+    .map(|outcome| {
+        restore_mailbox_idempotency_scope(outcome, public_claim).map(|sent| sent.message)
+    })
 }
 
 /// Different callers share one write engine while retaining their admission
@@ -10906,11 +10941,12 @@ async fn create_message_with_recipients_authorized_impl(
     ack_required: bool,
     attachments: &str,
     recipients: &[(i64, &str)],
+    notices: &[LeadingNotice<'_>],
     project_mailbox: Option<&str>,
     contacts: Option<MessageContactScope>,
     sender_proof: Option<MessageAdmissionProof<'_>>,
     idempotency: Option<IdempotencyClaim<'_>>,
-) -> Outcome<IdempotentOutcome<MessageRow>, DbError> {
+) -> Outcome<IdempotentOutcome<SentMessage>, DbError> {
     if let Some(MessageContactScope::CrossProject(scope)) = contacts
         && (scope.sender_project_id == project_id
             || recipients.is_empty()
@@ -10958,10 +10994,19 @@ async fn create_message_with_recipients_authorized_impl(
         out
     };
     let recipients = deduped_recipients.as_slice();
+    if notices
+        .iter()
+        .any(|notice| !recipients.iter().any(|(id, _)| *id == notice.recipient_id))
+    {
+        return Outcome::Err(DbError::invalid(
+            "notices",
+            "a notice goes to a recipient of the message it comes ahead of",
+        ));
+    }
     let request_time = pool.mailbox_clock().is_none().then(now_micros);
     let retention_secs = idempotency_retention_secs();
     let id_allocator = pool.message_id_allocator();
-    let (row, conn) = {
+    let (sent, conn) = {
         // mcp_agent_mail#176 / br-sa58k: the canonical message id is elected
         // durably inside the insert transaction (see
         // `create_message_with_recipients_tx`) rather than relying on the
@@ -11046,6 +11091,7 @@ async fn create_message_with_recipients_authorized_impl(
                     ack_required,
                     attachments,
                     recipients,
+                    notices,
                     project_mailbox,
                     contacts,
                     sender_proof,
@@ -11108,9 +11154,9 @@ async fn create_message_with_recipients_authorized_impl(
         // A replay or conflict short-circuits: nothing new was written this call,
         // so the post-commit visibility probe (which re-proves a fresh insert
         // landed) and the writer-count sample below must be skipped entirely.
-        let row = match created_outcome {
+        let sent = match created_outcome {
             IdempotentOutcome::Fresh(created) => {
-                let Some(_message_id) = created.id else {
+                let Some(_message_id) = created.message.id else {
                     return Outcome::Err(DbError::Internal(
                         "message commit succeeded but returned row has no id".to_string(),
                     ));
@@ -11131,8 +11177,12 @@ async fn create_message_with_recipients_authorized_impl(
                 "fresh message transaction did not retain its writer connection".to_string(),
             ));
         };
-        (row, conn)
+        (sent, conn)
     };
+    let SentMessage {
+        message: row,
+        notices: notice_rows,
+    } = sent;
     // The insert is committed. The writer samples its own rows and the
     // fresh-handle probe re-proves them without the serializer, so neither
     // holds other sends into this database behind it (br-kp1in.32, br-qbhs0: the
@@ -11241,6 +11291,19 @@ async fn create_message_with_recipients_authorized_impl(
             // The compensating delete is serialized like the insert it undoes;
             // if the lock wait is cancelled the ghost is still cleaned up.
             let _cleanup_guard = id_allocator.lock_message_write(cx).await.ok();
+            // The notices came with the message, so they go with it.
+            let mut error = error;
+            for (row, notice) in notice_rows.iter().zip(notices) {
+                error = cleanup_message_after_post_commit_probe_failure(
+                    cx,
+                    pool,
+                    row,
+                    &[notice.recipient_id],
+                    None,
+                    error,
+                )
+                .await;
+            }
             return Outcome::Err(
                 cleanup_message_after_post_commit_probe_failure(
                     cx,
@@ -11266,7 +11329,10 @@ async fn create_message_with_recipients_authorized_impl(
     for agent_id in &recipient_agent_ids {
         cache.invalidate_inbox_stats_scoped(cache_scope, *agent_id);
     }
-    Outcome::Ok(IdempotentOutcome::Fresh(row))
+    Outcome::Ok(IdempotentOutcome::Fresh(SentMessage {
+        message: row,
+        notices: notice_rows,
+    }))
 }
 
 /// Revalidate sender and recipients inside the message transaction.
@@ -11724,7 +11790,7 @@ async fn mailbox_reply_thread_in_tx(
 
 /// Inner transaction body for [`create_message_with_recipients`].
 ///
-/// Runs BEGIN CONCURRENT → INSERT message → INSERT recipients → COMMIT.
+/// Runs BEGIN CONCURRENT → INSERT notices, message and recipients → COMMIT.
 /// On any failure the `try_in_tx!` macro rolls back before returning.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn create_message_with_recipients_tx(
@@ -11742,6 +11808,7 @@ async fn create_message_with_recipients_tx(
     ack_required: bool,
     attachments: &str,
     recipients: &[(i64, &str)],
+    notices: &[LeadingNotice<'_>],
     project_mailbox: Option<&str>,
     contacts: Option<MessageContactScope>,
     sender_proof: Option<MessageAdmissionProof<'_>>,
@@ -11750,7 +11817,7 @@ async fn create_message_with_recipients_tx(
     archive_seed: Option<i64>,
     idempotency: Option<IdempotencyClaim<'_>>,
     retention_secs: i64,
-) -> Outcome<Option<IdempotentOutcome<MessageRow>>, DbError> {
+) -> Outcome<Option<IdempotentOutcome<SentMessage>>, DbError> {
     try_in_tx!(cx, tracked, begin_message_tx(cx, tracked).await);
 
     // A caller may have waited behind attachment work, pool acquisition or
@@ -11785,7 +11852,10 @@ async fn create_message_with_recipients_tx(
                     &result_json,
                     "create_message_with_recipients",
                 ) {
-                    Ok(row) => Outcome::Ok(Some(IdempotentOutcome::Replayed(row))),
+                    Ok(message) => Outcome::Ok(Some(IdempotentOutcome::Replayed(SentMessage {
+                        message,
+                        notices: Vec::new(),
+                    }))),
                     Err(e) => Outcome::Err(e),
                 };
             }
@@ -11838,7 +11908,7 @@ async fn create_message_with_recipients_tx(
         );
         return Outcome::Ok(None);
     };
-    let mut participants = try_in_tx!(
+    let participants = try_in_tx!(
         cx,
         tracked,
         ensure_message_participants_active_in_tx(cx, tracked, sender_id, recipients).await
@@ -11873,17 +11943,19 @@ async fn create_message_with_recipients_tx(
         None => {}
     }
 
-    // Elect the canonical id durably inside this transaction, AFTER the
+    // Elect the canonical ids durably inside this transaction, AFTER the
     // idempotency gate so a replayed key never burns a fresh id, and BEFORE
-    // any write that references it. br-sa58k: this is what makes the election
+    // any write that references them. br-sa58k: this is what makes the election
     // atomic across independent OS processes — the transaction's writer
     // reservation serializes every attach process on the same durable
     // `sqlite_sequence` row.
-    let message_id = try_in_tx!(
+    let ahead = i64::try_from(notices.len()).unwrap_or(i64::MAX);
+    let first_id = try_in_tx!(
         cx,
         tracked,
-        elect_message_id_in_tx(cx, tracked, archive_seed).await
+        elect_message_ids_in_tx(cx, tracked, archive_seed, ahead.saturating_add(1)).await
     );
+    let message_id = first_id.saturating_add(ahead);
     run_after_message_id_election_hook(message_id);
     if let Err(error) = ensure_message_id_allocator_live(id_allocator) {
         tracked.retire_on_drop();
@@ -11898,13 +11970,148 @@ async fn create_message_with_recipients_tx(
         });
     }
 
+    let mut notice_rows = Vec::with_capacity(notices.len());
+    for (id, notice) in (first_id..).zip(notices) {
+        let notice = NewMessage {
+            id,
+            project_id,
+            sender_id,
+            subject: notice.subject,
+            body_md: notice.body_md,
+            thread_id: None,
+            topic: None,
+            reply_to: None,
+            importance: "normal",
+            ack_required: false,
+            attachments: "[]",
+            recipients: &[(notice.recipient_id, "to")],
+            project_mailbox: None,
+        };
+        notice_rows.push(try_in_tx!(
+            cx,
+            tracked,
+            insert_message_in_tx(cx, tracked, &notice, &participants, now).await
+        ));
+    }
+    let message = NewMessage {
+        id: message_id,
+        project_id,
+        sender_id,
+        subject,
+        body_md,
+        thread_id,
+        topic,
+        reply_to,
+        importance,
+        ack_required,
+        attachments,
+        recipients,
+        project_mailbox,
+    };
+    let row = try_in_tx!(
+        cx,
+        tracked,
+        insert_message_in_tx(cx, tracked, &message, &participants, now).await
+    );
+
+    // Record the idempotency key + serialized result in the SAME transaction as
+    // the message insert, so a crash cannot commit the message without its key
+    // (which would let a retry double-send) nor the key without the message.
+    if let Some(claim) = idempotency {
+        let result_json = match serde_json::to_string(&row) {
+            Ok(json) => json,
+            Err(e) => {
+                rollback_tx(cx, tracked).await;
+                return Outcome::Err(DbError::Internal(format!(
+                    "idempotency record for {}: result is unserializable: {e}",
+                    claim.tool
+                )));
+            }
+        };
+        try_in_tx!(
+            cx,
+            tracked,
+            idempotency_record_in_tx(
+                cx,
+                tracked,
+                claim,
+                &result_json,
+                now,
+                try_in_tx!(cx, tracked, mailbox_expiry(pool, now, retention_secs))
+            )
+            .await
+        );
+    }
+
+    if let Err(error) = ensure_message_id_allocator_live(id_allocator) {
+        tracked.retire_on_drop();
+        rollback_tx(cx, tracked).await;
+        return Outcome::Err(error);
+    }
+    // COMMIT (single fsync)
+    try_in_tx!(cx, tracked, commit_tx(cx, tracked).await);
+    if let Err(error) = ensure_message_id_allocator_live(id_allocator) {
+        tracked.retire_on_drop();
+        return Outcome::Err(error);
+    }
+
+    Outcome::Ok(Some(IdempotentOutcome::Fresh(SentMessage {
+        message: row,
+        notices: notice_rows,
+    })))
+}
+
+/// A message for [`insert_message_in_tx`], with the id elected for it.
+struct NewMessage<'a> {
+    id: i64,
+    project_id: i64,
+    sender_id: i64,
+    subject: &'a str,
+    body_md: &'a str,
+    thread_id: Option<&'a str>,
+    topic: Option<&'a str>,
+    reply_to: Option<i64>,
+    importance: &'a str,
+    ack_required: bool,
+    attachments: &'a str,
+    recipients: &'a [(i64, &'a str)],
+    project_mailbox: Option<&'a str>,
+}
+
+/// Store one message with its deliveries, and count it in its recipients'
+/// inboxes, inside the caller's transaction. The caller has checked the
+/// `participants`, and rolls back on anything but `Ok`.
+#[allow(clippy::too_many_lines)]
+async fn insert_message_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    message: &NewMessage<'_>,
+    participants: &HashMap<i64, AgentLifecycle>,
+    now: i64,
+) -> Outcome<MessageRow, DbError> {
+    let &NewMessage {
+        id: message_id,
+        project_id,
+        sender_id,
+        subject,
+        body_md,
+        thread_id,
+        topic,
+        reply_to,
+        importance,
+        ack_required,
+        attachments,
+        recipients,
+        project_mailbox,
+    } = message;
+
     // Reuse the names checked with lifecycle eligibility. Walk the original
     // recipient order, independent of SQL result order and bind chunking.
     let mut to_names = Vec::new();
     let mut cc_names = Vec::new();
     let mut bcc_names = Vec::new();
     for (id, kind) in recipients {
-        let Some(name) = participants.remove(id).and_then(|agent| agent.name) else {
+        let Some(name) = participants.get(id).and_then(|agent| agent.name.clone()) else {
             rollback_tx(cx, tracked).await;
             return Outcome::Err(DbError::Schema(format!(
                 "missing recipient name for agent {id}"
@@ -11916,7 +12123,6 @@ async fn create_message_with_recipients_tx(
             _ => to_names.push(name),
         }
     }
-    drop(participants);
 
     // GH#282: the shared-mailbox address appears in the slot the sender used,
     // so every reader of the envelope (and the archive frontmatter) shows that
@@ -12141,48 +12347,7 @@ async fn create_message_with_recipients_tx(
         .await
     );
 
-    // Record the idempotency key + serialized result in the SAME transaction as
-    // the message insert, so a crash cannot commit the message without its key
-    // (which would let a retry double-send) nor the key without the message.
-    if let Some(claim) = idempotency {
-        let result_json = match serde_json::to_string(&row) {
-            Ok(json) => json,
-            Err(e) => {
-                rollback_tx(cx, tracked).await;
-                return Outcome::Err(DbError::Internal(format!(
-                    "idempotency record for {}: result is unserializable: {e}",
-                    claim.tool
-                )));
-            }
-        };
-        try_in_tx!(
-            cx,
-            tracked,
-            idempotency_record_in_tx(
-                cx,
-                tracked,
-                claim,
-                &result_json,
-                now,
-                try_in_tx!(cx, tracked, mailbox_expiry(pool, now, retention_secs))
-            )
-            .await
-        );
-    }
-
-    if let Err(error) = ensure_message_id_allocator_live(id_allocator) {
-        tracked.retire_on_drop();
-        rollback_tx(cx, tracked).await;
-        return Outcome::Err(error);
-    }
-    // COMMIT (single fsync)
-    try_in_tx!(cx, tracked, commit_tx(cx, tracked).await);
-    if let Err(error) = ensure_message_id_allocator_live(id_allocator) {
-        tracked.retire_on_drop();
-        return Outcome::Err(error);
-    }
-
-    Outcome::Ok(Some(IdempotentOutcome::Fresh(row)))
+    Outcome::Ok(row)
 }
 
 // ── Idempotency key helpers (br-idempotency-keys-mutating-tools-h0x9k) ───────
@@ -22258,24 +22423,26 @@ async fn list_unreleased_file_reservations_once(
 // =============================================================================
 
 /// Contact links are authorization state: both ends must still be active, each
-/// in its own project, in the transaction that changes the link.
+/// in its own project, in the transaction that changes the link. The recipients
+/// of several links share a project.
 async fn ensure_contact_ends_active_in_tx(
     cx: &Cx,
     tracked: &TrackedConnection<'_>,
     from_project_id: i64,
     from_agent_id: i64,
     to_project_id: i64,
-    to_agent_id: i64,
+    to_agent_ids: &[i64],
 ) -> Outcome<(), DbError> {
     if from_project_id == to_project_id {
-        let ends = [from_agent_id, to_agent_id];
+        let mut ends = vec![from_agent_id];
+        ends.extend_from_slice(to_agent_ids);
         return ensure_agents_active_in_tx(cx, tracked, &ends, Some(from_project_id))
             .await
             .map(|_| ());
     }
     match ensure_agents_active_in_tx(cx, tracked, &[from_agent_id], Some(from_project_id)).await {
         Outcome::Ok(_) => {
-            ensure_agents_active_in_tx(cx, tracked, &[to_agent_id], Some(to_project_id))
+            ensure_agents_active_in_tx(cx, tracked, to_agent_ids, Some(to_project_id))
                 .await
                 .map(|_| ())
         }
@@ -22369,7 +22536,7 @@ pub async fn request_contact(
                 from_project_id,
                 from_agent_id,
                 to_project_id,
-                to_agent_id,
+                &[to_agent_id],
             )
             .await
         );
@@ -22513,16 +22680,9 @@ async fn withdraw_approval(
 }
 
 /// Request contact and approve it at once on the recipient's behalf, without
-/// lifting a block of the recipient's.
-///
-/// It leaves what [`request_contact`] followed by an approval leaves, in one
-/// transaction. So the recipient's block comes either before it and stays, or
-/// after it and wins, and a crowd of agents writing to each other for the first
-/// time takes one turn at the database writer per introduction, not two.
-///
-/// If the archive cannot record the approval, this fails and leaves only the
-/// request.
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// lifting a block of the recipient's: [`request_and_approve_contacts`] for one
+/// recipient.
+#[allow(clippy::too_many_arguments)]
 pub async fn request_and_approve_contact(
     cx: &Cx,
     pool: &DbPool,
@@ -22533,6 +22693,54 @@ pub async fn request_and_approve_contact(
     reason: &str,
     ttl_seconds: i64,
 ) -> Outcome<AutomaticContact, DbError> {
+    match request_and_approve_contacts(
+        cx,
+        pool,
+        from_project_id,
+        from_agent_id,
+        to_project_id,
+        &[to_agent_id],
+        reason,
+        ttl_seconds,
+    )
+    .await
+    {
+        Outcome::Ok(mut contacts) => contacts.pop().map_or_else(
+            || {
+                Outcome::Err(DbError::Internal(
+                    "an automatic introduction left no contact".to_string(),
+                ))
+            },
+            Outcome::Ok,
+        ),
+        Outcome::Err(error) => Outcome::Err(error),
+        Outcome::Cancelled(reason) => Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => Outcome::Panicked(payload),
+    }
+}
+
+/// Request contact with agents of one project and approve each request at once
+/// on its recipient's behalf, without lifting a block of a recipient's.
+///
+/// It leaves what [`request_contact`] followed by an approval leaves for each of
+/// them, in one transaction. So a recipient's block comes either before it and
+/// stays, or after it and wins, and a crowd of agents writing to each other for
+/// the first time takes one turn at the database writer per message for its
+/// introductions, not two per recipient.
+///
+/// If the archive cannot record the approvals, this fails and leaves only the
+/// requests.
+#[allow(clippy::too_many_arguments)]
+pub async fn request_and_approve_contacts(
+    cx: &Cx,
+    pool: &DbPool,
+    from_project_id: i64,
+    from_agent_id: i64,
+    to_project_id: i64,
+    to_agent_ids: &[i64],
+    reason: &str,
+    ttl_seconds: i64,
+) -> Outcome<Vec<AutomaticContact>, DbError> {
     let now = now_micros();
     let expires_ts =
         (ttl_seconds > 0).then(|| now.saturating_add(ttl_seconds.saturating_mul(1_000_000)));
@@ -22561,56 +22769,13 @@ pub async fn request_and_approve_contact(
                 from_project_id,
                 from_agent_id,
                 to_project_id,
-                to_agent_id,
+                to_agent_ids,
             )
             .await
         );
-        let existing = try_in_tx!(
-            cx,
-            &tracked,
-            contact_link_in_tx(
-                cx,
-                &tracked,
-                from_project_id,
-                from_agent_id,
-                to_project_id,
-                to_agent_id,
-            )
-            .await
-        );
-        if let Some(blocked) = existing
-            .as_ref()
-            .filter(|link| link.status.eq_ignore_ascii_case("blocked"))
-        {
-            try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
-            if let Err(error) =
-                archive_contact_after_commit(pool, &conn, from_agent_id, to_agent_id)
-            {
-                return Outcome::Err(error);
-            }
-            return Outcome::Ok(AutomaticContact {
-                requested: blocked.clone(),
-                link: blocked.clone(),
-                updated: 0,
-            });
-        }
-
-        let requested = match existing {
-            // As in `request_contact`: an approval still in force needs no new
-            // request (br-xhfoz).
-            Some(link)
-                if link.status == "approved" && link.expires_ts.is_none_or(|end| end > now) =>
-            {
-                link
-            }
-            Some(link) => AgentLinkRow {
-                status: "pending".to_string(),
-                reason: reason.to_string(),
-                updated_ts: now,
-                expires_ts,
-                ..link
-            },
-            None => AgentLinkRow {
+        let mut contacts = Vec::with_capacity(to_agent_ids.len());
+        for &to_agent_id in to_agent_ids {
+            let asked = AgentLinkRow {
                 id: None,
                 a_project_id: from_project_id,
                 a_agent_id: from_agent_id,
@@ -22621,71 +22786,130 @@ pub async fn request_and_approve_contact(
                 created_ts: now,
                 updated_ts: now,
                 expires_ts,
-            },
+            };
+            contacts.push(try_in_tx!(
+                cx,
+                &tracked,
+                approve_contact_in_tx(cx, &tracked, asked).await
+            ));
+        }
+        let approved = |contact: &&AutomaticContact| contact.link.status == "approved";
+        // Nothing was written if every recipient has blocked the sender.
+        let ended = if contacts.iter().any(|contact| approved(&contact)) {
+            commit_tx(cx, &tracked).await
+        } else {
+            commit_read_tx(cx, &tracked).await
         };
-        let link = AgentLinkRow {
-            status: "approved".to_string(),
-            updated_ts: now,
-            expires_ts,
-            ..requested.clone()
-        };
-        let expires = link.expires_ts.map_or(Value::Null, Value::BigInt);
-        let (sql, params) = link.id.map_or_else(
-            || {
-                (
-                    "INSERT INTO agent_links \
-                     (a_project_id, a_agent_id, b_project_id, b_agent_id, status, reason, created_ts, updated_ts, expires_ts) \
-                     VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?)",
-                    vec![
-                        Value::BigInt(from_project_id),
-                        Value::BigInt(from_agent_id),
-                        Value::BigInt(to_project_id),
-                        Value::BigInt(to_agent_id),
-                        Value::Text(link.reason.clone()),
-                        Value::BigInt(link.created_ts),
-                        Value::BigInt(link.updated_ts),
-                        expires.clone(),
-                    ],
-                )
-            },
-            |id| {
-                (
-                    "UPDATE agent_links SET status = 'approved', reason = ?, updated_ts = ?, expires_ts = ? WHERE id = ?",
-                    vec![
-                        Value::Text(link.reason.clone()),
-                        Value::BigInt(link.updated_ts),
-                        expires.clone(),
-                        Value::BigInt(id),
-                    ],
-                )
-            },
-        );
-        let updated = try_in_tx!(
-            cx,
-            &tracked,
-            map_sql_outcome(traw_execute(cx, &tracked, sql, &params).await)
-        );
-        try_in_tx!(cx, &tracked, commit_tx(cx, &tracked).await);
-        if let Err(error) = archive_contact_after_commit(pool, &conn, from_agent_id, to_agent_id) {
-            if let Outcome::Err(withdrawal) =
-                withdraw_approval(cx, &tracked, &requested, &link).await
-            {
-                tracing::warn!(
-                    from_agent_id,
-                    to_agent_id,
-                    error = %withdrawal,
-                    "a contact approval missing from the archive could not be withdrawn"
-                );
+        try_in_tx!(cx, &tracked, ended);
+        let links: Vec<_> = to_agent_ids.iter().map(|&to| (from_agent_id, to)).collect();
+        if let Err(error) = archive_contacts_after_commit(pool, &conn, &links) {
+            for contact in contacts.iter().filter(approved) {
+                if let Outcome::Err(withdrawal) =
+                    withdraw_approval(cx, &tracked, &contact.requested, &contact.link).await
+                {
+                    tracing::warn!(
+                        from_agent_id,
+                        to_agent_id = contact.link.b_agent_id,
+                        error = %withdrawal,
+                        "a contact approval missing from the archive could not be withdrawn"
+                    );
+                }
             }
             return Outcome::Err(error);
         }
-        Outcome::Ok(AutomaticContact {
-            requested,
-            link,
-            updated: usize::try_from(updated).unwrap_or(usize::MAX),
-        })
+        Outcome::Ok(contacts)
     })
     .await
+}
+
+/// Approve the request `asked` inside the caller's transaction, unless its
+/// recipient has blocked the sender.
+async fn approve_contact_in_tx(
+    cx: &Cx,
+    tracked: &TrackedConnection<'_>,
+    asked: AgentLinkRow,
+) -> Outcome<AutomaticContact, DbError> {
+    let (now, expires_ts) = (asked.updated_ts, asked.expires_ts);
+    let existing = try_in_tx!(
+        cx,
+        tracked,
+        contact_link_in_tx(
+            cx,
+            tracked,
+            asked.a_project_id,
+            asked.a_agent_id,
+            asked.b_project_id,
+            asked.b_agent_id,
+        )
+        .await
+    );
+    let requested = match existing {
+        Some(blocked) if blocked.status.eq_ignore_ascii_case("blocked") => {
+            return Outcome::Ok(AutomaticContact {
+                requested: blocked.clone(),
+                link: blocked,
+                updated: 0,
+            });
+        }
+        // As in `request_contact`: an approval still in force needs no new
+        // request (br-xhfoz).
+        Some(link) if link.status == "approved" && link.expires_ts.is_none_or(|end| end > now) => {
+            link
+        }
+        Some(link) => AgentLinkRow {
+            id: link.id,
+            created_ts: link.created_ts,
+            ..asked
+        },
+        None => asked,
+    };
+    let link = AgentLinkRow {
+        status: "approved".to_string(),
+        updated_ts: now,
+        expires_ts,
+        ..requested.clone()
+    };
+    let expires = link.expires_ts.map_or(Value::Null, Value::BigInt);
+    let (sql, params) = link.id.map_or_else(
+        || {
+            (
+                "INSERT INTO agent_links \
+                 (a_project_id, a_agent_id, b_project_id, b_agent_id, status, reason, created_ts, updated_ts, expires_ts) \
+                 VALUES (?, ?, ?, ?, 'approved', ?, ?, ?, ?)",
+                vec![
+                    Value::BigInt(link.a_project_id),
+                    Value::BigInt(link.a_agent_id),
+                    Value::BigInt(link.b_project_id),
+                    Value::BigInt(link.b_agent_id),
+                    Value::Text(link.reason.clone()),
+                    Value::BigInt(link.created_ts),
+                    Value::BigInt(link.updated_ts),
+                    expires.clone(),
+                ],
+            )
+        },
+        |id| {
+            (
+                "UPDATE agent_links SET status = 'approved', reason = ?, updated_ts = ?, expires_ts = ? WHERE id = ?",
+                vec![
+                    Value::Text(link.reason.clone()),
+                    Value::BigInt(link.updated_ts),
+                    expires.clone(),
+                    Value::BigInt(id),
+                ],
+            )
+        },
+    );
+    let updated = try_in_tx!(
+        cx,
+        tracked,
+        map_sql_outcome(traw_execute(cx, tracked, sql, &params).await)
+    );
+    Outcome::Ok(AutomaticContact {
+        requested,
+        link,
+        updated: usize::try_from(updated).unwrap_or(usize::MAX),
+    })
 }
 
 /// Respond to contact request
@@ -22731,7 +22955,7 @@ pub async fn respond_contact(
                 from_project_id,
                 from_agent_id,
                 to_project_id,
-                to_agent_id,
+                &[to_agent_id],
             )
             .await
         );
@@ -51294,6 +51518,278 @@ mod tests {
                     serde_json::to_value(Some(&blocked)).unwrap()
                 );
             }
+        });
+    }
+
+    /// Introductions made at once are all recorded or all withdrawn, and a block
+    /// among them stays. Their notices are stored with the message, ahead of it.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn introductions_made_at_once_stand_together_and_their_notices_go_with_the_message() {
+        const HOUR: i64 = 3600;
+
+        let (_cx, pool, directory) = setup_test_pool("contacts-at-once.db");
+        let root = directory.path().join("storage");
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let cx = Cx::current().expect("runtime context");
+            let project = ensure_project(&cx, &pool, "/tmp/contacts-at-once")
+                .await
+                .into_result()
+                .expect("project")
+                .id
+                .unwrap();
+            let mut agents = Vec::new();
+            for name in ["BlueLake", "GreenStone", "RedFox", "WhiteHill", "GoldPeak"] {
+                let agent =
+                    register_agent(&cx, &pool, project, name, "test", "test", None, None, None)
+                        .await
+                        .into_result()
+                        .expect("agent");
+                agents.push(agent.id.unwrap());
+            }
+            let [requester, stranger, acquaintance, refuser, outsider] = agents[..] else {
+                unreachable!("five agents")
+            };
+            for (target, accept) in [(acquaintance, true), (refuser, false)] {
+                request_contact(
+                    &cx, &pool, project, requester, project, target, "earlier", HOUR,
+                )
+                .await
+                .into_result()
+                .expect("earlier request");
+                respond_contact(
+                    &cx, &pool, project, requester, project, target, accept, HOUR,
+                )
+                .await
+                .into_result()
+                .expect("earlier decision");
+            }
+            let targets = [stranger, acquaintance, refuser];
+            let links = async || {
+                let (links, _) = list_contacts(&cx, &pool, project, requester)
+                    .await
+                    .into_result()
+                    .expect("links");
+                targets.map(|target| {
+                    links
+                        .iter()
+                        .find(|link| link.b_agent_id == target)
+                        .map(|link| serde_json::to_value(link).unwrap())
+                })
+            };
+            let introduce = async || {
+                request_and_approve_contacts(
+                    &cx,
+                    &pool,
+                    project,
+                    requester,
+                    project,
+                    &targets,
+                    "now",
+                    2 * HOUR,
+                )
+                .await
+                .into_result()
+            };
+            let earlier = links().await;
+
+            let lock = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(
+                    root.join(crate::recovery_state::DIRECTORY)
+                        .join(".state.lock"),
+                )
+                .expect("recovery state lock");
+            fs2::FileExt::lock_exclusive(&lock).expect("keep the archive busy");
+            let Err(asupersync::OutcomeError::Err(error)) = introduce().await else {
+                panic!("the archive lacks them")
+            };
+            assert!(
+                crate::recovery_state::is_publication_error(&error),
+                "{error:?}"
+            );
+            let withdrawn = links().await;
+            assert_eq!(withdrawn[0].as_ref().unwrap()["status"], "pending");
+            assert_eq!(
+                withdrawn[1..],
+                earlier[1..],
+                "both decisions stay as they were"
+            );
+            drop(lock);
+
+            let introduced = introduce().await.expect("the next try");
+            assert_eq!(
+                introduced
+                    .iter()
+                    .map(|contact| (
+                        contact.link.b_agent_id,
+                        &contact.link.status[..],
+                        contact.updated
+                    ))
+                    .collect::<Vec<_>>(),
+                [
+                    (stranger, "approved", 1),
+                    (acquaintance, "approved", 1),
+                    (refuser, "blocked", 0)
+                ]
+            );
+            let stored = links().await;
+            assert_eq!(stored[2], earlier[2], "a block is the recipient's");
+            let mut archived = Vec::new();
+            crate::recovery_state::visit_records(&root, |record| {
+                if let crate::recovery_state::RecoveryRecord::Contact(contact) = record {
+                    archived.push((contact.to.id, contact.status, contact.updated_ts));
+                }
+                Ok(())
+            })
+            .expect("read the archive");
+            for contact in &introduced[..2] {
+                let link = &contact.link;
+                assert!(
+                    archived.contains(&(link.b_agent_id, link.status.clone(), link.updated_ts)),
+                    "{archived:?}"
+                );
+            }
+
+            let fingerprint = "f".repeat(64);
+            let send = async |notified: &[i64]| {
+                let notices: Vec<_> = notified
+                    .iter()
+                    .map(|&recipient_id| LeadingNotice {
+                        recipient_id,
+                        subject: "Contact approved",
+                        body_md: "how to revoke it",
+                    })
+                    .collect();
+                create_message_with_recipients_with_sender_proof(
+                    &cx,
+                    &pool,
+                    project,
+                    requester,
+                    "Hello",
+                    "to both",
+                    Some("first-words"),
+                    None,
+                    None,
+                    "high",
+                    true,
+                    "[]",
+                    &[(stranger, "to"), (acquaintance, "cc")],
+                    &notices,
+                    None,
+                    Some(MessageContactScope::SameProject),
+                    None,
+                    Some(IdempotencyClaim {
+                        project_id: project,
+                        tool: "send_message",
+                        key: "first-words",
+                        fingerprint: &fingerprint,
+                    }),
+                )
+                .await
+                .into_result()
+            };
+            let counts = async || {
+                let conn = acquire_conn(&cx, &pool)
+                    .await
+                    .into_result()
+                    .expect("connection");
+                [
+                    "SELECT COUNT(*) FROM messages",
+                    "SELECT COUNT(*) FROM message_recipients",
+                    "SELECT COUNT(*) FROM inbox_delivery_events",
+                ]
+                .map(|sql| {
+                    let rows = conn.query_sync(sql, &[]).expect("count");
+                    rows.first().and_then(row_first_i64).expect("a count")
+                })
+            };
+
+            let error = send(&[stranger, outsider])
+                .await
+                .expect_err("a notice to somebody the message does not go to");
+            assert!(
+                matches!(
+                    &error,
+                    asupersync::OutcomeError::Err(DbError::InvalidArgument {
+                        field: "notices",
+                        ..
+                    })
+                ),
+                "{error:?}"
+            );
+            assert_eq!(counts().await, [0, 0, 0]);
+
+            let IdempotentOutcome::Fresh(stored) =
+                send(&[stranger, acquaintance]).await.expect("the message")
+            else {
+                panic!("nothing to replay yet")
+            };
+            assert_eq!(counts().await, [3, 4, 4]);
+            let last = stored.message.id.unwrap();
+            assert_eq!(
+                stored
+                    .notices
+                    .iter()
+                    .map(|notice| notice.id.unwrap())
+                    .collect::<Vec<_>>(),
+                [last - 2, last - 1],
+                "the notices come first"
+            );
+            for (notice, name) in stored.notices.iter().zip(["GreenStone", "RedFox"]) {
+                assert_eq!(notice.created_ts, stored.message.created_ts);
+                assert_eq!(notice.sender_id, requester);
+                assert_eq!(notice.thread_id, None);
+                assert_eq!((&notice.importance[..], notice.ack_required), ("normal", 0));
+                assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&notice.recipients_json).unwrap(),
+                    serde_json::json!({"to": [name], "cc": [], "bcc": []})
+                );
+            }
+            for agent in [stranger, acquaintance] {
+                let inbox = fetch_inbox(&cx, &pool, project, agent, false, None, 10)
+                    .await
+                    .into_result()
+                    .expect("inbox");
+                assert_eq!(
+                    inbox
+                        .iter()
+                        .map(|mail| &mail.message.subject[..])
+                        .collect::<Vec<_>>(),
+                    ["Hello", "Contact approved"],
+                    "newest first"
+                );
+                let conn = acquire_conn(&cx, &pool)
+                    .await
+                    .into_result()
+                    .expect("connection");
+                let rows = conn
+                    .query_sync(
+                        "SELECT total_count, unread_count, ack_pending_count FROM inbox_stats \
+                         WHERE agent_id = ?",
+                        &[Value::BigInt(agent)],
+                    )
+                    .expect("inbox counts");
+                let row = rows.first().expect("one row per agent");
+                assert_eq!(
+                    [0, 1, 2].map(|column| row.get(column).and_then(value_as_i64)),
+                    [Some(2), Some(2), Some(1)]
+                );
+            }
+
+            let IdempotentOutcome::Replayed(replayed) = send(&[stranger, acquaintance])
+                .await
+                .expect("the same call")
+            else {
+                panic!("the key has been used")
+            };
+            assert_eq!(replayed.message.id, Some(last));
+            assert!(replayed.notices.is_empty());
+            assert_eq!(counts().await, [3, 4, 4], "a replay stores nothing");
         });
     }
 

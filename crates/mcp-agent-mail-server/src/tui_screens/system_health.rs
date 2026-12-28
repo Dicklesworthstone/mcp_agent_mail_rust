@@ -1971,7 +1971,6 @@ impl SystemHealthScreen {
         lines.push(footer_line);
 
         let block = Block::default()
-            .title("System Health")
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(tp.panel_border));
         Paragraph::new(Text::from_lines(lines))
