@@ -385,6 +385,29 @@ where
         .ok_or_else(|| serde::de::Error::custom("number is not representable as f64"))
 }
 
+/// A tool call that took longer than this many milliseconds is worth a warning.
+pub const SLOW_TOOL_CALL_MS: u64 = 5000;
+
+/// How a finished tool call ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallOutcome {
+    #[default]
+    Ok,
+    /// Refused for a reason on the caller's side: invalid input, unknown name,
+    /// policy, or an overloaded server.
+    Refused,
+    /// Failed on the server's side.
+    Failed,
+}
+
+impl ToolCallOutcome {
+    #[allow(clippy::trivially_copy_pass_by_ref)] // the form serde calls
+    fn is_ok(&self) -> bool {
+        *self == Self::Ok
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -406,6 +429,9 @@ pub enum MailEvent {
         redacted: bool,
         tool_name: String,
         duration_ms: u64,
+        #[serde(default, skip_serializing_if = "ToolCallOutcome::is_ok")]
+        outcome: ToolCallOutcome,
+        /// Only of a call that succeeded.
         result_preview: Option<String>,
         queries: u64,
         #[serde(deserialize_with = "deserialize_buffered_f64")]
@@ -805,6 +831,7 @@ impl MailEvent {
             redacted: false,
             tool_name: tool_name.into(),
             duration_ms,
+            outcome: ToolCallOutcome::Ok,
             result_preview,
             queries,
             query_time_ms,
@@ -812,6 +839,15 @@ impl MailEvent {
             project,
             agent,
         }
+    }
+
+    /// Say how a finished tool call ended. Other events have no outcome.
+    #[must_use]
+    pub const fn with_outcome(mut self, ended: ToolCallOutcome) -> Self {
+        if let Self::ToolCallEnd { outcome, .. } = &mut self {
+            *outcome = ended;
+        }
+        self
     }
 
     #[must_use]
@@ -999,13 +1035,24 @@ impl MailEvent {
     /// Derive severity from the event data.
     ///
     /// HTTP severity depends on status code; tool starts are trace-level;
-    /// health pulses and tool completions are debug; messages, reservations,
-    /// and lifecycle events are info; server shutdown is warn.
+    /// health pulses and ordinary tool completions are debug; messages,
+    /// reservations, refused calls and lifecycle events are info; failed and
+    /// slow calls and server shutdown are warn.
     #[must_use]
     pub const fn severity(&self) -> EventSeverity {
         match self {
             Self::ToolCallStart { .. } => EventSeverity::Trace,
-            Self::HealthPulse { .. } | Self::ToolCallEnd { .. } => EventSeverity::Debug,
+            Self::HealthPulse { .. } => EventSeverity::Debug,
+            Self::ToolCallEnd {
+                outcome,
+                duration_ms,
+                ..
+            } => match outcome {
+                ToolCallOutcome::Failed => EventSeverity::Warn,
+                _ if *duration_ms > SLOW_TOOL_CALL_MS => EventSeverity::Warn,
+                ToolCallOutcome::Refused => EventSeverity::Info,
+                ToolCallOutcome::Ok => EventSeverity::Debug,
+            },
             Self::MessageSent { .. }
             | Self::MessageReceived { .. }
             | Self::ReservationGranted { .. }
@@ -1178,13 +1225,21 @@ impl MailEvent {
             Self::ToolCallEnd {
                 tool_name,
                 duration_ms,
+                outcome,
                 queries,
                 project,
                 agent,
                 ..
             } => {
                 let ctx = format_event_context(project.as_deref(), agent.as_deref());
-                format!("{tool_name} {duration_ms}ms q={queries}{ctx}")
+                // In front, where a narrow row beside the inspector still
+                // shows it after a long tool name.
+                let ended = match outcome {
+                    ToolCallOutcome::Ok => "",
+                    ToolCallOutcome::Refused => "refused ",
+                    ToolCallOutcome::Failed => "FAILED ",
+                };
+                format!("{ended}{tool_name} {duration_ms}ms q={queries}{ctx}")
             }
             Self::MessageSent {
                 from,
@@ -2773,6 +2828,7 @@ mod tests {
                 redacted: false,
                 tool_name: "fetch_inbox".to_string(),
                 duration_ms: 3,
+                outcome: ToolCallOutcome::Refused,
                 result_preview: Some("{\"ok\":true}".to_string()),
                 queries: 2,
                 query_time_ms: 0.25,
@@ -3116,6 +3172,74 @@ mod tests {
         assert!(EventSeverity::Debug < EventSeverity::Info);
         assert!(EventSeverity::Info < EventSeverity::Warn);
         assert!(EventSeverity::Warn < EventSeverity::Error);
+    }
+
+    #[test]
+    fn a_tool_call_that_went_wrong_stands_out_from_the_others() {
+        let ended = |outcome, duration_ms| {
+            let empty = Vec::new();
+            MailEvent::tool_call_end("whois", duration_ms, None, 2, 0.0, empty, None, None)
+                .with_outcome(outcome)
+        };
+        let cases = [
+            (
+                ToolCallOutcome::Ok,
+                7,
+                EventSeverity::Debug,
+                "whois 7ms q=2",
+            ),
+            (
+                ToolCallOutcome::Ok,
+                5000,
+                EventSeverity::Debug,
+                "whois 5000ms q=2",
+            ),
+            (
+                ToolCallOutcome::Ok,
+                5001,
+                EventSeverity::Warn,
+                "whois 5001ms q=2",
+            ),
+            (
+                ToolCallOutcome::Refused,
+                7,
+                EventSeverity::Info,
+                "refused whois 7ms q=2",
+            ),
+            (
+                ToolCallOutcome::Refused,
+                9000,
+                EventSeverity::Warn,
+                "refused whois 9000ms q=2",
+            ),
+            (
+                ToolCallOutcome::Failed,
+                7,
+                EventSeverity::Warn,
+                "FAILED whois 7ms q=2",
+            ),
+        ];
+        for (outcome, duration_ms, severity, line) in cases {
+            let event = ended(outcome, duration_ms);
+            assert_eq!(event.severity(), severity, "{line}");
+            assert_eq!(event.to_event_log_summary(), line);
+        }
+        // Hidden or shown at the default detail level.
+        let shown = |event: &MailEvent| VerbosityTier::default().includes(event.severity());
+        assert!(!shown(&ended(ToolCallOutcome::Ok, 7)));
+        assert!(shown(&ended(ToolCallOutcome::Refused, 7)));
+        assert!(shown(&ended(ToolCallOutcome::Failed, 7)));
+
+        // Events written before the outcome existed can still be read.
+        let old = serde_json::to_string(&ended(ToolCallOutcome::Ok, 7)).unwrap();
+        assert!(!old.contains("outcome"), "{old}");
+        assert_eq!(
+            serde_json::from_str::<MailEvent>(&old).unwrap(),
+            ended(ToolCallOutcome::Ok, 7)
+        );
+        let started = MailEvent::tool_call_start("whois", Value::Null, None, None);
+        let unchanged = started.clone().with_outcome(ToolCallOutcome::Failed);
+        assert_eq!(unchanged, started);
     }
 
     #[test]

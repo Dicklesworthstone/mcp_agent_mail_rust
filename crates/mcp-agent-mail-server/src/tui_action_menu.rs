@@ -181,20 +181,27 @@ impl ActionMenuState {
         self.selected = (self.selected + 1) % self.entries.len();
     }
 
-    /// Jump to the first entry starting with the given character.
+    /// Select the entry that shows `c` as its key, or else the next one whose
+    /// label starts with it. The keys go first: `r` stands beside "Renew", and
+    /// the next label with that letter is "Release".
     pub fn jump_to_char(&mut self, c: char) -> bool {
         let lower = c.to_ascii_lowercase();
-        let start = self.selected;
         let len = self.entries.len();
-
-        for offset in 1..=len {
-            let i = (start + offset) % len;
-            if self.entries[i].first_char() == Some(lower) {
-                self.selected = i;
-                return true;
-            }
+        let showing = |key: char| {
+            self.entries.iter().position(|entry| {
+                let shown = entry.keybinding.as_deref().unwrap_or_default();
+                shown.chars().eq([key])
+            })
+        };
+        let found = showing(c).or_else(|| showing(lower)).or_else(|| {
+            (1..=len)
+                .map(|offset| (self.selected + offset) % len)
+                .find(|&i| self.entries[i].first_char() == Some(lower))
+        });
+        if let Some(index) = found {
+            self.selected = index;
         }
-        false
+        found.is_some()
     }
 }
 
@@ -520,7 +527,7 @@ impl ActionMenuManager {
                 state.move_down();
                 Some(ActionMenuResult::Consumed)
             }
-            KeyCode::Char(c) if c.is_alphabetic() => {
+            KeyCode::Char(c) => {
                 state.jump_to_char(c);
                 Some(ActionMenuResult::Consumed)
             }
@@ -716,12 +723,22 @@ pub fn reservations_actions(
             )
             .with_keybinding("e")
             .with_description("Release this reservation")
+            .destructive()
             .disabled(id_missing_reason)
         },
         |id| {
-            ActionEntry::new("Release", ActionKind::Execute(format!("release:{id}")))
-                .with_keybinding("e")
-                .with_description("Release this reservation")
+            // The lease is usually somebody else's.
+            ActionEntry::new(
+                "Release",
+                ActionKind::ConfirmThenExecute {
+                    title: "Release Reservation".into(),
+                    message: format!("Release the reservation of {agent_name} on {path_pattern}?"),
+                    operation: format!("release:{id}"),
+                },
+            )
+            .with_keybinding("e")
+            .with_description("Release this reservation")
+            .destructive()
         },
     );
     let force_release_action = reservation_id.map_or_else(
@@ -977,6 +994,43 @@ mod tests {
 
         assert!(!state.jump_to_char('z'));
         assert_eq!(state.selected, 2); // Should not change
+    }
+
+    #[test]
+    fn the_key_shown_beside_an_action_selects_it() {
+        let menus = [
+            messages_actions(1, Some("thread"), "BlueLake"),
+            messages_batch_actions(2),
+            reservations_actions(Some(7), "BlueLake", "src/**"),
+            reservations_actions(None, "BlueLake", "src/**"),
+            reservations_batch_actions(2, &[7, 8]),
+            agents_actions("BlueLake"),
+            threads_actions("thread"),
+            timeline_actions("tool_call", "tools"),
+            timeline_batch_actions(2, "text".to_string()),
+            contacts_actions("BlueLake", "RedFox", "pending"),
+            contacts_actions("BlueLake", "RedFox", "approved"),
+        ];
+        let mut keys = 0;
+        for entries in menus {
+            for (index, entry) in entries.iter().enumerate() {
+                let Some(shown) = entry.keybinding.as_deref() else {
+                    continue;
+                };
+                // From every entry the menu may stand on.
+                for start in 0..entries.len() {
+                    let mut menu = ActionMenuManager::new();
+                    menu.open(entries.clone(), 0, "ctx");
+                    menu.active.as_mut().unwrap().selected = start;
+                    let key = shown.chars().next().unwrap();
+                    let _ = menu.handle_event(&key_event(KeyCode::Char(key)));
+                    let selected = menu.active.as_ref().unwrap().selected;
+                    assert_eq!(selected, index, "[{shown}] {}", entry.label);
+                }
+                keys += 1;
+            }
+        }
+        assert!(keys > 20, "{keys}");
     }
 
     #[test]

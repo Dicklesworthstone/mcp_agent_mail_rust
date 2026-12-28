@@ -1233,6 +1233,7 @@ fn synthetic_startup_history(base_ts: i64) -> Vec<DemoAction> {
                         redacted: true,
                         tool_name: TOOL_NAMES[tool_index].to_string(),
                         duration_ms: 24 + (index % 9) * 13,
+                        outcome: crate::tui_events::ToolCallOutcome::Ok,
                         result_preview: Some("synthetic public result".to_string()),
                         queries: 1 + index % 4,
                         query_time_ms: 4.0

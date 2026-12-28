@@ -885,7 +885,9 @@ fn privacy_fingerprint_preserves_reopens_and_detects_real_cell_and_rollup_change
 
             // This persisted field is absent from ExperienceRow: reducing the
             // witness to that model would miss the planted one-cell mutation.
-            let sql = "UPDATE atc_experiences SET privacy_classification = 'metadata_only'";
+            // The condition also proves how a checked row is stored.
+            let sql = "UPDATE atc_experiences SET privacy_classification = 'derived_pseudonymous' \
+                       WHERE privacy_classification = 'metadata_only'";
             let changed = if pool.sqlite_path() == ":memory:" {
                 let conn = pool
                     .acquire(&cx)

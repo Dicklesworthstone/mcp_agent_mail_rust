@@ -7092,6 +7092,7 @@ mod tests {
             redacted: false,
             tool_name: "test_tool".into(),
             duration_ms,
+            outcome: crate::tui_events::ToolCallOutcome::Ok,
             result_preview: None,
             queries: 0,
             query_time_ms: 0.0,

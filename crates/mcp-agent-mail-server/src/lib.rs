@@ -383,16 +383,19 @@ impl<T: fastmcp::ToolHandler> fastmcp::ToolHandler for InstrumentedTool<T> {
                 agent.as_deref(),
             );
         }
-        emit_tui_event(tui_events::MailEvent::tool_call_end(
-            self.tool_name,
-            duration_ms,
-            result_preview,
-            queries,
-            query_time_ms,
-            per_table,
-            project,
-            agent,
-        ));
+        emit_tui_event(
+            tui_events::MailEvent::tool_call_end(
+                self.tool_name,
+                duration_ms,
+                result_preview,
+                queries,
+                query_time_ms,
+                per_table,
+                project,
+                agent,
+            )
+            .with_outcome(event_outcome(is_error, is_client_refusal)),
+        );
 
         out.map_err(preserve_legacy_tool_error_payload)
     }
@@ -518,16 +521,19 @@ impl<T: fastmcp::ToolHandler> fastmcp::ToolHandler for InstrumentedTool<T> {
                     agent.as_deref(),
                 );
             }
-            emit_tui_event(tui_events::MailEvent::tool_call_end(
-                self.tool_name,
-                duration_ms,
-                result_preview,
-                queries,
-                query_time_ms,
-                per_table,
-                project,
-                agent,
-            ));
+            emit_tui_event(
+                tui_events::MailEvent::tool_call_end(
+                    self.tool_name,
+                    duration_ms,
+                    result_preview,
+                    queries,
+                    query_time_ms,
+                    per_table,
+                    project,
+                    agent,
+                )
+                .with_outcome(event_outcome(is_error, is_client_refusal)),
+            );
 
             match out {
                 fastmcp_core::Outcome::Err(error) => {
@@ -551,6 +557,15 @@ const fn recent_call_outcome(
         mcp_agent_mail_tools::RecentToolCallOutcome::Error
     } else {
         mcp_agent_mail_tools::RecentToolCallOutcome::Ok
+    }
+}
+
+const fn event_outcome(is_error: bool, is_client_refusal: bool) -> tui_events::ToolCallOutcome {
+    use mcp_agent_mail_tools::RecentToolCallOutcome as Recent;
+    match recent_call_outcome(is_error, is_client_refusal) {
+        Recent::Ok => tui_events::ToolCallOutcome::Ok,
+        Recent::Rejected => tui_events::ToolCallOutcome::Refused,
+        Recent::Error => tui_events::ToolCallOutcome::Failed,
     }
 }
 
@@ -21140,6 +21155,7 @@ mod tests {
         }
         let events = state.recent_events(32);
         assert_eq!(events.len(), 8);
+        let mut outcomes = Vec::new();
         for event in &events {
             assert!(event.retained_bytes() < tui_events::MAX_EVENT_RETAINED_BYTES);
             match event {
@@ -21156,11 +21172,13 @@ mod tests {
                     assert!(!preview.contains("original-request-credential"));
                 }
                 tui_events::MailEvent::ToolCallEnd {
+                    outcome,
                     result_preview,
                     project,
                     ..
                 } => {
                     assert!(project.is_none());
+                    outcomes.push(*outcome);
                     if let Some(preview) = result_preview {
                         assert!(preview.len() <= 200);
                         assert!(!preview.contains("original-result-credential"));
@@ -21169,6 +21187,14 @@ mod tests {
                 other => panic!("unexpected diagnostic event: {other:?}"),
             }
         }
+        // Accepted, then refused; first the synchronous call, then the other.
+        let (ok, refused) = (
+            tui_events::ToolCallOutcome::Ok,
+            tui_events::ToolCallOutcome::Refused,
+        );
+        assert_eq!(outcomes, [ok, refused, ok, refused]);
+        let failed = event_outcome(true, false);
+        assert_eq!(failed, tui_events::ToolCallOutcome::Failed);
         let calls = mcp_agent_mail_tools::recent_calls_since(0);
         let ours: Vec<_> = calls
             .iter()
@@ -29262,7 +29288,8 @@ first body
                 .expect("private fingerprint writer");
             let changed = writer
                 .execute_sync(
-                    "UPDATE atc_experiences SET privacy_classification = 'metadata_only'",
+                    "UPDATE atc_experiences SET privacy_classification = 'derived_pseudonymous' \
+                     WHERE privacy_classification = 'metadata_only'",
                     &[],
                 )
                 .expect("change persisted field absent from ExperienceRow");

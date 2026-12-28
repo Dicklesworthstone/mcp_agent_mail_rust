@@ -4,11 +4,11 @@
 //! using the global search planner and search service.  Facet toggles allow
 //! composable filtering by document kind, importance, ack status, and more.
 
-use ftui::layout::Rect;
+use ftui::layout::{Rect, Sides};
 use ftui::text::{Line, Span, Text};
 use ftui::widgets::Widget;
 use ftui::widgets::block::Block;
-use ftui::widgets::borders::BorderType;
+use ftui::widgets::borders::{BorderType, Borders};
 use ftui::widgets::paragraph::Paragraph;
 use ftui::{
     Event, Frame, KeyCode, KeyEventKind, Modifiers, MouseButton, MouseEventKind, PackedRgba, Style,
@@ -114,6 +114,17 @@ const RESULTS_MAX_SNIPPET_CHARS_IN_LIST: usize = 60;
 /// Separator between title and snippet in the results list.
 #[allow(dead_code)]
 const RESULTS_SNIPPET_SEP: &str = " | ";
+
+/// The frame of a pane below the query bar. A pane this low has no rows to
+/// spare for the padding above and below its content.
+fn pane_block(area: Rect) -> Block<'static> {
+    let block = Block::bordered();
+    if area.height < 8 {
+        block.padding(Sides::horizontal(1))
+    } else {
+        block
+    }
+}
 
 fn fill_rect(frame: &mut Frame<'_>, area: Rect, bg: PackedRgba) {
     if area.is_empty() {
@@ -1351,44 +1362,38 @@ enum DockDragState {
     Dragging,
 }
 
-/// Which facet is currently highlighted in the rail.
+/// Which facet is currently highlighted in the rail, from top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FacetSlot {
     Scope,
     DocKind,
+    SearchMode,
     Importance,
     AckStatus,
     SortOrder,
     FieldScope,
-    SearchMode,
     Explain,
 }
 
 impl FacetSlot {
+    /// The rail is drawn in this order; keyboard, wheel and mouse follow it.
+    const RAIL: [Self; 8] = [
+        Self::Scope,
+        Self::DocKind,
+        Self::SearchMode,
+        Self::Importance,
+        Self::AckStatus,
+        Self::SortOrder,
+        Self::FieldScope,
+        Self::Explain,
+    ];
+
     const fn next(self) -> Self {
-        match self {
-            Self::Scope => Self::DocKind,
-            Self::DocKind => Self::Importance,
-            Self::Importance => Self::AckStatus,
-            Self::AckStatus => Self::SortOrder,
-            Self::SortOrder => Self::FieldScope,
-            Self::FieldScope => Self::SearchMode,
-            Self::SearchMode => Self::Explain,
-            Self::Explain => Self::Scope,
-        }
+        Self::RAIL[(self as usize + 1) % Self::RAIL.len()]
     }
 
     const fn prev(self) -> Self {
-        match self {
-            Self::Scope => Self::Explain,
-            Self::DocKind => Self::Scope,
-            Self::Importance => Self::DocKind,
-            Self::AckStatus => Self::Importance,
-            Self::SortOrder => Self::AckStatus,
-            Self::FieldScope => Self::SortOrder,
-            Self::SearchMode => Self::FieldScope,
-            Self::Explain => Self::SearchMode,
-        }
+        Self::RAIL[(self as usize + Self::RAIL.len() - 1) % Self::RAIL.len()]
     }
 }
 
@@ -1492,6 +1497,8 @@ pub struct SearchCockpitScreen {
     last_facet_area: Cell<Rect>,
     /// Last rendered results area.
     last_results_area: Cell<Rect>,
+    /// The rows of `last_results_area` that show hits, one hit per row.
+    last_list_area: Cell<Rect>,
     /// Last rendered detail area.
     last_detail_area: Cell<Rect>,
     /// Last split area (results + detail), used for border hit-testing.
@@ -1587,6 +1594,7 @@ impl SearchCockpitScreen {
             last_screen_area: Cell::new(Rect::new(0, 0, 0, 0)),
             last_facet_area: Cell::new(Rect::new(0, 0, 0, 0)),
             last_results_area: Cell::new(Rect::new(0, 0, 0, 0)),
+            last_list_area: Cell::new(Rect::new(0, 0, 0, 0)),
             last_detail_area: Cell::new(Rect::new(0, 0, 0, 0)),
             last_split_area: Cell::new(Rect::new(0, 0, 0, 0)),
             rendered_cache: RefCell::new(RenderedTextCache::default()),
@@ -2756,63 +2764,25 @@ impl SearchCockpitScreen {
     }
 
     fn set_cursor_from_results_click(&mut self, y: u16) {
-        if self.results.is_empty() {
+        let list = self.last_list_area.get();
+        if y < list.y || y >= list.bottom() {
             return;
         }
-        let area = self.last_results_area.get();
-        let list_height = area.height.saturating_sub(2) as usize;
-        if list_height == 0 {
-            return;
-        }
-        let inner_top = area.y.saturating_add(1);
-        if y < inner_top {
-            return;
-        }
-        let row = usize::from(y.saturating_sub(inner_top));
-        if row >= list_height {
-            return;
-        }
-        // Walk result items from the scroll offset, accumulating their
-        // variable heights (1 or 3), to find which item the clicked row
-        // falls within.
-        let start = self.list_state.borrow().scroll_offset();
-        let mut accumulated_rows = 0usize;
-        for (i, result) in self.results.iter().enumerate().skip(start) {
-            let h = if result.doc_kind == DocKind::Message
-                && (!result.context_snippet.is_empty() || !result.body_preview.is_empty())
-            {
-                3usize
-            } else {
-                1usize
-            };
-            if row < accumulated_rows + h {
-                self.cursor = i;
-                self.detail_scroll.set(0);
-                return;
-            }
-            accumulated_rows += h;
+        let clicked = self.list_state.borrow().scroll_offset() + usize::from(y - list.y);
+        if clicked < self.results.len() {
+            self.cursor = clicked;
+            self.detail_scroll.set(0);
         }
     }
 
     fn facet_slot_from_click(&self, y: u16) -> Option<FacetSlot> {
         let area = self.last_facet_area.get();
-        if area.height <= 2 {
+        let inner = pane_block(area).inner(area);
+        if y < inner.y || y >= inner.bottom() {
             return None;
         }
-        let inner_top = area.y.saturating_add(1);
-        if y < inner_top {
-            return None;
-        }
-        let row = usize::from(y.saturating_sub(inner_top));
-        match row / 2 {
-            0 => Some(FacetSlot::Scope),
-            1 => Some(FacetSlot::DocKind),
-            2 => Some(FacetSlot::Importance),
-            3 => Some(FacetSlot::AckStatus),
-            4 => Some(FacetSlot::SortOrder),
-            5 => Some(FacetSlot::FieldScope),
-            _ => None,
-        }
+        let row = usize::from(y - inner.y);
+        FacetSlot::RAIL.get(row / 2).copied()
     }
 
     fn set_active_facet_from_click(&mut self, y: u16) -> bool {
@@ -4006,6 +3976,7 @@ impl MailScreen for SearchCockpitScreen {
             self.sort_direction,
             matches!(self.focus, Focus::ResultList),
             self.guidance.as_ref(),
+            &self.last_list_area,
         );
         if let Some(detail_area) = detail_area {
             let selected_entry = self.results.get(self.cursor);
@@ -4967,7 +4938,11 @@ fn render_query_bar(
     );
 
     let tp = crate::tui_theme::TuiThemePalette::current();
-    let block = Block::bordered()
+    // Not `Block::bordered()`: its padding takes two more rows. The bar is
+    // three to six rows high, so the filter and request lines never showed,
+    // and on a low terminal the typed text itself had no row.
+    let block = Block::new()
+        .borders(Borders::ALL)
         .title(&title)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)))
@@ -5013,7 +4988,7 @@ fn render_query_bar(
                                 || {
                                     if screen.focus == Focus::QueryBar {
                                         (
-                                            "Syntax: \"phrase\" term* AND/OR/NOT | field:value | Mouse wheel sort + drag split"
+                                            "Syntax: \"phrase\" term* AND/OR/NOT | ?: syntax help | Mouse wheel sort + drag split"
                                                 .to_string(),
                                             Style::default().fg(FACET_LABEL_FG()),
                                         )
@@ -5149,6 +5124,8 @@ fn render_query_help_popup(frame: &mut Frame<'_>, area: Rect, query_area: Rect) 
     };
     let tp = crate::tui_theme::TuiThemePalette::current();
 
+    // The block colours its padding but keeps the letters that stood there.
+    fill_rect(frame, popup_area, QUERY_HELP_BG());
     let block = Block::bordered()
         .title("Query Syntax Help")
         .border_type(BorderType::Rounded)
@@ -5180,7 +5157,7 @@ fn render_facet_rail(
     focused: bool,
 ) {
     let tp = crate::tui_theme::TuiThemePalette::current();
-    let block = Block::bordered()
+    let block = pane_block(area)
         .title("Facets")
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)));
@@ -5196,39 +5173,19 @@ fn render_facet_rail(
     let search_mode = screen.search_mode.shown_label(screen.semantic_enabled);
     let scope = screen.scope_value_label();
 
-    let facets: &[(FacetSlot, &str, &str)] = &[
-        (FacetSlot::Scope, "Scope", &*scope),
-        (
-            FacetSlot::DocKind,
-            "Doc Type",
-            screen.doc_kind_filter.label(),
-        ),
-        (FacetSlot::SearchMode, "Search Mode", &*search_mode),
-        (
-            FacetSlot::Importance,
-            "Importance",
-            screen.importance_filter.label(),
-        ),
-        (
-            FacetSlot::AckStatus,
-            "Ack Required",
-            screen.ack_filter.label(),
-        ),
-        (
-            FacetSlot::SortOrder,
-            "Sort Order",
-            screen.sort_direction.label(),
-        ),
-        (
-            FacetSlot::FieldScope,
-            "Search Field",
-            screen.field_scope.label(),
-        ),
-        (FacetSlot::Explain, "Explain", screen.explain_toggle.label()),
-    ];
+    for (i, slot) in FacetSlot::RAIL.into_iter().enumerate() {
+        let (label, value): (&str, &str) = match slot {
+            FacetSlot::Scope => ("Scope", &*scope),
+            FacetSlot::DocKind => ("Doc Type", screen.doc_kind_filter.label()),
+            FacetSlot::SearchMode => ("Search Mode", &*search_mode),
+            FacetSlot::Importance => ("Importance", screen.importance_filter.label()),
+            FacetSlot::AckStatus => ("Ack Required", screen.ack_filter.label()),
+            FacetSlot::SortOrder => ("Sort Order", screen.sort_direction.label()),
+            FacetSlot::FieldScope => ("Search Field", screen.field_scope.label()),
+            FacetSlot::Explain => ("Explain", screen.explain_toggle.label()),
+        };
 
-    for (i, &(slot, label, value)) in facets.iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation)] // max 4 facets
+        #[allow(clippy::cast_possible_truncation)] // eight facets
         let y = inner.y + (i as u16) * 2;
         if y >= inner.y + inner.height {
             break;
@@ -5293,7 +5250,7 @@ fn render_facet_rail(
         let hint = if in_rail {
             "Enter:toggle  wheel:facet  r:reset  L:lab"
         } else {
-            "f:facets  L:query lab  mouse:click/wheel"
+            "f:facets  L:lab  mouse:click/wheel"
         };
         let hint_area = Rect::new(inner.x, help_y, inner.width, 1);
         Paragraph::new(truncate_display_width(hint, w))
@@ -5549,7 +5506,9 @@ fn render_results(
     sort_direction: SortDirection,
     focused: bool,
     guidance: Option<&ZeroResultGuidance>,
+    drawn_list: &Cell<Rect>,
 ) {
+    drawn_list.set(Rect::new(0, 0, 0, 0));
     // Show match count and search posture in header.
     let title = if rows.is_empty() {
         "Results".to_string()
@@ -5564,7 +5523,7 @@ fn render_results(
         )
     };
     let tp = crate::tui_theme::TuiThemePalette::current();
-    let block = Block::bordered()
+    let block = pane_block(area)
         .title(&title)
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)))
@@ -5740,6 +5699,7 @@ fn render_results(
         .show_scrollbar(rows.len() > usize::from(list_area.height));
 
     list.render(list_area, frame, list_state);
+    drawn_list.set(list_area);
 }
 
 /// Render zero-result recovery guidance inside the results pane.
@@ -6036,7 +5996,7 @@ fn render_detail(
     max_scroll_cell: &Cell<usize>,
 ) {
     let tp = crate::tui_theme::TuiThemePalette::current();
-    let block = Block::bordered()
+    let block = pane_block(area)
         .title("Detail")
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(crate::tui_theme::focus_border_color(&tp, focused)))
@@ -6802,6 +6762,8 @@ mod tests {
         s = s.next();
         assert_eq!(s, FacetSlot::DocKind);
         s = s.next();
+        assert_eq!(s, FacetSlot::SearchMode);
+        s = s.next();
         assert_eq!(s, FacetSlot::Importance);
         s = s.next();
         assert_eq!(s, FacetSlot::AckStatus);
@@ -6809,8 +6771,6 @@ mod tests {
         assert_eq!(s, FacetSlot::SortOrder);
         s = s.next();
         assert_eq!(s, FacetSlot::FieldScope);
-        s = s.next();
-        assert_eq!(s, FacetSlot::SearchMode);
         s = s.next();
         assert_eq!(s, FacetSlot::Explain);
         s = s.next();
@@ -6825,27 +6785,13 @@ mod tests {
         s = s.prev();
         assert_eq!(s, FacetSlot::Explain);
         s = s.prev();
-        assert_eq!(s, FacetSlot::SearchMode);
-        s = s.prev();
         assert_eq!(s, FacetSlot::FieldScope);
         s = s.prev();
         assert_eq!(s, FacetSlot::SortOrder);
         s = s.prev();
         assert_eq!(s, FacetSlot::AckStatus);
-    }
-
-    #[test]
-    fn set_active_facet_from_click_ignores_non_facet_rows() {
-        let mut screen = SearchCockpitScreen::new();
-        screen.last_facet_area.set(Rect::new(0, 0, 20, 24));
-        screen.active_facet = FacetSlot::DocKind;
-
-        assert!(screen.set_active_facet_from_click(1));
-        assert_eq!(screen.active_facet, FacetSlot::Scope);
-
-        let changed = screen.set_active_facet_from_click(17);
-        assert!(!changed);
-        assert_eq!(screen.active_facet, FacetSlot::Scope);
+        s = s.prev();
+        assert_eq!(s, FacetSlot::Importance);
     }
 
     #[test]
@@ -6934,8 +6880,7 @@ mod tests {
         screen.query_input.set_value("\"oops");
         screen.last_error = validate_query_syntax(screen.query_input.value());
 
-        // Frame must be tall enough (>=20) so query bar gets height 6, leaving
-        // 2 inner rows after Block::bordered() padding for the hint line.
+        // The hint line is the second row of the bar.
         let mut pool = ftui::GraphemePool::new();
         let mut frame = ftui::Frame::new(100, 24, &mut pool);
         screen.view(&mut frame, Rect::new(0, 0, 100, 24), &state);
@@ -6955,8 +6900,7 @@ mod tests {
         screen.query_input.set_value("form:BlueLake thread:br-123");
         screen.query_assistance = Some(parse_query_assistance(screen.query_input.value()));
 
-        // Frame must be tall enough (>=20) so query bar gets height 6, leaving
-        // 2 inner rows after Block::bordered() padding for the hint line.
+        // The hint line is the second row of the bar.
         let mut pool = ftui::GraphemePool::new();
         let mut frame = ftui::Frame::new(100, 24, &mut pool);
         screen.view(&mut frame, Rect::new(0, 0, 100, 24), &state);
@@ -7237,21 +7181,98 @@ mod tests {
     }
 
     #[test]
-    fn set_cursor_from_results_click_ignores_bottom_border_row() {
-        let mut screen = SearchCockpitScreen::new();
-        screen.results = (0..20)
-            .map(|idx| {
-                let mut entry = make_msg_entry();
-                entry.id = idx;
-                entry
+    fn a_click_picks_the_hit_and_the_facet_drawn_under_the_mouse() {
+        const FACETS: [(&str, FacetSlot); 8] = [
+            ("Scope", FacetSlot::Scope),
+            ("Doc Type", FacetSlot::DocKind),
+            ("Search Mode", FacetSlot::SearchMode),
+            ("Importance", FacetSlot::Importance),
+            ("Ack Required", FacetSlot::AckStatus),
+            ("Sort Order", FacetSlot::SortOrder),
+            ("Search Field", FacetSlot::FieldScope),
+            ("Explain", FacetSlot::Explain),
+        ];
+        // What a person reads in one row of `area`.
+        fn shown(text: &str, area: Rect, y: u16) -> String {
+            let row = text.lines().nth(usize::from(y)).unwrap_or_default();
+            row.chars()
+                .skip(usize::from(area.x))
+                .take(usize::from(area.width))
+                .collect()
+        }
+        fn click(x: u16, y: u16) -> Event {
+            Event::Mouse(ftui::MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                x,
+                y,
+                modifiers: Modifiers::empty(),
             })
-            .collect();
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
-        screen.cursor = 0;
+        }
 
-        // Bottom border row in the bordered list area should be ignored.
-        screen.set_cursor_from_results_click(13);
-        assert_eq!(screen.cursor, 0);
+        let config = mcp_agent_mail_core::Config::default();
+        let state = crate::tui_bridge::TuiSharedState::new(&config);
+        // Screen areas of terminals with 120x40, 100x30, 80x16 and 40x10.
+        for (width, height, facets_drawn) in [(120, 38, 8), (100, 28, 8), (80, 14, 3), (40, 8, 1)] {
+            let mut screen = SearchCockpitScreen::new();
+            screen.results = (0..40)
+                .map(|id| {
+                    let mut entry = make_msg_entry();
+                    entry.id = id;
+                    entry.title = format!("hit{id:02}");
+                    entry.created_ts = None;
+                    entry
+                })
+                .collect();
+            screen.rebuild_result_rows();
+            screen.cursor = 35; // the list has scrolled
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = ftui::Frame::new(width, height, &mut pool);
+            screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+            let text = buffer_to_text(&frame.buffer);
+
+            let results = screen.last_results_area.get();
+            let mut hits = 0;
+            for y in results.y..results.bottom() {
+                let row = shown(&text, results, y);
+                let hit: Option<usize> = row
+                    .split_once("hit")
+                    .and_then(|(_, number)| number.get(..2)?.parse().ok());
+                screen.cursor = 0;
+                let _ = screen.update(&click(results.x + 3, y), &state);
+                assert_eq!(
+                    screen.cursor,
+                    hit.unwrap_or(0),
+                    "{width}x{height} row {y}:\n{text}"
+                );
+                hits += usize::from(hit.is_some());
+            }
+            assert!(hits >= 2, "{width}x{height} shows {hits} hits:\n{text}");
+
+            let rail = screen.last_facet_area.get();
+            let mut drawn = 0;
+            for (label, slot) in FACETS {
+                // A narrow rail cuts long labels: "Search Mo…".
+                let Some(y) = (rail.y + 1..rail.bottom()).find(|&y| {
+                    let row = shown(&text, rail, y);
+                    let name = row.trim_matches([' ', '│', '>', '…']);
+                    !name.is_empty() && label.starts_with(name)
+                }) else {
+                    continue;
+                };
+                drawn += 1;
+                // The label and the value below it. A facet that is not active
+                // yet only becomes active.
+                for row in [y, y + 1] {
+                    screen.active_facet = slot.next();
+                    let _ = screen.update(&click(rail.x + 3, row), &state);
+                    assert_eq!(
+                        screen.active_facet, slot,
+                        "{width}x{height} {label}:\n{text}"
+                    );
+                }
+            }
+            assert_eq!(drawn, facets_drawn, "{width}x{height}:\n{text}");
+        }
     }
 
     #[test]
@@ -7610,6 +7631,46 @@ mod tests {
     }
 
     #[test]
+    fn query_bar_shows_the_typed_text_at_every_height() {
+        let config = mcp_agent_mail_core::Config::default();
+        let state = crate::tui_bridge::TuiSharedState::new(&config);
+        let mut screen = SearchCockpitScreen::new();
+        screen.focus = Focus::QueryBar;
+        screen.query_input.set_focused(true);
+        screen.query_input.set_value("deploy alpha");
+
+        // Height of the screen area, rows of the bar without its frame.
+        for (height, rows) in [(5, 1), (6, 2), (14, 2), (16, 3), (20, 4), (50, 4)] {
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = ftui::Frame::new(100, height, &mut pool);
+            screen.view(&mut frame, Rect::new(0, 0, 100, height), &state);
+            let text = buffer_to_text(&frame.buffer);
+            let bar: Vec<&str> = text.lines().skip(1).take(rows).collect();
+
+            assert!(bar[0].contains("deploy alpha"), "height {height}:\n{text}");
+            if rows >= 2 {
+                assert!(bar[1].contains("Syntax:"), "height {height}:\n{text}");
+                assert!(
+                    !bar[1].contains("field:value"),
+                    "a field prefix is not supported: {text}"
+                );
+            }
+            if rows >= 3 {
+                assert!(
+                    bar[2].contains("scope:Global  type:Messages"),
+                    "height {height}:\n{text}"
+                );
+            }
+            if rows >= 4 {
+                assert!(
+                    bar[3].contains("req:") && bar[3].contains("avg:"),
+                    "height {height}:\n{text}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn query_help_popup_renders_when_visible() {
         let config = mcp_agent_mail_core::Config::default();
         let state = crate::tui_bridge::TuiSharedState::new(&config);
@@ -7635,6 +7696,21 @@ mod tests {
             "expected field-scope hint, got:\n{text}"
         );
         assert!(!text.contains("subject:deploy"), "{text}");
+
+        // Nothing of the panes below shows through the popup's margin.
+        let popup =
+            query_help_popup_rect(screen.last_screen_area.get(), screen.last_query_area.get())
+                .expect("popup rect");
+        let (left, right) = (popup.x + 1, popup.x + popup.width - 2);
+        let (top, bottom) = (popup.y + 1, popup.y + popup.height - 2);
+        for y in top..=bottom {
+            for x in left..=right {
+                if y == top || y == bottom || x == left || x == right {
+                    let shown = frame.buffer.get(x, y).and_then(|c| c.content.as_char());
+                    assert_eq!(shown, Some(' '), "({x},{y}):\n{text}");
+                }
+            }
+        }
     }
 
     #[test]

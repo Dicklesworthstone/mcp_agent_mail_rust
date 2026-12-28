@@ -25,7 +25,7 @@ use mcp_agent_mail_core::conformal::ConformalPredictor;
 use mcp_agent_mail_core::evidence_ledger::evidence_ledger;
 
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
-use crate::tui_events::MailEvent;
+use crate::tui_events::{MailEvent, ToolCallOutcome};
 use crate::tui_screens::{DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg};
 use mcp_agent_mail_core::evidence_ledger::EvidenceLedgerEntry;
 
@@ -459,16 +459,15 @@ impl ToolMetricsScreen {
             if let MailEvent::ToolCallEnd {
                 tool_name,
                 duration_ms,
+                outcome,
                 ..
             } = event
             {
-                // `result_preview` is only populated for successful tool outcomes, so
-                // it cannot be treated as an authoritative error signal here.
                 let cp = self
                     .tool_map
                     .entry(tool_name.clone())
                     .or_insert_with(|| ToolStats::new(tool_name.clone()))
-                    .record(*duration_ms, false);
+                    .record(*duration_ms, *outcome == ToolCallOutcome::Failed);
 
                 // Handle change-point detection.
                 if let Some(tcp) = cp {
@@ -1920,6 +1919,17 @@ mod tests {
         let tool_stats = &screen.tool_map["send_message"];
         assert_eq!(tool_stats.calls, 1);
         assert_eq!(tool_stats.errors, 0);
+
+        // How the call ended decides; a refusal is the caller's mistake.
+        for outcome in [ToolCallOutcome::Refused, ToolCallOutcome::Failed] {
+            let ended =
+                MailEvent::tool_call_end("send_message", 42, None, 1, 0.5, vec![], None, None);
+            let _ = state.push_event(ended.with_outcome(outcome));
+        }
+        screen.ingest_events(&state);
+        let tool_stats = &screen.tool_map["send_message"];
+        assert_eq!(tool_stats.calls, 3);
+        assert_eq!(tool_stats.errors, 1);
     }
 
     #[test]

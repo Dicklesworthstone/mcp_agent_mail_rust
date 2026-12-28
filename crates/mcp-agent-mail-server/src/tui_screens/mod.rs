@@ -654,7 +654,9 @@ pub trait MailScreen {
     /// Handle an incoming deep-link navigation request.
     ///
     /// Screens that support deep-linking should override this to jump
-    /// to the relevant content.  Returns `true` if the link was handled.
+    /// to the relevant content.  Returns `true` only if the screen now shows
+    /// it: after `false` the app ticks the screen and asks once more, so a
+    /// screen that knows the entry only by its id can ask for it to be read.
     fn receive_deep_link(&mut self, _target: &DeepLinkTarget) -> bool {
         false
     }
@@ -925,6 +927,24 @@ impl DeepLinkTarget {
             Self::ContactByPair(_, _) => MailScreenId::Contacts,
             Self::ExplorerForAgent(_) => MailScreenId::Explorer,
             Self::SearchFocused(_) => MailScreenId::Search,
+        }
+    }
+
+    /// What the link points at, for messages to the operator.
+    #[must_use]
+    pub fn label(&self) -> String {
+        match self {
+            Self::TimelineAtTime(_) => "An event at that time".to_string(),
+            Self::MessageById(id) | Self::ReplyToMessage(id) => format!("Message #{id}"),
+            Self::ThreadById(thread) => format!("Thread {thread}"),
+            Self::ComposeToAgent(agent)
+            | Self::AgentByName(agent)
+            | Self::ReservationByAgent(agent)
+            | Self::ExplorerForAgent(agent) => format!("Agent {agent}"),
+            Self::ToolByName(tool) => format!("Tool {tool}"),
+            Self::ProjectBySlug(project) => format!("Project {project}"),
+            Self::ContactByPair(from, to) => format!("Contact {from} -> {to}"),
+            Self::SearchFocused(query) => format!("Search {query}"),
         }
     }
 }

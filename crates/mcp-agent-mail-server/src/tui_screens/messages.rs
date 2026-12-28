@@ -1312,6 +1312,10 @@ pub struct MessageBrowserScreen {
     results_generation: usize,
     /// Results generation when `focused_synthetic` was last built.
     focused_sync_results_gen: usize,
+    /// Message a followed link named, and the search it was opened in: kept in
+    /// the list, although it may be older than the rest, until the operator
+    /// searches for something else.
+    linked_message: Option<(i64, (String, usize, InboxMode))>,
     /// Active preset dialog mode (save/load/none).
     preset_dialog_mode: PresetDialogMode,
     /// Save dialog field focus.
@@ -1381,6 +1385,7 @@ impl MessageBrowserScreen {
             focused_sync_cursor: usize::MAX,
             results_generation: 0,
             focused_sync_results_gen: usize::MAX,
+            linked_message: None,
             filter_presets_path,
             filter_presets,
             preset_dialog_mode: PresetDialogMode::None,
@@ -1645,19 +1650,7 @@ impl MessageBrowserScreen {
             return Err("Database connection unavailable".to_string());
         };
         let show_project = self.inbox_mode.is_global();
-        let params = [Value::BigInt(message_id)];
-        let rows = query_raw_message_rows(
-            conn,
-            "SELECT id, subject, topic, body_md, thread_id, importance, ack_required, \
-             created_ts, sender_id, project_id, recipients_json \
-             FROM messages \
-             WHERE id = ? \
-             LIMIT 1",
-            &params,
-        );
-        message_entries_from_rows(conn, rows, show_project)
-            .into_iter()
-            .next()
+        message_entry_by_id(conn, message_id, show_project)
             .ok_or_else(|| format!("Message #{message_id} not found"))
     }
 
@@ -2540,49 +2533,19 @@ impl MessageBrowserScreen {
     }
 
     fn set_cursor_from_results_click(&mut self, y: u16) {
-        if self.results.is_empty() {
-            return;
-        }
-        let area = self.last_results_area.get();
-        let list_height = area.height.saturating_sub(2) as usize;
-        if list_height == 0 {
-            return;
-        }
-        let inner_top = area.y.saturating_add(1);
-        if y < inner_top {
-            return;
-        }
-        let row = usize::from(y.saturating_sub(inner_top));
-        if row >= list_height {
-            return;
-        }
-        let start = self.list_state.borrow().scroll_offset();
-        let idx = start.saturating_add(row);
-        if idx < self.results.len() {
+        if let Some(idx) = self.result_index_at_y(y) {
             self.cursor = idx;
             self.detail_scroll.set(0);
         }
     }
 
+    /// The result drawn in screen row `y`. The list fills its whole pane.
     fn result_index_at_y(&self, y: u16) -> Option<usize> {
-        if self.results.is_empty() {
-            return None;
-        }
         let area = self.last_results_area.get();
-        let list_height = area.height.saturating_sub(2) as usize;
-        if list_height == 0 {
+        if y < area.y || y >= area.bottom() {
             return None;
         }
-        let inner_top = area.y.saturating_add(1);
-        if y < inner_top {
-            return None;
-        }
-        let row = usize::from(y.saturating_sub(inner_top));
-        if row >= list_height {
-            return None;
-        }
-        let start = self.list_state.borrow().scroll_offset();
-        let idx = start.saturating_add(row);
+        let idx = self.list_state.borrow().scroll_offset() + usize::from(y - area.y);
         (idx < self.results.len()).then_some(idx)
     }
 
@@ -2712,6 +2675,25 @@ impl MessageBrowserScreen {
         let mut ids = self.selected_message_ids.selected_items();
         ids.sort_unstable();
         ids
+    }
+
+    /// Show new results. The cursor stays on its message, not on its row: new
+    /// mail comes in above it, and the next key may answer or acknowledge.
+    fn replace_results(&mut self, results: Vec<MessageEntry>) {
+        let same = self
+            .results
+            .get(self.cursor)
+            .filter(|entry| entry.id > 0)
+            .and_then(|entry| results.iter().position(|other| other.id == entry.id));
+        if let Some(row) = same {
+            self.cursor = row;
+        } else {
+            self.cursor = self.cursor.min(results.len().saturating_sub(1));
+            self.detail_scroll.set(0);
+        }
+        self.results = results;
+        self.results_generation = self.results_generation.wrapping_add(1);
+        self.prune_selection_to_visible();
     }
 
     fn prune_selection_to_visible(&mut self) {
@@ -3091,6 +3073,14 @@ impl MessageBrowserScreen {
         merged
     }
 
+    fn search_scope(&self) -> (String, usize, InboxMode) {
+        (
+            self.search_input.value().trim().to_string(),
+            self.preset_index,
+            self.inbox_mode.clone(),
+        )
+    }
+
     /// Execute a search query against the database, merging live event results.
     #[allow(clippy::too_many_lines)]
     fn execute_search(&mut self, state: &TuiSharedState) {
@@ -3151,9 +3141,7 @@ impl MessageBrowserScreen {
             }
             self.search_method = SearchMethod::Live;
 
-            self.results = results;
-            self.results_generation = self.results_generation.wrapping_add(1);
-            self.prune_selection_to_visible();
+            self.replace_results(results);
             self.total_results = if preserve_previous {
                 previous_total
                     .saturating_sub(hidden)
@@ -3162,12 +3150,6 @@ impl MessageBrowserScreen {
                 self.results.len()
             };
 
-            if self.results.is_empty() {
-                self.cursor = 0;
-            } else {
-                self.cursor = self.cursor.min(self.results.len() - 1);
-            }
-            self.detail_scroll.set(0);
             self.search_dirty = false;
             // Avoid hot-looping failed open attempts on every tick.
             self.db_conn_attempted = false;
@@ -3191,6 +3173,14 @@ impl MessageBrowserScreen {
             );
             (r, t, m)
         };
+        let linked = self
+            .linked_message
+            .as_ref()
+            .filter(|(_, scope)| *scope == self.search_scope())
+            .and_then(|(id, _)| message_entry_by_id(conn, *id, show_project));
+        if linked.is_none() {
+            self.linked_message = None;
+        }
         self.search_method = method;
         self.last_filter = filter;
 
@@ -3259,19 +3249,16 @@ impl MessageBrowserScreen {
             });
         }
         self.hidden_system_count = hidden;
-
-        self.results = results;
-        self.results_generation = self.results_generation.wrapping_add(1);
-        self.prune_selection_to_visible();
-        self.total_results = total.saturating_add(live_added).saturating_sub(hidden);
-
-        // Clamp cursor
-        if self.results.is_empty() {
-            self.cursor = 0;
-        } else {
-            self.cursor = self.cursor.min(self.results.len() - 1);
+        if let Some(linked) = linked
+            && results.iter().all(|entry| entry.id != linked.id)
+        {
+            let newer = |entry: &MessageEntry| entry.timestamp_micros > linked.timestamp_micros;
+            let row = results.partition_point(newer);
+            results.insert(row, linked);
         }
-        self.detail_scroll.set(0);
+
+        self.replace_results(results);
+        self.total_results = total.saturating_add(live_added).saturating_sub(hidden);
         self.search_dirty = false;
 
         // Emit truthfulness diagnostic (br-2k3qx.2.2 / A2)
@@ -3836,12 +3823,20 @@ impl MailScreen for MessageBrowserScreen {
         match target {
             DeepLinkTarget::MessageById(id) => {
                 // Find message by ID and move cursor to it
-                if let Some(pos) = self.results.iter().position(|m| m.id == *id) {
-                    self.cursor = pos;
-                    self.detail_scroll.set(0);
-                    self.focus = Focus::ResultList;
-                    self.search_input.set_focused(false);
-                }
+                let Some(pos) = self.results.iter().position(|m| m.id == *id) else {
+                    // Not read yet, hidden by the search or older than the list.
+                    self.search_input.clear();
+                    self.preset_index = 0;
+                    self.linked_message = Some((*id, self.search_scope()));
+                    self.search_dirty = true;
+                    self.search_debounce.clear();
+                    self.db_conn_attempted = false;
+                    return false;
+                };
+                self.cursor = pos;
+                self.detail_scroll.set(0);
+                self.focus = Focus::ResultList;
+                self.search_input.set_focused(false);
                 true
             }
             DeepLinkTarget::ComposeToAgent(agent_name) => {
@@ -4342,6 +4337,21 @@ fn message_scope_where(
         format!("WHERE {} ", predicates.join(" AND "))
     };
     Some((clause, params))
+}
+
+fn message_entry_by_id(conn: &DbConn, message_id: i64, show_project: bool) -> Option<MessageEntry> {
+    let rows = query_raw_message_rows(
+        conn,
+        "SELECT id, subject, topic, body_md, thread_id, importance, ack_required, \
+         created_ts, sender_id, project_id, recipients_json \
+         FROM messages \
+         WHERE id = ? \
+         LIMIT 1",
+        &[Value::BigInt(message_id)],
+    );
+    message_entries_from_rows(conn, rows, show_project)
+        .into_iter()
+        .next()
 }
 
 fn fetch_recent_messages(
@@ -8050,28 +8060,50 @@ first body
     }
 
     #[test]
-    fn set_cursor_from_results_click_ignores_bottom_border_row() {
-        let mut screen = MessageBrowserScreen::new();
-        screen.results = (0..20)
-            .map(|idx| test_message_entry(idx, "thread-a", "Subject"))
-            .collect();
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
-        screen.cursor = 0;
+    fn a_click_selects_the_message_drawn_under_the_mouse() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (width, height) in [(200, 58), (120, 38), (80, 22), (40, 8)] {
+            for count in [3, 90] {
+                let mut screen = MessageBrowserScreen::new();
+                screen.search_dirty = false;
+                screen.results = (0..count)
+                    .map(|id| test_message_entry(id, "thread-a", "Subject"))
+                    .collect();
+                // A long list has scrolled.
+                screen.cursor = screen.results.len() * 8 / 9;
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(width, height, &mut pool);
+                screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+                let text = buffer_to_text(&frame.buffer);
 
-        // Bottom border row in the bordered list area should be ignored.
-        screen.set_cursor_from_results_click(13);
-        assert_eq!(screen.cursor, 0);
-    }
-
-    #[test]
-    fn result_index_at_y_ignores_bottom_border_row() {
-        let mut screen = MessageBrowserScreen::new();
-        screen.results = (0..20)
-            .map(|idx| test_message_entry(idx, "thread-a", "Subject"))
-            .collect();
-        screen.last_results_area.set(Rect::new(0, 4, 40, 10));
-
-        assert_eq!(screen.result_index_at_y(13), None);
+                let list = screen.last_results_area.get();
+                let mut hits = 0;
+                for y in list.y..list.bottom() {
+                    let row: String = text
+                        .lines()
+                        .nth(usize::from(y))
+                        .unwrap_or_default()
+                        .chars()
+                        .skip(usize::from(list.x))
+                        .take(usize::from(list.width))
+                        .collect();
+                    let hit: Option<usize> = row
+                        .split_once('#')
+                        .and_then(|(_, rest)| rest.split_whitespace().next())
+                        .and_then(|number| number.parse().ok());
+                    screen.cursor = usize::MAX;
+                    let click = mouse_event(MouseEventKind::Down(MouseButton::Left), list.x, y);
+                    let _ = screen.update(&click, &state);
+                    assert_eq!(
+                        screen.cursor,
+                        hit.unwrap_or(usize::MAX),
+                        "{width}x{height} row {y}:\n{text}"
+                    );
+                    hits += usize::from(hit.is_some());
+                }
+                assert!(hits >= 2, "{width}x{height} shows {hits} messages:\n{text}");
+            }
+        }
     }
 
     #[test]
@@ -8082,7 +8114,7 @@ first body
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
         screen.last_results_area.set(Rect::new(0, 4, 40, 10));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         assert!(matches!(screen.message_drag, MessageDragState::Pending(_)));
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
@@ -8107,7 +8139,7 @@ first body
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
         screen.last_results_area.set(Rect::new(0, 4, 40, 10));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
@@ -8132,7 +8164,7 @@ first body
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
         screen.last_results_area.set(Rect::new(0, 4, 40, 10));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
@@ -8161,7 +8193,7 @@ first body
         ];
         screen.last_results_area.set(Rect::new(0, 4, 40, 10));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
@@ -8170,9 +8202,9 @@ first body
                 .unwrap_or_else(Instant::now);
         }
 
-        let drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 2, 6);
+        let drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 2, 5);
         let _ = screen.update(&drag, &state);
-        let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 6);
+        let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 5);
         let cmd = screen.update(&up, &state);
 
         match cmd {
@@ -8197,7 +8229,7 @@ first body
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A")];
         screen.last_results_area.set(Rect::new(0, 4, 40, 10));
 
-        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 5);
+        let down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 4);
         let _ = screen.update(&down, &state);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             let hold_plus = MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1);
@@ -8206,9 +8238,9 @@ first body
                 .unwrap_or_else(Instant::now);
         }
 
-        let drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 2, 5);
+        let drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 2, 4);
         let _ = screen.update(&drag, &state);
-        let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 5);
+        let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 4);
         let cmd = screen.update(&up, &state);
         assert!(
             matches!(cmd, Cmd::Msg(MailScreenMsg::RethreadMessage(request))
@@ -8376,13 +8408,13 @@ first body
         target.project_slug = "other-project".to_string();
         screen.results = vec![test_message_entry(10, "thread-a", "Subject A"), target];
         screen.last_results_area.set(Rect::new(0, 4, 40, 10));
-        screen.begin_pending_message_drag_for_result(0, 2, 5);
+        screen.begin_pending_message_drag_for_result(0, 2, 4);
         if let MessageDragState::Pending(pending) = &mut screen.message_drag {
             pending.started_at = Instant::now()
                 .checked_sub(MESSAGE_DRAG_HOLD_DELAY + Duration::from_millis(1))
                 .unwrap();
         }
-        screen.update_active_message_drag(&state, 2, 6);
+        screen.update_active_message_drag(&state, 2, 5);
         let snapshot = state.message_drag_snapshot().unwrap();
         assert!(snapshot.invalid_hover);
         assert!(!snapshot.hovered_is_valid);
@@ -9150,6 +9182,60 @@ first body
         assert!(handled);
         assert_eq!(screen.cursor, 3);
         assert!(matches!(screen.focus, Focus::ResultList));
+    }
+
+    #[test]
+    fn a_followed_link_selects_its_message_even_when_it_is_older_than_the_list() {
+        let conn = DbConn::open_memory().expect("open memory sqlite");
+        for sql in [
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT)",
+            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT)",
+            "INSERT INTO projects (id, slug) VALUES (7, 'proj')",
+            "CREATE TABLE messages (
+                id INTEGER PRIMARY KEY, subject TEXT, topic TEXT, body_md TEXT,
+                thread_id TEXT, importance TEXT, ack_required INTEGER, created_ts INTEGER,
+                sender_id INTEGER, project_id INTEGER, recipients_json TEXT
+            )",
+        ] {
+            conn.execute_raw(sql).expect("create mailbox");
+        }
+        for id in 1..=PAGE_SIZE + 10 {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, subject, body_md, thread_id, importance, \
+                 ack_required, created_ts, sender_id, project_id, recipients_json) \
+                 VALUES ({id}, 'subject {id}', 'b', 't', 'normal', 0, {id}, 1, 7, \
+                 '{{\"to\":[],\"cc\":[],\"bcc\":[]}}')"
+            ))
+            .expect("seed message");
+        }
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = MessageBrowserScreen::new();
+        screen.db_conn = Some(conn);
+        let selected = |screen: &MessageBrowserScreen| screen.results[screen.cursor].id;
+
+        // Nothing is read yet, and message 3 is older than the newest page. The
+        // app asks, ticks the screen and asks again.
+        for id in [55, 3] {
+            let link = DeepLinkTarget::MessageById(id);
+            assert!(!screen.receive_deep_link(&link), "{id}");
+            screen.tick(0, &state);
+            assert!(screen.receive_deep_link(&link), "{id}");
+            assert_eq!(selected(&screen), id);
+            // It stays when the list is read again.
+            screen.execute_search(&state);
+            assert_eq!(selected(&screen), id);
+            screen.results.clear();
+            screen.cursor = 0;
+        }
+
+        // A message that does not exist is not found, and is forgotten.
+        let link = DeepLinkTarget::MessageById(999);
+        assert!(!screen.receive_deep_link(&link));
+        screen.tick(0, &state);
+        assert!(!screen.receive_deep_link(&link));
+        screen.execute_search(&state);
+        assert!(screen.linked_message.is_none());
+        assert_eq!(screen.results.len(), PAGE_SIZE);
     }
 
     #[test]
@@ -10372,6 +10458,29 @@ first body
         let _ = SearchMethod::Live;
         let _ = SearchMethod::Recent;
         let _ = SearchMethod::Unified;
+    }
+
+    #[test]
+    fn the_cursor_stays_on_its_message_when_new_mail_arrives() {
+        let mail = |ids: &[i64]| -> Vec<MessageEntry> {
+            ids.iter()
+                .map(|&id| test_message_entry(id, "thread", "Subject"))
+                .collect()
+        };
+        let mut screen = MessageBrowserScreen::new();
+        screen.replace_results(mail(&[9, 8, 7]));
+        screen.cursor = 1;
+        screen.detail_scroll.set(4);
+        screen.replace_results(mail(&[11, 10, 9, 8, 7]));
+        assert_eq!(screen.results[screen.cursor].id, 8);
+        assert_eq!(screen.detail_scroll.get(), 4, "still reading it");
+
+        // Without that message the cursor stays inside the list.
+        screen.replace_results(mail(&[11, 10]));
+        assert_eq!(screen.cursor, 1);
+        assert_eq!(screen.detail_scroll.get(), 0);
+        screen.replace_results(Vec::new());
+        assert_eq!(screen.cursor, 0);
     }
 
     #[test]

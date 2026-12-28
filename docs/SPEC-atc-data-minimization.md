@@ -217,7 +217,12 @@ The local rollup fallback groups unrecognized subsystem, effect or risk
 labels under `unknown` and includes their counts in the total.
 
 The report never renders raw `subject`, `project_key`, `evidence_summary`,
-`outcome_json`, or `context_json` values. Rows are counted as redaction
-candidates when they have `contained_suspected_secret = 1`, are classified as
-`legacy_unclassified` or `redacted_due_to_secret`, or carry non-empty Category D
-payload columns that require operator review.
+`outcome_json`, or `context_json` values.
+
+A row is stored as `metadata_only` once its content has passed the checks above.
+Rows written before that was recorded keep `legacy_unclassified`, also when they
+were checked. Rows are counted as redaction candidates when they have
+`contained_suspected_secret = 1` or any class other than `metadata_only` and
+`derived_pseudonymous`. The checks recognize known credential patterns; they do
+not prove that a row holds nothing private. `category_d_payload_rows` therefore
+counts every row with a non-empty Category D column, whatever its class.

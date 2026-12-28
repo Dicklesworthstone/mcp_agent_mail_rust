@@ -22,7 +22,7 @@ use std::fmt::Write as _;
 use super::DeepLinkTarget;
 use super::dashboard::format_event;
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
-use crate::tui_events::{MailEvent, MailEventKind};
+use crate::tui_events::{MailEvent, MailEventKind, ToolCallOutcome};
 
 // ──────────────────────────────────────────────────────────────────────
 // Correlation links — extractable navigable references
@@ -327,19 +327,22 @@ pub fn remediation_hints(event: &MailEvent) -> Vec<RemediationHint> {
         }
 
         MailEvent::ToolCallEnd {
-            result_preview,
+            outcome,
             duration_ms,
             queries,
             ..
         } => {
-            if let Some(preview) = result_preview {
-                let lower = preview.to_ascii_lowercase();
-                if lower.contains("error") || lower.contains("not found") {
-                    hints.push(RemediationHint {
-                        summary: "Tool returned an error",
-                        action: "Check tool parameters and project/agent existence",
-                    });
-                }
+            // A successful result may well contain the word "error".
+            match outcome {
+                ToolCallOutcome::Ok => {}
+                ToolCallOutcome::Refused => hints.push(RemediationHint {
+                    summary: "The server refused this call",
+                    action: "Check tool parameters and project/agent existence",
+                }),
+                ToolCallOutcome::Failed => hints.push(RemediationHint {
+                    summary: "The call failed with a server error",
+                    action: "Check the server log and System Health",
+                }),
             }
             if *duration_ms > 2000 {
                 hints.push(RemediationHint {
@@ -1369,20 +1372,33 @@ mod tests {
     }
 
     #[test]
-    fn hints_tool_error_in_preview() {
-        let event = MailEvent::tool_call_end(
-            "send_message",
-            100,
-            Some("Error: agent not found".to_string()),
-            5,
-            1.2,
-            vec![],
-            None,
-            None,
+    fn hints_follow_how_the_call_ended_and_not_the_word_error() {
+        let hints = |outcome| {
+            remediation_hints(
+                &MailEvent::tool_call_end(
+                    "fetch_inbox",
+                    100,
+                    Some("Error: agent not found".to_string()),
+                    5,
+                    1.2,
+                    vec![],
+                    None,
+                    None,
+                )
+                .with_outcome(outcome),
+            )
+        };
+        assert_eq!(hints(ToolCallOutcome::Ok), [] as [RemediationHint; 0]);
+        assert!(
+            hints(ToolCallOutcome::Refused)[0]
+                .summary
+                .contains("refused")
         );
-        let hints = remediation_hints(&event);
-        assert_ne!(hints, [] as [RemediationHint; 0]);
-        assert!(hints[0].summary.contains("error"));
+        assert!(
+            hints(ToolCallOutcome::Failed)[0]
+                .summary
+                .contains("server error")
+        );
     }
 
     #[test]

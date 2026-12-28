@@ -352,6 +352,24 @@ impl ContactsScreen {
             filter
         };
 
+        // The selection stays on its contact, not on its row: the next key may
+        // approve or block it.
+        if let Some(row) = self.table_state.selected {
+            let link = |contact: &ContactSummary| {
+                (
+                    contact.from_project_slug.clone(),
+                    contact.from_agent.clone(),
+                    contact.to_project_slug.clone(),
+                    contact.to_agent.clone(),
+                )
+            };
+            let same = self
+                .contacts
+                .get(row)
+                .map(link)
+                .and_then(|selected| rows.iter().position(|other| link(other) == selected));
+            self.table_state.selected = same.or_else(|| Some(row.min(rows.len().checked_sub(1)?)));
+        }
         self.contacts = rows;
         let recent_events = state.recent_events(GRAPH_EVENTS_WINDOW);
         self.layout_graph(&recent_events);
@@ -382,16 +400,6 @@ impl ContactsScreen {
             auth_enabled: cfg.auth_enabled,
         });
 
-        // Clamp selection
-        if let Some(sel) = self.table_state.selected
-            && sel >= self.contacts.len()
-        {
-            self.table_state.selected = if self.contacts.is_empty() {
-                None
-            } else {
-                Some(self.contacts.len() - 1)
-            };
-        }
         self.last_view_options = Some(view_options);
         self.applied_db_stats_gen = db_stats_gen;
     }
@@ -2134,6 +2142,48 @@ mod tests {
         drop(command);
         screen.table_state.selected = None;
         assert!(screen.contact_for_pair("GreenCastle:BlueLake").is_err());
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_contact_when_the_rows_move() {
+        let contact = |to: &str, updated_ts| ContactSummary {
+            from_agent: "BlueLake".to_string(),
+            to_agent: to.to_string(),
+            from_project_slug: "alpha".to_string(),
+            to_project_slug: "alpha".to_string(),
+            status: "approved".to_string(),
+            updated_ts,
+            ..ContactSummary::default()
+        };
+        let state = test_state();
+        let mut screen = ContactsScreen::new();
+        let show = |screen: &mut ContactsScreen, contacts: Vec<ContactSummary>| {
+            state.update_db_stats(crate::tui_events::DbStatSnapshot {
+                contact_links: contacts.len() as u64,
+                contacts_list: contacts,
+                ..crate::tui_events::DbStatSnapshot::default()
+            });
+            screen.rebuild_from_state(&state);
+        };
+        // Newest first.
+        show(
+            &mut screen,
+            vec![contact("RedFox", 3), contact("GoldHawk", 2)],
+        );
+        screen.table_state.selected = Some(1);
+        show(
+            &mut screen,
+            vec![
+                contact("RedFox", 3),
+                contact("GoldHawk", 2),
+                contact("AmberElk", 4),
+            ],
+        );
+        assert_eq!(screen.contacts[0].to_agent, "AmberElk");
+        let row = screen.table_state.selected.unwrap();
+        assert_eq!(screen.contacts[row].to_agent, "GoldHawk");
+        show(&mut screen, vec![contact("RedFox", 3)]);
+        assert_eq!(screen.table_state.selected, Some(0));
     }
 
     #[test]

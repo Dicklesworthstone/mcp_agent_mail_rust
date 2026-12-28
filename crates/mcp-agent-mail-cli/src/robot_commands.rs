@@ -2550,6 +2550,7 @@ struct AtcPrivacyTotals {
     redacted_due_to_secret_rows: u64,
     legacy_unclassified_rows: u64,
     redaction_candidate_rows: u64,
+    category_d_payload_rows: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -14226,7 +14227,7 @@ fn atc_privacy_redaction_options() -> Vec<AtcPrivacyRedactionOption> {
         },
         AtcPrivacyRedactionOption {
             action: "redact_category_d_payloads",
-            target_rows: "redaction_candidate_rows",
+            target_rows: "category_d_payload_rows",
             effect: "remove Category D payload columns before wider rollout",
         },
         AtcPrivacyRedactionOption {
@@ -14254,6 +14255,7 @@ fn atc_privacy_report_unavailable() -> AtcPrivacyReportData {
             redacted_due_to_secret_rows: 0,
             legacy_unclassified_rows: 0,
             redaction_candidate_rows: 0,
+            category_d_payload_rows: 0,
         },
         privacy_classifications: std::collections::BTreeMap::new(),
         projects: Vec::new(),
@@ -14348,12 +14350,11 @@ fn atc_retention_debt(
 fn atc_privacy_report_from_conn(
     conn: &mcp_agent_mail_db::CanonicalDbConn,
 ) -> Result<AtcPrivacyReportData, CliError> {
+    // Rows of these two classes had their content checked before it was
+    // stored; any other row needs a look, whether it holds a payload or not.
     let candidate_sql = "CASE WHEN \
         contained_suspected_secret = 1 \
-        OR privacy_classification IN ('legacy_unclassified', 'redacted_due_to_secret') \
-        OR NULLIF(TRIM(COALESCE(evidence_summary, '')), '') IS NOT NULL \
-        OR NULLIF(TRIM(COALESCE(outcome_json, '')), '') IS NOT NULL \
-        OR NULLIF(TRIM(COALESCE(context_json, '')), '') IS NOT NULL \
+        OR privacy_classification NOT IN ('metadata_only', 'derived_pseudonymous') \
         THEN 1 ELSE 0 END";
 
     let totals_rows = match conn.query_sync(
@@ -14367,7 +14368,11 @@ fn atc_privacy_report_from_conn(
                 SUM(CASE WHEN contained_suspected_secret = 1 THEN 1 ELSE 0 END) AS suspected_secret_rows, \
                 SUM(CASE WHEN privacy_classification = 'redacted_due_to_secret' THEN 1 ELSE 0 END) AS redacted_due_to_secret_rows, \
                 SUM(CASE WHEN privacy_classification = 'legacy_unclassified' THEN 1 ELSE 0 END) AS legacy_unclassified_rows, \
-                SUM({candidate_sql}) AS redaction_candidate_rows \
+                SUM({candidate_sql}) AS redaction_candidate_rows, \
+                SUM(CASE WHEN TRIM(COALESCE(evidence_summary, '')) <> '' \
+                    OR TRIM(COALESCE(outcome_json, '')) <> '' \
+                    OR TRIM(COALESCE(context_json, '')) <> '' \
+                    THEN 1 ELSE 0 END) AS category_d_payload_rows \
              FROM atc_experiences"
         ),
         &[],
@@ -14397,6 +14402,7 @@ fn atc_privacy_report_from_conn(
             redacted_due_to_secret_rows: atc_privacy_count(row, "redacted_due_to_secret_rows"),
             legacy_unclassified_rows: atc_privacy_count(row, "legacy_unclassified_rows"),
             redaction_candidate_rows: atc_privacy_count(row, "redaction_candidate_rows"),
+            category_d_payload_rows: atc_privacy_count(row, "category_d_payload_rows"),
         }
     } else {
         AtcPrivacyTotals {
@@ -14409,6 +14415,7 @@ fn atc_privacy_report_from_conn(
             redacted_due_to_secret_rows: 0,
             legacy_unclassified_rows: 0,
             redaction_candidate_rows: 0,
+            category_d_payload_rows: 0,
         }
     };
 
@@ -20187,6 +20194,29 @@ mod tests {
                 assert_eq!(window.sqlite_ttl_days, None);
             }
         }
+    }
+
+    #[test]
+    fn atc_privacy_report_asks_for_review_only_of_rows_that_were_not_checked() {
+        let (_temp, conn) = setup_atc_privacy_test_db();
+        conn.execute_raw(
+            "INSERT INTO atc_experiences (experience_id, subsystem, effect_kind, state,
+                evidence_summary, context_json, privacy_classification)
+             VALUES (4, 'liveness', 'advisory', 'open', 'message_sent', '{\"message_id\":7}', 'metadata_only'),
+                    (5, 'liveness', 'advisory', 'open', 'message_sent', '{\"message_id\":8}', 'legacy_unclassified');
+             INSERT INTO atc_experiences (experience_id, state, contained_suspected_secret,
+                privacy_classification) VALUES (6, 'open', 1, 'metadata_only')",
+        )
+        .unwrap();
+
+        let totals = atc_privacy_report_from_conn(&conn).unwrap().totals;
+        assert_eq!(totals.total_rows, 6);
+        assert_eq!(totals.legacy_unclassified_rows, 2);
+        assert_eq!(
+            totals.redaction_candidate_rows, 4,
+            "rows 2, 3, 5 and 6; not the checked rows 1 and 4"
+        );
+        assert_eq!(totals.category_d_payload_rows, 3, "rows 2, 4 and 5");
     }
 
     #[test]

@@ -1704,7 +1704,7 @@ impl MailScreen for TimelineScreen {
             DeepLinkTarget::TimelineAtTime(micros) => {
                 self.pane.jump_to_time(*micros);
                 self.dock.visible = true;
-                true
+                self.pane.filtered_len() > 0
             }
             _ => false,
         }

@@ -256,15 +256,18 @@ struct TtlOverlayRow {
 }
 
 impl ActiveReservation {
-    /// Remaining seconds until expiry at `now_micros`, capped at 0.
-    #[allow(clippy::cast_sign_loss)]
-    fn remaining_secs_at(&self, now_micros: i64) -> u64 {
-        let expires_micros = self.granted_ts.saturating_add(
+    fn expires_micros(&self) -> i64 {
+        self.granted_ts.saturating_add(
             i64::try_from(self.ttl_s)
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1_000_000),
-        );
-        let remaining = (expires_micros - now_micros) / 1_000_000;
+        )
+    }
+
+    /// Remaining seconds until expiry at `now_micros`, capped at 0.
+    #[allow(clippy::cast_sign_loss)]
+    fn remaining_secs_at(&self, now_micros: i64) -> u64 {
+        let remaining = (self.expires_micros() - now_micros) / 1_000_000;
         if remaining < 0 { 0 } else { remaining as u64 }
     }
 
@@ -342,8 +345,8 @@ pub struct ReservationsScreen {
     focused_synthetic: Option<crate::tui_events::MailEvent>,
     /// Last table scroll offset computed during render.
     last_render_offset: Cell<usize>,
-    /// Last rendered table area for mouse hit-testing.
-    last_table_area: Cell<Rect>,
+    /// The rows of the rendered table, for the mouse.
+    hits: crate::tui_hit_regions::PaneHits,
     /// Last fallback probe failure details, shown in empty-state diagnostics.
     fallback_issue: Option<String>,
     /// Tick index of the last direct fallback probe.
@@ -399,7 +402,7 @@ impl ReservationsScreen {
             empty_snapshot_streak: 0,
             focused_synthetic: None,
             last_render_offset: Cell::new(0),
-            last_table_area: Cell::new(Rect::new(0, 0, 0, 0)),
+            hits: crate::tui_hit_regions::PaneHits::default(),
             fallback_issue: None,
             last_fallback_probe_tick: 0,
             prev_counts: (0, 0, 0, 0),
@@ -685,7 +688,6 @@ impl ReservationsScreen {
 
     fn rebuild_sorted(&mut self) {
         let show_released = self.show_released;
-        let now_micros = chrono::Utc::now().timestamp_micros();
         let mut entries: Vec<(&String, &ActiveReservation)> = self
             .reservations
             .iter()
@@ -698,9 +700,9 @@ impl ReservationsScreen {
                 COL_AGENT => super::cmp_ci(&a.agent, &b.agent),
                 COL_PATH => a.path_pattern.cmp(&b.path_pattern),
                 COL_EXCLUSIVE => a.exclusive.cmp(&b.exclusive),
-                COL_TTL => a
-                    .remaining_secs_at(now_micros)
-                    .cmp(&b.remaining_secs_at(now_micros)),
+                // Not by whole seconds left: leases that expire within one
+                // second would swap rows from one refresh to the next.
+                COL_TTL => a.expires_micros().cmp(&b.expires_micros()),
                 COL_PROJECT => super::cmp_ci(&a.project, &b.project),
                 _ => std::cmp::Ordering::Equal,
             };
@@ -708,18 +710,19 @@ impl ReservationsScreen {
             if self.sort_asc { cmp } else { cmp.reverse() }
         });
 
-        self.sorted_keys = entries.iter().map(|(k, _)| (*k).clone()).collect();
+        let sorted_keys: Vec<String> = entries.iter().map(|(k, _)| (*k).clone()).collect();
 
-        // Clamp selection
-        if let Some(sel) = self.table_state.selected
-            && sel >= self.sorted_keys.len()
-        {
-            self.table_state.selected = if self.sorted_keys.is_empty() {
-                None
-            } else {
-                Some(self.sorted_keys.len() - 1)
-            };
+        // The selection stays on its reservation, not on its row: the next key
+        // may release it.
+        if let Some(row) = self.table_state.selected {
+            let same = self
+                .sorted_keys
+                .get(row)
+                .and_then(|key| sorted_keys.iter().position(|other| other == key));
+            self.table_state.selected =
+                same.or_else(|| Some(row.min(sorted_keys.len().checked_sub(1)?)));
         }
+        self.sorted_keys = sorted_keys;
         self.prune_selection_to_visible();
     }
 
@@ -1050,24 +1053,6 @@ impl ReservationsScreen {
         ];
 
         SummaryFooter::new(&items, tp.text_muted).render(area, frame);
-    }
-
-    fn row_index_from_mouse(&self, x: u16, y: u16) -> Option<usize> {
-        let table = self.last_table_area.get();
-        if table.width < 3 || table.height < 4 {
-            return None;
-        }
-        if x <= table.x || x >= table.right().saturating_sub(1) {
-            return None;
-        }
-        let first_data_row = table.y.saturating_add(2); // border + header row
-        let last_data_row_exclusive = table.bottom().saturating_sub(1); // exclude bottom border
-        if y < first_data_row || y >= last_data_row_exclusive {
-            return None;
-        }
-        let visual_row = usize::from(y.saturating_sub(first_data_row));
-        let absolute_row = self.last_render_offset.get().saturating_add(visual_row);
-        (absolute_row < self.sorted_keys.len()).then_some(absolute_row)
     }
 
     fn infer_create_form_context(&self) -> (String, String) {
@@ -1880,7 +1865,10 @@ impl MailScreen for ReservationsScreen {
                     self.extend_visual_selection_to_cursor();
                 }
                 ftui::MouseEventKind::Down(ftui::MouseButton::Left) => {
-                    if let Some(row) = self.row_index_from_mouse(mouse.x, mouse.y) {
+                    if let Some(crate::tui_hit_regions::PaneAction::Select(row)) =
+                        self.hits
+                            .action(mouse, self.table_state.selected, self.sorted_keys.len())
+                    {
                         self.table_state.selected = Some(row);
                         self.extend_visual_selection_to_cursor();
                     }
@@ -2058,8 +2046,8 @@ impl MailScreen for ReservationsScreen {
 
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
     fn view(&self, frame: &mut Frame<'_>, area: Rect, state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 3 || area.width < 30 {
-            self.last_table_area.set(Rect::new(0, 0, 0, 0));
             self.last_render_offset.set(0);
             return;
         }
@@ -2191,7 +2179,6 @@ impl MailScreen for ReservationsScreen {
         // ── Table ──────────────────────────────────────────────────────
         let table_area = Rect::new(area.x, y, area.width, table_h);
         y += table_h;
-        self.last_table_area.set(table_area);
 
         // Responsive column headers and widths
         let (header_cells, col_widths): (Vec<&str>, Vec<Constraint>) = if narrow {
@@ -2306,16 +2293,30 @@ impl MailScreen for ReservationsScreen {
         let row_mismatch =
             rows_empty && !self.show_released && self.agent_filter.is_none() && db_active_total > 0;
 
+        // The remaining-time bars stand on top of the table's own cells, so
+        // their column is computed the way the table computes it.
+        let ttl_column = Flex::horizontal()
+            .constraints(col_widths.clone())
+            .gap(1)
+            .split(inner)[COL_TTL];
         let table = Table::new(rows, col_widths)
             .header(header)
             .block(block)
+            .column_spacing(1)
             .highlight_style(Style::default().fg(tp.selection_fg).bg(tp.selection_bg));
 
         let mut ts = self.table_state.clone();
         StatefulWidget::render(&table, table_area, frame, &mut ts);
         self.last_render_offset.set(ts.offset);
+        self.hits.table(inner, ts.offset);
         if !narrow {
-            render_ttl_overlays(frame, table_area, &ttl_overlay_rows, ts.offset, &tp);
+            let below_header = Rect::new(
+                ttl_column.x,
+                inner.y.saturating_add(1),
+                ttl_column.width,
+                inner.height.saturating_sub(1),
+            );
+            render_ttl_overlays(frame, below_header, &ttl_overlay_rows, ts.offset, &tp);
         }
         if rows_empty && inner.height > 1 && inner.width > 4 {
             if row_mismatch {
@@ -2512,16 +2513,6 @@ impl MailScreen for ReservationsScreen {
     }
 }
 
-const fn compute_table_widths(total_width: u16) -> [u16; 5] {
-    let c0 = total_width.saturating_mul(18) / 100;
-    let c1 = total_width.saturating_mul(27) / 100;
-    let c2 = total_width.saturating_mul(8) / 100;
-    let c3 = total_width.saturating_mul(30) / 100;
-    let used = c0.saturating_add(c1).saturating_add(c2).saturating_add(c3);
-    let c4 = total_width.saturating_sub(used);
-    [c0, c1, c2, c3, c4]
-}
-
 fn ttl_overlay_window_bounds(
     total_rows: usize,
     render_offset: usize,
@@ -2551,48 +2542,22 @@ fn ttl_fill_color(
     }
 }
 
+/// Draw a bar over the remaining-time cell of every visible row. `column` is
+/// that column below the header line, one screen row per reservation.
 fn render_ttl_overlays(
     frame: &mut Frame<'_>,
-    table_area: Rect,
+    column: Rect,
     rows: &[TtlOverlayRow],
     render_offset: usize,
     tp: &crate::tui_theme::TuiThemePalette,
 ) {
-    if rows.is_empty() || table_area.width < 8 || table_area.height < 4 {
+    if column.width < 4 {
         return;
     }
 
-    let inner = Rect::new(
-        table_area.x.saturating_add(1),
-        table_area.y.saturating_add(1),
-        table_area.width.saturating_sub(2),
-        table_area.height.saturating_sub(2),
-    );
-    if inner.width < 5 || inner.height < 2 {
-        return;
-    }
-
-    let widths = compute_table_widths(inner.width);
-    let ttl_x = inner
-        .x
-        .saturating_add(widths[COL_AGENT])
-        .saturating_add(widths[COL_PATH])
-        .saturating_add(widths[COL_EXCLUSIVE]);
-    let ttl_width = widths[COL_TTL];
-    if ttl_width < 4 {
-        return;
-    }
-
-    let first_row_y = inner.y.saturating_add(1);
-    let max_visible = usize::from(inner.height.saturating_sub(1));
-    let (start, end) = ttl_overlay_window_bounds(rows.len(), render_offset, max_visible);
-    for (idx, row) in rows[start..end].iter().enumerate() {
-        #[allow(clippy::cast_possible_truncation)]
-        let y = first_row_y.saturating_add(idx as u16);
-        if y >= inner.bottom() {
-            break;
-        }
-
+    let (start, end) =
+        ttl_overlay_window_bounds(rows.len(), render_offset, usize::from(column.height));
+    for (row, y) in rows[start..end].iter().zip(column.y..) {
         let base_style = if row.selected {
             Style::default().fg(tp.selection_fg).bg(tp.selection_bg)
         } else if row.released {
@@ -2610,10 +2575,10 @@ fn render_ttl_overlays(
             .ratio(row.ratio)
             .style(base_style)
             .gauge_style(Style::default().fg(tp.text_primary).bg(gauge_bg));
-        if ttl_width >= 12 {
+        if column.width >= 12 {
             gauge = gauge.label(&row.label);
         }
-        gauge.render(Rect::new(ttl_x, y, ttl_width, 1), frame);
+        gauge.render(Rect::new(column.x, y, column.width, 1), frame);
     }
 }
 
@@ -4351,10 +4316,16 @@ mod tests {
             .find(|action| action.label == "Release")
             .expect("release action");
         match &release.action {
-            crate::tui_action_menu::ActionKind::Execute(op) => {
-                assert_eq!(op, "release:77");
+            crate::tui_action_menu::ActionKind::ConfirmThenExecute {
+                message, operation, ..
+            } => {
+                assert_eq!(operation, "release:77");
+                assert!(
+                    message.contains("BlueLake") && message.contains("src/**"),
+                    "{message}"
+                );
             }
-            other => panic!("expected Execute action, got {other:?}"),
+            other => panic!("expected ConfirmThenExecute, got {other:?}"),
         }
     }
 
@@ -4438,10 +4409,167 @@ mod tests {
     }
 
     #[test]
-    fn table_widths_cover_full_inner_width() {
-        let widths = compute_table_widths(97);
-        assert_eq!(widths.iter().copied().sum::<u16>(), 97);
-        assert_eq!(widths[COL_TTL], 29);
+    fn leases_that_expire_within_one_second_keep_their_order() {
+        let mut screen = ReservationsScreen::new();
+        screen.sort_col = COL_TTL;
+        let granted = chrono::Utc::now().timestamp_micros();
+        for (path, after) in [("a", 2), ("b", 1), ("c", 0)] {
+            let lease = ActiveReservation {
+                reservation_id: None,
+                agent: "BlueLake".into(),
+                path_pattern: path.into(),
+                exclusive: true,
+                granted_ts: granted + after,
+                ttl_s: 600,
+                project: "proj".into(),
+                released: false,
+            };
+            screen.reservations.insert(lease.key(), lease);
+        }
+        for (ascending, order) in [(true, ["c", "b", "a"]), (false, ["a", "b", "c"])] {
+            screen.sort_asc = ascending;
+            screen.rebuild_sorted();
+            assert_eq!(
+                screen.sorted_keys,
+                order.map(|path| reservation_key("proj", "BlueLake", path))
+            );
+        }
+    }
+
+    #[test]
+    fn the_selection_stays_on_its_reservation_when_the_rows_move() {
+        let reservation = |path: &str, ttl_s| ActiveReservation {
+            reservation_id: None,
+            agent: "BlueLake".into(),
+            path_pattern: path.into(),
+            exclusive: true,
+            granted_ts: chrono::Utc::now().timestamp_micros(),
+            ttl_s,
+            project: "proj".into(),
+            released: false,
+        };
+        let mut screen = ReservationsScreen::new();
+        for (path, ttl_s) in [("a", 2000), ("b", 3000), ("c", 4000)] {
+            let row = reservation(path, ttl_s);
+            screen.reservations.insert(row.key(), row);
+        }
+        screen.rebuild_sorted();
+        screen.table_state.selected = Some(1);
+        let selected = |screen: &ReservationsScreen| {
+            let row = screen.table_state.selected?;
+            Some(
+                screen.reservations[&screen.sorted_keys[row]]
+                    .path_pattern
+                    .clone(),
+            )
+        };
+        assert_eq!(selected(&screen).as_deref(), Some("b"));
+
+        // A lease that ends sooner arrives above it, then the order is turned.
+        let row = reservation("new", 1000);
+        screen.reservations.insert(row.key(), row);
+        screen.rebuild_sorted();
+        assert_eq!(selected(&screen).as_deref(), Some("b"));
+        screen.sort_asc = false;
+        screen.rebuild_sorted();
+        assert_eq!(selected(&screen).as_deref(), Some("b"));
+
+        // Once it is gone, the selection stays in the table.
+        screen
+            .reservations
+            .remove(&reservation_key("proj", "BlueLake", "b"));
+        screen.table_state.selected = Some(1);
+        screen.rebuild_sorted();
+        assert_eq!(selected(&screen).as_deref(), Some("a"));
+        screen.reservations.clear();
+        screen.rebuild_sorted();
+        assert_eq!(screen.table_state.selected, None);
+    }
+
+    #[test]
+    fn every_row_shows_its_own_remaining_time_and_answers_to_the_mouse() {
+        let state = test_state();
+        // All three column layouts, with a table that has scrolled.
+        let mut with_project = 0;
+        for width in [84, 97, 118, 124, 131, 190] {
+            let mut screen = ReservationsScreen::new();
+            for hours in 1..=60_u64 {
+                let reservation = ActiveReservation {
+                    reservation_id: None,
+                    agent: "BlueLake".into(),
+                    path_pattern: format!("p{hours:02}"),
+                    exclusive: true,
+                    granted_ts: chrono::Utc::now().timestamp_micros(),
+                    ttl_s: hours * 3600 + 1800,
+                    project: "proj".into(),
+                    released: false,
+                };
+                screen.reservations.insert(reservation.key(), reservation);
+            }
+            screen.rebuild_sorted();
+            screen.table_state.selected = Some(50);
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = ftui::Frame::new(width, 30, &mut pool);
+            screen.view(&mut frame, Rect::new(0, 0, width, 30), &state);
+            let text = buffer_to_text(&frame.buffer);
+
+            let lines: Vec<Vec<char>> = text.lines().map(|line| line.chars().collect()).collect();
+            let (header_y, header) = lines
+                .iter()
+                .enumerate()
+                .find(|(_, line)| line.iter().collect::<String>().contains("TTL Remaining"))
+                .unwrap();
+            // The table up to the project column, which a narrow one lacks.
+            let header_text: String = header.iter().collect();
+            let (before_time, after_time) = header_text.split_once("TTL Remaining").unwrap();
+            let cut = before_time.chars().count()
+                + after_time.find("Project").map_or(13, |at| {
+                    with_project += 1;
+                    13 + after_time[..at].chars().count()
+                });
+            let dividers =
+                |line: &[char]| -> Vec<usize> { (0..cut).filter(|&x| line[x] == '│').collect() };
+            let mut seen = 0;
+            for (y, line) in lines.iter().enumerate().skip(header_y + 1) {
+                let row: String = line.iter().take(cut).collect();
+                let path = row
+                    .split_once("[ ] p")
+                    .and_then(|(_, number)| number.get(..2)?.parse::<u64>().ok());
+                let expected = path.map_or_else(Vec::new, |hours| vec![format!("{hours}h")]);
+                let times: Vec<String> = row
+                    .split(" left")
+                    .filter_map(|part| part.split_whitespace().last())
+                    .filter(|word| word.ends_with('h'))
+                    .map(str::to_string)
+                    .collect();
+                assert_eq!(times, expected, "width {width}, row {y}:\n{text}");
+
+                screen.table_state.selected = None;
+                let click = ftui::MouseEvent {
+                    kind: ftui::MouseEventKind::Down(ftui::MouseButton::Left),
+                    x: 6,
+                    y: u16::try_from(y).unwrap(),
+                    modifiers: Modifiers::empty(),
+                };
+                let _ = screen.update(&Event::Mouse(click), &state);
+                let clicked = screen.table_state.selected.map(|row| {
+                    screen.reservations[&screen.sorted_keys[row]]
+                        .path_pattern
+                        .clone()
+                });
+                assert_eq!(
+                    clicked,
+                    path.map(|hours| format!("p{hours:02}")),
+                    "width {width}, row {y}:\n{text}"
+                );
+                if path.is_some() {
+                    seen += 1;
+                    assert_eq!(dividers(line), dividers(header), "row {y}:\n{text}");
+                }
+            }
+            assert!((5..60).contains(&seen), "width {width}: {seen}\n{text}");
+        }
+        assert!((3..6).contains(&with_project), "{with_project}");
     }
 
     #[test]

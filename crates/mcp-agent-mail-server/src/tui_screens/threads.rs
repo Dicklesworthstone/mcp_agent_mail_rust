@@ -584,6 +584,9 @@ pub struct ThreadExplorerScreen {
     last_refresh: Option<Instant>,
     /// Thread ID of the currently loaded detail (avoids redundant queries).
     loaded_thread_id: String,
+    /// Thread a followed link named: kept in the list, although it may be
+    /// older than the rest, until the operator filters the list.
+    linked_thread_id: Option<String>,
     /// A refreshed list can carry receipt changes without a new message.
     detail_dirty: bool,
     /// Whether we need to re-fetch the thread list.
@@ -668,6 +671,7 @@ impl ThreadExplorerScreen {
             db_context_unavailable: false,
             last_refresh: None,
             loaded_thread_id: String::new(),
+            linked_thread_id: None,
             detail_dirty: false,
             list_dirty: true,
             filter_text: String::new(),
@@ -827,6 +831,20 @@ impl ThreadExplorerScreen {
             text_match_thread_ids.as_ref(),
             MAX_THREADS,
         );
+        if !self.filter_text.is_empty() {
+            self.linked_thread_id = None;
+        }
+        if let Some(linked) = &self.linked_thread_id
+            && self
+                .threads
+                .iter()
+                .all(|thread| thread.thread_id != *linked)
+        {
+            let found = fetch_threads(conn, linked, None, MAX_THREADS)
+                .into_iter()
+                .find(|thread| thread.thread_id == *linked);
+            self.threads.extend(found);
+        }
         self.apply_sort();
         self.last_refresh = Some(Instant::now());
         self.list_dirty = false;
@@ -1214,33 +1232,11 @@ impl ThreadExplorerScreen {
     }
 
     fn thread_index_at_list_y(&self, y: u16) -> Option<usize> {
-        let area = self.last_list_area.get();
-        let inner = Rect::new(
-            area.x.saturating_add(1),
-            area.y.saturating_add(1),
-            area.width.saturating_sub(2),
-            area.height.saturating_sub(2),
-        );
-        if !point_in_rect(inner, inner.x, y) {
-            return None;
-        }
-        if self.threads.is_empty() || inner.height == 0 {
-            return None;
-        }
-        let rel_y = usize::from(y.saturating_sub(inner.y));
-        let visible_height = inner.height as usize;
-        let total = self.threads.len();
-        let cursor_clamped = self.cursor.min(total.saturating_sub(1));
-        let (start, end) = viewport_range(total, visible_height, cursor_clamped);
-        let viewport_len = end.saturating_sub(start);
-        let show_subject = (visible_height > viewport_len * 2 || viewport_len <= 5)
-            && (inner.width as usize) >= THREAD_SUBJECT_LINE_MIN_WIDTH;
-        let idx = if show_subject {
-            start.saturating_add(rel_y / 2)
-        } else {
-            start.saturating_add(rel_y)
-        };
-        (idx < end).then_some(idx)
+        let (rows, shown, show_subject) =
+            thread_list_rows(self.last_list_area.get(), self.threads.len(), self.cursor);
+        let line = usize::from(y.checked_sub(rows.y)?);
+        let idx = shown.start + line / (1 + usize::from(show_subject));
+        (y < rows.bottom() && shown.contains(&idx)).then_some(idx)
     }
 
     fn begin_pending_message_drag_from_selected_message(&mut self, mouse_x: u16, mouse_y: u16) {
@@ -1975,18 +1971,18 @@ impl MailScreen for ThreadExplorerScreen {
         match target {
             DeepLinkTarget::ThreadById(thread_id) => {
                 // Find thread by ID and move cursor to it
-                if let Some(pos) = self.threads.iter().position(|t| t.thread_id == *thread_id) {
-                    self.cursor = pos;
-                    self.detail_scroll = 0;
-                    self.focus = Focus::ThreadList;
-                    self.refresh_detail_if_needed(None);
-                } else {
-                    // Thread not yet loaded; force a refresh then try again
+                let Some(pos) = self.threads.iter().position(|t| t.thread_id == *thread_id) else {
+                    // Not read yet, hidden by the filter or older than the list.
                     self.filter_text.clear();
+                    self.linked_thread_id = Some(thread_id.clone());
                     self.list_dirty = true;
-                    // Store the target for post-refresh resolution
                     self.loaded_thread_id.clear();
-                }
+                    return false;
+                };
+                self.cursor = pos;
+                self.detail_scroll = 0;
+                self.focus = Focus::ThreadList;
+                self.refresh_detail_if_needed(None);
                 true
             }
             _ => false,
@@ -3312,6 +3308,27 @@ fn render_compact_focus_hint(
         .render(area, frame);
 }
 
+/// Where the thread list stands inside its panel: the area of its rows, the
+/// threads shown there, and whether each has a second line with its last
+/// subject. Both the drawing and the mouse go by this.
+fn thread_list_rows(
+    panel: Rect,
+    total: usize,
+    cursor: usize,
+) -> (Rect, std::ops::Range<usize>, bool) {
+    let mut rows = Block::bordered().inner(panel);
+    if rows.width >= THREAD_LIST_SIDE_PADDING_MIN_WIDTH {
+        rows.x = rows.x.saturating_add(1);
+        rows.width = rows.width.saturating_sub(2);
+    }
+    let visible_height = usize::from(rows.height);
+    let (start, end) = viewport_range(total, visible_height, cursor.min(total.saturating_sub(1)));
+    let count = end - start;
+    let show_subject = (visible_height > count * 2 || count <= 5)
+        && usize::from(rows.width) >= THREAD_SUBJECT_LINE_MIN_WIDTH;
+    (rows, start..end, show_subject)
+}
+
 /// Render the thread list panel.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn render_thread_list(
@@ -3360,24 +3377,10 @@ fn render_thread_list(
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(border_color))
         .style(Style::default().bg(tp.panel_bg));
-    let inner = block.inner(area);
     block.render(area, frame);
 
-    if inner.height == 0 || inner.width == 0 {
-        return;
-    }
-
-    // Use full inner area to maximize density and reduce wasted space.
-    let content_inner = if inner.width >= THREAD_LIST_SIDE_PADDING_MIN_WIDTH {
-        Rect::new(
-            inner.x.saturating_add(1),
-            inner.y,
-            inner.width.saturating_sub(2),
-            inner.height,
-        )
-    } else {
-        inner
-    };
+    // Viewport centering
+    let (content_inner, shown, show_subject) = thread_list_rows(area, threads.len(), cursor);
     if content_inner.height == 0 || content_inner.width == 0 {
         return;
     }
@@ -3390,15 +3393,11 @@ fn render_thread_list(
         return;
     }
 
-    // Viewport centering
-    let total = threads.len();
-    let cursor_clamped = cursor.min(total.saturating_sub(1));
-    let (start, end) = viewport_range(total, visible_height, cursor_clamped);
-    let viewport = &threads[start..end];
+    let cursor_clamped = cursor.min(threads.len() - 1);
+    let start = shown.start;
+    let viewport = &threads[shown];
 
     let inner_w = content_inner.width as usize;
-    let show_subject = (visible_height > viewport.len() * 2 || viewport.len() <= 5)
-        && inner_w >= THREAD_SUBJECT_LINE_MIN_WIDTH;
     let mut text_lines: Vec<Line> = Vec::with_capacity(viewport.len() * 2);
     for (view_idx, thread) in viewport.iter().enumerate() {
         let abs_idx = start + view_idx;
@@ -5086,21 +5085,61 @@ mod tests {
     }
 
     #[test]
+    fn the_mouse_finds_the_thread_drawn_under_it() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut two_line_lists = 0;
+        for (width, height) in [(240, 58), (120, 38), (80, 22), (60, 14)] {
+            for count in [2, 4, 12, 90] {
+                let mut screen = ThreadExplorerScreen::new();
+                screen.threads = (0..count)
+                    .map(|id| make_thread(&format!("thr{id:02}"), 3, 2))
+                    .collect();
+                // A long list has scrolled.
+                screen.cursor = count * 8 / 9;
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(width, height, &mut pool);
+                screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+                let text = buffer_to_text(&frame.buffer);
+
+                let list = screen.last_list_area.get();
+                let mut hits = Vec::new();
+                for y in list.y..list.bottom() {
+                    let row: String = text
+                        .lines()
+                        .nth(usize::from(y))
+                        .unwrap_or_default()
+                        .chars()
+                        .skip(usize::from(list.x))
+                        .take(usize::from(list.width))
+                        .collect();
+                    // The summary below the list also names the selected thread.
+                    let hit: Option<usize> = row
+                        .split_once("thr")
+                        .filter(|_| !row.contains("selected:"))
+                        .and_then(|(_, number)| number.get(..2)?.parse().ok());
+                    assert_eq!(
+                        screen.thread_index_at_list_y(y),
+                        hit,
+                        "{width}x{height}, {count} threads, row {y}:\n{text}"
+                    );
+                    hits.extend(hit);
+                }
+                assert!(hits.len() >= 2, "{width}x{height}:\n{text}");
+                two_line_lists += usize::from(hits[0] == hits[1]);
+            }
+        }
+        assert!(two_line_lists >= 2, "{two_line_lists}");
+    }
+
+    #[test]
     fn mouse_drop_on_different_thread_dispatches_rethread_action() {
         let mut screen = ThreadExplorerScreen::new();
         screen.threads.push(make_thread("t1", 3, 2));
         screen.threads.push(make_thread("t2", 2, 2));
         screen.detail_messages.push(make_message(77));
         screen.focus = Focus::DetailPanel;
-        // `thread_index_at_list_y` compresses the visible rows into
-        // 2-line per-thread cells when the inner width is at least
-        // `THREAD_SUBJECT_LINE_MIN_WIDTH` (40). With the previous width
-        // of 40 the bordered inner region was only 38 wide, which
-        // flipped `show_subject` off and then `y=4` mapped past the end
-        // of the visible range — so no `hovered_thread_id` was resolved
-        // and the drop silently produced `Cmd::None` instead of a
-        // rethread. Widen the list area so the 2-line cells are active
-        // and `y=4` lands squarely on row 1 (thread `t2`).
+        // Frame and padding take the panel's first two rows, y=1 and y=2, so
+        // `t1` stands in y=3 and `t2` in y=4.
         screen.last_list_area.set(Rect::new(
             0,
             1,
@@ -5219,9 +5258,9 @@ mod tests {
                 .unwrap_or_else(Instant::now);
         }
 
-        let drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 2, 2);
+        let drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 2, 3);
         let _ = screen.update(&drag, &state);
-        let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 2);
+        let up = mouse_event(MouseEventKind::Up(MouseButton::Left), 2, 3);
         let cmd = screen.update(&up, &state);
         assert!(
             matches!(cmd, Cmd::Msg(MailScreenMsg::RethreadMessage(request))
@@ -5768,8 +5807,35 @@ mod tests {
     fn receive_deep_link_unknown_thread_triggers_refresh() {
         let mut screen = ThreadExplorerScreen::new();
         let handled = screen.receive_deep_link(&DeepLinkTarget::ThreadById("unknown".to_string()));
-        assert!(handled);
+        assert!(!handled);
         assert!(screen.list_dirty);
+    }
+
+    #[test]
+    fn a_followed_link_selects_its_thread_even_when_it_is_older_than_the_list() {
+        let conn = make_thread_messages_db("oldest", 1);
+        for number in 0..MAX_THREADS {
+            let (id, created_ts) = (1000 + number, 1_800_000_000_000_000 + number);
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, subject, body_md, importance, created_ts, sender_id, \
+                 project_id, thread_id) VALUES ({id}, 's', 'b', 'normal', \
+                 {created_ts}, 1, 1, 'oldest-{number}')"
+            ))
+            .expect("seed newer thread");
+        }
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let mut screen = ThreadExplorerScreen::new();
+        screen.db_conn = Some(conn);
+        let link = DeepLinkTarget::ThreadById("oldest".to_string());
+        assert!(!screen.receive_deep_link(&link));
+        screen.tick(0, &state);
+        assert!(screen.receive_deep_link(&link));
+        assert_eq!(screen.threads.len(), MAX_THREADS + 1);
+        assert_eq!(screen.threads[screen.cursor].thread_id, "oldest");
+
+        // It stays when the list is read again.
+        screen.refresh_thread_list(&state);
+        assert_eq!(screen.threads[screen.cursor].thread_id, "oldest");
     }
 
     #[test]

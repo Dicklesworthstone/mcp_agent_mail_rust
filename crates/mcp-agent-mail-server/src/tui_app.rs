@@ -50,7 +50,7 @@ use crate::tui_compose::{
     ComposeAction, ComposeEnvelope, ComposePanel, ComposeProject, ComposeState,
 };
 use crate::tui_decision::{BayesianDiffStrategy, DiffAction, FrameState as TuiDiffFrameState};
-use crate::tui_events::{EventSeverity, MailEvent};
+use crate::tui_events::{EventSeverity, MailEvent, SLOW_TOOL_CALL_MS, ToolCallOutcome};
 use crate::tui_focus::{FocusManager, FocusTarget, focus_graph_for_screen, focus_ring_for_screen};
 use crate::tui_macro::{MacroEngine, PlaybackMode, PlaybackState, action_ids as macro_ids};
 use crate::tui_screens::{
@@ -754,8 +754,6 @@ fn toast_reduced_motion_enabled(accessibility: &crate::tui_persist::Accessibilit
         || env_flag_enabled("AM_TUI_A11Y_REDUCED_MOTION")
 }
 
-/// Duration threshold (ms) for slow tool call toasts.
-const SLOW_TOOL_THRESHOLD_MS: u64 = 5000;
 /// Keep top-row KPI/header bands free from transient toast borders.
 const TOAST_OVERLAY_CONTENT_TOP_INSET_ROWS: u16 = 2;
 
@@ -1485,12 +1483,13 @@ impl ScreenManager {
         self.get_mut(self.active_screen)
     }
 
-    fn apply_deep_link(&mut self, target: &DeepLinkTarget) {
+    /// Open the screen `target` belongs to. Returns whether that screen has
+    /// selected what the link names.
+    fn apply_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
         let target_screen = target.target_screen();
         self.set_active_screen(target_screen);
-        if let Some(screen) = self.get_mut(target_screen) {
-            screen.receive_deep_link(target);
-        }
+        self.get_mut(target_screen)
+            .is_some_and(|screen| screen.receive_deep_link(target))
     }
 
     #[cfg(test)]
@@ -2109,19 +2108,22 @@ impl MailAppModel {
             self.tick_strategy
                 .on_screen_transition(screen_tick_key(from), screen_tick_key(to));
             self.request_contrast_guard_pass();
-            let tick_count = self.tick_count;
-            let tick_state = &self.state;
-            if let Some(screen) = self.screen_manager.get_mut(to) {
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    screen.tick(tick_count, tick_state);
-                }));
-                if let Err(payload) = result {
-                    self.screen_panics
-                        .get_mut()
-                        .insert(to, panic_payload_to_string(&payload));
-                } else {
-                    self.state.record_screen_tick(to);
-                }
+            self.tick_screen_now(to, self.tick_count);
+        }
+    }
+
+    fn tick_screen_now(&mut self, id: MailScreenId, tick_count: u64) {
+        let tick_state = &self.state;
+        if let Some(screen) = self.screen_manager.get_mut(id) {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                screen.tick(tick_count, tick_state);
+            }));
+            if let Err(payload) = result {
+                self.screen_panics
+                    .get_mut()
+                    .insert(id, panic_payload_to_string(&payload));
+            } else {
+                self.state.record_screen_tick(id);
             }
         }
     }
@@ -2143,7 +2145,19 @@ impl MailAppModel {
     fn apply_deep_link_with_transition(&mut self, target: &DeepLinkTarget) {
         let from = self.screen_manager.active_screen();
         self.remember_focus_for_screen(from);
-        self.screen_manager.apply_deep_link(target);
+        if !self.screen_manager.apply_deep_link(target) {
+            // The screen has not read its rows yet, or not this one. Read them
+            // before the next key, which acts on whatever is selected. Screens
+            // that rebuild every tenth tick do so on tick 0.
+            self.tick_screen_now(target.target_screen(), 0);
+            if !self.screen_manager.apply_deep_link(target) {
+                self.notifications.notify(
+                    Toast::new(format!("{} not found; check the selection", target.label()))
+                        .icon(ToastIcon::Warning)
+                        .duration(Duration::from_secs(8)),
+                );
+            }
+        }
         let to = self.screen_manager.active_screen();
         if from != to {
             self.request_contrast_guard_pass();
@@ -7130,11 +7144,11 @@ fn toast_for_event(event: &MailEvent, severity: ToastSeverityThreshold) -> Optio
         // ── Tool calls: slow or errored ──────────────────────────
         MailEvent::ToolCallEnd {
             tool_name,
-            result_preview: Some(preview),
+            outcome: ToolCallOutcome::Failed,
             ..
-        } if preview.contains("error") || preview.contains("Error") => (
+        } => (
             ToastIcon::Error,
-            Toast::new(format!("{tool_name} error"))
+            Toast::new(format!("{tool_name} failed"))
                 .icon(ToastIcon::Error)
                 .style(Style::default().fg(toast_color_error()))
                 .duration(Duration::from_secs(15)),
@@ -7143,7 +7157,7 @@ fn toast_for_event(event: &MailEvent, severity: ToastSeverityThreshold) -> Optio
             tool_name,
             duration_ms,
             ..
-        } if *duration_ms > SLOW_TOOL_THRESHOLD_MS => (
+        } if *duration_ms > SLOW_TOOL_CALL_MS => (
             ToastIcon::Warning,
             Toast::new(format!("{tool_name}: {duration_ms}ms"))
                 .icon(ToastIcon::Warning)
@@ -12966,17 +12980,27 @@ first body
     }
 
     #[test]
-    fn toast_tool_call_end_error_preview_generates_error() {
-        let event = MailEvent::tool_call_end(
-            "send_message",
-            200,
-            Some("error: agent not registered".to_string()),
-            0,
-            0.0,
-            vec![],
-            None,
-            None,
-        );
+    fn toast_tool_call_end_reports_a_failure_and_not_the_word_error() {
+        // The preview exists only for calls that succeeded: here a message that
+        // happens to talk about an error.
+        let ended = |outcome| {
+            MailEvent::tool_call_end(
+                "fetch_inbox",
+                200,
+                Some("Error in the build: agent not registered".to_string()),
+                0,
+                0.0,
+                vec![],
+                None,
+                None,
+            )
+            .with_outcome(outcome)
+        };
+        for quiet in [ToolCallOutcome::Ok, ToolCallOutcome::Refused] {
+            assert!(toast_for_event(&ended(quiet), ToastSeverityThreshold::Info).is_none());
+        }
+
+        let event = ended(ToolCallOutcome::Failed);
         let toast = toast_for_event(&event, ToastSeverityThreshold::Info);
         assert!(
             toast.is_some(),
@@ -12984,7 +13008,7 @@ first body
         );
         let t = toast.unwrap();
         assert_eq!(t.content.icon, Some(ToastIcon::Error));
-        assert!(t.content.message.contains("send_message"));
+        assert!(t.content.message.contains("fetch_inbox"));
     }
 
     #[test]
@@ -14051,6 +14075,62 @@ first body
                 DeepLinkTarget::ThreadById("br-10wc".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn a_link_waits_for_the_rows_and_says_when_its_target_is_missing() {
+        /// Has its rows only after a tick, as a screen nobody opened before.
+        struct LateScreen {
+            ticks: Rc<std::cell::Cell<u64>>,
+            selected: Rc<RefCell<Option<DeepLinkTarget>>>,
+        }
+
+        impl MailScreen for LateScreen {
+            fn update(&mut self, _event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+                Cmd::none()
+            }
+
+            fn view(&self, _frame: &mut ftui::Frame<'_>, _area: Rect, _state: &TuiSharedState) {}
+
+            fn tick(&mut self, _tick_count: u64, _state: &TuiSharedState) {
+                self.ticks.set(self.ticks.get() + 1);
+            }
+
+            fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+                let found = self.ticks.get() > 0 && *target == DeepLinkTarget::MessageById(12);
+                if found {
+                    *self.selected.borrow_mut() = Some(target.clone());
+                }
+                found
+            }
+
+            fn title(&self) -> &'static str {
+                "Late"
+            }
+        }
+
+        let mut model = test_model();
+        let ticks = Rc::new(std::cell::Cell::new(0));
+        let selected = Rc::new(RefCell::new(None));
+        let screen = LateScreen {
+            ticks: Rc::clone(&ticks),
+            selected: Rc::clone(&selected),
+        };
+        model.set_screen(MailScreenId::Messages, Box::new(screen));
+        let follow = |model: &mut MailAppModel, id| {
+            let link = MailScreenMsg::DeepLink(DeepLinkTarget::MessageById(id));
+            let _ = model.update(MailMsg::Screen(link));
+        };
+
+        // The entry is selected before another key can arrive.
+        follow(&mut model, 12);
+        assert_eq!(*selected.borrow(), Some(DeepLinkTarget::MessageById(12)));
+        assert_eq!(model.notifications.visible_count(), 0);
+
+        follow(&mut model, 13);
+        assert_eq!(ticks.get(), 2);
+        model.notifications.tick(Duration::ZERO);
+        assert_eq!(model.notifications.visible_count(), 1);
     }
 
     #[test]

@@ -347,11 +347,11 @@ assert_transcript_contains "layout: Search in title"     "${TRANSCRIPT1}" "Searc
 assert_transcript_contains "layout: No results message"  "${TRANSCRIPT1}" "No results"
 assert_transcript_contains "layout: Detail hint"         "${TRANSCRIPT1}" "Select a result"
 assert_transcript_contains "layout: f:facets shortcut"   "${TRANSCRIPT1}" "f:facets"
-assert_transcript_contains "layout: L:query shortcut"    "${TRANSCRIPT1}" "L:query"
+assert_transcript_contains "layout: L:lab shortcut"      "${TRANSCRIPT1}" "L:lab"
 # Tab bar labels
-assert_transcript_contains "layout: Dashboard tab"       "${TRANSCRIPT1}" "1:Dashboard"
-assert_transcript_contains "layout: Search tab"          "${TRANSCRIPT1}" "5:Search"
-assert_transcript_contains "layout: Reservations tab"    "${TRANSCRIPT1}" "6:Reservations"
+assert_transcript_contains "layout: Dashboard tab"       "${TRANSCRIPT1}" "1◈ Dashboard"
+assert_transcript_contains "layout: Search tab"          "${TRANSCRIPT1}" "5⌕ Search"
+assert_transcript_contains "layout: Reservations tab"    "${TRANSCRIPT1}" "6⚿ Reservations"
 
 
 # ────────────────────────────────────────────────────────────────────
@@ -504,7 +504,9 @@ assert_transcript_contains "help: AND/OR"         "${TRANSCRIPT5}" "AND/OR"
 assert_transcript_contains "help: Quotes"         "${TRANSCRIPT5}" "Quotes"
 assert_transcript_contains "help: Prefix"         "${TRANSCRIPT5}" "Prefix"
 assert_transcript_contains "help: NOT"            "${TRANSCRIPT5}" "NOT"
-assert_transcript_contains "help: Column"         "${TRANSCRIPT5}" "Column"
+# A field is chosen in the facet rail; a prefix in the text is not supported.
+assert_transcript_contains "help: field facet"    "${TRANSCRIPT5}" "only:"
+assert_transcript_not_contains "help: no field prefix" "${TRANSCRIPT5}" "field:value"
 assert_transcript_contains "help: close hint"     "${TRANSCRIPT5}" "close"
 
 
@@ -899,13 +901,13 @@ run_pty_interaction "tabs" "${TRANSCRIPT15}" "${KEYS15}" \
     HTTP_ALLOW_LOCALHOST_UNAUTHENTICATED=1 \
     "${BIN}" serve --host 127.0.0.1 --port "${PORT15}" || true
 
-assert_transcript_contains "tabs: Dashboard"     "${TRANSCRIPT15}" "1:Dashboard"
-assert_transcript_contains "tabs: Messages"      "${TRANSCRIPT15}" "2:Messages"
-assert_transcript_contains "tabs: Threads"       "${TRANSCRIPT15}" "3:Threads"
-assert_transcript_contains "tabs: Agents"        "${TRANSCRIPT15}" "4:Agents"
-assert_transcript_contains "tabs: Search"        "${TRANSCRIPT15}" "5:Search"
-assert_transcript_contains "tabs: Reservations"  "${TRANSCRIPT15}" "6:Reservations"
-assert_transcript_contains "tabs: Tool Metrics"  "${TRANSCRIPT15}" "7:Tool Metrics"
+assert_transcript_contains "tabs: Dashboard"     "${TRANSCRIPT15}" "1◈ Dashboard"
+assert_transcript_contains "tabs: Messages"      "${TRANSCRIPT15}" "2✉ Messages"
+assert_transcript_contains "tabs: Threads"       "${TRANSCRIPT15}" "3◍ Threads"
+assert_transcript_contains "tabs: Agents"        "${TRANSCRIPT15}" "4⚙ Agents"
+assert_transcript_contains "tabs: Search"        "${TRANSCRIPT15}" "5⌕ Search"
+assert_transcript_contains "tabs: Reservations"  "${TRANSCRIPT15}" "6⚿ Reservations"
+assert_transcript_contains "tabs: Tool Metrics"  "${TRANSCRIPT15}" "7◴ Tool Metrics"
 
 
 # ────────────────────────────────────────────────────────────────────

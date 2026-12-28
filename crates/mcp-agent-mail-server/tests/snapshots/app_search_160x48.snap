@@ -1,8 +1,8 @@
  1◈ Dashboard ╎ 2✉ Messages · 3◍ Threads ╎ 4⚙ Agents ╎ 5⌕ Search ╎ 6⚿ Reservations ╎ 7◴ Tool Metrics · 8♥ System Health ╎ 9◷ Timeline · 0▣ Projects            >
 ╭Search Messages (0 results, 0 filters) [Right 40%]────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ Search across messages, agents, projects... (/ to focus)                                                                                                     │
+│ Route: /search                                                                                                                                               │
 │                                                                                                                                                              │
-│  Search across messages, agents, projects... (/ to focus)                                                                                                    │
-│  Route: /search                                                                                                                                              │
 │                                                                                                                                                              │
 ╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
 ╭Facets────────────────────╮ ╭Results──────────────────────────────────────────────────────────────────────╮ ╭Detail───────────────────────────────────────────╮
@@ -42,7 +42,7 @@
 │                          │ │                                                                             │ │                                                 │
 │                          │ │                                                                             │ │                                                 │
 │                          │ │                                                                             │ │                                                 │
-│ f:facets  L:query lab  … │ │                                                                             │ │                                                 │
+│ f:facets  L:lab  mouse:… │ │                                                                             │ │                                                 │
 │                          │ │                                                                             │ │                                                 │
 ╰──────────────────────────╯ ╰─────────────────────────────────────────────────────────────────────────────╯ ╰─────────────────────────────────────────────────╯
  Search mcp up:0m00s                    req:0 ok:0 err:0 avg:0ms ·  /  Focus query bar ·  f  Focus facet rail                     LIVE Cyberpunk Aurora [^P] F1 

@@ -68052,6 +68052,9 @@ http_headers = { Authorization = "Bearer secret" }
 
     #[test]
     fn doctor_locks_process_rows_merge_lock_holder_evidence() {
+        // Above Linux's highest process number, so no such process can exist.
+        // A small number may belong to somebody, above all in a container.
+        let no_such_pid = 4_194_305;
         let ownership_processes = vec![mcp_agent_mail_db::pool::MailboxOwnershipProcess {
             pid: 7,
             command: Some("am serve-http".to_string()),
@@ -68080,7 +68083,7 @@ http_headers = { Authorization = "Bearer secret" }
             file_type: "file".to_string(),
             age_seconds: None,
             mode: Some("shared".to_string()),
-            holder_pids: vec![9],
+            holder_pids: vec![no_such_pid],
             waiter_pids: Vec::new(),
             proc_records: Vec::new(),
         };
@@ -68106,7 +68109,7 @@ http_headers = { Authorization = "Bearer secret" }
 
         let sqlite_holder = reports
             .iter()
-            .find(|report| report.pid == 9)
+            .find(|report| report.pid == no_such_pid)
             .expect("lock-only sqlite holder row");
         assert!(sqlite_holder.holds_sqlite_lock);
         assert!(!sqlite_holder.holds_storage_root_lock);
