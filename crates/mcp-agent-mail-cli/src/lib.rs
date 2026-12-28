@@ -30052,8 +30052,14 @@ fn open_db_for_doctor_check_read_only_with_context_inner(
                     fallback_due_to_missing_configured_path,
                 });
             }
+            // The composite names the path itself. Twice, a long one would push
+            // the last reason past the bound of the message shown to the operator.
+            let named = format!("cannot open {candidate_path} for canonical doctor_check: ");
+            let reasons = primary_err_text
+                .strip_prefix(&named)
+                .unwrap_or(&primary_err_text);
             Err(primary_err.into_cli_error(format!(
-                "cannot open database at {candidate_path}: {primary_err_text}"
+                "cannot open database at {candidate_path}: {reasons}"
             )))
         }
     }
@@ -31425,12 +31431,7 @@ fn doctor_open_canonical_source_for_diagnostic(
             };
             // Each branch's real cause is bounded separately so none of them
             // can crowd the others out of the operator-facing detail.
-            // Whether recovery is allowed is read from these clauses. The path stands in front of them
-            // once; repeated in each, a long one would push the cause itself past the bound.
-            let path = db_path.display().to_string();
-            let clause = |error: &str| {
-                truncate_doctor_open_source_clause(&error.replace(&path, "the database"))
-            };
+            let clause = |error: &str| doctor_open_source_clause(error, db_path);
             Err(DoctorCanonicalDiagnosticOpenFailure {
                 detail: format!(
                     "cannot open {} for canonical {operation}: guarded live snapshot failed: {}; staged family copy failed: {}; guarded offline canonical open failed: {}",
@@ -33692,9 +33693,18 @@ const DOCTOR_OPEN_SOURCE_CLAUSE_LIMIT: usize = 200;
 /// capped.
 const DOCTOR_OPEN_PROBE_DETAIL_LIMIT: usize = 1024;
 
-fn truncate_doctor_open_source_clause(raw: &str) -> String {
+/// Whether recovery is allowed is read from these clauses, so the path must
+/// not push the cause itself past the bound; the composite names it once in
+/// front. A relative name stays: it is short, and one like `data` also occurs
+/// inside the words the decision looks for.
+fn doctor_open_source_clause(raw: &str, db_path: &Path) -> String {
+    let cause = if db_path.is_absolute() {
+        raw.replace(&db_path.display().to_string(), "the database")
+    } else {
+        raw.to_string()
+    };
     truncate_str(
-        &collapse_whitespace(raw.trim()),
+        &collapse_whitespace(cause.trim()),
         DOCTOR_OPEN_SOURCE_CLAUSE_LIMIT,
     )
 }
@@ -70832,11 +70842,28 @@ startup_timeout_sec = 42
         drop(writer);
     }
 
+    #[test]
+    fn an_open_failure_clause_keeps_its_cause_for_any_database_path() {
+        let malformed = "Query error: database disk image is malformed";
+        assert_eq!(
+            doctor_open_source_clause(malformed, Path::new("data")),
+            malformed,
+            "a relative name must not be replaced inside the words of the cause"
+        );
+
+        let long = format!("/{}/storage.sqlite3", "long-mailbox-path/".repeat(60));
+        let clause = doctor_open_source_clause(
+            &format!("cannot read {long}: {malformed}"),
+            Path::new(&long),
+        );
+        assert_eq!(clause, format!("cannot read the database: {malformed}"));
+    }
+
     #[cfg(unix)]
     #[test]
     fn doctor_read_only_probe_still_fails_on_unopenable_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for folder in ["box".to_string(), "long-mailbox-path".repeat(6)] {
+        for folder in ["box".to_string(), "long-mailbox-path".repeat(9)] {
             let root = dir.path().join(folder);
             std::fs::create_dir(&root).expect("mailbox folder");
             assert_unopenable_file_still_reconstructs(&root);
