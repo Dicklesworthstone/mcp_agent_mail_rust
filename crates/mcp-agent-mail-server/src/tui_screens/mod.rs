@@ -1013,21 +1013,16 @@ pub(super) fn poller_db_context_banner(
     applied_db_stats_gen: u64,
     tick_count: u64,
 ) -> Option<&'static str> {
-    // During startup, suppress the "waiting for data" banner entirely
-    // while the poller is still warming up.  The banner adds no
-    // actionable information — the data arrives automatically within
-    // a few seconds.
-    if applied_db_stats_gen == 0 && tick_count < POLLER_DB_GRACE_TICKS {
-        return None;
-    }
+    // Until the first look is through, "0 agents" would be wrong. A look that
+    // fails right at the start may only have come before the server was ready.
+    let nothing_read = applied_db_stats_gen == 0;
     if state.db_context_available() {
-        return (applied_db_stats_gen == 0).then_some(POLLER_DB_WAITING_BANNER);
+        return nothing_read.then_some(POLLER_DB_WAITING_BANNER);
     }
-    // A database that is open but not read yet is no reason to check the URL:
-    // the first look takes a while on a large mailbox.
-    let unreadable = applied_db_stats_gen > 0
-        || state.db_context_lost()
-        || state.db_warmup_state() == crate::tui_bridge::DbWarmupState::Failed;
+    let unreadable = !nothing_read
+        || tick_count >= POLLER_DB_GRACE_TICKS
+            && (state.db_context_lost()
+                || state.db_warmup_state() == crate::tui_bridge::DbWarmupState::Failed);
     Some(if unreadable {
         POLLER_DB_UNAVAILABLE_BANNER
     } else {
@@ -2195,9 +2190,23 @@ mod tests {
     }
 
     #[test]
-    fn poller_db_context_banner_stays_quiet_during_pending_startup_grace() {
+    fn poller_db_context_banner_says_from_the_start_that_nothing_is_read_yet() {
         let state = TuiSharedState::new(&Config::default());
-        assert_eq!(poller_db_context_banner(&state, 0, 0), None);
+        assert_eq!(
+            poller_db_context_banner(&state, 0, 0),
+            Some(POLLER_DB_WAITING_BANNER)
+        );
+        // The first look came before the server was ready.
+        state.mark_db_warmup_failed();
+        state.mark_db_context_unavailable();
+        assert_eq!(
+            poller_db_context_banner(&state, 0, POLLER_DB_GRACE_TICKS - 1),
+            Some(POLLER_DB_WAITING_BANNER)
+        );
+        assert_eq!(
+            poller_db_context_banner(&state, 0, POLLER_DB_GRACE_TICKS),
+            Some(POLLER_DB_UNAVAILABLE_BANNER)
+        );
     }
 
     #[test]

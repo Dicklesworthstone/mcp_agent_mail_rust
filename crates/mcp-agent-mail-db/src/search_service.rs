@@ -12,9 +12,9 @@
 use crate::error::DbError;
 use crate::pool::DbPool;
 use crate::search_planner::{
-    Direction, DocKind, Importance, PlanMethod, PlanParam, RankingMode, RecoverySuggestion,
-    ScopePolicy, SearchCursor, SearchPlan, SearchQuery, SearchResponse, SearchResult,
-    TextFieldScope, ZeroResultGuidance, plan_legacy_message_search, plan_search,
+    Direction, DocKind, Importance, MessageKeys, PlanMethod, PlanParam, RankingMode,
+    RecoverySuggestion, ScopePolicy, SearchCursor, SearchPlan, SearchQuery, SearchResponse,
+    SearchResult, TextFieldScope, ZeroResultGuidance, plan_legacy_message_search, plan_search,
 };
 use crate::search_scope::{
     RedactionPolicy, ScopeAuditSummary, ScopeContext, ScopedSearchResult, apply_scope,
@@ -5829,7 +5829,7 @@ pub async fn execute_search(
             Ok(plan) => plan,
             Err(error) => return Outcome::Err(error),
         };
-        let mut raw_results = match query_search_plan(cx, pool, &plan, query.doc_kind).await {
+        let mut raw_results = match query_search_plan(cx, pool, &plan, query).await {
             Outcome::Ok(results) => results,
             Outcome::Err(err) => return Outcome::Err(err),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -6457,51 +6457,188 @@ fn map_planned_rows(rows: Vec<sqlmodel_core::Row>, doc_kind: DocKind) -> Vec<Sea
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-/// The SQL plan selects no recipients; fill to/cc/bcc for message results as
-/// the index path's canonicalization does, so a result does not lose its
-/// recipients just because the search was ordered by time or filtered.
-async fn hydrate_plan_recipients(
+/// Read the page of a message search in the steps [`MessageKeys`] describes.
+async fn read_message_page(
     cx: &Cx,
     pool: &DbPool,
     query: &SearchQuery,
-    mut results: Vec<SearchResult>,
+    keys: &MessageKeys,
 ) -> Outcome<Vec<SearchResult>, DbError> {
-    if !matches!(query.doc_kind, DocKind::Message | DocKind::Thread) || results.is_empty() {
-        return Outcome::Ok(results);
+    let mut matches = match matching_message_keys(cx, pool, query, keys).await {
+        Outcome::Ok(matches) => matches,
+        Outcome::Err(err) => return Outcome::Err(err),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    matches.sort_unstable();
+    let limit = query.effective_limit();
+    let mut page = Vec::with_capacity(limit.min(matches.len()));
+    // A message can disappear between the two reads. The next one then takes
+    // its place, so that a short page still means there are no more.
+    for chunk in matches.chunks(limit) {
+        let ids: Vec<i64> = chunk.iter().map(|&(_, id)| id).collect();
+        let details =
+            match crate::queries::get_messages_details_by_ids(cx, pool, &ids, query.project_id)
+                .await
+            {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(err) => return Outcome::Err(err),
+                Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+                Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+            };
+        let mut details: HashMap<i64, crate::queries::ThreadMessageRow> =
+            details.into_iter().map(|row| (row.id, row)).collect();
+        let room = limit - page.len();
+        page.extend(
+            ids.iter()
+                .filter_map(|id| details.remove(id))
+                .take(room)
+                .map(|detail| message_search_result(query.doc_kind, detail)),
+        );
+        if page.len() == limit {
+            break;
+        }
     }
-    let ids: Vec<i64> = results.iter().map(|r| r.id).collect();
-    let details =
-        match crate::queries::get_messages_details_by_ids(cx, pool, &ids, query.project_id).await {
+    Outcome::Ok(page)
+}
+
+/// Sort key and id of every message that a search matches.
+async fn matching_message_keys(
+    cx: &Cx,
+    pool: &DbPool,
+    query: &SearchQuery,
+    keys: &MessageKeys,
+) -> Outcome<Vec<(i64, i64)>, DbError> {
+    let conn = match pool.acquire(cx).await {
+        Outcome::Ok(conn) => conn,
+        Outcome::Err(err) => return Outcome::Err(DbError::Sqlite(err.to_string())),
+        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+    };
+    let lookups = [
+        keys.sender.as_ref().map(|name| {
+            (
+                "SELECT id FROM agents WHERE name = ? COLLATE NOCASE",
+                Value::Text(name.clone()),
+            )
+        }),
+        keys.product_id.map(|id| {
+            (
+                "SELECT project_id FROM product_project_links WHERE product_id = ?",
+                Value::BigInt(id),
+            )
+        }),
+    ];
+    let mut allowed: [Option<HashSet<i64>>; 2] = [None, None];
+    for (ids, lookup) in allowed.iter_mut().zip(lookups) {
+        let Some((sql, value)) = lookup else {
+            continue;
+        };
+        let rows = match conn.query(cx, sql, &[value]).await {
             Outcome::Ok(rows) => rows,
-            Outcome::Err(err) => return Outcome::Err(err),
+            Outcome::Err(err) => return Outcome::Err(DbError::Sqlite(err.to_string())),
             Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
             Outcome::Panicked(payload) => return Outcome::Panicked(payload),
         };
-    let recipients_by_id: HashMap<i64, String> = details
-        .into_iter()
-        .map(|row| (row.id, row.recipients))
-        .collect();
-    for result in &mut results {
-        if let Some(raw) = recipients_by_id.get(&result.id) {
-            let recipients = parse_search_result_recipients(raw);
-            result.to = Some(recipients.to);
-            result.cc = Some(recipients.cc);
-            result.bcc = Some(recipients.bcc);
-        }
+        *ids = Some(rows.iter().filter_map(|row| integer(row, 0)).collect());
     }
-    Outcome::Ok(results)
+    let [senders, projects] = allowed;
+    // One statement, or for a product one per linked project.
+    let projects = projects.map_or_else(
+        || vec![None],
+        |linked| {
+            linked
+                .into_iter()
+                .filter(|id| query.project_id.is_none_or(|only| only == *id))
+                .map(Some)
+                .collect()
+        },
+    );
+
+    let mut matches = Vec::new();
+    for project in projects {
+        let params: Vec<Value> = keys
+            .params
+            .iter()
+            .map(plan_param_to_value)
+            .chain(project.map(Value::BigInt))
+            .collect();
+        let rows = match conn.query(cx, &keys.sql, &params).await {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(err) => return Outcome::Err(DbError::Sqlite(err.to_string())),
+            Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
+            Outcome::Panicked(payload) => return Outcome::Panicked(payload),
+        };
+        matches.extend(rows.iter().filter_map(|row| {
+            let of_sender = senders.as_ref().is_none_or(|ids| {
+                integer(row, 3) == Some(1) || integer(row, 2).is_some_and(|id| ids.contains(&id))
+            });
+            let created = integer(row, 1).unwrap_or(0);
+            let order = match query.ranking {
+                RankingMode::Relevance => 0,
+                RankingMode::Recency => created.saturating_neg(),
+                RankingMode::Oldest => created,
+            };
+            integer(row, 0).filter(|_| of_sender).map(|id| (order, id))
+        }));
+    }
+    Outcome::Ok(matches)
+}
+
+fn integer(row: &sqlmodel_core::Row, column: usize) -> Option<i64> {
+    row.get(column).and_then(crate::queries::value_as_i64)
+}
+
+/// A match of a statement, which has no score to rank it by.
+fn message_search_result(
+    doc_kind: DocKind,
+    detail: crate::queries::ThreadMessageRow,
+) -> SearchResult {
+    let recipients = parse_search_result_recipients(&detail.recipients);
+    SearchResult {
+        doc_kind,
+        id: detail.id,
+        project_id: Some(detail.project_id),
+        title: detail.subject,
+        body: detail.body_md,
+        importance: Some(detail.importance),
+        ack_required: Some(detail.ack_required != 0),
+        created_ts: Some(detail.created_ts),
+        thread_id: detail.thread_id,
+        topic: detail.topic,
+        // The sender's row can be gone; its id then leads nowhere.
+        from_agent_id: (detail.from != UNKNOWN_SENDER_DISPLAY).then_some(detail.sender_id),
+        from_agent: Some(detail.from),
+        score: Some(0.0),
+        to: Some(recipients.to),
+        cc: Some(recipients.cc),
+        bcc: Some(recipients.bcc),
+        ..SearchResult::default()
+    }
 }
 
 async fn query_search_plan(
     cx: &Cx,
     pool: &DbPool,
     plan: &SearchPlan,
-    doc_kind: DocKind,
+    query: &SearchQuery,
 ) -> Outcome<Vec<SearchResult>, DbError> {
     if plan.method == PlanMethod::Empty && plan.sql.is_empty() {
         return Outcome::Ok(Vec::new());
     }
+    if let Some(keys) = &plan.message_keys {
+        return read_message_page(cx, pool, query, keys).await;
+    }
+    query_planned_rows(cx, pool, plan, query.doc_kind).await
+}
+
+/// The page as `SearchPlan::sql` defines it.
+async fn query_planned_rows(
+    cx: &Cx,
+    pool: &DbPool,
+    plan: &SearchPlan,
+    doc_kind: DocKind,
+) -> Outcome<Vec<SearchResult>, DbError> {
     let conn = match pool.acquire(cx).await {
         Outcome::Ok(conn) => conn,
         Outcome::Err(err) => return Outcome::Err(DbError::Sqlite(err.to_string())),
@@ -6534,13 +6671,7 @@ async fn execute_sql_plan_search(
     let budgeted_query = product_sql_budgeted_query(query, product_sql_budget);
     let query = &budgeted_query;
     let plan = plan_search(query);
-    let raw_results = match query_search_plan(cx, pool, &plan, query.doc_kind).await {
-        Outcome::Ok(results) => results,
-        Outcome::Err(err) => return Outcome::Err(err),
-        Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
-        Outcome::Panicked(payload) => return Outcome::Panicked(payload),
-    };
-    let raw_results = match hydrate_plan_recipients(cx, pool, query, raw_results).await {
+    let raw_results = match query_search_plan(cx, pool, &plan, query).await {
         Outcome::Ok(results) => results,
         Outcome::Err(err) => return Outcome::Err(err),
         Outcome::Cancelled(reason) => return Outcome::Cancelled(reason),
@@ -10714,6 +10845,160 @@ mod tests {
                 response.results[0].from_agent.as_deref(),
                 Some("RedPeak")
             );
+        });
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn a_message_page_read_in_steps_is_the_page_its_statement_defines() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let pool = DbPool::new(&crate::DbPoolConfig {
+            database_url: format!(
+                "sqlite:///{}",
+                root.path().join("search-steps.db").display()
+            ),
+            storage_root: Some(root.path().to_path_buf()),
+            ..crate::DbPoolConfig::default()
+        })
+        .expect("pool");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        runtime.block_on(async {
+            let cx = Cx::for_testing();
+            {
+                let conn = match pool.acquire(&cx).await {
+                    Outcome::Ok(conn) => conn,
+                    _ => panic!("acquire failed"),
+                };
+                conn.execute_raw(
+                    "INSERT INTO projects (id, slug, human_key, created_at) VALUES \
+                     (1, 'one', '/one', 1), (2, 'two', '/two', 1), (3, 'three', '/three', 1); \
+                     INSERT INTO products (id, product_uid, name, created_at) VALUES \
+                     (1, 'p1', 'p1', 1), (2, 'p2', 'p2', 1); \
+                     INSERT INTO product_project_links (product_id, project_id, created_at) \
+                     VALUES (1, 1, 1), (1, 3, 1);",
+                )
+                .expect("seed projects");
+                // 5 exists in no row: the sender of some messages is gone.
+                for (id, project, name) in [
+                    (1, 1, "BlueLake"),
+                    (2, 1, "RedPeak"),
+                    (3, 2, "bluelake"),
+                    (4, 3, "GreenHill"),
+                ] {
+                    conn.execute_raw(&format!(
+                        "INSERT INTO agents (id, project_id, name, program, model, inception_ts, \
+                         last_active_ts) VALUES ({id}, {project}, '{name}', 't', 't', 1, 1)"
+                    ))
+                    .expect("seed agent");
+                }
+                for id in 1_i64..=60 {
+                    let project = 1 + id % 3;
+                    let sender = 1 + id % 5;
+                    let word = ["rollback", "deploy", "Rollback plan"][usize::try_from(id % 3).unwrap()];
+                    let importance = ["normal", "high", "urgent", "low"][usize::try_from(id % 4).unwrap()];
+                    let thread = if id % 7 == 0 { "NULL" } else { "'12'" };
+                    let to = if id % 4 == 0 { "BLUELAKE" } else { "RedPeak" };
+                    // Every third time stamp is shared by several messages.
+                    let created = 1_790_000_000_000_000 + (id * 37 % 11) * 1_000_000;
+                    conn.execute_raw(&format!(
+                        "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, \
+                         body_md, importance, ack_required, created_ts, recipients_json, attachments) \
+                         VALUES ({id}, {project}, {sender}, {thread}, '{word} {id}', 'note {id}', \
+                         '{importance}', {}, {created}, '{{\"to\":[\"{to}\"],\"cc\":[],\"bcc\":[]}}', '[]')",
+                        id % 2
+                    ))
+                    .expect("seed message");
+                }
+            }
+
+            let plain = || SearchQuery {
+                limit: Some(7),
+                ..SearchQuery::default()
+            };
+            let narrowed = [
+                plain(),
+                SearchQuery { project_id: Some(1), ..plain() },
+                SearchQuery { project_id: Some(9), ..plain() },
+                SearchQuery { product_id: Some(1), ..plain() },
+                SearchQuery { product_id: Some(2), ..plain() },
+                SearchQuery { product_id: Some(1), project_id: Some(2), ..plain() },
+                SearchQuery {
+                    scope: ScopePolicy::ProjectSet { allowed_project_ids: vec![2, 3] },
+                    ..plain()
+                },
+                SearchQuery {
+                    scope: ScopePolicy::ProjectSet { allowed_project_ids: Vec::new() },
+                    ..plain()
+                },
+                SearchQuery { importance: vec![Importance::High], ..plain() },
+                SearchQuery { ack_required: Some(true), ..plain() },
+                SearchQuery { thread_id: Some("12".to_string()), ..plain() },
+                SearchQuery {
+                    time_range: crate::search_planner::TimeRange {
+                        min_ts: Some(1_790_000_002_000_000),
+                        max_ts: Some(1_790_000_008_000_000),
+                    },
+                    ..plain()
+                },
+            ];
+            let (mut pages, mut full) = (0, 0);
+            for query in narrowed {
+                for text in ["", "rollback", "rollback -plan", "nowhere"] {
+                    for agent in [None, Some("BlueLake"), Some("NoSuchAgent")] {
+                        for direction in [None, Some(Direction::Inbox), Some(Direction::Outbox)] {
+                            for ranking in
+                                [RankingMode::Relevance, RankingMode::Recency, RankingMode::Oldest]
+                            {
+                                let mut query = SearchQuery {
+                                    text: text.to_string(),
+                                    agent_name: agent.map(str::to_string),
+                                    direction,
+                                    ranking,
+                                    ..query.clone()
+                                };
+                                // Follow the pages to the end.
+                                for turn in 0..12 {
+                                    let steps = plan_search(&query);
+                                    let Outcome::Ok(wanted) =
+                                        query_planned_rows(&cx, &pool, &steps, query.doc_kind).await
+                                    else {
+                                        panic!("statement failed: {query:?}");
+                                    };
+                                    let Outcome::Ok(read) =
+                                        query_search_plan(&cx, &pool, &steps, &query).await
+                                    else {
+                                        panic!("steps failed: {query:?}");
+                                    };
+                                    let bare: Vec<SearchResult> = read
+                                        .iter()
+                                        .cloned()
+                                        .map(|mut row| {
+                                            assert!(row.to.take().is_some(), "{query:?}");
+                                            (row.cc, row.bcc) = (None, None);
+                                            row
+                                        })
+                                        .collect();
+                                    assert_eq!(
+                                        serde_json::to_value(&bare).unwrap(),
+                                        serde_json::to_value(&wanted).unwrap(),
+                                        "page {turn} of {query:?}"
+                                    );
+                                    pages += 1;
+                                    query.cursor = compute_next_cursor(&read, 7, ranking);
+                                    if query.cursor.is_none() {
+                                        break;
+                                    }
+                                    full += 1;
+                                }
+                                assert!(query.cursor.is_none(), "no end: {query:?}");
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(pages > 1_296 && full > 300, "{pages} pages, {full} full");
         });
     }
 

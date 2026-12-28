@@ -3203,7 +3203,8 @@ test "$(tail -n 1 build_modes)" = 0
             &root,
             RunConfig {
                 project_root: root.clone(),
-                timeout: Some(Duration::from_millis(100)),
+                // The script needs its trap and its child in place before the signal comes.
+                timeout: Some(Duration::from_secs(1)),
                 ..Default::default()
             },
         )

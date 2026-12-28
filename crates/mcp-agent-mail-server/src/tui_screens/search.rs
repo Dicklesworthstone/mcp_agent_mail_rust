@@ -41,6 +41,7 @@ use mcp_agent_mail_db::sqlmodel::Value;
 use mcp_agent_mail_db::timestamps::{micros_to_iso, now_micros};
 use mcp_agent_mail_db::{DbConn, QueryAssistance, parse_query_assistance};
 
+use super::messages::{json_tree_line, push_wrapped, scroll_to_show};
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
 use crate::tui_layout::{DockLayout, DockPosition};
 use crate::tui_markdown;
@@ -1452,6 +1453,7 @@ pub struct SearchCockpitScreen {
     cursor: usize,
     detail_scroll: Cell<usize>,
     last_detail_max_scroll: Cell<usize>,
+    wrapped_detail: RefCell<Option<WrappedDetail>>,
     detail_view_mode: Cell<DetailViewMode>,
     total_sql_rows: usize,
 
@@ -1580,6 +1582,7 @@ impl SearchCockpitScreen {
             cursor: 0,
             detail_scroll: Cell::new(0),
             last_detail_max_scroll: Cell::new(0),
+            wrapped_detail: RefCell::new(None),
             detail_view_mode: Cell::new(DetailViewMode::Markdown),
             total_sql_rows: 0,
             focus: Focus::ResultList,
@@ -1665,32 +1668,6 @@ impl SearchCockpitScreen {
         }
     }
 
-    fn sync_json_tree_scroll(&self, row_count: usize) {
-        let area = self.last_detail_area.get();
-        let visible_rows = usize::from(area.height.saturating_sub(4)).max(1);
-        if row_count <= visible_rows {
-            self.detail_scroll.set(0);
-            return;
-        }
-        let cursor = self.json_tree_state.borrow().cursor();
-        if cursor < self.detail_scroll.get() {
-            self.detail_scroll.set(cursor);
-        } else if cursor >= self.detail_scroll.get().saturating_add(visible_rows) {
-            self.detail_scroll.set(
-                cursor
-                    .saturating_add(1)
-                    .saturating_sub(visible_rows)
-                    .min(row_count.saturating_sub(visible_rows)),
-            );
-        } else {
-            self.detail_scroll.set(
-                self.detail_scroll
-                    .get()
-                    .min(row_count.saturating_sub(visible_rows)),
-            );
-        }
-    }
-
     fn handle_json_tree_navigation(&self, key: &ftui::KeyEvent) -> bool {
         if self.detail_view_mode.get() != DetailViewMode::JsonTree {
             return false;
@@ -1759,7 +1736,6 @@ impl SearchCockpitScreen {
 
         if handled && self.detail_view_mode.get() == DetailViewMode::JsonTree {
             self.json_tree_state.borrow_mut().clamp_cursor();
-            self.sync_json_tree_scroll(self.json_tree_state.borrow().rows().len());
         }
         handled
     }
@@ -2969,83 +2945,6 @@ impl SearchCockpitScreen {
         area.width > 0 && area.height > 0
     }
 
-    #[allow(dead_code)]
-    fn detail_content_wrap_width(area: Rect) -> usize {
-        if area.width == 0 {
-            return 80;
-        }
-        let inner_width = area.width.saturating_sub(2);
-        let width_with_scrollbar = if inner_width > 6 {
-            inner_width.saturating_sub(1)
-        } else {
-            inner_width
-        };
-        let content_width = if width_with_scrollbar > 2 {
-            width_with_scrollbar.saturating_sub(2)
-        } else {
-            width_with_scrollbar
-        };
-        usize::from(content_width.max(1))
-    }
-
-    #[allow(dead_code)]
-    fn detail_visible_rows(area: Rect) -> usize {
-        if area.height == 0 {
-            return 8;
-        }
-        let inner_height = area.height.saturating_sub(2);
-        let content_height = inner_height.saturating_sub(1); // action bar
-        let paragraph_height = if content_height > 1 {
-            content_height.saturating_sub(1) // top padding before paragraph
-        } else {
-            content_height
-        };
-        usize::from(paragraph_height.max(1))
-    }
-
-    #[allow(dead_code)]
-    fn detail_max_scroll(&self) -> usize {
-        let Some(entry) = self.results.get(self.cursor) else {
-            return 0;
-        };
-        let area = self.last_detail_area.get();
-        let visible = Self::detail_visible_rows(area);
-        let width = Self::detail_content_wrap_width(area);
-        let total = if self.detail_view_mode.get() == DetailViewMode::JsonTree {
-            let tree_snapshot = entry.full_body.as_deref().and_then(|body| {
-                let mut tree = self.json_tree_state.borrow_mut();
-                if tree.sync_body(body) {
-                    tree.clamp_cursor();
-                    Some((tree.rows(), tree.cursor()))
-                } else {
-                    None
-                }
-            });
-
-            if let Some((rows, cursor)) = tree_snapshot {
-                let tp = crate::tui_theme::TuiThemePalette::current();
-                let detail_text = compose_detail_text(
-                    entry,
-                    &self.highlight_terms,
-                    self.last_diagnostics.as_ref(),
-                    None,
-                    &tp,
-                    DetailViewMode::JsonTree,
-                    Some(rows.as_slice()),
-                    cursor,
-                );
-                estimate_wrapped_text_lines(&detail_text, width)
-            } else {
-                let detail_text = self.cached_rendered_detail(entry);
-                estimate_wrapped_text_lines(detail_text.as_ref(), width)
-            }
-        } else {
-            let detail_text = self.cached_rendered_detail(entry);
-            estimate_wrapped_text_lines(detail_text.as_ref(), width)
-        };
-        total.saturating_sub(visible)
-    }
-
     fn scroll_detail_by(&self, delta: isize) {
         let max = self.last_detail_max_scroll.get();
         if delta.is_negative() {
@@ -4173,7 +4072,6 @@ impl MailScreen for SearchCockpitScreen {
                         if self.json_tree_state.borrow_mut().sync_body(body) {
                             self.json_tree_state.borrow_mut().clamp_cursor();
                             let rows = self.json_tree_state.borrow().rows();
-                            self.sync_json_tree_scroll(rows.len());
                             json_rows = Some(rows);
                         } else {
                             self.detail_view_mode.set(DetailViewMode::Markdown);
@@ -4191,21 +4089,22 @@ impl MailScreen for SearchCockpitScreen {
             // The composed detail owns its body render. Asking for Markdown
             // separately would parse an oversized, deliberately uncached body
             // twice per frame, and would warm it even on a detail-cache hit.
-            let rendered_detail_override =
-                if self.detail_view_mode.get() == DetailViewMode::JsonTree {
-                    None
-                } else {
-                    selected_entry.map(|entry| self.cached_rendered_detail(entry))
-                };
+            let rendered_detail = if self.detail_view_mode.get() == DetailViewMode::JsonTree {
+                None
+            } else {
+                selected_entry.map(|entry| self.cached_rendered_detail(entry))
+            };
             render_detail(
                 frame,
                 detail_area,
                 selected_entry,
-                self.detail_scroll.get(),
+                &self.detail_scroll,
                 &self.highlight_terms,
                 self.last_diagnostics.as_ref(),
                 None,
-                rendered_detail_override.as_deref(),
+                rendered_detail
+                    .as_ref()
+                    .map(|text| (text, &self.wrapped_detail)),
                 matches!(self.focus, Focus::ResultList),
                 self.detail_view_mode.get(),
                 json_rows.as_deref(),
@@ -6111,26 +6010,9 @@ fn compose_detail_text(
     lines.push(Line::raw(String::new()));
     if detail_view_mode == DetailViewMode::JsonTree {
         lines.push(Line::styled("JSON Tree".to_string(), label_style.bold()));
-        let marker_style = Style::default().fg(tp.text_disabled);
-        let selected_style = Style::default().fg(tp.selection_indicator).bold();
         if let Some(rows) = json_rows {
             for (idx, row) in rows.iter().enumerate() {
-                let selected = idx == json_cursor;
-                let mut spans: Vec<Span<'static>> = Vec::new();
-                spans.push(Span::styled(
-                    if selected {
-                        "▸ ".to_string()
-                    } else {
-                        "  ".to_string()
-                    },
-                    if selected {
-                        selected_style
-                    } else {
-                        marker_style
-                    },
-                ));
-                spans.extend(row.line.spans().iter().cloned());
-                lines.push(Line::from_spans(spans));
+                lines.push(json_tree_line(row, idx == json_cursor));
             }
         } else {
             lines.push(Line::styled(
@@ -6156,20 +6038,11 @@ fn compose_detail_text(
     Text::from_lines(lines)
 }
 
-fn estimate_wrapped_text_lines(text: &Text, width: usize) -> usize {
-    let wrap_width = width.max(1);
-    text.lines()
-        .iter()
-        .map(|line| {
-            let len = line.width();
-            if len == 0 {
-                1
-            } else {
-                len.div_ceil(wrap_width)
-            }
-        })
-        .sum::<usize>()
-        .max(1)
+/// The detail of one hit, wrapped for one width. Wrapping a large message costs far more than drawing the part in view.
+struct WrappedDetail {
+    text: Arc<Text<'static>>,
+    width: u16,
+    lines: Vec<Line<'static>>,
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -6177,11 +6050,11 @@ fn render_detail(
     frame: &mut Frame<'_>,
     area: Rect,
     entry: Option<&ResultEntry>,
-    scroll: usize,
+    scroll: &Cell<usize>,
     highlight_terms: &[QueryTerm],
     diagnostics: Option<&SearchDegradedDiagnostics>,
     rendered_body_override: Option<&Text<'static>>,
-    rendered_detail_override: Option<&Text<'static>>,
+    rendered_detail: Option<(&Arc<Text<'static>>, &RefCell<Option<WrappedDetail>>)>,
     focused: bool,
     detail_view_mode: DetailViewMode,
     json_rows: Option<&[crate::tui_markdown::JsonTreeRow]>,
@@ -6276,8 +6149,46 @@ fn render_detail(
         content_inner.width,
         action_bar_h,
     );
-    let detail_text = rendered_detail_override.cloned().unwrap_or_else(|| {
-        compose_detail_text(
+    if content_h == 0 {
+        render_action_bar(frame, action_area, entry);
+        return;
+    }
+
+    let wrap = |text: &Text<'static>| {
+        // The tree ends the text: counting back from there finds its selected row.
+        let selected_row = json_rows
+            .filter(|_| detail_view_mode == DetailViewMode::JsonTree)
+            .and_then(|rows| (text.lines().len() + json_cursor).checked_sub(rows.len()));
+        let mut lines = Vec::new();
+        let mut marked = None;
+        for (idx, line) in text.lines().iter().enumerate() {
+            if selected_row == Some(idx) {
+                marked = Some(lines.len());
+            }
+            push_wrapped(&mut lines, line, content_area.width);
+        }
+        (lines, marked)
+    };
+    let mut guard;
+    let composed;
+    let (lines, marked) = if let Some((text, wrapped)) = rendered_detail {
+        guard = wrapped.borrow_mut();
+        if guard
+            .as_ref()
+            .is_none_or(|old| !Arc::ptr_eq(&old.text, text) || old.width != content_area.width)
+        {
+            *guard = Some(WrappedDetail {
+                text: Arc::clone(text),
+                width: content_area.width,
+                lines: wrap(text).0,
+            });
+        }
+        let lines = guard
+            .as_ref()
+            .map_or(&[][..], |detail| detail.lines.as_slice());
+        (lines, None)
+    } else {
+        composed = wrap(&compose_detail_text(
             entry,
             highlight_terms,
             diagnostics,
@@ -6286,41 +6197,30 @@ fn render_detail(
             detail_view_mode,
             json_rows,
             json_cursor,
-        )
-    });
-
-    if content_h == 0 {
-        render_action_bar(frame, action_area, entry);
-        return;
-    }
-
-    let visible = usize::from(content_area.height.max(1));
-    let line_count = detail_text.lines().len().max(1);
-    let total_estimated = if line_count <= visible {
-        line_count
-    } else {
-        estimate_wrapped_text_lines(&detail_text, usize::from(content_area.width.max(1)))
+        ));
+        (composed.0.as_slice(), composed.1)
     };
-    let max_scroll = total_estimated.saturating_sub(visible);
+    let total = lines.len();
+    let visible = usize::from(content_area.height.max(1));
+    let max_scroll = total.saturating_sub(visible);
     max_scroll_cell.set(max_scroll);
-    let clamped_scroll = scroll.min(max_scroll);
-    let scroll_rows = u16::try_from(clamped_scroll).unwrap_or(u16::MAX);
+    let position = marked
+        .map_or_else(
+            || scroll.get(),
+            |line| scroll_to_show(scroll.get(), line, json_cursor == 0, visible),
+        )
+        .min(max_scroll);
+    scroll.set(position);
 
-    Paragraph::new(detail_text)
-        .style(crate::tui_theme::text_primary(&tp))
-        .wrap(ftui::text::WrapMode::Word)
-        .scroll((scroll_rows, 0))
-        .render(content_area, frame);
+    Paragraph::new(Text::from_lines(
+        lines.iter().skip(position).take(visible).cloned(),
+    ))
+    .style(crate::tui_theme::text_primary(&tp))
+    .wrap(ftui::text::WrapMode::None)
+    .render(content_area, frame);
 
     if let Some(bar_area) = scrollbar_area {
-        render_vertical_scrollbar(
-            frame,
-            bar_area,
-            clamped_scroll,
-            visible,
-            total_estimated,
-            focused,
-        );
+        render_vertical_scrollbar(frame, bar_area, position, visible, total, focused);
     }
 
     // Contextual action bar.
@@ -8334,7 +8234,7 @@ mod tests {
 
     fn assert_detail_renders_full_body_tail(
         entry: &ResultEntry,
-        rendered: &Text<'static>,
+        rendered: &Arc<Text<'static>>,
         tail: &str,
     ) {
         assert!(
@@ -8350,11 +8250,11 @@ mod tests {
             &mut frame,
             Rect::new(0, 0, 120, 32),
             Some(entry),
-            usize::MAX,
+            &Cell::new(usize::MAX),
             &[],
             None,
             None,
-            Some(rendered),
+            Some((rendered, &RefCell::new(None))),
             true,
             DetailViewMode::Markdown,
             None,
@@ -8844,7 +8744,7 @@ mod tests {
             &mut frame,
             Rect::new(0, 0, 80, 30),
             Some(&entry),
-            0,
+            &Cell::new(0),
             &[],
             None,
             None,
@@ -8881,7 +8781,7 @@ mod tests {
             &mut frame,
             Rect::new(0, 0, 80, 20),
             Some(&entry),
-            0,
+            &Cell::new(0),
             &[],
             None,
             None,
@@ -8907,7 +8807,7 @@ mod tests {
             &mut frame,
             Rect::new(0, 0, 60, 10),
             None,
-            0,
+            &Cell::new(0),
             &[],
             None,
             None,
@@ -8923,6 +8823,135 @@ mod tests {
             text.contains("Select a result"),
             "should show selection prompt, got:\n{text}"
         );
+    }
+
+    #[test]
+    fn a_wrapped_detail_is_kept_until_the_text_or_the_width_changes() {
+        let wrapped = RefCell::new(None);
+        let picture = |text: &Arc<Text<'static>>, width: u16, wrapped: &RefCell<_>| {
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = ftui::Frame::new(width, 20, &mut pool);
+            render_detail(
+                &mut frame,
+                Rect::new(0, 0, width, 20),
+                Some(&make_msg_entry()),
+                &Cell::new(0),
+                &[],
+                None,
+                None,
+                Some((text, wrapped)),
+                true,
+                DetailViewMode::Markdown,
+                None,
+                0,
+                &Cell::new(0),
+            );
+            buffer_to_text(&frame.buffer)
+        };
+        let kept = || {
+            let wrapped = wrapped.borrow();
+            wrapped
+                .as_ref()
+                .map(|detail: &WrappedDetail| detail.lines.as_ptr())
+        };
+        let first = Arc::new(Text::raw("first ".repeat(40)));
+        let second = Arc::new(Text::raw("second ".repeat(40)));
+        picture(&first, 60, &wrapped);
+        let before = kept();
+        picture(&first, 60, &wrapped);
+        assert_eq!(kept(), before, "the same text was wrapped again");
+        for (text, width) in [(&second, 60), (&second, 40), (&first, 40), (&first, 60)] {
+            assert_eq!(
+                picture(text, width, &wrapped),
+                picture(text, width, &RefCell::new(None)),
+                "{width} columns"
+            );
+        }
+    }
+
+    #[test]
+    fn every_line_and_every_json_row_of_a_result_can_be_seen() {
+        let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        let picture = |screen: &SearchCockpitScreen, width, height| -> Vec<String> {
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = ftui::Frame::new(width, height, &mut pool);
+            screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+            let detail = screen.last_detail_area.get();
+            buffer_to_text(&frame.buffer)
+                .lines()
+                .skip(usize::from(detail.y))
+                .take(usize::from(detail.height))
+                .map(|line| {
+                    let row: String = line
+                        .chars()
+                        .skip(usize::from(detail.x) + 1)
+                        .take(usize::from(detail.width).saturating_sub(3))
+                        .filter(|c| !c.is_whitespace())
+                        .collect();
+                    // The scroll bar ends every row.
+                    row.trim_end_matches(['│', '█']).to_string()
+                })
+                .collect()
+        };
+        for (width, height) in [(80, 22), (120, 38), (160, 48)] {
+            let mut screen = SearchCockpitScreen::new();
+            screen.search_dirty = false;
+            screen.focus = Focus::ResultList;
+            let mut entry = make_msg_entry();
+            entry.title = format!("{}TITLE-END", "a long title ".repeat(8));
+            entry.full_body = Some(format!(
+                "{}see /data/projects/{}PATH-END and\n\nLAST",
+                "word ".repeat(300),
+                "folder/".repeat(20)
+            ));
+            entry.rendered_body = None;
+            screen.results = vec![entry.clone()];
+            screen.rebuild_result_rows();
+            let mut seen = picture(&screen, width, height).concat();
+            for _ in 0..200 {
+                screen.scroll_detail_by(1);
+                seen.push_str(&picture(&screen, width, height).concat());
+            }
+            for expected in ["TITLE-END", "LAST"] {
+                assert!(seen.contains(expected), "{width}x{height}: {expected}");
+            }
+            assert_eq!(
+                screen.detail_scroll.get(),
+                screen.last_detail_max_scroll.get()
+            );
+            let end = picture(&screen, width, height).concat();
+            assert!(end.contains("PATH-END"), "{width}x{height}: {end}");
+
+            entry.id += 1;
+            entry.full_body = Some(format!(
+                "{{{}}}",
+                (0..40)
+                    .map(|n| format!("\"key{n:02}\":{n}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+            screen.results = vec![entry];
+            screen.rebuild_result_rows();
+            screen.toggle_detail_view_mode();
+            assert_eq!(screen.detail_view_mode.get(), DetailViewMode::JsonTree);
+            for key in std::iter::repeat_n('j', 42).chain(std::iter::repeat_n('k', 42)) {
+                let _ = screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char(key))), &state);
+                let rows = picture(&screen, width, height);
+                let tree = screen.json_tree_state.borrow();
+                let selected: String = tree.rows()[tree.cursor()]
+                    .line
+                    .to_plain_text()
+                    .split_whitespace()
+                    .collect();
+                // On a narrow panel the first row of the tree takes two lines.
+                let drawn = rows.concat();
+                let marked: Vec<_> = drawn.split('▸').skip(1).collect();
+                assert!(
+                    matches!(marked[..], [row] if row.starts_with(&selected)),
+                    "{width}x{height}, {selected}: {rows:#?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -9364,7 +9393,7 @@ mod tests {
             &mut frame,
             Rect::new(0, 0, 60, 25),
             Some(&entry),
-            0,
+            &Cell::new(0),
             &[],
             None,
             None,
@@ -9396,7 +9425,7 @@ mod tests {
             &mut frame,
             Rect::new(0, 0, 60, 25),
             Some(&entry),
-            0,
+            &Cell::new(0),
             &terms,
             None,
             None,

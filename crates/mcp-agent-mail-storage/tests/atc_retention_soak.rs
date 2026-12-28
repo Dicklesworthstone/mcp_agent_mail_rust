@@ -246,9 +246,11 @@ fn atc_retention_compaction_soak_preserves_rollups_and_open_rows() {
         "row-level compaction threshold must stay earlier than raw-row deletion"
     );
     let now = now_micros();
+    // Half a day off the age limit: a slow run must not carry a row over it between two passes.
     let start_day_micros = now
         .saturating_sub(max_age_micros)
-        .saturating_sub(5 * MICROS_PER_DAY);
+        .saturating_sub(5 * MICROS_PER_DAY)
+        .saturating_add(MICROS_PER_DAY / 2);
     let lookback_micros = now
         .saturating_sub(start_day_micros)
         .saturating_add(MICROS_PER_DAY);

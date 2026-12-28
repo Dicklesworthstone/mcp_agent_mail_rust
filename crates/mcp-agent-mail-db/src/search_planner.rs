@@ -893,6 +893,8 @@ fn default_scope_label() -> String {
 pub struct SearchPlan {
     pub sql: String,
     pub params: Vec<PlanParam>,
+    /// The steps that read the page of a message search in place of `sql`.
+    pub(crate) message_keys: Option<MessageKeys>,
     pub method: PlanMethod,
     pub normalized_query: Option<String>,
     pub facets_applied: Vec<String>,
@@ -901,6 +903,30 @@ pub struct SearchPlan {
     /// Label for the scope policy applied.
     pub scope_label: String,
 }
+
+/// How the page of a message search is read: first the keys of every match,
+/// then, sorted and cut to the page, the messages themselves by their ids.
+///
+/// `SearchPlan::sql` defines the same page in one statement. The engine sorts
+/// whole messages for it and joins the sender of each, about one second for a
+/// page out of 15,000 messages; their keys take 15 to 130 milliseconds.
+#[derive(Debug, Clone)]
+pub(crate) struct MessageKeys {
+    /// Yields id, creation time, sender and whether the message is addressed
+    /// to `sender` as well.
+    pub(crate) sql: String,
+    pub(crate) params: Vec<PlanParam>,
+    /// Keep only what an agent of this name sent or, where the statement says
+    /// so, received.
+    pub(crate) sender: Option<String>,
+    /// Run the statement for each project of this product, whose number is one
+    /// more parameter at its end: without it the engine would search the text
+    /// of every message in the mailbox.
+    pub(crate) product_id: Option<i64>,
+}
+
+/// Whether a message is addressed to an agent, given as a JSON string.
+const ADDRESSED_SQL: &str = "instr(lower(COALESCE(m.recipients_json, '')), lower(?)) > 0";
 
 /// Parameter value for a planned SQL query.
 #[derive(Debug, Clone)]
@@ -1224,6 +1250,7 @@ fn deny_empty_project_set(query: &SearchQuery, mut plan: SearchPlan) -> SearchPl
     {
         plan.sql = empty_plan_sql(query.doc_kind).to_string();
         plan.params.clear();
+        plan.message_keys = None;
     }
 
     plan
@@ -1333,6 +1360,9 @@ fn plan_message_search(
 
     let mut params: Vec<PlanParam> = Vec::new();
     let mut where_clauses: Vec<String> = Vec::new();
+    // Conditions on other tables. `MessageKeys` checks them outside its statement.
+    let mut joined_clauses: Vec<String> = Vec::new();
+    let mut joined_params: Vec<PlanParam> = Vec::new();
     // created_ts is NOT NULL in both the live and recovery schemas. Keep the
     // indexed column bare so a chronological page can stop at its LIMIT;
     // COALESCE forced a full project scan and sort even for a 20-row page.
@@ -1407,8 +1437,8 @@ fn plan_message_search(
     // narrows this set and must not replace the membership predicate.
     if let Some(prod_id) = query.product_id {
         from_clause.push_str(" JOIN product_project_links ppl ON ppl.project_id = m.project_id");
-        where_clauses.push("ppl.product_id = ?".to_string());
-        params.push(PlanParam::Int(prod_id));
+        joined_clauses.push("ppl.product_id = ?".to_string());
+        joined_params.push(PlanParam::Int(prod_id));
         facets_applied.push("product_id".to_string());
     }
 
@@ -1472,33 +1502,38 @@ fn plan_message_search(
     // envelope (`recipients_json`) remains durable even if `agents` rows are
     // missing, so planner filtering uses that payload instead of inner-joining
     // recipient identities.
-    if let (Some(dir), Some(agent)) = (query.direction, &query.agent_name) {
-        let recipient_json_match =
-            "instr(lower(COALESCE(m.recipients_json, '')), lower(?)) > 0".to_string();
-        let recipient_json_token =
-            serde_json::to_string(agent).unwrap_or_else(|_| format!("\"{agent}\""));
-        match dir {
-            Direction::Outbox => {
-                where_clauses.push("a.name = ? COLLATE NOCASE".to_string());
-                params.push(PlanParam::Text(agent.clone()));
+    let mut sender = None;
+    let mut addressed = "0";
+    let mut key_params = Vec::new();
+    if let Some(agent) = &query.agent_name {
+        let name = PlanParam::Text(agent.clone());
+        let token = PlanParam::Text(
+            serde_json::to_string(agent).unwrap_or_else(|_| format!("\"{agent}\"")),
+        );
+        match query.direction {
+            Some(Direction::Inbox) => {
+                where_clauses.push(ADDRESSED_SQL.to_string());
+                params.push(token);
             }
-            Direction::Inbox => {
-                where_clauses.push(recipient_json_match);
-                params.push(PlanParam::Text(recipient_json_token));
+            Some(Direction::Outbox) => {
+                joined_clauses.push("a.name = ? COLLATE NOCASE".to_string());
+                joined_params.push(name);
+                sender = Some(agent.clone());
+            }
+            None => {
+                joined_clauses.push(format!("(a.name = ? COLLATE NOCASE OR {ADDRESSED_SQL})"));
+                joined_params.extend([name, token.clone()]);
+                sender = Some(agent.clone());
+                addressed = ADDRESSED_SQL;
+                key_params.push(token);
             }
         }
-        facets_applied.push("direction".to_string());
-    } else if let Some(ref agent) = query.agent_name {
-        // Agent filter without direction: match sender OR recipient
-        where_clauses.push(
-            "(a.name = ? COLLATE NOCASE OR instr(lower(COALESCE(m.recipients_json, '')), lower(?)) > 0)"
-                .to_string(),
-        );
-        params.push(PlanParam::Text(agent.clone()));
-        params.push(PlanParam::Text(
-            serde_json::to_string(agent).unwrap_or_else(|_| format!("\"{agent}\"")),
-        ));
-        facets_applied.push("agent_name".to_string());
+        let facet = if query.direction.is_some() {
+            "direction"
+        } else {
+            "agent_name"
+        };
+        facets_applied.push(facet.to_string());
     }
 
     // ── Cursor-based pagination ────────────────────────────────────
@@ -1547,18 +1582,38 @@ fn plan_message_search(
     }
 
     // ── Assemble SQL ───────────────────────────────────────────────
-    let where_str = if where_clauses.is_empty() {
-        String::new()
-    } else {
-        format!(" WHERE {}", where_clauses.join(" AND "))
+    let where_sql = |clauses: &[String]| {
+        if clauses.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", clauses.join(" AND "))
+        }
     };
+    key_params.extend(params.iter().cloned());
+    let mut key_clauses = where_clauses.clone();
+    if query.product_id.is_some() {
+        key_clauses.push("m.project_id = ?".to_string());
+    }
+    let message_keys = Some(MessageKeys {
+        sql: format!(
+            "SELECT m.id, m.created_ts, m.sender_id, {addressed} FROM messages m{}",
+            where_sql(&key_clauses)
+        ),
+        params: key_params,
+        sender,
+        product_id: query.product_id,
+    });
 
+    where_clauses.extend(joined_clauses);
+    params.extend(joined_params);
+    let where_str = where_sql(&where_clauses);
     let sql = format!("SELECT {select_cols} FROM {from_clause}{where_str} {order_clause} LIMIT ?");
     params.push(PlanParam::Int(i64::try_from(limit).unwrap_or(50)));
 
     SearchPlan {
         sql,
         params,
+        message_keys,
         method,
         normalized_query: None,
         facets_applied,
@@ -1666,6 +1721,7 @@ fn plan_agent_search(query: &SearchQuery) -> SearchPlan {
     params.push(PlanParam::Int(i64::try_from(limit).unwrap_or(50)));
 
     SearchPlan {
+        message_keys: None,
         sql,
         params,
         method,
@@ -1738,6 +1794,7 @@ fn plan_project_search(query: &SearchQuery) -> SearchPlan {
     params.push(PlanParam::Int(i64::try_from(limit).unwrap_or(50)));
 
     SearchPlan {
+        message_keys: None,
         sql,
         params,
         method,
@@ -1782,6 +1839,7 @@ impl SearchPlan {
         Self {
             sql: String::new(),
             params: Vec::new(),
+            message_keys: None,
             method: PlanMethod::Empty,
             normalized_query: None,
             facets_applied: Vec::new(),

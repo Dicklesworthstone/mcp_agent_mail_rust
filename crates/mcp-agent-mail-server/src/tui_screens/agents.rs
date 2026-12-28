@@ -2728,14 +2728,15 @@ mod tests {
         let mut screen = AgentsScreen::new();
         assert!(!screen.db_context_unavailable, "starts false");
 
-        // Tick at 0 — within grace period
+        // Tick at 0: nothing is read yet, and "0 agents" would be wrong
         screen.tick(0, &state);
-        assert!(
-            !screen.db_context_unavailable,
-            "should not show banner during startup grace"
+        assert!(screen.db_context_unavailable);
+        assert_eq!(
+            screen.db_context_banner,
+            crate::tui_screens::POLLER_DB_WAITING_BANNER
         );
 
-        // Tick past grace period (>= 30) without poller data
+        // Later without poller data as well
         screen.tick(30, &state);
         assert!(
             screen.db_context_unavailable,

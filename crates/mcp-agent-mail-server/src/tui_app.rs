@@ -1675,6 +1675,16 @@ pub struct MailAppModel {
     action_rx: std::sync::mpsc::Receiver<(String, String)>,
 }
 
+/// What went wrong, without the number of the error class in front
+/// ("[-32000] ..."), which means nothing to the person at the terminal.
+fn reason_for_operator(error: &str) -> &str {
+    error
+        .strip_prefix("[-")
+        .and_then(|rest| rest.split_once("] "))
+        .filter(|(code, _)| !code.is_empty() && code.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(error, |(_, reason)| reason)
+}
+
 impl MailAppModel {
     /// Create a new application model without persistence.
     #[must_use]
@@ -2137,7 +2147,7 @@ impl MailAppModel {
         if let Some(msg) = self.coach_hints.on_screen_visit(screen) {
             let tp = crate::tui_theme::TuiThemePalette::current();
             self.notifications.notify(
-                Toast::new(msg)
+                self.notice(msg)
                     .icon(ToastIcon::Info)
                     .style(Style::default().fg(tp.panel_border))
                     .duration(Duration::from_secs(8)),
@@ -2157,8 +2167,7 @@ impl MailAppModel {
             self.tick_screen_now(target.target_screen(), 0);
             if !self.screen_manager.apply_deep_link(target) {
                 self.notifications.notify(
-                    // A narrow notice cuts the end of a long name.
-                    Toast::new(format!("Not found: {}", target.label()))
+                    self.notice(format!("Not found: {}", target.label()))
                         .icon(ToastIcon::Warning)
                         .duration(Duration::from_secs(8)),
                 );
@@ -2265,6 +2274,14 @@ impl MailAppModel {
         }
     }
 
+    /// A notice that may use the whole width. By default the widget cuts what
+    /// goes beyond 44 columns, and there stand the reason of a failure and the
+    /// name of an exported file.
+    fn notice(&self, text: impl Into<String>) -> Toast {
+        let width = self.last_content_area.borrow().width.saturating_sub(2);
+        Toast::new(text).max_width(width.max(50))
+    }
+
     fn notify_compose_result(&mut self, success: bool, context: &str) {
         let (message, icon, duration) = if success {
             let msg = if context.is_empty() {
@@ -2277,12 +2294,12 @@ impl MailAppModel {
             let msg = if context.is_empty() {
                 "Message send failed".to_string()
             } else {
-                format!("Message send failed: {context}")
+                format!("Message send failed: {}", reason_for_operator(context))
             };
             (msg, ToastIcon::Error, Duration::from_secs(5))
         };
         self.notifications
-            .notify(Toast::new(message).icon(icon).duration(duration));
+            .notify(self.notice(message).icon(icon).duration(duration));
     }
 
     fn notify_reservation_create_result(&mut self, status: &str, context: &str) {
@@ -2306,10 +2323,10 @@ impl MailAppModel {
         let message = if context.is_empty() {
             prefix.to_string()
         } else {
-            format!("{prefix}: {context}")
+            format!("{prefix}: {}", reason_for_operator(context))
         };
         self.notifications
-            .notify(Toast::new(message).icon(icon).duration(duration));
+            .notify(self.notice(message).icon(icon).duration(duration));
     }
 
     fn execute_rethread_message(
@@ -2547,14 +2564,14 @@ impl MailAppModel {
         match self.export_snapshot_to_dir(format, &export_dir) {
             Ok(path) => {
                 self.notifications.notify(
-                    Toast::new(format!("Exported to {}", path.display()))
+                    self.notice(format!("Exported to {}", path.display()))
                         .icon(ToastIcon::Info)
                         .duration(Duration::from_secs(4)),
                 );
             }
             Err(error) => {
                 self.notifications.notify(
-                    Toast::new(format!("Export failed: {error}"))
+                    self.notice(format!("Export failed: {error}"))
                         .icon(ToastIcon::Error)
                         .duration(Duration::from_secs(4)),
                 );
@@ -2750,10 +2767,11 @@ impl MailAppModel {
                 );
             }
             ActionOutcome::Failure { operation, error } => {
+                let reason = reason_for_operator(error);
                 self.notifications.notify(
-                    Toast::new(format!("{operation} failed: {error}"))
+                    self.notice(format!("{operation} failed: {reason}"))
                         .icon(ToastIcon::Error)
-                        .duration(Duration::from_secs(5)),
+                        .duration(Duration::from_secs(10)),
                 );
             }
             ActionOutcome::InFlight { .. } => {}
@@ -15890,6 +15908,44 @@ first body
     }
 
     #[test]
+    fn a_failed_action_shows_its_whole_reason() {
+        let reason = "Resource is temporarily busy. Wait a moment and try again.";
+        for error in [reason.to_string(), format!("[-32000] {reason}")] {
+            let mut model = test_model();
+            let mut pool = ftui::GraphemePool::new();
+            model.view(&mut Frame::new(100, 30, &mut pool));
+            model.record_action_outcome(ActionOutcome::Failure {
+                operation: "block_contact".into(),
+                error,
+            });
+            for _ in 0..=TOAST_ENTRANCE_TICKS {
+                model.notifications.tick(FAST_TICK_INTERVAL);
+                model.tick_toast_animation_state();
+            }
+            let mut frame = Frame::new(100, 30, &mut pool);
+            model.view(&mut frame);
+            let text = ftui_harness::buffer_to_text(&frame.buffer);
+            assert!(
+                text.contains(&format!("block_contact failed: {reason}")),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_reason_loses_only_the_number_of_its_class() {
+        for (error, shown) in [
+            ("[-32000] busy", "busy"),
+            ("[-32602] [x] y", "[x] y"),
+            ("[-] odd", "[-] odd"),
+            ("[draft] kept", "[draft] kept"),
+            ("plain", "plain"),
+        ] {
+            assert_eq!(reason_for_operator(error), shown);
+        }
+    }
+
+    #[test]
     fn action_outcome_failure_shows_error_toast() {
         let mut model = test_model();
         model.record_action_outcome(ActionOutcome::Failure {
@@ -16401,8 +16457,23 @@ first body
 
     #[test]
     fn agents_screen_header_labels_render_without_focus_outline_corruption() {
+        use crate::tui_events::{AgentSummary, DbStatSnapshot};
+
         let mut model = test_model();
         model.update(MailMsg::SwitchScreen(MailScreenId::Agents));
+        model.state.mark_db_context_available();
+        model.state.update_db_stats(DbStatSnapshot {
+            agents: 1,
+            agents_list: vec![AgentSummary {
+                name: "BlueLake".to_string(),
+                program: "codex-cli".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        for _ in 0..10 {
+            model.update(MailMsg::Terminal(Event::Tick));
+        }
         model.screen_transition = None;
 
         let mut pool = ftui::GraphemePool::new();
