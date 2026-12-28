@@ -1345,6 +1345,142 @@ fn existing_mailbox_reads_remain_bounded_with_larger_unread_bodies() {
     );
 }
 
+/// Count the distinct thread ids this process shows while `work` runs. A thread
+/// that comes and goes between two looks is missed: the count is a lower bound.
+#[cfg(target_os = "linux")]
+fn thread_ids_seen_during<T>(work: impl FnOnce() -> T) -> (T, usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let done = AtomicBool::new(false);
+    let (result, seen) = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| {
+            let mut seen = std::collections::HashSet::new();
+            while !done.load(Ordering::Acquire) {
+                for task in std::fs::read_dir("/proc/self/task").unwrap().flatten() {
+                    seen.insert(task.file_name());
+                }
+            }
+            seen.len()
+        });
+        // The watcher must also stop when the work panics.
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work));
+        done.store(true, Ordering::Release);
+        (result, watcher.join().unwrap())
+    });
+    match result {
+        Ok(result) => (result, seen),
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// GH#435 / br-eru3j: the integrity checks of one pool start made about 17,000
+/// threads on a mailbox of 41,482 pages and took 8 seconds: the engine started
+/// one for each page read (bd-foreign-executor-thread-per-io-xcdrs, fixed in
+/// 0.4.6). An engine update must not bring that back.
+#[cfg(target_os = "linux")]
+#[test]
+fn opening_a_large_mailbox_does_not_start_a_thread_storm() {
+    const CHILD_ENV: &str = "AM_GH435_THREAD_FIXTURE";
+    const CHILD_TEST: &str =
+        "startup_page_leak::opening_a_large_mailbox_does_not_start_a_thread_storm";
+    const SUMMARY: &str = "gh435-thread-ids:";
+    const MESSAGE_COUNT: i64 = 4096;
+    // The engine still gives each transfer above 64 KiB a thread. Upgrading the
+    // schema rewrites the mailbox, and the next openings write some of it again,
+    // so they show a few hundred. An opening with nothing left to write shows ten.
+    const MOST_WHILE_WRITING: usize = 400;
+    const MOST_WHEN_SETTLED: usize = 64;
+    const MOST_OPENINGS: usize = 6;
+
+    if let Some(path) = std::env::var_os(CHILD_ENV) {
+        let path = PathBuf::from(path);
+        // The counter has to notice a storm before its silence means anything.
+        let ((), planted) = thread_ids_seen_during(|| {
+            for _ in 0..1000 {
+                std::thread::spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                })
+                .join()
+                .unwrap();
+            }
+        });
+        let begin = std::time::Instant::now();
+        let (messages, opening) = thread_ids_seen_during(|| {
+            let pool = create_pool(&pool_config(&path, &path.with_file_name("storage")))
+                .expect("create the pool of the large mailbox");
+            let cx = Cx::for_testing();
+            let conn = common::spin_poll(pool.acquire(&cx))
+                .into_result()
+                .expect("acquire the first connection");
+            let rows = conn
+                .query_sync("SELECT COUNT(*) FROM messages", &[])
+                .expect("count the messages");
+            rows[0].get_as::<i64>(0).unwrap()
+        });
+        eprintln!(
+            "GH435 opened and closed the pool in {} ms",
+            begin.elapsed().as_millis()
+        );
+        assert_eq!(messages, MESSAGE_COUNT);
+        eprintln!("{SUMMARY}{planted}:{opening}");
+        return;
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("am-gh435-threads-")
+        .tempdir()
+        .expect("private fixture directory");
+    let path = std::fs::canonicalize(dir.path())
+        .unwrap()
+        .join("large.sqlite3");
+    seed_legacy_memory_mailbox_with_body_scale(&path, MESSAGE_COUNT, 9);
+    let seeded = CanonicalDbConn::open_file(path.to_str().unwrap()).unwrap();
+    let pages = pragma_i64(&seeded, "PRAGMA page_count").unwrap();
+    drop(seeded);
+    assert!(
+        pages >= 40_000,
+        "the fixture must be as large as reported: {pages}"
+    );
+
+    let mut counts = Vec::new();
+    while counts.last().is_none_or(|last| *last > MOST_WHEN_SETTLED) {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([CHILD_TEST, "--exact", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, &path)
+            .output()
+            .expect("open the mailbox in a process of its own");
+        std::io::stdout().write_all(&output.stdout).unwrap();
+        std::io::stderr().write_all(&output.stderr).unwrap();
+        assert!(
+            output.status.success(),
+            "thread child failed: {}",
+            output.status
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let (planted, opening) = stderr
+            .lines()
+            .find_map(|line| {
+                let (planted, opening) = line.strip_prefix(SUMMARY)?.split_once(':')?;
+                let count = |text: &str| text.parse::<usize>().ok();
+                Some((count(planted)?, count(opening)?))
+            })
+            .expect("the child must report both counts; a zero-test filter is not success");
+        assert!(
+            planted > MOST_WHILE_WRITING,
+            "the counter saw only {planted} of 1,000 planted threads"
+        );
+        counts.push(opening);
+        assert!(
+            opening <= MOST_WHILE_WRITING,
+            "opening a mailbox of {pages} pages showed too many threads: {counts:?}"
+        );
+        assert!(
+            counts.len() <= MOST_OPENINGS,
+            "the openings never settled: {counts:?}"
+        );
+    }
+}
+
 /// Read the real fixture row for each native snapshot and writer observation.
 fn read_snapshot_message(conn: &DbConn) -> (String, String) {
     use mcp_agent_mail_db::sqlmodel::Value;
