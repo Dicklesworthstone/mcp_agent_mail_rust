@@ -548,6 +548,9 @@ impl ActionMenuManager {
 // ──────────────────────────────────────────────────────────────────────
 
 /// Build actions for the Messages screen.
+///
+/// Agents and threads of these menus are plain names or carry their project,
+/// as `scoped_name` writes them.
 #[must_use]
 pub fn messages_actions(
     message_id: i64,
@@ -576,7 +579,7 @@ pub fn messages_actions(
         actions.push(
             ActionEntry::new(
                 "Jump to thread",
-                ActionKind::DeepLink(DeepLinkTarget::ThreadById(tid.to_string())),
+                ActionKind::DeepLink(DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, tid)),
             )
             .with_keybinding("t")
             .with_description("View thread conversation"),
@@ -586,7 +589,7 @@ pub fn messages_actions(
     actions.push(
         ActionEntry::new(
             "Jump to sender",
-            ActionKind::DeepLink(DeepLinkTarget::AgentByName(sender.to_string())),
+            ActionKind::DeepLink(DeepLinkTarget::scoped(DeepLinkTarget::AgentByName, sender)),
         )
         .with_keybinding("s")
         .with_description("View sender profile"),
@@ -732,7 +735,10 @@ pub fn reservations_actions(
                 "Release",
                 ActionKind::ConfirmThenExecute {
                     title: "Release Reservation".into(),
-                    message: format!("Release the reservation of {agent_name} on {path_pattern}?"),
+                    message: format!(
+                        "Release the reservation of {} on {path_pattern}?",
+                        crate::tui_screens::split_scoped_name(agent_name).0
+                    ),
                     operation: format!("release:{id}"),
                 },
             )
@@ -777,7 +783,10 @@ pub fn reservations_actions(
         force_release_action,
         ActionEntry::new(
             "View holder",
-            ActionKind::DeepLink(DeepLinkTarget::AgentByName(agent_name.to_string())),
+            ActionKind::DeepLink(DeepLinkTarget::scoped(
+                DeepLinkTarget::AgentByName,
+                agent_name,
+            )),
         )
         .with_keybinding("h")
         .with_description("View holding agent"),
@@ -796,13 +805,19 @@ pub fn agents_actions(agent_name: &str) -> Vec<ActionEntry> {
         .with_description("Show agent details"),
         ActionEntry::new(
             "View inbox",
-            ActionKind::DeepLink(DeepLinkTarget::ExplorerForAgent(agent_name.to_string())),
+            ActionKind::DeepLink(DeepLinkTarget::scoped(
+                DeepLinkTarget::ExplorerForAgent,
+                agent_name,
+            )),
         )
         .with_keybinding("i")
         .with_description("View agent's inbox"),
         ActionEntry::new(
             "View reservations",
-            ActionKind::DeepLink(DeepLinkTarget::ReservationByAgent(agent_name.to_string())),
+            ActionKind::DeepLink(DeepLinkTarget::scoped(
+                DeepLinkTarget::ReservationByAgent,
+                agent_name,
+            )),
         )
         .with_keybinding("r")
         .with_description("View agent's file locks"),
@@ -815,9 +830,11 @@ pub fn agents_actions(agent_name: &str) -> Vec<ActionEntry> {
     ]
 }
 
-/// Build actions for the Threads screen.
+/// Build actions for the Threads screen. The thread carries its project, as
+/// `scoped_name` writes it.
 #[must_use]
-pub fn threads_actions(thread_id: &str) -> Vec<ActionEntry> {
+pub fn threads_actions(thread: &str) -> Vec<ActionEntry> {
+    let (thread_id, _) = crate::tui_screens::split_scoped_name(thread);
     vec![
         ActionEntry::new(
             "Summarize",
@@ -827,7 +844,7 @@ pub fn threads_actions(thread_id: &str) -> Vec<ActionEntry> {
         .with_description("Key points and action items above the conversation"),
         ActionEntry::new(
             "Search in thread",
-            ActionKind::Execute(format!("search_in:{thread_id}")),
+            ActionKind::Execute(format!("search_in:{thread}")),
         )
         .with_keybinding("/")
         .with_description("Search within thread"),
@@ -891,11 +908,16 @@ pub fn contacts_actions(from_agent: &str, to_agent: &str, status: &str) -> Vec<A
     let mut actions = vec![
         ActionEntry::new(
             "View agent",
-            ActionKind::DeepLink(DeepLinkTarget::AgentByName(to_agent.to_string())),
+            ActionKind::DeepLink(DeepLinkTarget::scoped(
+                DeepLinkTarget::AgentByName,
+                to_agent,
+            )),
         )
         .with_keybinding("v")
         .with_description("View target agent profile"),
     ];
+
+    let (to_agent, _) = crate::tui_screens::split_scoped_name(to_agent);
 
     if status == "pending" {
         actions.push(

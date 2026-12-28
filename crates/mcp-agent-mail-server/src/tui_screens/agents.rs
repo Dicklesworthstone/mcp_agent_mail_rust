@@ -2,6 +2,7 @@
 //! summary band, status badges, sparkline, responsive columns, and footer.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use ftui::layout::{Breakpoint, Constraint, Flex, Rect, ResponsiveLayout};
 use ftui::widgets::StatefulWidget;
@@ -13,11 +14,11 @@ use ftui::widgets::table::{Row, Table, TableState};
 use ftui::{Event, Frame, KeyCode, KeyEventKind, PackedRgba, Style};
 use ftui_runtime::program::Cmd;
 use mcp_agent_mail_core::{AgentHealthGrade, AgentHealthScorecard};
-use mcp_agent_mail_db::DbConn;
 
 use crate::tui_action_menu::{ActionEntry, agents_actions};
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
 use crate::tui_events::MailEvent;
+use crate::tui_poller::AgentMessageCount;
 use crate::tui_screens::{DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg};
 use crate::tui_widgets::fancy::SummaryFooter;
 use crate::tui_widgets::{MetricTile, MetricTrend};
@@ -39,8 +40,6 @@ const IDLE_WINDOW_MICROS: i64 = 5 * 60 * 1_000_000;
 /// Max sparkline history samples.
 const SPARKLINE_CAP: usize = 30;
 const EVENT_INGEST_BATCH_LIMIT: usize = 1024;
-/// Mirror the poller-side cap when reconstructing richer rows from `SQLite`.
-const SQLITE_AGENT_RECOVERY_LIMIT: usize = 500;
 
 /// Agent names are unique only within a project, so screen-local caches must
 /// keep project-qualified identities to avoid cross-project collisions.
@@ -151,149 +150,6 @@ fn sanitize_diagnostic_value(value: &str) -> String {
         .join(" ")
 }
 
-fn recover_agent_rows_from_sqlite(
-    database_url: &str,
-    storage_root: &std::path::Path,
-) -> Option<Vec<AgentRow>> {
-    let db = match crate::open_observability_sync_db_connection(
-        database_url,
-        storage_root,
-        "agents screen recovery",
-    ) {
-        Ok(Some(db)) => db,
-        Ok(None) => return None,
-        Err(error) => {
-            tracing::warn!(error = %error, "agents screen recovery db open failed");
-            return None;
-        }
-    };
-    Some(fetch_agent_rows_from_sqlite(db.conn()))
-}
-
-fn fetch_agent_rows_from_sqlite(conn: &DbConn) -> Vec<AgentRow> {
-    let last_active_sort = crate::tui_poller::timestamp_sort_expr("a.last_active_ts");
-    let agent_columns = conn
-        .query_sync("PRAGMA table_info(agents)", &[])
-        .ok()
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|row| row.get_named::<String>("name").ok())
-                .collect::<HashSet<_>>()
-        })
-        .unwrap_or_default();
-    let has_deregistration_ledger = conn
-        .query_sync(
-            "SELECT 1 AS present FROM sqlite_master \
-             WHERE type = 'table' AND name = 'agent_deregistrations' LIMIT 1",
-            &[],
-        )
-        .is_ok_and(|rows| !rows.is_empty());
-    let mut lifecycle_predicates = Vec::with_capacity(2);
-    if agent_columns.contains("retired_at") {
-        lifecycle_predicates.push("a.retired_at IS NULL");
-    }
-    if has_deregistration_ledger {
-        lifecycle_predicates
-            .push("NOT EXISTS (SELECT 1 FROM agent_deregistrations d WHERE d.agent_id = a.id)");
-    }
-    let lifecycle_where = if lifecycle_predicates.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", lifecycle_predicates.join(" AND "))
-    };
-    let query_rows = match conn.query_sync(
-        &format!(
-            "WITH agent_messages AS ( \
-               SELECT a.id AS agent_id, m.id AS message_id \
-               FROM agents a \
-               JOIN messages m ON m.sender_id = a.id \
-               UNION \
-               SELECT a.id AS agent_id, mr.message_id AS message_id \
-               FROM agents a \
-               JOIN message_recipients mr ON mr.agent_id = a.id \
-             ) \
-             SELECT \
-               a.id AS raw_agent_id, \
-               a.project_id AS raw_project_id, \
-               COALESCE(p.slug, '') AS project_slug, \
-               a.name, \
-               a.program, \
-               COALESCE(a.model, '') AS model, \
-               a.last_active_ts, \
-               COUNT(DISTINCT am.message_id) AS cnt \
-             FROM agents a \
-             LEFT JOIN projects p ON p.id = a.project_id \
-             LEFT JOIN agent_messages am ON am.agent_id = a.id \
-             {lifecycle_where} \
-             GROUP BY a.id, a.project_id, project_slug, a.name, a.program, a.model, a.last_active_ts \
-             ORDER BY {last_active_sort} DESC, a.id DESC \
-             LIMIT {SQLITE_AGENT_RECOVERY_LIMIT}"
-        ),
-        &[],
-    ) {
-        Ok(rows) => rows,
-        Err(e) => {
-            tracing::warn!(error = %e, "agents screen query failed");
-            return Vec::new();
-        }
-    };
-    query_rows
-        .into_iter()
-        .filter_map(|row| {
-            let agent_id = row
-                .get_named::<i64>("raw_agent_id")
-                .ok()
-                .or_else(|| row.get_as::<i64>(0).ok())?;
-            let project_id = row
-                .get_named::<i64>("raw_project_id")
-                .ok()
-                .or_else(|| row.get_as::<i64>(1).ok())
-                .unwrap_or(0);
-            let project = row
-                .get_named::<String>("project_slug")
-                .ok()
-                .or_else(|| row.get_as::<String>(2).ok())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| format!("[unknown-project-{project_id}]"));
-            let name = row
-                .get_named::<String>("name")
-                .ok()
-                .or_else(|| row.get_as::<String>(3).ok())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"));
-            let program = row
-                .get_named::<String>("program")
-                .ok()
-                .or_else(|| row.get_as::<String>(4).ok())
-                .map(|value| value.trim().to_string())
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| "[unknown-program]".to_string());
-            let model = row
-                .get_named::<String>("model")
-                .ok()
-                .or_else(|| row.get_as::<String>(5).ok())
-                .unwrap_or_default();
-            Some(AgentRow {
-                identity: AgentIdentity::new(project.clone(), name.clone()),
-                name,
-                project,
-                program,
-                model,
-                health: None,
-                last_active_ts: crate::tui_poller::parse_raw_ts(&row, "last_active_ts"),
-                message_count: row
-                    .get_named::<i64>("cnt")
-                    .ok()
-                    .or_else(|| row.get_as::<i64>(7).ok())
-                    .and_then(|count| u64::try_from(count.max(0)).ok())
-                    .unwrap_or(0),
-            })
-        })
-        .collect()
-}
-
 /// Truth assertion: when the DB reports non-zero agents but the rendered
 /// list is empty AND no filter is active, the data pipeline has a bug.
 fn assert_agents_list_cardinality(total_db_agents: u64, rendered_count: usize, filter: &str) {
@@ -334,7 +190,7 @@ fn enrich_lossy_agent_summary_rows_from_previous(
     for row in rows {
         // A row qualifies as "lossy" when the project is either empty or
         // a synthetic `[unknown-project-N]` placeholder — the latter is
-        // what `recover_agent_rows_from_sqlite` emits when the agent row
+        // what the poller emits when the agent row
         // references a project_id that doesn't resolve (e.g. because the
         // `projects` table is lagging the `agents` table, or the project
         // was just deleted). Without the placeholder check this function
@@ -408,6 +264,9 @@ pub struct AgentsScreen {
     hits: crate::tui_hit_regions::PaneHits,
     table_state: TableState,
     agents: Vec<AgentRow>,
+    /// Whether `agents` leaves nobody out: no filter, and not cut at the
+    /// poller's limit.
+    lists_every_agent: bool,
     sort_col: usize,
     sort_asc: bool,
     filter: String,
@@ -415,6 +274,10 @@ pub struct AgentsScreen {
     last_seq: u64,
     /// Per-agent message counts from events.
     msg_counts: HashMap<AgentIdentity, u64>,
+    /// Per-agent message counts of the whole mailbox, and the publication
+    /// they came from. `None` until the poller has counted.
+    mailbox_counts: HashMap<AgentIdentity, u64>,
+    mailbox_counts_source: Option<Arc<[AgentMessageCount]>>,
     /// Per-agent model names from `AgentRegistered` events.
     model_names: HashMap<AgentIdentity, String>,
     /// Last computed presence status for each known agent.
@@ -479,12 +342,15 @@ impl AgentsScreen {
             hits: crate::tui_hit_regions::PaneHits::default(),
             table_state: TableState::default(),
             agents: Vec::new(),
+            lists_every_agent: false,
             sort_col: COL_LAST_ACTIVE,
             sort_asc: false,
             filter: String::new(),
             filter_active: false,
             last_seq: 0,
             msg_counts: HashMap::new(),
+            mailbox_counts: HashMap::new(),
+            mailbox_counts_source: None,
             model_names: HashMap::new(),
             status_by_agent: HashMap::new(),
             status_fades: HashMap::new(),
@@ -531,6 +397,41 @@ impl AgentsScreen {
             });
     }
 
+    /// Take over the counts the poller published. Returns whether they are new.
+    fn adopt_mailbox_counts(&mut self, state: &TuiSharedState) -> bool {
+        let Some(published) = state.agent_message_counts() else {
+            return false;
+        };
+        if self
+            .mailbox_counts_source
+            .as_ref()
+            .is_some_and(|known| Arc::ptr_eq(known, &published))
+        {
+            return false;
+        }
+        self.mailbox_counts = published
+            .iter()
+            .map(|count| {
+                (
+                    AgentIdentity::new(count.project.clone(), count.name.clone()),
+                    count.messages,
+                )
+            })
+            .collect();
+        self.mailbox_counts_source = Some(published);
+        true
+    }
+
+    /// The Msgs column. Until the poller has counted, an agent without recent
+    /// mail is not an agent without mail.
+    fn message_count_label(&self, agent: &AgentRow) -> String {
+        if agent.message_count == 0 && self.mailbox_counts_source.is_none() {
+            "\u{2026}".to_string()
+        } else {
+            agent.message_count.to_string()
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     fn rebuild_from_state(&mut self, state: &TuiSharedState) {
         let (db, db_stats_gen) = state.db_stats_snapshot_with_generation();
@@ -542,75 +443,40 @@ impl AgentsScreen {
         let previous_selected_identity = previous_selection
             .and_then(|index| self.agents.get(index))
             .map(|agent| agent.identity.clone());
-        let recovered_rows = if total_rows > 0 {
-            recover_agent_rows_from_sqlite(
-                &cfg.raw_database_url,
-                std::path::Path::new(&cfg.storage_root),
-            )
-            .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-        let recovered_rows_usable =
-            !recovered_rows.is_empty() && recovered_rows.len() >= db.agents_list.len();
-        let summary_health_by_identity: HashMap<AgentIdentity, AgentHealthScorecard> = db
+        self.adopt_mailbox_counts(state);
+        let mut rows: Vec<AgentRow> = db
             .agents_list
             .iter()
-            .filter_map(|agent| {
-                agent.health.as_ref().map(|health| {
-                    (
-                        AgentIdentity::new(agent.project.clone(), agent.name.clone()),
-                        health.clone(),
-                    )
-                })
+            .map(|a| {
+                let identity = AgentIdentity::new(a.project.clone(), a.name.clone());
+                let recent = self.msg_counts.get(&identity).copied().unwrap_or(0);
+                let counted = self.mailbox_counts.get(&identity).copied().unwrap_or(0);
+                AgentRow {
+                    name: a.name.clone(),
+                    project: a.project.clone(),
+                    program: if a.program.is_empty() {
+                        "[unknown-program]".to_string()
+                    } else {
+                        a.program.clone()
+                    },
+                    model: if a.model.is_empty() {
+                        self.model_names.get(&identity).cloned().unwrap_or_default()
+                    } else {
+                        a.model.clone()
+                    },
+                    health: a.health.clone(),
+                    last_active_ts: a.last_active_ts,
+                    message_count: counted.max(recent),
+                    identity,
+                }
             })
             .collect();
-        let mut rows: Vec<AgentRow> = if recovered_rows_usable {
-            recovered_rows
-                .into_iter()
-                .map(|mut row| {
-                    let recent_count = self.msg_counts.get(&row.identity).copied().unwrap_or(0);
-                    if let Some(model_name) = self.model_names.get(&row.identity) {
-                        row.model = model_name.clone();
-                    }
-                    if let Some(health) = summary_health_by_identity.get(&row.identity) {
-                        row.health = Some(health.clone());
-                    }
-                    row.message_count = row.message_count.max(recent_count);
-                    row
-                })
-                .collect()
-        } else {
-            db.agents_list
-                .iter()
-                .map(|a| {
-                    let identity = AgentIdentity::new(a.project.clone(), a.name.clone());
-                    AgentRow {
-                        identity: identity.clone(),
-                        name: a.name.clone(),
-                        project: a.project.clone(),
-                        program: a.program.clone(),
-                        model: if a.model.is_empty() {
-                            self.model_names.get(&identity).cloned().unwrap_or_default()
-                        } else {
-                            a.model.clone()
-                        },
-                        health: a.health.clone(),
-                        last_active_ts: a.last_active_ts,
-                        message_count: self.msg_counts.get(&identity).copied().unwrap_or(0),
-                    }
-                })
-                .collect()
-        };
 
         enrich_lossy_agent_summary_rows_from_previous(&mut rows, &previous_rows);
-        if !recovered_rows_usable {
-            if should_preserve_previous_agent_rows(total_rows, &rows, &previous_rows, &self.filter)
-            {
-                // Keep the last good roster instead of surfacing a false empty state or
-                // collapsing project-scoped rows into blank placeholder identities.
-                rows = previous_rows;
-            }
+        if should_preserve_previous_agent_rows(total_rows, &rows, &previous_rows, &self.filter) {
+            // Keep the last good roster instead of surfacing a false empty state or
+            // collapsing project-scoped rows into blank placeholder identities.
+            rows = previous_rows;
         }
 
         // Apply filter
@@ -622,6 +488,8 @@ impl AgentsScreen {
                     || crate::tui_screens::contains_ci(&r.model, &filter_text)
             });
         }
+        self.lists_every_agent =
+            filter_text.is_empty() && u64::try_from(rows.len()).unwrap_or(u64::MAX) >= total_rows;
 
         // Sort
         rows.sort_by(|a, b| {
@@ -1017,6 +885,11 @@ impl MailScreen for AgentsScreen {
         if dirty.db_stats || dirty.events {
             self.pending_rebuild = true;
         }
+        // The first count of a long history arrives after the roster it
+        // belongs to.
+        if self.adopt_mailbox_counts(state) {
+            self.pending_rebuild = true;
+        }
         if !self.reduced_motion {
             self.advance_status_fades();
             self.advance_message_flashes();
@@ -1145,13 +1018,30 @@ impl MailScreen for AgentsScreen {
     }
 
     fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
-        if let DeepLinkTarget::AgentByName(name) = target
-            && let Some(pos) = self.agents.iter().position(|a| a.name == *name)
-        {
-            self.table_state.selected = Some(pos);
-            return true;
+        let (target, project) = target.scope();
+        let DeepLinkTarget::AgentByName(name) = target else {
+            return false;
+        };
+        let named: Vec<usize> = (0..self.agents.len())
+            .filter(|&row| self.agents[row].name == *name)
+            .collect();
+        // Mail from another project names its sender beside the project it was
+        // sent to. The name is enough if nobody else has it.
+        let only_one = (named.len() == 1 && self.lists_every_agent).then(|| named[0]);
+        let found = project.map_or_else(
+            || named.first().copied(),
+            |project| {
+                named
+                    .iter()
+                    .copied()
+                    .find(|&row| self.agents[row].project == project)
+                    .or(only_one)
+            },
+        );
+        if found.is_some() {
+            self.table_state.selected = found;
         }
-        false
+        found.is_some()
     }
 
     fn consumes_text_input(&self) -> bool {
@@ -1180,7 +1070,8 @@ impl MailScreen for AgentsScreen {
         let agent = self.agents.get(idx)?;
         // Anchor row is the selected row + header offset, as in Contacts.
         let anchor_row = u16::try_from(idx).unwrap_or(u16::MAX).saturating_add(2);
-        Some((agents_actions(&agent.name), anchor_row, agent.name.clone()))
+        let name = super::scoped_name(&agent.name, &agent.project);
+        Some((agents_actions(&name), anchor_row, agent.name.clone()))
     }
 
     fn title(&self) -> &'static str {
@@ -1356,7 +1247,7 @@ impl AgentsScreen {
             },
             None,
         ));
-        lines.push(("Messages".into(), agent.message_count.to_string(), None));
+        lines.push(("Messages".into(), self.message_count_label(agent), None));
         if let Some(health) = &agent.health {
             lines.push((
                 "Health".into(),
@@ -1515,6 +1406,17 @@ impl AgentsScreen {
             *name_counts.entry(agent.name.as_str()).or_insert(0) += 1;
         }
 
+        let percent = if narrow {
+            45
+        } else if wide {
+            20
+        } else {
+            26
+        };
+        // Less the frame, the gap behind the column and the status badge.
+        let name_width =
+            (usize::from(area.width.saturating_sub(2)) * percent / 100).saturating_sub(3);
+
         let rows: Vec<Row> = self
             .agents
             .iter()
@@ -1522,14 +1424,15 @@ impl AgentsScreen {
             .map(|(i, agent)| {
                 let active_str = format_relative_time_with(agent.last_active_ts, now_ts);
                 let health_str = health_badge(agent.health.as_ref());
-                let msg_str = agent.message_count.to_string();
+                let msg_str = self.message_count_label(agent);
                 let style = self.row_style(i, agent, now_ts);
 
                 // Status badge prepended to name
                 let status = AgentStatus::from_last_active(agent.last_active_ts, now_ts);
                 let duplicate_name = name_counts.get(agent.name.as_str()).copied().unwrap_or(0) > 1;
                 let name_display = if duplicate_name && !agent.project.is_empty() {
-                    format!("{} {} [{}]", status.icon(), agent.name, agent.project)
+                    let name = super::name_with_project(&agent.name, &agent.project, name_width);
+                    format!("{} {name}", status.icon())
                 } else {
                     format!("{} {}", status.icon(), agent.name)
                 };
@@ -1782,6 +1685,7 @@ fn render_kv_lines(
 mod tests {
     use super::*;
     use mcp_agent_mail_core::Config;
+    use mcp_agent_mail_db::DbConn;
     use tempfile::tempdir;
 
     fn test_state() -> std::sync::Arc<TuiSharedState> {
@@ -2159,6 +2063,80 @@ mod tests {
         screen.update(&down, &state);
 
         assert_eq!(screen.table_state.selected, Some(0));
+    }
+
+    #[test]
+    fn a_link_selects_the_agent_of_its_project() {
+        use crate::tui_action_menu::ActionKind;
+
+        let agent = |name: &str, project: &str| crate::tui_events::AgentSummary {
+            project: project.to_string(),
+            name: name.to_string(),
+            ..crate::tui_events::AgentSummary::default()
+        };
+        let state = test_state();
+        let show = |screen: &mut AgentsScreen, agents: u64| {
+            state.update_db_stats(crate::tui_events::DbStatSnapshot {
+                agents,
+                agents_list: vec![
+                    agent("BlueLake", "harbour"),
+                    agent("BlueLake", "station"),
+                    agent("GoldFox", "station"),
+                ],
+                ..crate::tui_events::DbStatSnapshot::default()
+            });
+            screen.rebuild_from_state(&state);
+        };
+        let follow = |screen: &mut AgentsScreen, name: &str| {
+            screen.table_state.selected = None;
+            let link = DeepLinkTarget::scoped(DeepLinkTarget::AgentByName, name);
+            assert_eq!(
+                screen.receive_deep_link(&link),
+                screen.table_state.selected.is_some()
+            );
+            screen
+                .table_state
+                .selected
+                .map(|row| screen.agents[row].project.clone())
+        };
+        let mut screen = AgentsScreen::new();
+        show(&mut screen, 3);
+        for project in ["station", "harbour"] {
+            let found = follow(&mut screen, &format!("BlueLake@{project}"));
+            assert_eq!(found.as_deref(), Some(project));
+        }
+        // Two agents have the name and neither is in that project.
+        assert_eq!(follow(&mut screen, "BlueLake@quay"), None);
+        // A sender from another project, whose name nobody else has.
+        let foreign = follow(&mut screen, "GoldFox@harbour");
+        assert_eq!(foreign.as_deref(), Some("station"));
+        // The list is cut off: the one meant may be among those left out.
+        show(&mut screen, 900);
+        assert_eq!(follow(&mut screen, "GoldFox@harbour"), None);
+
+        // The menu of a row acts on that row's agent.
+        screen.table_state.selected = screen
+            .agents
+            .iter()
+            .position(|row| row.name == "BlueLake" && row.project == "station");
+        let (actions, _, _) = screen.contextual_actions().expect("menu for a row");
+        let actions: Vec<String> = actions
+            .iter()
+            .map(|entry| match &entry.action {
+                ActionKind::DeepLink(target) => target.label(),
+                ActionKind::Execute(operation) => operation.clone(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            actions,
+            [
+                "view_profile:BlueLake@station",
+                "Agent BlueLake in station",
+                "Agent BlueLake in station",
+                "compose_to:BlueLake@station",
+            ]
+        );
     }
 
     #[test]
@@ -2957,70 +2935,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_agent_rows_from_sqlite_counts_sent_and_received_messages() {
-        let dir = tempdir().expect("tempdir");
-        let db_path = dir.path().join("agents-message-counts.sqlite3");
-        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open sqlite");
-        conn.execute_sync(
-            "CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT NOT NULL, human_key TEXT NOT NULL, created_at INTEGER NOT NULL)",
-            &[],
-        )
-        .expect("create projects");
-        conn.execute_sync(
-            "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, name TEXT NOT NULL, program TEXT NOT NULL, model TEXT NOT NULL, last_active_ts INTEGER NOT NULL)",
-            &[],
-        )
-        .expect("create agents");
-        conn.execute_sync(
-            "CREATE TABLE messages (id INTEGER PRIMARY KEY, sender_id INTEGER NOT NULL)",
-            &[],
-        )
-        .expect("create messages");
-        conn.execute_sync(
-            "CREATE TABLE message_recipients (message_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, kind TEXT NOT NULL)",
-            &[],
-        )
-        .expect("create message_recipients");
-        conn.execute_sync(
-            "INSERT INTO projects (id, slug, human_key, created_at) VALUES \
-             (1, 'alpha', '/tmp/alpha', 10), \
-             (2, 'beta', '/tmp/beta', 20)",
-            &[],
-        )
-        .expect("insert projects");
-        conn.execute_sync(
-            "INSERT INTO agents (id, project_id, name, program, model, last_active_ts) VALUES \
-             (1, 1, 'RedFox', 'claude-code', 'opus', 100), \
-             (2, 2, 'BlueLake', 'codex-cli', 'gpt-5', 200)",
-            &[],
-        )
-        .expect("insert agents");
-        conn.execute_sync(
-            "INSERT INTO messages (id, sender_id) VALUES (10, 1), (11, 1), (12, 2)",
-            &[],
-        )
-        .expect("insert messages");
-        conn.execute_sync(
-            "INSERT INTO message_recipients (message_id, agent_id, kind) VALUES \
-             (10, 2, 'to'), \
-             (11, 2, 'to'), \
-             (12, 1, 'to')",
-            &[],
-        )
-        .expect("insert recipients");
-
-        let rows = fetch_agent_rows_from_sqlite(&conn);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].identity, agent_identity("beta", "BlueLake"));
-        assert_eq!(rows[0].model, "gpt-5");
-        assert_eq!(rows[0].message_count, 3);
-        assert_eq!(rows[1].identity, agent_identity("alpha", "RedFox"));
-        assert_eq!(rows[1].model, "opus");
-        assert_eq!(rows[1].message_count, 3);
-    }
-
-    #[test]
-    fn fetch_agent_rows_from_sqlite_preserves_unknown_project_and_program_labels() {
+    fn a_polled_agent_without_project_or_program_is_labelled_as_unknown() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("agents-unknown-labels.sqlite3");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open sqlite");
@@ -3051,7 +2966,14 @@ mod tests {
         )
         .expect("insert agent");
 
-        let rows = fetch_agent_rows_from_sqlite(&conn);
+        let state = test_state();
+        crate::tui_poller::publish_one_poll(
+            &state,
+            &format!("sqlite://{}", db_path.to_string_lossy()),
+        );
+        let mut screen = AgentsScreen::new();
+        screen.rebuild_from_state(&state);
+        let rows = &screen.agents;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].name, "RiverFox");
         assert_eq!(rows[0].project, "[unknown-project-99]");
@@ -3063,7 +2985,7 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_uses_sqlite_message_counts_when_event_counts_are_empty() {
+    fn rebuild_shows_the_message_counts_of_the_whole_mailbox() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("agents-rebuild-message-counts.sqlite3");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open sqlite");
@@ -3117,30 +3039,10 @@ mod tests {
         .expect("insert recipients");
 
         let state = test_state();
-        set_database_url(&state, format!("sqlite://{}", db_path.to_string_lossy()));
-        state.update_db_stats(crate::tui_events::DbStatSnapshot {
-            agents: 2,
-            messages: 4,
-            agents_list: vec![
-                crate::tui_events::AgentSummary {
-                    project: String::new(),
-                    name: "RedFox".to_string(),
-                    program: "claude-code".to_string(),
-                    model: String::new(),
-                    last_active_ts: 100,
-                    health: None,
-                },
-                crate::tui_events::AgentSummary {
-                    project: String::new(),
-                    name: "BlueLake".to_string(),
-                    program: "codex-cli".to_string(),
-                    model: String::new(),
-                    last_active_ts: 200,
-                    health: None,
-                },
-            ],
-            ..Default::default()
-        });
+        crate::tui_poller::publish_one_poll(
+            &state,
+            &format!("sqlite://{}", db_path.to_string_lossy()),
+        );
 
         let mut screen = AgentsScreen::new();
         screen.cached_now_ts = chrono::Utc::now().timestamp_micros();
@@ -3151,6 +3053,47 @@ mod tests {
         assert_eq!(screen.agents[0].message_count, 4);
         assert_eq!(screen.agents[1].name, "RedFox");
         assert_eq!(screen.agents[1].message_count, 4);
+    }
+
+    #[test]
+    fn counts_that_arrive_after_the_roster_replace_the_placeholder() {
+        let state = test_state();
+        state.update_db_stats(crate::tui_events::DbStatSnapshot {
+            agents: 1,
+            messages: 9,
+            agents_list: vec![crate::tui_events::AgentSummary {
+                project: "alpha".to_string(),
+                name: "RedFox".to_string(),
+                program: "claude-code".to_string(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let mut screen = AgentsScreen::new();
+        screen.tick(0, &state);
+        assert_eq!(screen.message_count_label(&screen.agents[0]), "\u{2026}");
+
+        let counts = |messages| {
+            vec![AgentMessageCount {
+                project: "alpha".to_string(),
+                name: "RedFox".to_string(),
+                messages,
+            }]
+        };
+        state.publish_agent_message_counts(counts(9));
+        screen.tick(1, &state);
+        screen.tick(10, &state);
+        assert_eq!(screen.message_count_label(&screen.agents[0]), "9");
+
+        // Equal counts are no reason to build the list again.
+        let generation = screen.agents_list_gen;
+        state.publish_agent_message_counts(counts(9));
+        screen.tick(20, &state);
+        assert_eq!(screen.agents_list_gen, generation);
+
+        state.publish_agent_message_counts(counts(0));
+        screen.tick(30, &state);
+        assert_eq!(screen.message_count_label(&screen.agents[0]), "0");
     }
 
     #[test]
@@ -3188,7 +3131,7 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_uses_sqlite_roster_to_keep_duplicate_agent_names_project_scoped() {
+    fn rebuild_keeps_duplicate_agent_names_project_scoped() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("agents-duplicate-names.sqlite3");
         let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open sqlite");
@@ -3228,29 +3171,10 @@ mod tests {
         .expect("insert agents");
 
         let state = test_state();
-        set_database_url(&state, format!("sqlite://{}", db_path.to_string_lossy()));
-        state.update_db_stats(crate::tui_events::DbStatSnapshot {
-            agents: 2,
-            agents_list: vec![
-                crate::tui_events::AgentSummary {
-                    project: "alpha".to_string(),
-                    name: "RedFox".to_string(),
-                    program: "claude-code".to_string(),
-                    model: String::new(),
-                    last_active_ts: 100,
-                    health: None,
-                },
-                crate::tui_events::AgentSummary {
-                    project: "beta".to_string(),
-                    name: "RedFox".to_string(),
-                    program: "codex-cli".to_string(),
-                    model: String::new(),
-                    last_active_ts: 200,
-                    health: None,
-                },
-            ],
-            ..Default::default()
-        });
+        crate::tui_poller::publish_one_poll(
+            &state,
+            &format!("sqlite://{}", db_path.to_string_lossy()),
+        );
 
         let mut screen = AgentsScreen::new();
         screen.cached_now_ts = chrono::Utc::now().timestamp_micros();
@@ -3307,7 +3231,7 @@ mod tests {
     }
 
     #[test]
-    fn rebuild_recovered_rows_still_restore_previous_scope_when_sqlite_rows_are_lossy() {
+    fn rebuild_restores_the_previous_scope_when_the_polled_row_lost_its_project() {
         let dir = tempdir().expect("tempdir");
         let db_path = dir.path().join("agents-lossy-recovery.sqlite3");
         let db_path_str = db_path.display().to_string();
@@ -3352,19 +3276,10 @@ mod tests {
         .expect("insert lossy agent");
 
         let state = test_state();
-        set_database_url(&state, format!("sqlite://{}", db_path.to_string_lossy()));
-        state.update_db_stats(crate::tui_events::DbStatSnapshot {
-            agents: 1,
-            agents_list: vec![crate::tui_events::AgentSummary {
-                project: "alpha".to_string(),
-                name: "RedFox".to_string(),
-                program: "claude-code".to_string(),
-                model: String::new(),
-                last_active_ts: 100,
-                health: None,
-            }],
-            ..Default::default()
-        });
+        crate::tui_poller::publish_one_poll(
+            &state,
+            &format!("sqlite://{}", db_path.to_string_lossy()),
+        );
 
         let mut screen = AgentsScreen::new();
         screen.agents = vec![test_agent_row(

@@ -1255,7 +1255,11 @@ pub struct MessageBrowserScreen {
     /// Operator tools use the process config, which must name this same source.
     mailbox_source: Option<(String, PathBuf)>,
     /// Holds the temp snapshot directory alive when this screen binds to an archive snapshot.
-    _db_snapshot_dir: Option<crate::SnapshotDirGuard>,
+    _db_snapshot_dir: Option<std::sync::Arc<crate::SnapshotDirGuard>>,
+    /// The opened database file and, for a rebuilt copy, the one it stands in for.
+    search_paths: Option<(String, Option<String>)>,
+    /// Where the mailbox was last opened, or tried to be.
+    tried_source: Option<crate::TerminalMailbox>,
     /// Whether we attempted to open the DB connection.
     db_conn_attempted: bool,
     /// Total result count (may be more than `results.len()`).
@@ -1360,6 +1364,8 @@ impl MessageBrowserScreen {
             db_conn: None,
             mailbox_source: None,
             _db_snapshot_dir: None,
+            search_paths: None,
+            tried_source: None,
             db_conn_attempted: false,
             total_results: 0,
             last_refresh: None,
@@ -1408,27 +1414,76 @@ impl MessageBrowserScreen {
         Self::build(None)
     }
 
+    #[cfg(test)]
     fn bind_observability_db(
         &mut self,
         database_url: &str,
         storage_root: &std::path::Path,
         context: &str,
     ) {
+        self.bind_mailbox(
+            &crate::TerminalMailbox::Unwatched {
+                database_url: database_url.to_string(),
+                storage_root: storage_root.to_path_buf(),
+            },
+            context,
+        );
+    }
+
+    fn bind_mailbox(&mut self, source: &crate::TerminalMailbox, context: &str) {
         // A failed rebind may leave earlier rows visible. It must not relabel
         // their numeric IDs as belonging to the attempted mailbox.
         self.mailbox_source = None;
-        match crate::open_observability_sync_db_connection(database_url, storage_root, context) {
+        self.search_paths = None;
+        match source.open(context) {
             Ok(Some(db)) => {
-                let (conn, _, snapshot_dir) = db.into_parts();
+                let primary = db.archive_primary_path.clone();
+                let (conn, path, snapshot_dir) = db.into_parts();
                 self.db_conn = Some(conn);
                 self._db_snapshot_dir = snapshot_dir;
-                self.mailbox_source = Some((database_url.to_string(), storage_root.to_path_buf()));
+                self.search_paths = Some((path, primary));
+                self.mailbox_source = source
+                    .location()
+                    .map(|(url, root)| (url.to_string(), root.to_path_buf()));
             }
             Ok(None) => {}
             Err(error) => {
                 tracing::warn!(error = %error, context, "messages screen db bind failed");
             }
         }
+    }
+
+    /// Open the mailbox for a dialog that has no shared state at hand. Where a
+    /// poller examines it, that is waited for instead of doing it here.
+    fn bind_mailbox_for_dialog(&mut self, context: &str) {
+        let watched = self
+            .tried_source
+            .clone()
+            .filter(|source| !source.is_unwatched());
+        let source = watched.unwrap_or_else(|| {
+            let config = mcp_agent_mail_core::Config::from_env();
+            crate::TerminalMailbox::Unwatched {
+                database_url: config.database_url,
+                storage_root: config.storage_root,
+            }
+        });
+        self.bind_mailbox(&source, context);
+        self.db_conn_attempted = true;
+    }
+
+    /// The pool for searching the mailbox whose rows are shown.
+    fn search_pool(&self) -> Result<mcp_agent_mail_db::DbPool, String> {
+        if let (Some((path, primary)), Some((_, storage_root))) =
+            (&self.search_paths, &self.mailbox_source)
+        {
+            return super::observed_query_pool(
+                path,
+                Some(storage_root.clone()),
+                primary.as_deref(),
+            );
+        }
+        mcp_agent_mail_db::create_pool(&DbPoolConfig::from_env())
+            .map_err(|error| format!("failed to initialize DB pool: {error}"))
     }
 
     fn update_urgent_pulse(&self, tick_count: u64) {
@@ -1554,25 +1609,25 @@ impl MessageBrowserScreen {
         self.compose_form = Some(form);
     }
 
-    fn open_compose_modal(&mut self, state: Option<&TuiSharedState>, prefill_to: Option<String>) {
+    /// `project` is the one to write in; without one, that of the selected or
+    /// the newest message.
+    fn open_compose_modal(
+        &mut self,
+        state: Option<&TuiSharedState>,
+        project: Option<String>,
+        prefill_to: Option<String>,
+    ) {
         if self.db_conn.is_none() {
             if let Some(state) = state {
                 self.ensure_db_conn(state);
             } else {
-                let config = mcp_agent_mail_core::Config::from_env();
-                self.bind_observability_db(
-                    &config.database_url,
-                    &config.storage_root,
-                    "messages compose modal",
-                );
-                self.db_conn_attempted = true;
+                self.bind_mailbox_for_dialog("messages compose modal");
             }
         }
-        let project_slug = if let Some(project_slug) = self.compose_project_slug_from_context() {
-            project_slug
-        } else if let Some(project_slug) = self.latest_project_slug() {
-            project_slug
-        } else {
+        let project_slug = project
+            .or_else(|| self.compose_project_slug_from_context())
+            .or_else(|| self.latest_project_slug());
+        let Some(project_slug) = project_slug else {
             if self.db_conn.is_none() {
                 self.db_conn_attempted = false;
                 self.open_compose_error_form(
@@ -1621,13 +1676,7 @@ impl MessageBrowserScreen {
                 return;
             }
         }
-        let config = mcp_agent_mail_core::Config::from_env();
-        self.bind_observability_db(
-            &config.database_url,
-            &config.storage_root,
-            "messages modal context",
-        );
-        self.db_conn_attempted = true;
+        self.bind_mailbox_for_dialog("messages modal context");
     }
 
     fn runtime_config_from_state(state: Option<&TuiSharedState>) -> mcp_agent_mail_core::Config {
@@ -3020,18 +3069,28 @@ impl MessageBrowserScreen {
         &QUERY_PRESETS[self.preset_index]
     }
 
-    /// Ensure we have a DB connection, opening one if needed.
+    /// Ensure we have a DB connection, opening one if needed, and again when
+    /// the poller found the mailbox or opened it anew.
     fn ensure_db_conn(&mut self, state: &TuiSharedState) {
-        if self.db_conn.is_some() || self.db_conn_attempted {
+        let source = state.terminal_mailbox();
+        let earlier = self.tried_source.as_ref();
+        let outdated = earlier.is_some_and(|earlier| source.supersedes(earlier));
+        if !outdated && (self.db_conn.is_some() || self.db_conn_attempted) {
             return;
         }
+        if outdated && !earlier.is_some_and(|earlier| source.is_same_mailbox(earlier)) {
+            self.db_conn = None;
+            self._db_snapshot_dir = None;
+        }
         self.db_conn_attempted = true;
-        let cfg = state.config_snapshot();
-        self.bind_observability_db(
-            &cfg.raw_database_url,
-            std::path::Path::new(&cfg.storage_root),
-            "messages screen",
-        );
+        self.bind_mailbox(&source, "messages screen");
+        if self.mailbox_source.is_none() && !source.is_unwatched() {
+            // What was open before no longer is the mailbox. Without a
+            // connection the screen tries again every few seconds.
+            self.db_conn = None;
+            self._db_snapshot_dir = None;
+        }
+        self.tried_source = Some(source);
     }
 
     fn can_preserve_previous_results_for_live_fallback(
@@ -3165,6 +3224,7 @@ impl MessageBrowserScreen {
             self.last_search.clone_from(&query);
             let (r, t, m) = search_messages_unified(
                 conn,
+                self.search_pool(),
                 &query,
                 MAX_RESULTS,
                 project_filter,
@@ -3657,7 +3717,7 @@ impl MailScreen for MessageBrowserScreen {
                         }
                         // Compose message modal
                         KeyCode::Char('c') if !key.modifiers.contains(Modifiers::CTRL) => {
-                            self.open_compose_modal(Some(state), None);
+                            self.open_compose_modal(Some(state), None, None);
                             return Cmd::None;
                         }
                         // Quick reply modal
@@ -3701,6 +3761,14 @@ impl MailScreen for MessageBrowserScreen {
     fn tick(&mut self, tick_count: u64, state: &TuiSharedState) {
         self.update_urgent_pulse(tick_count);
         self.promote_pending_message_drag_if_due(state);
+        // The poller found the mailbox, or opened it anew.
+        if self
+            .tried_source
+            .as_ref()
+            .is_some_and(|earlier| state.terminal_mailbox().is_new_since(earlier))
+        {
+            self.search_dirty = true;
+        }
         // Debounce search execution
         if self.search_dirty && self.search_debounce.is_ready() {
             self.execute_search(state);
@@ -3820,6 +3888,7 @@ impl MailScreen for MessageBrowserScreen {
     }
 
     fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+        let (target, project) = target.scope();
         match target {
             DeepLinkTarget::MessageById(id) => {
                 // Find message by ID and move cursor to it
@@ -3845,7 +3914,7 @@ impl MailScreen for MessageBrowserScreen {
                 } else {
                     Some(agent_name.clone())
                 };
-                self.open_compose_modal(None, prefill);
+                self.open_compose_modal(None, project.map(str::to_string), prefill);
                 true
             }
             DeepLinkTarget::ReplyToMessage(message_id) => {
@@ -4232,13 +4301,10 @@ impl MailScreen for MessageBrowserScreen {
         let mut actions = if selected_ids.len() > 1 {
             messages_batch_actions(selected_ids.len())
         } else {
-            let thread_id = if message.thread_id.is_empty() {
-                None
-            } else {
-                Some(message.thread_id.as_str())
-            };
-
-            messages_actions(message.id, thread_id, &message.from_agent)
+            let sender = super::scoped_name(&message.from_agent, &message.project_slug);
+            let thread_id = (!message.thread_id.is_empty())
+                .then(|| super::scoped_name(&message.thread_id, &message.project_slug));
+            messages_actions(message.id, thread_id.as_deref(), &sender)
         };
 
         if selected_ids.len() <= 1 && self.detail_view_mode.get() == DetailViewMode::JsonTree {
@@ -4385,6 +4451,7 @@ fn fetch_recent_messages(
 /// Otherwise, search across all projects (Global mode).
 fn search_messages_unified(
     conn: &DbConn,
+    pool: Result<mcp_agent_mail_db::DbPool, String>,
     query: &str,
     limit: usize,
     project_filter: Option<&str>,
@@ -4408,7 +4475,8 @@ fn search_messages_unified(
     // Messages screen expects newest-first ordering when scanning inbox content.
     search_query.ranking = mcp_agent_mail_db::search_planner::RankingMode::Recency;
 
-    let response = match run_message_search_via_service(&search_query) {
+    let response = match pool.and_then(|pool| run_message_search_via_service(&pool, &search_query))
+    {
         Ok(resp) => resp,
         Err(err) => {
             tracing::warn!("messages screen unified search failed: {err}");
@@ -4454,14 +4522,12 @@ fn search_messages_unified(
 }
 
 fn run_message_search_via_service(
+    pool: &mcp_agent_mail_db::DbPool,
     query: &mcp_agent_mail_db::search_planner::SearchQuery,
 ) -> Result<mcp_agent_mail_db::search_planner::SearchResponse, String> {
-    let pool_cfg = DbPoolConfig::from_env();
-    let pool = mcp_agent_mail_db::create_pool(&pool_cfg)
-        .map_err(|e| format!("failed to initialize DB pool: {e}"))?;
     let cx = crate::runtime_request_cx(asupersync::Budget::INFINITE);
     match block_on(mcp_agent_mail_db::search_service::execute_search_simple(
-        &cx, &pool, query,
+        &cx, pool, query,
     )) {
         asupersync::Outcome::Ok(resp) => Ok(resp),
         asupersync::Outcome::Err(e) => Err(e.to_string()),
@@ -4537,7 +4603,7 @@ fn ensure_synthetic_project_row(
     }
 }
 
-fn project_slugs_by_id(
+pub(super) fn project_slugs_by_id(
     conn: &DbConn,
     project_ids: &[i64],
 ) -> std::collections::HashMap<i64, String> {
@@ -4630,55 +4696,18 @@ pub(super) fn shared_message_addresses(
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
+        // Nearly every message has none. By key, no table is read whole.
+        let mut grouped = std::collections::HashMap::new();
         for chunk in ids.chunks(MESSAGE_DELIVERY_LOOKUP_BATCH) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
-            let rows = conn
-                .query_sync(
-                    &format!(
-                        "SELECT d.message_id, d.project_id, p.slug AS project_slug \
-                         FROM project_mailbox_deliveries d \
-                         JOIN messages m ON m.id = d.message_id AND m.project_id = d.project_id \
-                         LEFT JOIN projects p ON p.id = d.project_id \
-                         WHERE d.message_id IN ({placeholders})"
-                    ),
-                    &params,
-                )
-                .map_err(|error| format!("Shared message addresses: {error}"))?;
-            for row in rows {
-                let id = row
-                    .get_named::<i64>("message_id")
-                    .map_err(|error| format!("Shared message identity: {error}"))?;
-                let project_id = row
-                    .get_named::<i64>("project_id")
-                    .map_err(|error| format!("Shared message project: {error}"))?;
-                let slug = row
-                    .get_named::<Option<String>>("project_slug")
-                    .map_err(|error| format!("Shared message project name: {error}"))?
-                    .filter(|slug| !slug.trim().is_empty())
-                    .unwrap_or_else(|| unknown_project_label(project_id));
-                let address = mcp_agent_mail_db::project_mailbox::project_mailbox_address(&slug);
-                if chunk.binary_search(&id).is_err() || addresses.insert(id, address).is_some() {
-                    return Err("Shared message lookup returned an unexpected identity".to_string());
-                }
-            }
+            super::explorer::deliveries::append_shared_addresses(conn, chunk, &mut grouped)?;
         }
+        addresses.extend(
+            grouped
+                .into_iter()
+                .filter_map(|(id, mut addresses): (_, Vec<_>)| Some((id, addresses.pop()?))),
+        );
         Ok(addresses)
     })
-}
-
-/// An operator considers a shared message unread when an eligible viewer has
-/// not read it. `m` is the caller's message row. Direct delivery wins inside the
-/// canonical predicate, even when a stale shared receipt says otherwise.
-pub(super) fn shared_message_unread_sql() -> String {
-    let visible = ExplorerQuery::shared_delivery_visibility_sql();
-    format!(
-        "EXISTS (SELECT 1 FROM project_mailbox_deliveries d \
-         JOIN agents viewer ON viewer.project_id = d.project_id \
-         LEFT JOIN project_mailbox_receipts pr \
-                ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-         WHERE d.message_id = m.id AND pr.read_ts IS NULL AND {visible})"
-    )
 }
 
 struct MessageReceiptTargets {
@@ -4723,32 +4752,47 @@ fn message_receipt_targets(
             "message #{message_id} has no authoritative project key"
         ));
     }
-    let mut rows = conn
+    // The agents by key: joined, their table would be read whole.
+    let mut agent_ids = conn
         .query_sync(
-            "SELECT direct.agent_id, a.name AS agent_name, a.project_id AS agent_project_id \
-             FROM message_recipients direct LEFT JOIN agents a ON a.id = direct.agent_id \
-             WHERE direct.message_id = ? ORDER BY direct.agent_id",
+            "SELECT agent_id FROM message_recipients WHERE message_id = ? ORDER BY agent_id",
             &[Value::BigInt(message_id)],
         )
+        .and_then(|rows| {
+            rows.iter()
+                .map(|row| row.get_named::<i64>("agent_id").map(Value::BigInt))
+                .collect::<Result<Vec<_>, _>>()
+        })
         .map_err(|error| format!("Cannot read message #{message_id} recipients: {error}"))?;
+    agent_ids.dedup();
     if shared {
-        let visible = ExplorerQuery::shared_delivery_visibility_sql();
-        rows.extend(
-            conn.query_sync(
-                &format!(
-                    "SELECT viewer.id AS agent_id, viewer.name AS agent_name, \
-                     viewer.project_id AS agent_project_id \
-                     FROM project_mailbox_deliveries d JOIN messages m ON m.id = d.message_id \
-                     JOIN agents viewer ON viewer.project_id = d.project_id \
-                     WHERE d.message_id = ? AND d.project_id = ? AND {visible} \
-                     ORDER BY viewer.id"
-                ),
-                &[Value::BigInt(message_id), Value::BigInt(project_id)],
-            )
-            .map_err(|error| {
-                format!("Cannot read message #{message_id} shared viewers: {error}")
-            })?,
+        agent_ids.extend(
+            super::explorer::deliveries::shared_receipts(conn, &[message_id], None)
+                .map_err(|error| {
+                    format!("Cannot read message #{message_id} shared viewers: {error}")
+                })?
+                .iter()
+                .map(|receipt| Value::BigInt(receipt.viewer_id)),
         );
+    }
+    let mut rows = Vec::with_capacity(agent_ids.len());
+    for chunk in agent_ids.chunks(MESSAGE_DELIVERY_LOOKUP_BATCH) {
+        let binds = vec!["?"; chunk.len()].join(", ");
+        let agents = conn
+            .query_sync(
+                &format!(
+                    "SELECT id AS agent_id, name AS agent_name, project_id AS agent_project_id \
+                     FROM agents WHERE id IN ({binds})"
+                ),
+                chunk,
+            )
+            .map_err(|error| format!("Cannot read message #{message_id} recipients: {error}"))?;
+        if agents.len() != chunk.len() {
+            return Err(format!(
+                "message #{message_id} has a recipient that is no longer registered"
+            ));
+        }
+        rows.extend(agents);
     }
     let mut recipients = BTreeMap::new();
     let mut names = HashSet::new();
@@ -4804,43 +4848,43 @@ fn recipient_names_by_message(
 
     let placeholders = vec!["?"; dedup.len()].join(", ");
     let sql = format!(
-        "SELECT mr.message_id, mr.agent_id AS raw_agent_id, a.name AS agent_name \
-         FROM message_recipients mr \
-         LEFT JOIN agents a ON a.id = mr.agent_id \
-         WHERE mr.message_id IN ({placeholders}) \
-         ORDER BY mr.message_id ASC, \
-         CASE mr.kind WHEN 'to' THEN 0 WHEN 'cc' THEN 1 WHEN 'bcc' THEN 2 ELSE 3 END ASC, \
-         mr.agent_id ASC"
+        "SELECT message_id, agent_id, kind \
+         FROM message_recipients \
+         WHERE message_id IN ({placeholders})"
     );
     let params: Vec<Value> = dedup.into_iter().map(Value::BigInt).collect();
-    let mut names: std::collections::HashMap<i64, String> = conn
+    let mut deliveries: Vec<(i64, u8, i64)> = conn
         .query_sync(&sql, &params)
-        .ok()
-        .map(|rows| {
-            let mut grouped: std::collections::HashMap<i64, Vec<String>> =
-                std::collections::HashMap::new();
-            for row in rows {
-                let Ok(message_id) = row.get_named::<i64>("message_id") else {
-                    continue;
-                };
-                let agent_id = row.get_named::<i64>("raw_agent_id").unwrap_or(0);
-                let agent_name = row
-                    .get_named::<String>("agent_name")
-                    .ok()
-                    .map(|value| value.trim().to_string())
-                    .filter(|value| !value.is_empty())
-                    .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"));
-                let names = grouped.entry(message_id).or_default();
-                if !names.iter().any(|existing| existing == &agent_name) {
-                    names.push(agent_name);
-                }
-            }
-            grouped
-                .into_iter()
-                .map(|(message_id, names)| (message_id, names.join(", ")))
-                .collect()
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|row| {
+            let kind = match row.get_named::<String>("kind").as_deref() {
+                Ok("to") => 0,
+                Ok("cc") => 1,
+                Ok("bcc") => 2,
+                _ => 3,
+            };
+            let agent_id = row.get_named("agent_id").unwrap_or(0);
+            Some((row.get_named("message_id").ok()?, kind, agent_id))
         })
-        .unwrap_or_default();
+        .collect();
+    // Sorted here: beside an ORDER BY the engine reads the whole table.
+    deliveries.sort_unstable();
+    let agent_ids: Vec<i64> = deliveries.iter().map(|(_, _, agent)| *agent).collect();
+    let agent_names = agent_names_by_id(conn, &agent_ids);
+    let mut grouped: std::collections::HashMap<i64, Vec<&str>> = std::collections::HashMap::new();
+    for (message_id, _, agent_id) in &deliveries {
+        let recipients = grouped.entry(*message_id).or_default();
+        if let Some(name) = agent_names.get(agent_id)
+            && !recipients.contains(&name.as_str())
+        {
+            recipients.push(name);
+        }
+    }
+    let mut names: std::collections::HashMap<i64, String> = grouped
+        .into_iter()
+        .map(|(message_id, names)| (message_id, names.join(", ")))
+        .collect();
     match shared_message_addresses(conn, message_ids) {
         Ok(addresses) => {
             for (id, address) in addresses {
@@ -4953,7 +4997,10 @@ fn message_entries_from_rows(
         .collect()
 }
 
-fn agent_names_by_id(conn: &DbConn, agent_ids: &[i64]) -> std::collections::HashMap<i64, String> {
+pub(super) fn agent_names_by_id(
+    conn: &DbConn,
+    agent_ids: &[i64],
+) -> std::collections::HashMap<i64, String> {
     if agent_ids.is_empty() {
         return std::collections::HashMap::new();
     }
@@ -6067,15 +6114,7 @@ fn render_compose_modal(frame: &mut Frame<'_>, area: Rect, form: &ComposeFormSta
         .style(Style::default().fg(tp.text_primary).bg(tp.bg_overlay))
         .render(area, frame);
 
-    let modal = compose_modal_rect(area);
-
-    let modal_title = format!("Compose Message · project {}", form.project_slug);
-    let block = Block::default()
-        .title(&modal_title)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(tp.selection_indicator));
-    let inner = block.inner(modal);
-    block.render(modal, frame);
+    let inner = compose_modal_rect(area);
     if inner.height < 8 || inner.width < 16 {
         return;
     }
@@ -6088,7 +6127,7 @@ fn render_compose_modal(frame: &mut Frame<'_>, area: Rect, form: &ComposeFormSta
         inner,
         &mut cursor_y,
         bottom,
-        "To*",
+        &format!("To* · project {}", form.project_slug),
         matches!(form.focus, ComposeField::To),
         &tp,
     );
@@ -6824,6 +6863,62 @@ mod tests {
     use ftui_harness::buffer_to_text;
     use std::path::{Path, PathBuf};
     use tempfile::tempdir;
+
+    #[test]
+    fn messages_leave_a_replaced_mailbox_and_try_the_new_one_again() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut screen = MessageBrowserScreen::new();
+        mailbox.tick_until(&mut screen, "the messages", |screen| {
+            screen.results.len() == 3
+        });
+        mailbox.take_away();
+        mailbox.publish();
+        mailbox.tick_until(&mut screen, "the failed open", |screen| {
+            screen.db_conn.is_none()
+        });
+        assert_eq!(screen.results.len(), 3, "the rows stay until then");
+
+        mailbox.bring_back();
+        screen.last_refresh = None;
+        mailbox.tick_until(&mut screen, "the mailbox", |screen| {
+            screen.db_conn.is_some()
+        });
+        assert_eq!(screen.results.len(), 3);
+    }
+
+    #[test]
+    fn messages_wait_for_the_poller_and_search_the_mailbox_it_found() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let found = mailbox.state.terminal_mailbox();
+        mailbox
+            .state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Unreadable));
+        let mut screen = MessageBrowserScreen::new();
+        screen.tick(0, &mailbox.state);
+        assert!(screen.db_conn.is_none(), "the poller has not found it yet");
+
+        mailbox.state.publish_observed_mailbox(Some(found));
+        mailbox.tick_until(&mut screen, "the messages", |screen| {
+            screen.results.iter().any(|entry| entry.id == 3)
+        });
+        assert!(screen.db_conn.is_some());
+
+        // A rebuilt copy stands in for the live database: its rows are shown,
+        // so its rows are searched.
+        let copy = tempdir().expect("copy folder");
+        let copied = copy.path().join("copy.sqlite3");
+        std::fs::copy(mailbox.database_path(), &copied).expect("copy the mailbox");
+        let snapshot = std::sync::Arc::new(crate::SnapshotDirGuard { path: copy.keep() });
+        mailbox.publish_copy(&copied, snapshot);
+        mailbox.tick_until(&mut screen, "the copy", |screen| {
+            screen
+                .search_paths
+                .as_ref()
+                .is_some_and(|(path, _)| Path::new(path) == copied)
+        });
+        let pool = screen.search_pool().expect("search pool");
+        assert_eq!(Path::new(pool.sqlite_path()), copied);
+    }
 
     fn test_message_entry(id: i64, thread_id: &str, subject: &str) -> MessageEntry {
         MessageEntry {
@@ -9246,6 +9341,44 @@ first body
     }
 
     #[test]
+    fn a_link_opens_the_form_in_the_project_of_its_agent() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut screen = MessageBrowserScreen::new();
+        mailbox.tick_until(&mut screen, "the messages", |screen| {
+            !screen.results.is_empty()
+        });
+        for (row, name, project, agents) in [
+            // The newest message is of the station, the oldest of the harbour.
+            (
+                0,
+                "BlueLake@harbour",
+                "harbour",
+                vec!["BlueLake", "GoldFox"],
+            ),
+            (2, "RedStone@station", "station", vec!["RedStone"]),
+            (2, "BlueLake", "harbour", vec!["BlueLake", "GoldFox"]),
+        ] {
+            screen.cursor = row;
+            let link = DeepLinkTarget::scoped(DeepLinkTarget::ComposeToAgent, name);
+            assert!(screen.receive_deep_link(&link));
+            let form = screen.compose_form.take().expect("compose form");
+            let mut pool = ftui::GraphemePool::new();
+            let mut frame = Frame::new(80, 24, &mut pool);
+            render_compose_modal(&mut frame, Rect::new(0, 0, 80, 24), &form);
+            let drawn = ftui_harness::buffer_to_text(&frame.buffer);
+            assert!(
+                drawn.contains(&format!("To* · project {project}")),
+                "{drawn}"
+            );
+            assert_eq!(form.project_slug, project, "{name}");
+            let mut available = form.available_agents.clone();
+            available.sort_unstable();
+            assert_eq!(available, agents);
+            assert_eq!(form.to_input.value(), name.split('@').next().unwrap());
+        }
+    }
+
+    #[test]
     fn receive_deep_link_compose_prefills_recipient() {
         let mut screen = MessageBrowserScreen::new();
         let handled =
@@ -9415,9 +9548,9 @@ first body
         let mut screen = MessageBrowserScreen::new();
         let (stale_dir, _stale_config, stale_conn) = compose_lifecycle_fixture();
         screen.db_conn = Some(stale_conn);
-        screen._db_snapshot_dir = Some(crate::SnapshotDirGuard {
+        screen._db_snapshot_dir = Some(std::sync::Arc::new(crate::SnapshotDirGuard {
             path: stale_dir.keep(),
-        });
+        }));
         let mut form = ComposeFormState::new(
             "proj".into(),
             Some("BlueLake".into()),
@@ -10113,7 +10246,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.db_conn = Some(conn);
 
-        screen.open_compose_modal(None, None);
+        screen.open_compose_modal(None, None, None);
 
         let form = screen.compose_form.expect("compose form");
         assert_eq!(form.project_slug, "[unknown-project-77]");
@@ -10127,7 +10260,7 @@ first body
         let mut screen = MessageBrowserScreen::new();
         screen.db_conn_attempted = true;
 
-        screen.open_compose_modal(Some(&state), None);
+        screen.open_compose_modal(Some(&state), None, None);
 
         let form = screen.compose_form.expect("compose form");
         assert_eq!(
@@ -11815,9 +11948,9 @@ first body
                 "recovered receipt source test",
             );
             let snapshot = tempfile::tempdir().expect("receipt snapshot provenance");
-            screen._db_snapshot_dir = Some(crate::SnapshotDirGuard {
+            screen._db_snapshot_dir = Some(std::sync::Arc::new(crate::SnapshotDirGuard {
                 path: snapshot.keep(),
-            });
+            }));
             let (status, _, text) =
                 complete_message_action(&mut screen, &format!("acknowledge:{id}"));
             assert_eq!(status, "error", "{text}");

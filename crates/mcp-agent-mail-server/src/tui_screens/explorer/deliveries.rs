@@ -4,56 +4,230 @@
 //! aggregate receipt state, but it must still count only eligible shared-mail
 //! viewers and let a direct receipt win for the same message/viewer pair.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::mail_explorer::ExplorerQuery;
 use mcp_agent_mail_db::pool::SyncQuery;
 use mcp_agent_mail_db::sqlmodel::{Row, Value};
 
-/// The relation has the same columns as `message_recipients`. All dynamic IDs
-/// are bound and the supplied candidate set is applied inside both UNION arms,
-/// not only after expanding shared viewers. Explicit parameter indices keep
-/// the caller's outer WHERE bindings valid when this FROM text precedes them.
-pub(super) fn source(
-    conn: &DbConn,
-    candidate_ids: Option<&HashSet<i64>>,
+/// One recipient's copy of a message, addressed to it or to its project.
+pub(super) struct Delivery {
+    pub(super) message_id: i64,
+    pub(super) read_ts: Option<i64>,
+    pub(super) ack_ts: Option<i64>,
+}
+
+/// Every effective delivery of the given messages, for all recipients or for
+/// those in `agent_ids`.
+///
+/// Receipts are read by message key and the shared arm only for messages that
+/// have a shared delivery: joined in one statement, each of these tables would
+/// be read whole, which takes seconds on a large mailbox.
+pub(super) fn of_messages(
+    conn: &impl SyncQuery,
+    message_ids: &[i64],
     agent_ids: Option<&BTreeSet<i64>>,
-    params: &mut Vec<Value>,
-) -> Result<String, String> {
-    if !ExplorerQuery::shared_mailbox_schema_available(conn)
-        .map_err(|error| format!("Explorer delivery schema: {error}"))?
-    {
-        return Ok("message_recipients".to_string());
+) -> Result<Vec<Delivery>, String> {
+    let shared_schema = ExplorerQuery::shared_mailbox_schema_available(conn)
+        .map_err(|error| format!("Explorer delivery schema: {error}"))?;
+    let mut deliveries = Vec::new();
+    for chunk in message_ids.chunks(LOOKUP_BATCH) {
+        for row in lookup_rows(
+            conn,
+            "message_recipients",
+            "message_id",
+            "message_id, agent_id, read_ts, ack_ts",
+            chunk,
+            "",
+        )? {
+            let agent = integer(&row, "agent_id")?;
+            if agent_ids.is_none_or(|ids| ids.contains(&agent)) {
+                deliveries.push(delivery(&row)?);
+            }
+        }
+        if shared_schema {
+            deliveries.extend(shared_receipts(conn, chunk, agent_ids)?.into_iter().map(
+                |receipt| Delivery {
+                    message_id: receipt.message_id,
+                    read_ts: receipt.read_ts,
+                    ack_ts: receipt.ack_ts,
+                },
+            ));
+        }
     }
-    let messages = candidate_ids.map(|ids| {
-        let mut ids: Vec<_> = ids.iter().copied().collect();
-        ids.sort_unstable();
-        bind_ids(params, ids)
-    });
-    let agents = agent_ids.map(|ids| bind_ids(params, ids.iter().copied()));
-    let restrict = |column: &str, ids: &Option<String>| match ids {
-        None => String::new(),
-        Some(ids) if ids.is_empty() => " AND 0".to_string(),
-        Some(ids) => format!(" AND {column} IN ({ids})"),
-    };
-    let direct_messages = restrict("direct.message_id", &messages);
-    let direct_agents = restrict("direct.agent_id", &agents);
-    let shared_messages = restrict("d.message_id", &messages);
-    let shared_agents = restrict("viewer.id", &agents);
-    let visible = ExplorerQuery::shared_delivery_visibility_sql();
-    Ok(format!(
-        "(SELECT direct.message_id, direct.agent_id, direct.kind, direct.read_ts, direct.ack_ts \
-         FROM message_recipients direct WHERE 1=1{direct_messages}{direct_agents} \
-         UNION ALL \
-         SELECT d.message_id, viewer.id, 'project', pr.read_ts, pr.ack_ts \
-         FROM project_mailbox_deliveries d \
-         JOIN messages m ON m.id = d.message_id \
-         JOIN agents viewer ON viewer.project_id = d.project_id \
-         LEFT JOIN project_mailbox_receipts pr \
-                ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
-         WHERE {visible}{shared_messages}{shared_agents})"
-    ))
+    Ok(deliveries)
+}
+
+fn delivery(row: &Row) -> Result<Delivery, String> {
+    Ok(Delivery {
+        message_id: integer(row, "message_id")?,
+        read_ts: receipt_time(row, "read_ts")?,
+        ack_ts: receipt_time(row, "ack_ts")?,
+    })
+}
+
+fn receipt_time(row: &Row, column: &str) -> Result<Option<i64>, String> {
+    row.get_named::<Option<i64>>(column)
+        .map_err(|error| format!("Explorer delivery {column}: {error}"))
+}
+
+/// A shared delivery as one of its viewers left it.
+pub(in crate::tui_screens) struct SharedReceipt {
+    pub(in crate::tui_screens) message_id: i64,
+    pub(in crate::tui_screens) viewer_id: i64,
+    pub(in crate::tui_screens) read_ts: Option<i64>,
+    pub(in crate::tui_screens) ack_ts: Option<i64>,
+}
+
+/// The shared deliveries among `message_ids`, one entry for each eligible
+/// viewer, or for those of them in `agent_ids`.
+///
+/// This is the rule of `shared_delivery_visibility_sql`, taken apart. In one
+/// statement the engine reads all messages and agents: 4 s for one page of a
+/// large mailbox instead of some milliseconds.
+pub(in crate::tui_screens) fn shared_receipts(
+    conn: &impl SyncQuery,
+    message_ids: &[i64],
+    agent_ids: Option<&BTreeSet<i64>>,
+) -> Result<Vec<SharedReceipt>, String> {
+    let mut receipts = Vec::new();
+    let mut viewers: HashMap<i64, Vec<(i64, i64)>> = HashMap::new();
+    for chunk in message_ids.chunks(LOOKUP_BATCH) {
+        let mut projects = HashMap::new();
+        for row in lookup_rows(
+            conn,
+            "project_mailbox_deliveries",
+            "message_id",
+            "message_id, project_id",
+            chunk,
+            "",
+        )? {
+            projects.insert(integer(&row, "message_id")?, integer(&row, "project_id")?);
+        }
+        if projects.is_empty() {
+            continue;
+        }
+        let shared: Vec<i64> = projects.keys().copied().collect();
+        // A direct delivery of the same message wins.
+        let mut direct = HashSet::new();
+        for row in lookup_rows(
+            conn,
+            "message_recipients",
+            "message_id",
+            "message_id, agent_id",
+            &shared,
+            "",
+        )? {
+            direct.insert((integer(&row, "message_id")?, integer(&row, "agent_id")?));
+        }
+        let mut known = HashMap::new();
+        for row in lookup_rows(
+            conn,
+            "project_mailbox_receipts",
+            "message_id",
+            "message_id, agent_id, read_ts, ack_ts",
+            &shared,
+            "",
+        )? {
+            known.insert(
+                (integer(&row, "message_id")?, integer(&row, "agent_id")?),
+                (
+                    receipt_time(&row, "read_ts")?,
+                    receipt_time(&row, "ack_ts")?,
+                ),
+            );
+        }
+        for row in lookup_rows(
+            conn,
+            "messages",
+            "id",
+            "id, project_id, sender_id, created_ts",
+            &shared,
+            "",
+        )? {
+            let message_id = integer(&row, "id")?;
+            let project = integer(&row, "project_id")?;
+            if projects.get(&message_id) != Some(&project) {
+                continue;
+            }
+            let sender = integer(&row, "sender_id")?;
+            let created = integer(&row, "created_ts")?;
+            let eligible = match viewers.entry(project) {
+                Entry::Occupied(known) => known.into_mut(),
+                Entry::Vacant(empty) => empty.insert(eligible_viewers(conn, project, agent_ids)?),
+            };
+            for &mut (viewer_id, inception) in eligible {
+                let slot = (message_id, viewer_id);
+                if viewer_id == sender || inception > created || direct.contains(&slot) {
+                    continue;
+                }
+                let (read_ts, ack_ts) = known.get(&slot).copied().unwrap_or_default();
+                receipts.push(SharedReceipt {
+                    message_id,
+                    viewer_id,
+                    read_ts,
+                    ack_ts,
+                });
+            }
+        }
+    }
+    Ok(receipts)
+}
+
+/// Agents of a project that read its shared mail, with their first moment.
+fn eligible_viewers(
+    conn: &impl SyncQuery,
+    project: i64,
+    agent_ids: Option<&BTreeSet<i64>>,
+) -> Result<Vec<(i64, i64)>, String> {
+    let rows = conn
+        .query_sync(
+            "SELECT id, inception_ts FROM agents \
+             WHERE project_id = ? AND retired_at IS NULL \
+             AND LOWER(COALESCE(contact_policy, 'auto')) <> 'block_all'",
+            &[Value::BigInt(project)],
+        )
+        .map_err(|error| format!("Explorer shared viewers: {error}"))?;
+    let mut viewers = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let id = integer(row, "id")?;
+        // Without a first moment the rule of the database admits nobody.
+        if agent_ids.is_none_or(|ids| ids.contains(&id))
+            && let Ok(inception) = row.get_named::<i64>("inception_ts")
+        {
+            viewers.push((id, inception));
+        }
+    }
+    let ids: Vec<i64> = viewers.iter().map(|(id, _)| *id).collect();
+    let mut gone = HashSet::new();
+    for chunk in ids.chunks(LOOKUP_BATCH) {
+        for row in lookup_rows(
+            conn,
+            "agent_deregistrations",
+            "agent_id",
+            "agent_id",
+            chunk,
+            "",
+        )? {
+            gone.insert(integer(&row, "agent_id")?);
+        }
+    }
+    viewers.retain(|(id, _)| !gone.contains(id));
+    Ok(viewers)
+}
+
+/// The rows of `messages` with the given ids, without joining their names.
+pub(super) fn message_rows(
+    conn: &impl SyncQuery,
+    message_ids: &[i64],
+    columns: &str,
+) -> Result<Vec<Row>, String> {
+    let mut rows = Vec::with_capacity(message_ids.len());
+    for chunk in message_ids.chunks(LOOKUP_BATCH) {
+        rows.extend(lookup_rows(conn, "messages", "id", columns, chunk, "")?);
+    }
+    Ok(rows)
 }
 
 fn bind_ids(params: &mut Vec<Value>, ids: impl IntoIterator<Item = i64>) -> String {
@@ -137,7 +311,7 @@ fn integer(row: &Row, column: &str) -> Result<i64, String> {
         .map_err(|error| format!("Explorer recipient {column}: {error}"))
 }
 
-fn labels(
+pub(super) fn labels(
     conn: &impl SyncQuery,
     ids: &BTreeSet<i64>,
     agents: bool,
@@ -192,15 +366,15 @@ fn recipient_names_in_snapshot(
     let mut grouped: HashMap<i64, Vec<String>> = HashMap::new();
     for chunk in ids.chunks(LOOKUP_BATCH) {
         let suffix = if include_bcc {
-            " ORDER BY message_id ASC, CASE kind WHEN 'to' THEN 0 WHEN 'cc' THEN 1 WHEN 'bcc' THEN 2 ELSE 3 END ASC, agent_id ASC"
+            ""
         } else {
-            " AND kind IN ('to', 'cc') ORDER BY message_id ASC, CASE kind WHEN 'to' THEN 0 WHEN 'cc' THEN 1 ELSE 3 END ASC, agent_id ASC"
+            " AND kind IN ('to', 'cc')"
         };
         let rows = lookup_rows(
             conn,
             "message_recipients",
             "message_id",
-            "message_id, agent_id",
+            "message_id, agent_id, kind",
             chunk,
             suffix,
         )?;
@@ -212,11 +386,19 @@ fn recipient_names_in_snapshot(
             if chunk.binary_search(&message).is_err() {
                 return Err("Explorer recipient lookup returned an unrequested message".to_string());
             }
-            deliveries.push((message, agent));
+            let kind = match row.get_named::<String>("kind").as_deref() {
+                Ok("to") => 0,
+                Ok("cc") => 1,
+                Ok("bcc") => 2,
+                _ => 3,
+            };
+            deliveries.push((message, kind, agent));
             agents.insert(agent);
         }
+        // Sorted here: beside an ORDER BY the engine reads the whole table.
+        deliveries.sort_unstable();
         let names = labels(conn, &agents, true)?;
-        for (message, agent) in deliveries {
+        for (message, _, agent) in deliveries {
             let name = names
                 .get(&agent)
                 .cloned()
@@ -236,7 +418,7 @@ fn recipient_names_in_snapshot(
         .collect())
 }
 
-fn append_shared_addresses(
+pub(in crate::tui_screens) fn append_shared_addresses(
     conn: &impl SyncQuery,
     ids: &[i64],
     grouped: &mut HashMap<i64, Vec<String>>,
@@ -306,6 +488,7 @@ fn append_shared_addresses(
 mod tests {
     use super::super::{AckFilter, Direction, MailExplorerScreen, compute_stats};
     use super::*;
+    use mcp_agent_mail_db::DbConn;
 
     fn fixture(test: impl FnOnce(&DbConn)) {
         let temp = tempfile::tempdir().unwrap();
@@ -670,6 +853,88 @@ mod tests {
             assert_eq!(
                 recipient_names(conn, &[101], false).unwrap()[&101],
                 "BlueLake"
+            );
+        });
+    }
+
+    #[test]
+    fn shared_receipts_follow_the_visibility_rule_of_the_database() {
+        fixture(|conn| {
+            conn.execute_raw(
+                "INSERT INTO agents VALUES (16,1,'GoneFox',1,NULL,'auto'), \
+                 (17,1,'PlainFox',1,NULL,NULL), (18,1,'EvenFox',300,NULL,'open'), \
+                 (19,1,'TimelessFox',NULL,NULL,'auto')",
+            )
+            .unwrap();
+            conn.execute_raw("INSERT INTO agent_deregistrations VALUES (16,5)")
+                .unwrap();
+            let tuple = |receipt: &SharedReceipt| {
+                (
+                    receipt.message_id,
+                    receipt.viewer_id,
+                    receipt.read_ts,
+                    receipt.ack_ts,
+                )
+            };
+            let ruled: Vec<_> = conn
+                .query_sync(
+                    &format!(
+                        "SELECT d.message_id AS message_id, viewer.id AS viewer_id, \
+                         pr.read_ts AS read_ts, pr.ack_ts AS ack_ts \
+                         FROM project_mailbox_deliveries d JOIN messages m ON m.id = d.message_id \
+                         JOIN agents viewer ON viewer.project_id = d.project_id \
+                         LEFT JOIN project_mailbox_receipts pr \
+                         ON pr.message_id = d.message_id AND pr.agent_id = viewer.id \
+                         WHERE {} ORDER BY d.message_id, viewer.id",
+                        ExplorerQuery::shared_delivery_visibility_sql()
+                    ),
+                    &[],
+                )
+                .unwrap()
+                .iter()
+                .map(|row| {
+                    (
+                        integer(row, "message_id").unwrap(),
+                        integer(row, "viewer_id").unwrap(),
+                        receipt_time(row, "read_ts").unwrap(),
+                        receipt_time(row, "ack_ts").unwrap(),
+                    )
+                })
+                .collect();
+            // Of project 1, message 100 goes to 11 and 17, and 102 to 12, 17
+            // and 18; the others have a direct copy, came later or are gone.
+            let seen: Vec<_> = ruled.iter().map(|row| (row.0, row.1)).collect();
+            assert_eq!(
+                seen,
+                [
+                    (100, 11),
+                    (100, 17),
+                    (102, 12),
+                    (102, 17),
+                    (102, 18),
+                    (200, 21)
+                ]
+            );
+            let messages = [999, 201, 200, 102, 101, 100];
+            let some = BTreeSet::from([12, 17, 20, 21]);
+            for agents in [None, Some(&some)] {
+                let mut read: Vec<_> = shared_receipts(conn, &messages, agents)
+                    .unwrap()
+                    .iter()
+                    .map(tuple)
+                    .collect();
+                read.sort_unstable();
+                let expected: Vec<_> = ruled
+                    .iter()
+                    .copied()
+                    .filter(|row| agents.is_none_or(|ids| ids.contains(&row.1)))
+                    .collect();
+                assert_eq!(read, expected);
+            }
+            assert!(
+                shared_receipts(conn, &messages, Some(&BTreeSet::new()))
+                    .unwrap()
+                    .is_empty()
             );
         });
     }

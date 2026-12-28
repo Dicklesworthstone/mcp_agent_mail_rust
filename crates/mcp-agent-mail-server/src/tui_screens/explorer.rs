@@ -5,7 +5,7 @@
 //! definitions from [`mcp_agent_mail_db::mail_explorer`] for consistency
 //! with the MCP tool surface.
 
-mod deliveries;
+pub(super) mod deliveries;
 
 use asupersync::Outcome;
 use ftui::layout::{Breakpoint, Constraint, Flex, Rect, ResponsiveLayout};
@@ -21,6 +21,7 @@ use ftui_widgets::input::TextInput;
 use ftui_widgets::virtualized::{RenderItem, VirtualizedList, VirtualizedListState};
 use std::cell::RefCell;
 use std::hash::{Hash, Hasher};
+use std::time::Instant;
 
 use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::mail_explorer::{AckFilter, Direction, ExplorerStats, GroupMode, SortMode};
@@ -28,8 +29,10 @@ use mcp_agent_mail_db::sqlmodel::{Row, Value};
 use mcp_agent_mail_db::timestamps::{micros_to_iso, now_micros};
 
 use crate::tui_bridge::{ScreenDiagnosticSnapshot, TuiSharedState};
+use crate::tui_hit_regions::PaneAction;
 use crate::tui_screens::{
-    DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg, SearchDebounce, SearchMailbox,
+    BackgroundRead, DeepLinkTarget, HelpEntry, MailScreen, MailScreenMsg, SearchDebounce,
+    SearchMailbox,
 };
 
 // ──────────────────────────────────────────────────────────────────────
@@ -168,17 +171,6 @@ const fn group_label(g: GroupMode) -> &'static str {
     }
 }
 
-/// SQL predicates over `messages m` joined to effective delivery rows `r`.
-/// Shared by the inbound and outbound queries, including shared receipts.
-const fn recipient_state_predicates(filter: AckFilter) -> &'static [&'static str] {
-    match filter {
-        AckFilter::PendingAck => &["m.ack_required = 1", "r.ack_ts IS NULL"],
-        AckFilter::Acknowledged => &["m.ack_required = 1", "r.ack_ts IS NOT NULL"],
-        AckFilter::Unread => &["r.read_ts IS NULL"],
-        AckFilter::All => &[],
-    }
-}
-
 const fn ack_label(a: AckFilter) -> &'static str {
     match a {
         AckFilter::All => "All",
@@ -220,6 +212,7 @@ struct RecipientStatus {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ExplorerQuerySignature {
     agent_filter: String,
+    agent_project: Option<String>,
     direction: Direction,
     sort_mode: SortMode,
     group_mode: GroupMode,
@@ -377,6 +370,8 @@ impl PressureBoard {
 pub struct MailExplorerScreen {
     // Filter state
     agent_filter: String,
+    /// The project that agent is in, if the link named it.
+    agent_project: Option<String>,
     direction: Direction,
     sort_mode: SortMode,
     group_mode: GroupMode,
@@ -390,6 +385,7 @@ pub struct MailExplorerScreen {
     cursor: usize,
     detail_scroll: usize,
     last_detail_max_scroll: std::cell::Cell<usize>,
+    hits: crate::tui_hit_regions::PaneHits,
 
     // Stats
     stats: ExplorerStats,
@@ -400,6 +396,8 @@ pub struct MailExplorerScreen {
 
     // DB/search state
     mailbox: Option<SearchMailbox>,
+    /// Where the mailbox was last opened, or tried to be.
+    tried_source: crate::TerminalMailbox,
     db_context_unavailable: bool,
     last_error: Option<String>,
     search_debounce: SearchDebounce,
@@ -410,6 +408,9 @@ pub struct MailExplorerScreen {
     pressure_board: PressureBoard,
     pressure_cursor: usize,
     pressure_dirty: bool,
+    pressure_read: BackgroundRead<crate::TerminalMailbox, PressureCount>,
+    /// When a count last failed, and why.
+    pressure_failed: Option<(Instant, String)>,
 
     /// Synthetic event for the focused message (palette quick actions).
     focused_synthetic: Option<crate::tui_events::MailEvent>,
@@ -435,6 +436,7 @@ impl MailExplorerScreen {
     pub fn new() -> Self {
         Self {
             agent_filter: String::new(),
+            agent_project: None,
             direction: Direction::All,
             sort_mode: SortMode::DateDesc,
             group_mode: GroupMode::None,
@@ -446,10 +448,12 @@ impl MailExplorerScreen {
             cursor: 0,
             detail_scroll: 0,
             last_detail_max_scroll: std::cell::Cell::new(0),
+            hits: crate::tui_hit_regions::PaneHits::default(),
             stats: ExplorerStats::default(),
             focus: Focus::ResultList,
             active_filter: FilterSlot::Direction,
             mailbox: None,
+            tried_source: crate::TerminalMailbox::Unreadable,
             db_context_unavailable: false,
             last_error: None,
             search_debounce: SearchDebounce::default(),
@@ -459,6 +463,8 @@ impl MailExplorerScreen {
             pressure_board: PressureBoard::default(),
             pressure_cursor: 0,
             pressure_dirty: true,
+            pressure_read: BackgroundRead::default(),
+            pressure_failed: None,
 
             focused_synthetic: None,
             list_state: RefCell::new(VirtualizedListState::default()),
@@ -511,19 +517,29 @@ impl MailExplorerScreen {
     }
 
     fn ensure_db_conn(&mut self, state: &TuiSharedState) {
-        let cfg = state.config_snapshot();
-        if let Some(mailbox) = &self.mailbox {
-            if mailbox.matches(&cfg) {
-                return;
-            }
-            self.mailbox = None;
+        let source = state.terminal_mailbox();
+        let same_mailbox = match &self.mailbox {
+            Some(mailbox) if !source.supersedes(&mailbox.source) => return,
+            Some(mailbox) => source.is_same_mailbox(&mailbox.source),
+            None => false,
+        };
+        if !same_mailbox && self.mailbox.take().is_some() {
             self.cached_text_filter = None;
             self.clear_entries();
             self.pressure_board = PressureBoard::default();
             self.pressure_dirty = true;
         }
-        match SearchMailbox::open(&cfg, "explorer screen") {
-            Ok(mailbox) => self.mailbox = mailbox,
+        self.tried_source = source.clone();
+        match SearchMailbox::open(source, "explorer screen") {
+            Ok(Some(mailbox)) => {
+                if self.mailbox.replace(mailbox).is_some() {
+                    // The same mailbox, opened anew: its rows stay on screen
+                    // until they have been read again.
+                    self.cached_text_filter = None;
+                    self.pressure_dirty = true;
+                }
+            }
+            Ok(None) => {}
             Err(error) => {
                 tracing::warn!(error = %error, "explorer screen db bind failed");
             }
@@ -534,6 +550,7 @@ impl MailExplorerScreen {
     fn current_query_signature(&self) -> ExplorerQuerySignature {
         ExplorerQuerySignature {
             agent_filter: self.agent_filter.clone(),
+            agent_project: self.agent_project.clone(),
             direction: self.direction,
             sort_mode: self.sort_mode,
             group_mode: self.group_mode,
@@ -574,12 +591,41 @@ impl MailExplorerScreen {
         let candidate_ids = self.recent_candidate_message_ids(conn, text_match_ids)?;
         let mut all_entries = Vec::new();
         if self.direction != Direction::Outbound {
-            all_entries.extend(self.fetch_inbound(conn, candidate_ids.as_ref())?);
+            all_entries.extend(self.fetch_inbound(conn, Some(&candidate_ids))?);
         }
         if self.direction != Direction::Inbound {
-            all_entries.extend(self.fetch_outbound(conn, candidate_ids.as_ref())?);
+            all_entries.extend(self.fetch_outbound(conn, Some(&candidate_ids))?);
         }
         Ok(all_entries)
+    }
+
+    fn read_again_later(&mut self) {
+        self.search_dirty = true;
+        self.search_debounce.defer_for(super::FAILED_READ_PAUSE);
+    }
+
+    fn entries_failed(
+        &mut self,
+        state: &TuiSharedState,
+        query_signature: &ExplorerQuerySignature,
+        error: String,
+    ) {
+        // Stale rows and their quick actions are valid only for
+        // the same mailbox, text, direction, agent and filters.
+        let preserve_previous = !self.entries.is_empty()
+            && self.last_loaded_query_signature.as_ref() == Some(query_signature); // ubs:ignore — a query key, not a secret
+        if !preserve_previous {
+            self.clear_entries();
+        }
+        if self.db_context_unavailable {
+            self.emit_db_unavailable_diagnostic(state, &error, preserve_previous);
+        }
+        // A busy database passes, and a quiet mailbox gives no other reason
+        // to read again.
+        if mcp_agent_mail_db::is_lock_error(&error) {
+            self.read_again_later();
+        }
+        self.last_error = Some(error);
     }
 
     fn execute_query(&mut self, state: &TuiSharedState) {
@@ -587,20 +633,13 @@ impl MailExplorerScreen {
         self.ensure_db_conn(state);
         self.search_dirty = false;
         self.search_debounce.clear();
+        if SearchMailbox::is_behind(self.mailbox.as_ref(), &self.tried_source) {
+            self.read_again_later();
+        }
         let mut all_entries = match self.load_entries(&query_signature.text_filter) {
             Ok(entries) => entries,
             Err(error) => {
-                // Stale rows and their quick actions are valid only for
-                // the same mailbox, text, direction, agent and filters.
-                let preserve_previous = !self.entries.is_empty()
-                    && self.last_loaded_query_signature.as_ref() == Some(&query_signature);
-                if !preserve_previous {
-                    self.clear_entries();
-                }
-                if self.db_context_unavailable {
-                    self.emit_db_unavailable_diagnostic(state, &error, preserve_previous);
-                }
-                self.last_error = Some(error);
+                self.entries_failed(state, &query_signature, error);
                 return;
             }
         };
@@ -729,117 +768,102 @@ impl MailExplorerScreen {
         }
     }
 
+    /// Read the pressure board anew. It counts over all mail, so that happens
+    /// beside the drawing thread; without a poller, here and now.
     fn refresh_pressure_board(&mut self, state: &TuiSharedState) {
-        self.ensure_db_conn(state);
-        let Some(mailbox) = &self.mailbox else {
-            self.pressure_dirty = false;
-            self.db_context_unavailable = true;
-            self.emit_db_unavailable_diagnostic(
-                state,
-                "database connection unavailable (pressure)",
-                false,
-            );
+        let source = state.terminal_mailbox();
+        if source.is_unwatched() {
+            let board = read_pressure_board(&source);
+            self.apply_pressure_board(state, board);
+        } else if !self
+            .pressure_read
+            .start("explorer-pressure", source, read_pressure_board)
+        {
             return;
-        };
-        self.db_context_unavailable = false;
-
-        let now = now_micros();
-
-        let conn = mailbox.db.conn();
-        let overdue_acks = Self::query_overdue_acks(conn, now);
-        let unread_hotspots = Self::query_unread_hotspots(conn);
-        let reservation_pressure = Self::query_reservation_pressure(conn, now);
-
-        self.pressure_board = PressureBoard {
-            overdue_acks: overdue_acks.unwrap_or_default(),
-            unread_hotspots: unread_hotspots.unwrap_or_default(),
-            reservation_pressure: reservation_pressure.unwrap_or_default(),
-            computed_at: now,
-        };
-
-        let total_cards = self.pressure_board.total_cards();
-        if total_cards == 0 {
-            self.pressure_cursor = 0;
-        } else {
-            self.pressure_cursor = self.pressure_cursor.min(total_cards - 1);
         }
         self.pressure_dirty = false;
+    }
+
+    fn apply_pressure_board(
+        &mut self,
+        state: &TuiSharedState,
+        count: Result<PressureCount, String>,
+    ) {
+        match count {
+            Ok((board, missing)) => {
+                // The last full count, with its time, says more than a part.
+                if missing.is_none() || self.pressure_board.computed_at == 0 {
+                    self.pressure_cursor = self
+                        .pressure_cursor
+                        .min(board.total_cards().saturating_sub(1));
+                    self.pressure_board = board;
+                }
+                self.pressure_failed = missing.map(|error| (Instant::now(), error));
+            }
+            Err(error) => {
+                self.emit_db_unavailable_diagnostic(state, &error, false);
+                self.pressure_failed = Some((Instant::now(), error));
+            }
+        }
     }
 
     fn query_overdue_acks(conn: &DbConn, now: i64) -> Result<Vec<AckPressureCard>, String> {
         let threshold = now - ACK_SLA_THRESHOLD_MICROS;
 
         let sql = "SELECT r.agent_id AS raw_agent_id, m.project_id AS raw_project_id, \
-                   a.name AS agent_name, p.slug AS project_slug, \
                    COUNT(*) AS cnt, MIN(m.created_ts) AS oldest_ts \
                    FROM message_recipients r \
                    JOIN messages m ON m.id = r.message_id \
-                   LEFT JOIN agents a ON a.id = r.agent_id \
-                   LEFT JOIN projects p ON p.id = m.project_id \
                    WHERE m.ack_required = 1 AND r.ack_ts IS NULL \
                    AND m.created_ts < ?1 \
-                   GROUP BY r.agent_id, m.project_id, a.name, p.slug \
+                   GROUP BY r.agent_id, m.project_id \
                    ORDER BY oldest_ts ASC \
                    LIMIT 50";
 
-        let params = vec![Value::BigInt(threshold)];
-        conn.query_sync(sql, &params)
-            .map_err(|e| format!("Overdue acks query: {e}"))
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|row| {
-                        let oldest_ts: i64 = row.get_named("oldest_ts").ok()?;
-                        let age_micros = now.saturating_sub(oldest_ts);
-                        Some(AckPressureCard {
-                            agent_name: read_agent_label(&row, "agent_name", "raw_agent_id"),
-                            project_slug: read_project_slug(&row, "project_slug", "raw_project_id"),
-                            count: row
-                                .get_named::<i64>("cnt")
-                                .ok()
-                                .and_then(|v| usize::try_from(v).ok())
-                                .unwrap_or(0),
-                            oldest_ts,
-                            age_minutes: age_micros / 60_000_000,
-                        })
-                    })
-                    .collect()
+        let rows = conn
+            .query_sync(sql, &[Value::BigInt(threshold)])
+            .map_err(|e| format!("Overdue acks query: {e}"))?;
+        let (agents, projects) = pressure_labels(conn, &rows)?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let oldest_ts: i64 = row.get_named("oldest_ts").ok()?;
+                let age_micros = now.saturating_sub(oldest_ts);
+                Some(AckPressureCard {
+                    agent_name: agent_label(&agents, row, "raw_agent_id"),
+                    project_slug: project_label(&projects, row, "raw_project_id"),
+                    count: count_in(row, "cnt"),
+                    oldest_ts,
+                    age_minutes: age_micros / 60_000_000,
+                })
             })
+            .collect())
     }
 
     fn query_unread_hotspots(conn: &DbConn) -> Result<Vec<UnreadPressureCard>, String> {
         let sql = "SELECT r.agent_id AS raw_agent_id, m.project_id AS raw_project_id, \
-                   a.name AS agent_name, p.slug AS project_slug, \
                    COUNT(CASE WHEN r.read_ts IS NULL THEN 1 END) AS unread_count, \
                    COUNT(*) AS total_inbound \
                    FROM message_recipients r \
                    JOIN messages m ON m.id = r.message_id \
-                   LEFT JOIN agents a ON a.id = r.agent_id \
-                   LEFT JOIN projects p ON p.id = m.project_id \
-                   GROUP BY r.agent_id, m.project_id, a.name, p.slug \
+                   GROUP BY r.agent_id, m.project_id \
                    HAVING unread_count > 0 \
                    ORDER BY unread_count DESC \
                    LIMIT 50";
 
-        conn.query_sync(sql, &[])
-            .map_err(|e| format!("Unread hotspots query: {e}"))
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|row| UnreadPressureCard {
-                        agent_name: read_agent_label(&row, "agent_name", "raw_agent_id"),
-                        project_slug: read_project_slug(&row, "project_slug", "raw_project_id"),
-                        unread_count: row
-                            .get_named::<i64>("unread_count")
-                            .ok()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .unwrap_or(0),
-                        total_inbound: row
-                            .get_named::<i64>("total_inbound")
-                            .ok()
-                            .and_then(|v| usize::try_from(v).ok())
-                            .unwrap_or(0),
-                    })
-                    .collect()
+        let rows = conn
+            .query_sync(sql, &[])
+            .map_err(|e| format!("Unread hotspots query: {e}"))?;
+        let (agents, projects) = pressure_labels(conn, &rows)?;
+        Ok(rows
+            .iter()
+            .map(|row| UnreadPressureCard {
+                agent_name: agent_label(&agents, row, "raw_agent_id"),
+                project_slug: project_label(&projects, row, "raw_project_id"),
+                unread_count: count_in(row, "unread_count"),
+                total_inbound: count_in(row, "total_inbound"),
             })
+            .collect())
     }
 
     fn query_reservation_pressure(
@@ -848,35 +872,40 @@ impl MailExplorerScreen {
     ) -> Result<Vec<ReservationPressureCard>, String> {
         let sql = format!(
             "SELECT fr.path_pattern, fr.\"exclusive\", fr.expires_ts, \
-               fr.agent_id AS raw_agent_id, fr.project_id AS raw_project_id, \
-               a.name AS agent_name, p.slug AS project_slug \
+               fr.agent_id AS raw_agent_id, fr.project_id AS raw_project_id \
                FROM file_reservations fr \
-               LEFT JOIN agents a ON a.id = fr.agent_id \
-               LEFT JOIN projects p ON p.id = fr.project_id \
                WHERE ({}) AND fr.expires_ts > ?1 \
                ORDER BY fr.expires_ts ASC \
                LIMIT 50",
             mcp_agent_mail_db::queries::active_reservation_predicate_for("fr")
         );
 
-        let params = vec![Value::BigInt(now)];
-        conn.query_sync(&sql, &params)
-            .map_err(|e| format!("Reservation pressure query: {e}"))
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|row| {
-                        let expires_ts: i64 = row.get_named("expires_ts").ok()?;
-                        let remaining_micros = expires_ts.saturating_sub(now);
-                        Some(ReservationPressureCard {
-                            agent_name: read_agent_label(&row, "agent_name", "raw_agent_id"),
-                            project_slug: read_project_slug(&row, "project_slug", "raw_project_id"),
-                            path_pattern: row.get_named("path_pattern").unwrap_or_default(),
-                            ttl_remaining_minutes: remaining_micros / 60_000_000,
-                            exclusive: row.get_named::<i64>("exclusive").is_ok_and(|v| v != 0),
-                        })
-                    })
-                    .collect()
+        let rows = conn
+            .query_sync(&sql, &[Value::BigInt(now)])
+            .map_err(|e| format!("Reservation pressure query: {e}"))?;
+        let (agents, projects) = pressure_labels(conn, &rows)?;
+        Ok(rows
+            .iter()
+            .filter_map(|row| {
+                let expires_ts: i64 = row.get_named("expires_ts").ok()?;
+                let remaining_micros = expires_ts.saturating_sub(now);
+                Some(ReservationPressureCard {
+                    agent_name: agent_label(&agents, row, "raw_agent_id"),
+                    project_slug: project_label(&projects, row, "raw_project_id"),
+                    path_pattern: row.get_named("path_pattern").unwrap_or_default(),
+                    ttl_remaining_minutes: remaining_micros / 60_000_000,
+                    exclusive: row.get_named::<i64>("exclusive").is_ok_and(|v| v != 0),
+                })
             })
+            .collect())
+    }
+
+    /// The agents the list is narrowed to, or `None` for everyone's mail.
+    fn filtered_agent_ids(
+        &self,
+        conn: &DbConn,
+    ) -> Result<Option<std::collections::BTreeSet<i64>>, String> {
+        resolve_agent_ids_by_name(conn, &self.agent_filter, self.agent_project.as_deref())
     }
 
     fn fetch_inbound(
@@ -884,80 +913,11 @@ impl MailExplorerScreen {
         conn: &DbConn,
         candidate_ids: Option<&std::collections::HashSet<i64>>,
     ) -> Result<Vec<DisplayEntry>, String> {
-        let recipient_agent_ids = resolve_agent_ids_by_name(conn, &self.agent_filter)?;
-        let mut conditions = Vec::new();
-        let mut params: Vec<Value> = Vec::new();
-
-        if !append_message_id_filter_for_column("m.id", &mut conditions, &mut params, candidate_ids)
-        {
-            return Ok(Vec::new());
-        }
-
-        // Agent filter (filter by recipient name)
-        if !append_agent_id_filter_for_column(
-            "r.agent_id",
-            &mut conditions,
-            &mut params,
-            recipient_agent_ids.as_ref(),
-        ) {
-            return Ok(Vec::new());
-        }
-
-        // Ack filter
-        conditions.extend(
-            recipient_state_predicates(self.ack_filter)
-                .iter()
-                .map(ToString::to_string),
-        );
-        let source = deliveries::source(
-            conn,
-            candidate_ids,
-            recipient_agent_ids.as_ref(),
-            &mut params,
-        )?;
-
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!(" AND {}", conditions.join(" AND "))
-        };
-
-        let sql = format!(
-            "SELECT DISTINCT m.id, m.subject, m.topic, m.body_md, m.importance, m.ack_required, \
-             m.created_ts, m.thread_id, m.sender_id AS raw_sender_id, \
-             m.project_id AS raw_project_id, s.name AS sender_name, p.slug AS project_slug \
-             FROM {source} r \
-             JOIN messages m ON m.id = r.message_id \
-             LEFT JOIN agents s ON s.id = m.sender_id \
-             LEFT JOIN projects p ON p.id = m.project_id \
-             WHERE 1=1{where_clause} \
-             ORDER BY m.created_ts DESC \
-             LIMIT {MAX_ENTRIES}"
-        );
-
-        let rows = conn
-            .query_sync(&sql, &params)
-            .map_err(|e| format!("Inbound query: {e}"))?;
-
-        let message_ids = collect_message_ids(&rows);
-        let recipient_map = deliveries::recipient_names(conn, &message_ids, false)?;
-        let status_map =
-            self.inbound_status_by_message(conn, &message_ids, recipient_agent_ids.as_ref())?;
-
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| {
-                let message_id = row.get_named::<i64>("id").ok()?;
-                let status = status_map.get(&message_id).cloned().unwrap_or_default();
-                map_entry(
-                    &row,
-                    Direction::Inbound,
-                    recipient_map.get(&message_id).cloned().unwrap_or_default(),
-                    status.read_ts,
-                    status.ack_ts,
-                )
-            })
-            .collect())
+        let recipient_agent_ids = self.filtered_agent_ids(conn)?;
+        let candidates = self.candidates(conn, candidate_ids)?;
+        let statuses =
+            self.recipient_status_by_message(conn, &candidates, recipient_agent_ids.as_ref())?;
+        entries_of(conn, candidates, Direction::Inbound, Some(&statuses))
     }
 
     fn fetch_outbound(
@@ -965,90 +925,110 @@ impl MailExplorerScreen {
         conn: &DbConn,
         candidate_ids: Option<&std::collections::HashSet<i64>>,
     ) -> Result<Vec<DisplayEntry>, String> {
-        let sender_agent_ids = resolve_agent_ids_by_name(conn, &self.agent_filter)?;
-        let mut conditions = Vec::new();
-        let mut params: Vec<Value> = Vec::new();
-
-        if !append_message_id_filter_for_column("m.id", &mut conditions, &mut params, candidate_ids)
-        {
-            return Ok(Vec::new());
+        let sender_agent_ids = self.filtered_agent_ids(conn)?;
+        let mut candidates = self.candidates(conn, candidate_ids)?;
+        if let Some(senders) = &sender_agent_ids {
+            candidates.retain(|message| senders.contains(&message.sender_id));
         }
-
-        // Agent filter (filter by sender name)
-        if !append_agent_id_filter_for_column(
-            "m.sender_id",
-            &mut conditions,
-            &mut params,
-            sender_agent_ids.as_ref(),
-        ) {
-            return Ok(Vec::new());
-        }
-
         // Ack and read state belong to recipients: a sent message matches
-        // when any of its recipients is in that state (e.g. still owes an
-        // ack). Joined rather than a correlated EXISTS, like the inbound query.
-        let recipient_state = recipient_state_predicates(self.ack_filter);
-        let (recipient_join, distinct) = if recipient_state.is_empty() {
-            (String::new(), "")
+        // when any of its recipients is in that state (e.g. still owes an ack).
+        let statuses = if self.ack_filter == AckFilter::All {
+            None
         } else {
-            conditions.extend(recipient_state.iter().map(ToString::to_string));
-            let source = deliveries::source(conn, candidate_ids, None, &mut params)?;
-            (
-                format!(" JOIN {source} r ON r.message_id = m.id"),
-                "DISTINCT ",
-            )
+            Some(self.recipient_status_by_message(conn, &candidates, None)?)
         };
-
-        let where_clause = if conditions.is_empty() {
-            String::new()
-        } else {
-            format!(" AND {}", conditions.join(" AND "))
-        };
-
-        let sql = format!(
-            "SELECT {distinct}m.id, m.subject, m.topic, m.body_md, m.importance, m.ack_required, \
-             m.created_ts, m.thread_id, m.sender_id AS raw_sender_id, \
-             m.project_id AS raw_project_id, s.name AS sender_name, p.slug AS project_slug \
-             FROM messages m{recipient_join} \
-             LEFT JOIN agents s ON s.id = m.sender_id \
-             LEFT JOIN projects p ON p.id = m.project_id \
-             WHERE 1=1{where_clause} \
-             ORDER BY m.created_ts DESC \
-             LIMIT {MAX_ENTRIES}"
-        );
-
-        let rows = conn
-            .query_sync(&sql, &params)
-            .map_err(|e| format!("Outbound query: {e}"))?;
-
-        let message_ids = collect_message_ids(&rows);
-        let recipient_map = recipient_names_by_message(conn, &message_ids)?;
-
-        Ok(rows
-            .into_iter()
-            .filter_map(|row| {
-                let message_id = row.get_named::<i64>("id").ok()?;
-                map_entry(
-                    &row,
-                    Direction::Outbound,
-                    recipient_map.get(&message_id).cloned().unwrap_or_default(),
-                    None,
-                    None,
-                )
-            })
-            .collect())
+        entries_of(conn, candidates, Direction::Outbound, statuses.as_ref())
     }
 
+    /// The candidate messages this ack filter can show, newest first, with only
+    /// what the other filters need.
+    fn candidates(
+        &self,
+        conn: &DbConn,
+        candidate_ids: Option<&std::collections::HashSet<i64>>,
+    ) -> Result<Vec<CandidateMessage>, String> {
+        let recent;
+        let ids = if let Some(ids) = candidate_ids {
+            ids
+        } else {
+            recent = self.recent_candidate_message_ids(conn, None)?;
+            &recent
+        };
+        let mut ids: Vec<_> = ids.iter().copied().collect();
+        ids.sort_unstable();
+        let mut candidates: Vec<_> =
+            deliveries::message_rows(conn, &ids, "id, sender_id, ack_required, created_ts")?
+                .iter()
+                .filter_map(|row| {
+                    Some(CandidateMessage {
+                        id: row.get_named("id").ok()?,
+                        sender_id: row.get_named("sender_id").unwrap_or(0),
+                        ack_required: row.get_named::<i64>("ack_required").is_ok_and(|v| v != 0),
+                        created_ts: row.get_named("created_ts").ok()?,
+                    })
+                })
+                .collect();
+        if matches!(
+            self.ack_filter,
+            AckFilter::PendingAck | AckFilter::Acknowledged
+        ) {
+            candidates.retain(|message| message.ack_required);
+        }
+        candidates
+            .sort_unstable_by_key(|message| std::cmp::Reverse((message.created_ts, message.id)));
+        Ok(candidates)
+    }
+
+    /// Read and ack state of each candidate that has a recipient in the state
+    /// the filter asks for, taken over just those recipients.
+    fn recipient_status_by_message(
+        &self,
+        conn: &DbConn,
+        candidates: &[CandidateMessage],
+        agent_ids: Option<&std::collections::BTreeSet<i64>>,
+    ) -> Result<std::collections::HashMap<i64, RecipientStatus>, String> {
+        let mut statuses = std::collections::HashMap::new();
+        if agent_ids.is_some_and(std::collections::BTreeSet::is_empty) {
+            return Ok(statuses);
+        }
+        let mut ids: Vec<_> = candidates.iter().map(|message| message.id).collect();
+        ids.sort_unstable();
+        for delivery in deliveries::of_messages(conn, &ids, agent_ids)? {
+            let matches = match self.ack_filter {
+                AckFilter::All => true,
+                AckFilter::PendingAck => delivery.ack_ts.is_none(),
+                AckFilter::Acknowledged => delivery.ack_ts.is_some(),
+                AckFilter::Unread => delivery.read_ts.is_none(),
+            };
+            if !matches {
+                continue;
+            }
+            statuses
+                .entry(delivery.message_id)
+                .and_modify(|status: &mut RecipientStatus| {
+                    // Unread, or not acknowledged, while any of them still is.
+                    status.read_ts = later_unless_missing(status.read_ts, delivery.read_ts);
+                    status.ack_ts = later_unless_missing(status.ack_ts, delivery.ack_ts);
+                })
+                .or_insert(RecipientStatus {
+                    read_ts: delivery.read_ts,
+                    ack_ts: delivery.ack_ts,
+                });
+        }
+        Ok(statuses)
+    }
+
+    /// The newest messages, or the newest of those a text search found.
     fn recent_candidate_message_ids(
         &self,
         conn: &DbConn,
         text_match_ids: Option<&std::collections::HashSet<i64>>,
-    ) -> Result<Option<std::collections::HashSet<i64>>, String> {
+    ) -> Result<std::collections::HashSet<i64>, String> {
         let mut conditions = Vec::new();
         let mut params = Vec::new();
         if !append_message_id_filter_for_column("id", &mut conditions, &mut params, text_match_ids)
         {
-            return Ok(Some(std::collections::HashSet::new()));
+            return Ok(std::collections::HashSet::new());
         }
         let where_clause = if conditions.is_empty() {
             String::new()
@@ -1065,15 +1045,13 @@ impl MailExplorerScreen {
         conn.query_sync(&sql, &params)
             .map_err(|e| format!("Candidate message ID query: {e}"))
             .map(|rows| {
-                Some(
-                    rows.into_iter()
-                        .filter_map(|row| {
-                            row.get_named::<i64>("id")
-                                .ok()
-                                .or_else(|| row.get_as::<i64>(0).ok())
-                        })
-                        .collect(),
-                )
+                rows.into_iter()
+                    .filter_map(|row| {
+                        row.get_named::<i64>("id")
+                            .ok()
+                            .or_else(|| row.get_as::<i64>(0).ok())
+                    })
+                    .collect()
             })
     }
 
@@ -1090,90 +1068,6 @@ impl MailExplorerScreen {
             return MAX_CANDIDATE_MESSAGES_DEFAULT;
         }
         MAX_CANDIDATE_MESSAGES_FILTERED
-    }
-
-    fn inbound_status_by_message(
-        &self,
-        conn: &DbConn,
-        message_ids: &[i64],
-        recipient_agent_ids: Option<&std::collections::BTreeSet<i64>>,
-    ) -> Result<std::collections::HashMap<i64, RecipientStatus>, String> {
-        if message_ids.is_empty() {
-            return Ok(std::collections::HashMap::new());
-        }
-
-        let mut conditions = Vec::new();
-        let mut params = Vec::new();
-        if !append_message_id_slice_filter_for_column(
-            "message_id",
-            &mut conditions,
-            &mut params,
-            message_ids,
-        ) {
-            return Ok(std::collections::HashMap::new());
-        }
-        if !append_agent_id_filter_for_column(
-            "agent_id",
-            &mut conditions,
-            &mut params,
-            recipient_agent_ids,
-        ) {
-            return Ok(std::collections::HashMap::new());
-        }
-
-        match self.ack_filter {
-            AckFilter::PendingAck => {
-                conditions.push("ack_ts IS NULL".to_string());
-            }
-            AckFilter::Acknowledged => {
-                conditions.push("ack_ts IS NOT NULL".to_string());
-            }
-            AckFilter::Unread => {
-                conditions.push("read_ts IS NULL".to_string());
-            }
-            AckFilter::All => {}
-        }
-        let candidates = message_ids.iter().copied().collect();
-        let source = deliveries::source(conn, Some(&candidates), recipient_agent_ids, &mut params)?;
-
-        let where_clause = format!(" WHERE {}", conditions.join(" AND "));
-        let sql = format!(
-            "SELECT message_id, \
-             SUM(CASE WHEN read_ts IS NULL THEN 1 ELSE 0 END) AS unread_count, \
-             SUM(CASE WHEN ack_ts IS NULL THEN 1 ELSE 0 END) AS pending_ack_count, \
-             MAX(read_ts) AS latest_read_ts, \
-             MAX(ack_ts) AS latest_ack_ts \
-             FROM {source}{where_clause} \
-             GROUP BY message_id"
-        );
-
-        conn.query_sync(&sql, &params)
-            .map_err(|e| format!("Inbound recipient status query: {e}"))
-            .map(|rows| {
-                rows.into_iter()
-                    .filter_map(|row| {
-                        let message_id = row.get_named::<i64>("message_id").ok()?;
-                        let unread_count = row.get_named::<i64>("unread_count").unwrap_or(0);
-                        let pending_ack_count =
-                            row.get_named::<i64>("pending_ack_count").unwrap_or(0);
-                        Some((
-                            message_id,
-                            RecipientStatus {
-                                read_ts: if unread_count > 0 {
-                                    None
-                                } else {
-                                    row.get_named("latest_read_ts").ok()
-                                },
-                                ack_ts: if pending_ack_count > 0 {
-                                    None
-                                } else {
-                                    row.get_named("latest_ack_ts").ok()
-                                },
-                            },
-                        ))
-                    })
-                    .collect()
-            })
     }
 
     fn request_query(&mut self) {
@@ -1197,6 +1091,7 @@ impl MailExplorerScreen {
         self.group_mode = GroupMode::None;
         self.ack_filter = AckFilter::All;
         self.agent_filter.clear();
+        self.agent_project = None;
         self.cached_text_filter = None;
         self.last_synced_cursor = None;
         self.request_query();
@@ -1241,63 +1136,148 @@ fn append_message_id_slice_filter_for_column(
     true
 }
 
-fn append_agent_id_filter_for_column(
-    column: &str,
-    conditions: &mut Vec<String>,
-    params: &mut Vec<Value>,
-    agent_ids: Option<&std::collections::BTreeSet<i64>>,
-) -> bool {
-    let Some(agent_ids) = agent_ids else {
-        return true;
-    };
-    if agent_ids.is_empty() {
-        return false;
-    }
+/// What the filters of the explorer need to know about a message.
+struct CandidateMessage {
+    id: i64,
+    sender_id: i64,
+    ack_required: bool,
+    created_ts: i64,
+}
 
-    let ids: Vec<i64> = agent_ids.iter().copied().collect();
-    append_message_id_slice_filter_for_column(column, conditions, params, &ids)
+/// The newest entries of `candidates`; with `statuses`, of those listed there.
+fn entries_of(
+    conn: &DbConn,
+    mut candidates: Vec<CandidateMessage>,
+    direction: Direction,
+    statuses: Option<&std::collections::HashMap<i64, RecipientStatus>>,
+) -> Result<Vec<DisplayEntry>, String> {
+    if let Some(statuses) = statuses {
+        candidates.retain(|message| statuses.contains_key(&message.id));
+    }
+    candidates.truncate(MAX_ENTRIES);
+    let mut ids: Vec<_> = candidates.iter().map(|message| message.id).collect();
+    ids.sort_unstable();
+    let rows = deliveries::message_rows(
+        conn,
+        &ids,
+        "id, subject, topic, body_md, importance, ack_required, created_ts, thread_id, \
+         sender_id AS raw_sender_id, project_id AS raw_project_id",
+    )?;
+    let senders = deliveries::labels(conn, &keys_in(&rows, "raw_sender_id"), true)?;
+    let projects = deliveries::labels(conn, &keys_in(&rows, "raw_project_id"), false)?;
+    // A received copy does not show hidden recipients; the sender's does. The
+    // sender's shows no receipt times: they differ between recipients.
+    let outbound = direction == Direction::Outbound;
+    let statuses = statuses.filter(|_| !outbound);
+    let recipients = deliveries::recipient_names(conn, &ids, outbound)?;
+
+    let unknown = RecipientStatus::default();
+    let mut entries: std::collections::HashMap<_, _> = rows
+        .iter()
+        .filter_map(|row| {
+            let id = row.get_named::<i64>("id").ok()?;
+            let status = statuses
+                .and_then(|statuses| statuses.get(&id))
+                .unwrap_or(&unknown);
+            let names = MessageNames {
+                project_slug: project_label(&projects, row, "raw_project_id"),
+                sender_name: agent_label(&senders, row, "raw_sender_id"),
+                to_agents: recipients.get(&id).cloned().unwrap_or_default(),
+            };
+            Some((id, map_entry(row, direction, names, status)?))
+        })
+        .collect();
+    Ok(candidates
+        .iter()
+        .filter_map(|message| entries.remove(&message.id))
+        .collect())
+}
+
+/// A pressure board, and why a part of it is missing if one is.
+type PressureCount = (PressureBoard, Option<String>);
+
+/// Everything on the pressure board, through a connection of its own. What
+/// cannot be read is left out, logged and named beside the board.
+fn read_pressure_board(source: &crate::TerminalMailbox) -> Result<PressureCount, String> {
+    fn or_empty<T>(cards: Result<Vec<T>, String>, missing: &mut Option<String>) -> Vec<T> {
+        cards.unwrap_or_else(|error| {
+            tracing::warn!(%error, "pressure board is incomplete");
+            missing.get_or_insert(error);
+            Vec::new()
+        })
+    }
+    let db = source
+        .open("explorer pressure board")?
+        .ok_or_else(|| "database connection unavailable (pressure)".to_string())?;
+    let conn = db.conn();
+    let now = now_micros();
+    let mut missing = None;
+    let overdue = MailExplorerScreen::query_overdue_acks(conn, now);
+    let unread = MailExplorerScreen::query_unread_hotspots(conn);
+    let leases = MailExplorerScreen::query_reservation_pressure(conn, now);
+    let board = PressureBoard {
+        overdue_acks: or_empty(overdue, &mut missing),
+        unread_hotspots: or_empty(unread, &mut missing),
+        reservation_pressure: or_empty(leases, &mut missing),
+        // Only a full count has a time.
+        computed_at: if missing.is_none() { now } else { 0 },
+    };
+    Ok((board, missing))
+}
+
+/// Names of the agents and projects in `rows`, by key: joined to the counted
+/// rows, both tables would be read whole.
+fn pressure_labels(conn: &DbConn, rows: &[Row]) -> Result<(Labels, Labels), String> {
+    Ok((
+        deliveries::labels(conn, &keys_in(rows, "raw_agent_id"), true)?,
+        deliveries::labels(conn, &keys_in(rows, "raw_project_id"), false)?,
+    ))
+}
+
+fn count_in(row: &Row, column: &str) -> usize {
+    row.get_named::<i64>(column)
+        .ok()
+        .and_then(|count| usize::try_from(count).ok())
+        .unwrap_or(0)
 }
 
 fn resolve_agent_ids_by_name(
     conn: &DbConn,
     agent_name: &str,
+    project_slug: Option<&str>,
 ) -> Result<Option<std::collections::BTreeSet<i64>>, String> {
     if agent_name.is_empty() {
         return Ok(None);
     }
-
-    conn.query_sync(
-        "SELECT id FROM agents WHERE name = ? COLLATE NOCASE",
-        &[Value::Text(agent_name.to_string())],
-    )
-    .map_err(|e| format!("Agent lookup query: {e}"))
-    .map(|rows| {
-        Some(
-            rows.into_iter()
-                .filter_map(|row| row.get_named::<i64>("id").ok())
-                .collect(),
-        )
-    })
-}
-
-fn collect_message_ids(rows: &[Row]) -> Vec<i64> {
-    let mut ids = std::collections::BTreeSet::new();
-    for row in rows {
-        let message_id = row
-            .get_named::<i64>("id")
-            .map_or_else(|_| row.get_as::<i64>(0).ok(), Some);
-        if let Some(message_id) = message_id {
-            ids.insert(message_id);
-        }
+    let rows = |sql: &str, value: &str| {
+        conn.query_sync(sql, &[Value::Text(value.to_string())])
+            .map_err(|e| format!("Agent lookup query: {e}"))
+    };
+    let named: Vec<(i64, i64)> = rows(
+        "SELECT id, project_id FROM agents WHERE name = ? COLLATE NOCASE",
+        agent_name,
+    )?
+    .into_iter()
+    .filter_map(|row| Some((row.get_named("id").ok()?, row.get_named("project_id").ok()?)))
+    .collect();
+    let every_agent = named.iter().map(|(id, _)| *id).collect();
+    let Some(slug) = project_slug else {
+        return Ok(Some(every_agent));
+    };
+    let project: Option<i64> = rows("SELECT id FROM projects WHERE slug = ?", slug)?
+        .first()
+        .and_then(|row| row.get_named("id").ok());
+    let in_project: std::collections::BTreeSet<i64> = named
+        .iter()
+        .filter(|(_, id)| Some(*id) == project)
+        .map(|(id, _)| *id)
+        .collect();
+    // Mail from another project names its sender beside the project it was sent
+    // to. The name is enough if nobody else has it.
+    if in_project.is_empty() && named.len() == 1 {
+        return Ok(Some(every_agent));
     }
-    ids.into_iter().collect()
-}
-
-fn recipient_names_by_message(
-    conn: &DbConn,
-    message_ids: &[i64],
-) -> Result<std::collections::HashMap<i64, String>, String> {
-    deliveries::recipient_names(conn, message_ids, true)
+    Ok(Some(in_project))
 }
 
 impl Default for MailExplorerScreen {
@@ -1309,9 +1289,20 @@ impl Default for MailExplorerScreen {
 impl MailScreen for MailExplorerScreen {
     #[allow(clippy::too_many_lines)]
     fn update(&mut self, event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
-        // Mouse: scroll wheel moves result list cursor (parity with j/k)
+        // Mouse: a click selects a row; the wheel moves the cursor (parity with j/k)
         if let Event::Mouse(mouse) = event {
             match mouse.kind {
+                ftui::MouseEventKind::Down(ftui::MouseButton::Left) => {
+                    if let Some(PaneAction::Select(row)) =
+                        self.hits
+                            .action(mouse, Some(self.cursor), self.entries.len())
+                    {
+                        self.cursor = row;
+                        self.detail_scroll = 0;
+                        self.focus = Focus::ResultList;
+                        self.search_input.set_focused(false);
+                    }
+                }
                 ftui::MouseEventKind::ScrollDown
                     if self.focus == Focus::ResultList && !self.entries.is_empty() =>
                 {
@@ -1472,10 +1463,29 @@ impl MailScreen for MailExplorerScreen {
         if dirty.db_stats {
             self.cached_text_filter = None;
         }
+        if state.terminal_mailbox().is_new_since(&self.tried_source) {
+            self.search_dirty = true;
+        }
         if self.search_dirty && self.search_debounce.is_ready() {
             self.execute_query(state);
         }
 
+        if let Some((source, board)) = self.pressure_read.finish() {
+            if state.terminal_mailbox().supersedes(&source) {
+                self.pressure_dirty = true;
+            } else {
+                self.apply_pressure_board(state, board);
+            }
+        }
+        if !state.terminal_mailbox().is_unwatched()
+            && self
+                .pressure_failed
+                .as_ref()
+                .is_some_and(|(failed, _)| failed.elapsed() >= super::FAILED_READ_PAUSE)
+        {
+            self.pressure_failed = None;
+            self.pressure_dirty = true;
+        }
         // Opening the board needs a first read even on an idle mailbox.
         if self.pressure_mode && self.pressure_dirty {
             self.refresh_pressure_board(state);
@@ -1486,7 +1496,8 @@ impl MailScreen for MailExplorerScreen {
     }
 
     fn prefers_fast_tick(&self, _state: &TuiSharedState) -> bool {
-        self.search_dirty && self.search_debounce.prefers_fast_tick()
+        self.pressure_read.is_running()
+            || (self.search_dirty && self.search_debounce.prefers_fast_tick())
     }
 
     fn focused_event(&self) -> Option<&crate::tui_events::MailEvent> {
@@ -1494,6 +1505,7 @@ impl MailScreen for MailExplorerScreen {
     }
 
     fn view(&self, frame: &mut Frame<'_>, area: Rect, _state: &TuiSharedState) {
+        self.hits.clear();
         if area.height < 4 || area.width < 30 {
             return;
         }
@@ -1527,6 +1539,9 @@ impl MailScreen for MailExplorerScreen {
                 &self.pressure_board,
                 self.pressure_cursor,
                 matches!(self.focus, Focus::ResultList),
+                self.pressure_board.computed_at == 0
+                    && (self.pressure_dirty || self.pressure_read.is_running()),
+                self.pressure_failed.is_some(),
             );
         } else {
             // Normal mode: filter rail (left) + results + detail (right)
@@ -1575,6 +1590,7 @@ impl MailScreen for MailExplorerScreen {
                 self.group_mode,
                 &mut self.list_state.borrow_mut(),
                 results_focused,
+                &self.hits,
             );
 
             if rl_split.rects.len() >= 2 && self.detail_visible {
@@ -1642,7 +1658,7 @@ impl MailScreen for MailExplorerScreen {
             },
             HelpEntry {
                 key: "Mouse",
-                action: "Wheel scroll results",
+                action: "Click selects, wheel scrolls results",
             },
             HelpEntry {
                 key: "i",
@@ -1690,11 +1706,13 @@ impl MailScreen for MailExplorerScreen {
     }
 
     fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+        let (target, project) = target.scope();
         match target {
             // Every producer ("View inbox", "Fetch inbox for X") asks for the
             // agent's inbox, not everything the agent also sent.
             DeepLinkTarget::ExplorerForAgent(name) => {
                 self.agent_filter.clone_from(name);
+                self.agent_project = project.map(str::to_string);
                 self.direction = Direction::Inbound;
                 self.request_query();
                 true
@@ -1708,12 +1726,17 @@ impl MailScreen for MailExplorerScreen {
 // Row mapping
 // ──────────────────────────────────────────────────────────────────────
 
+struct MessageNames {
+    project_slug: String,
+    sender_name: String,
+    to_agents: String,
+}
+
 fn map_entry(
     row: &Row,
     direction: Direction,
-    to_agents: String,
-    read_ts: Option<i64>,
-    ack_ts: Option<i64>,
+    names: MessageNames,
+    status: &RecipientStatus,
 ) -> Option<DisplayEntry> {
     let message_id: i64 = row.get_named("id").ok()?;
     let body: String = row.get_named("body_md").unwrap_or_default();
@@ -1725,9 +1748,9 @@ fn map_entry(
 
     Some(DisplayEntry {
         message_id,
-        project_slug: read_project_slug(row, "project_slug", "raw_project_id"),
-        sender_name: read_agent_label(row, "sender_name", "raw_sender_id"),
-        to_agents,
+        project_slug: names.project_slug,
+        sender_name: names.sender_name,
+        to_agents: names.to_agents,
         subject: row.get_named("subject").unwrap_or_default(),
         topic: row.get_named("topic").ok(),
         body_md: body,
@@ -1739,9 +1762,39 @@ fn map_entry(
         ack_required: row.get_named::<i64>("ack_required").is_ok_and(|v| v != 0),
         created_ts: row.get_named("created_ts").ok()?,
         direction,
-        read_ts,
-        ack_ts,
+        read_ts: status.read_ts,
+        ack_ts: status.ack_ts,
     })
+}
+
+/// The later of two receipts; none while either is missing.
+fn later_unless_missing(one: Option<i64>, other: Option<i64>) -> Option<i64> {
+    one.zip(other).map(|(one, other)| one.max(other))
+}
+
+/// The keys in `column`, for looking up their names.
+fn keys_in(rows: &[Row], column: &str) -> std::collections::BTreeSet<i64> {
+    rows.iter()
+        .filter_map(|row| row.get_named(column).ok())
+        .collect()
+}
+
+type Labels = std::collections::HashMap<i64, String>;
+
+fn agent_label(names: &Labels, row: &Row, id_column: &str) -> String {
+    let agent_id = row.get_named::<i64>(id_column).unwrap_or(0);
+    names
+        .get(&agent_id)
+        .cloned()
+        .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"))
+}
+
+fn project_label(names: &Labels, row: &Row, id_column: &str) -> String {
+    let project_id = row.get_named::<i64>(id_column).unwrap_or(0);
+    names
+        .get(&project_id)
+        .cloned()
+        .unwrap_or_else(|| format!("[unknown-project-{project_id}]"))
 }
 
 fn read_non_empty_text(row: &Row, value_column: &str) -> Option<String> {
@@ -1912,10 +1965,10 @@ fn render_header(
     } else {
         ""
     };
-    let agent_label = if screen.agent_filter.is_empty() {
-        String::new()
-    } else {
-        format!(" @{}", screen.agent_filter)
+    let agent_label = match (&screen.agent_project, screen.agent_filter.as_str()) {
+        (_, "") => String::new(),
+        (Some(project), agent) => format!("@{agent} in {project} \u{b7} "),
+        (None, agent) => format!("@{agent} \u{b7} "),
     };
 
     let stat_line = if screen.pressure_mode {
@@ -1939,7 +1992,7 @@ fn render_header(
     } else {
         let stats = &screen.stats;
         format!(
-            "in:{} out:{} unread:{} ack:{} thr:{} proj:{}",
+            "{agent_label}in:{} out:{} unread:{} ack:{} thr:{} proj:{}",
             stats.inbound_count,
             stats.outbound_count,
             stats.unread_count,
@@ -1954,7 +2007,7 @@ fn render_header(
     } else {
         ""
     };
-    let title = format!("Explorer {dir}{agent_label} ({count}){focus_label}{mode_label}");
+    let title = format!("Explorer {dir} ({count}){focus_label}{mode_label}");
     let block = Block::default()
         .title(&title)
         .border_type(BorderType::Rounded)
@@ -1971,6 +2024,11 @@ fn render_header(
 
     if inner.height >= 2 {
         let w = inner.width as usize;
+        let error = if screen.pressure_mode {
+            screen.pressure_failed.as_ref().map(|(_, error)| error)
+        } else {
+            screen.last_error.as_ref()
+        };
         let (hint, style) = if screen.db_context_unavailable {
             (
                 truncate_str(
@@ -1979,7 +2037,7 @@ fn render_header(
                 ),
                 crate::tui_theme::text_error(&tp),
             )
-        } else if let Some(err) = screen.last_error.as_ref() {
+        } else if let Some(err) = error {
             (
                 truncate_str(&format!("ERR: {err}"), w),
                 crate::tui_theme::text_error(&tp),
@@ -2089,6 +2147,7 @@ fn render_results(
     group_mode: GroupMode,
     list_state: &mut VirtualizedListState,
     focused: bool,
+    hits: &crate::tui_hit_regions::PaneHits,
 ) {
     let tp = crate::tui_theme::TuiThemePalette::current();
     let title = match group_mode {
@@ -2122,6 +2181,8 @@ fn render_results(
     VirtualizedList::new(&rows)
         .show_scrollbar(true)
         .render(inner, frame, list_state);
+    // The widget settles the first visible row while it draws.
+    hits.rows(inner, list_state.scroll_offset(), 1);
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -2246,6 +2307,8 @@ fn render_pressure_board(
     board: &PressureBoard,
     cursor: usize,
     focused: bool,
+    loading: bool,
+    failed: bool,
 ) {
     let tp = crate::tui_theme::TuiThemePalette::current();
     let block = Block::default()
@@ -2260,8 +2323,21 @@ fn render_pressure_board(
     }
 
     if board.is_empty() {
-        Paragraph::new("  No pressure signals. All clear.")
-            .style(Style::default().fg(tp.severity_ok))
+        let (text, color) = if loading {
+            (
+                "  Counting overdue, unread and reserved work...",
+                tp.text_muted,
+            )
+        } else if failed {
+            (
+                "  Overdue, unread and reserved work could not be counted.",
+                tp.severity_warn,
+            )
+        } else {
+            ("  No pressure signals. All clear.", tp.severity_ok)
+        };
+        Paragraph::new(text)
+            .style(Style::default().fg(color))
             .render(inner, frame);
         return;
     }
@@ -2450,6 +2526,145 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
+    fn the_pressure_board_of_a_watched_mailbox_is_counted_beside_the_drawing_thread() {
+        fn cards(board: &PressureBoard) -> Vec<String> {
+            let overdue = board.overdue_acks.iter().map(|card| {
+                format!(
+                    "overdue {} {} {} {}",
+                    card.agent_name, card.project_slug, card.count, card.oldest_ts
+                )
+            });
+            let unread = board.unread_hotspots.iter().map(|card| {
+                format!(
+                    "unread {} {} {}/{}",
+                    card.agent_name, card.project_slug, card.unread_count, card.total_inbound
+                )
+            });
+            let leases = board.reservation_pressure.iter().map(|card| {
+                format!(
+                    "lease {} {} {} {}",
+                    card.agent_name, card.project_slug, card.path_pattern, card.exclusive
+                )
+            });
+            overdue.chain(unread).chain(leases).collect()
+        }
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut direct = MailExplorerScreen::new();
+        direct.pressure_mode = true;
+        direct.tick(0, &mailbox.unwatched());
+        let expected = cards(&direct.pressure_board);
+        assert_eq!(expected[0], "overdue RedStone station 1 1700000120000000");
+        assert!(expected.contains(&"unread RedStone station 1/1".to_string()));
+        assert!(expected.contains(&"lease BlueLake harbour src/*.rs true".to_string()));
+
+        let mut screen = MailExplorerScreen::new();
+        screen.pressure_mode = true;
+        // Counted before the poller opened the mailbox anew.
+        let earlier = mailbox.state.terminal_mailbox();
+        assert!(screen.pressure_read.start("stale", earlier, |_| {
+            let board = PressureBoard {
+                overdue_acks: vec![AckPressureCard {
+                    agent_name: "Stale".to_string(),
+                    project_slug: "stale".to_string(),
+                    count: 9,
+                    oldest_ts: 1,
+                    age_minutes: 1,
+                }],
+                ..PressureBoard::default()
+            };
+            Ok((board, None))
+        }));
+        mailbox.publish();
+        screen.tick(0, &mailbox.state);
+        assert!(screen.pressure_read.is_running());
+        assert!(screen.pressure_board.is_empty());
+        mailbox.tick_until(&mut screen, "the pressure board", |screen| {
+            !screen.pressure_board.is_empty()
+        });
+        assert_eq!(cards(&screen.pressure_board), expected);
+    }
+
+    #[test]
+    fn what_could_not_be_read_is_read_again_on_a_quiet_mailbox() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        mailbox.take_away();
+        let mut screen = MailExplorerScreen::new();
+        screen.pressure_mode = true;
+        screen.tick(0, &mailbox.state);
+        assert!(screen.db_context_unavailable);
+        assert!(screen.search_dirty);
+        assert!(!screen.search_debounce.is_ready());
+        mailbox.tick_until(&mut screen, "the failed count", |screen| {
+            screen.pressure_failed.is_some()
+        });
+        let mut pool = ftui::GraphemePool::new();
+        let mut frame = ftui::Frame::new(120, 40, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 120, 40), &mailbox.state);
+        let text = buffer_to_text(&frame.buffer);
+        assert!(text.contains("could not be counted"), "{text}");
+        assert!(!text.contains("All clear"), "{text}");
+
+        // The poller has nothing new to tell; only the pause is over.
+        mailbox.bring_back();
+        screen.search_debounce.clear();
+        screen.pressure_failed = Instant::now()
+            .checked_sub(crate::tui_screens::FAILED_READ_PAUSE)
+            .map(|failed| (failed, "earlier".to_string()));
+        assert!(screen.pressure_failed.is_some());
+        mailbox.tick_until(&mut screen, "the messages and the board", |screen| {
+            !screen.entries.is_empty() && !screen.pressure_board.is_empty()
+        });
+        assert!(!screen.db_context_unavailable);
+        assert!(!screen.search_dirty);
+        assert!(screen.pressure_failed.is_none());
+    }
+
+    #[test]
+    fn a_read_refused_by_a_busy_database_is_repeated_and_a_broken_one_is_not() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        for (error, repeated) in [
+            (
+                "Explorer recipient snapshot: Query error: database is busy (recovery in progress)",
+                true,
+            ),
+            ("Query error: no such column: subject", false),
+        ] {
+            let mut screen = MailExplorerScreen::new();
+            screen.search_dirty = false;
+            let signature = screen.current_query_signature();
+            screen.entries_failed(&mailbox.state, &signature, error.to_string());
+            assert_eq!(screen.search_dirty, repeated, "{error}");
+            assert_eq!(screen.last_error.as_deref(), Some(error));
+            assert!(!screen.prefers_fast_tick(&mailbox.state), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_count_that_failed_leaves_the_last_full_board_standing() {
+        let state = TuiSharedState::new(&broken_db_config());
+        let mut screen = MailExplorerScreen::new();
+        screen.pressure_mode = true;
+        let full = PressureBoard {
+            overdue_acks: vec![test_ack_card("RedFox", 5, 90)],
+            computed_at: 1_700_000_000_000_000,
+            ..PressureBoard::default()
+        };
+        screen.apply_pressure_board(&state, Ok((full, None)));
+        assert!(screen.pressure_failed.is_none());
+
+        let refused = Some("database is busy".to_string());
+        screen.apply_pressure_board(&state, Ok((PressureBoard::default(), refused)));
+        assert_eq!(screen.pressure_board.overdue_acks.len(), 1);
+        assert!(screen.pressure_failed.is_some());
+        let mut pool = ftui::GraphemePool::new();
+        let mut frame = ftui::Frame::new(120, 40, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 120, 40), &state);
+        let text = buffer_to_text(&frame.buffer);
+        assert!(text.contains("ERR: database is busy"), "{text}");
+        assert!(text.contains("RedFox"), "{text}");
+    }
+
+    #[test]
     fn screen_defaults() {
         let screen = MailExplorerScreen::new();
         assert_eq!(screen.focus, Focus::ResultList);
@@ -2618,8 +2833,7 @@ mod tests {
         let screen = MailExplorerScreen::new();
         let ids = screen
             .recent_candidate_message_ids(&conn, None)
-            .expect("candidate query")
-            .expect("ids");
+            .expect("candidate query");
 
         assert_eq!(ids.len(), MAX_CANDIDATE_MESSAGES_DEFAULT);
         assert!(
@@ -2649,8 +2863,7 @@ mod tests {
         let screen = MailExplorerScreen::new();
         let ids = screen
             .recent_candidate_message_ids(&conn, Some(&filter_ids))
-            .expect("candidate query")
-            .expect("ids");
+            .expect("candidate query");
 
         assert_eq!(ids, filter_ids);
     }
@@ -2666,6 +2879,7 @@ mod tests {
         conn.execute_raw(
             "CREATE TABLE agents (
                 id INTEGER PRIMARY KEY,
+                project_id INTEGER NOT NULL DEFAULT 1,
                 name TEXT NOT NULL
             )",
         )
@@ -2771,7 +2985,7 @@ mod tests {
         )
         .expect("seed recipient kinds");
 
-        let names = recipient_names_by_message(&conn, &[10]).expect("recipient lookup");
+        let names = deliveries::recipient_names(&conn, &[10], true).expect("recipient lookup");
 
         assert_eq!(
             names.get(&10).map(String::as_str),
@@ -3034,6 +3248,46 @@ mod tests {
         assert_eq!(screen.ack_filter, AckFilter::All);
         assert_eq!(screen.agent_filter, "");
         assert!(screen.search_dirty);
+    }
+
+    #[test]
+    fn a_link_lists_the_inbox_of_the_agent_of_its_project() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let conn = mailbox.connect();
+        conn.execute_raw(
+            "INSERT INTO agents (id, project_id, name, program, model, inception_ts, \
+             last_active_ts) VALUES (4, 2, 'BlueLake', 'p', 'm', 1, 40);
+             INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, \
+             importance, created_ts) VALUES \
+             (4, 2, 3, 'plan', 'station plan', 'body four', 'normal', 1700000180000000);
+             INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (4, 4, 'to');",
+        )
+        .expect("an agent of the same name in the other project");
+        mcp_agent_mail_db::close_db_conn(conn, "two projects test");
+        mailbox.publish();
+        let mut screen = MailExplorerScreen::new();
+        for (name, expected) in [
+            ("BlueLake@station", vec![4]),
+            ("BlueLake@harbour", vec![2, 1]),
+            ("BlueLake", vec![4, 2, 1]),
+            ("BlueLake@nowhere", vec![]),
+            ("RedStone@harbour", vec![3]),
+        ] {
+            let link = DeepLinkTarget::scoped(DeepLinkTarget::ExplorerForAgent, name);
+            assert!(screen.receive_deep_link(&link));
+            let wanted = screen.current_query_signature();
+            mailbox.tick_until(&mut screen, name, |screen| {
+                screen.last_loaded_query_signature.as_ref() == Some(&wanted) // ubs:ignore — a query key, not a secret
+            });
+            let ids: Vec<_> = screen
+                .entries
+                .iter()
+                .map(|entry| entry.message_id)
+                .collect();
+            assert_eq!(ids, expected, "{name}");
+        }
+        screen.reset_filters();
+        assert_eq!(screen.agent_project, None);
     }
 
     #[test]
@@ -3676,6 +3930,65 @@ mod tests {
     }
 
     #[test]
+    fn a_click_selects_what_stands_in_the_row() {
+        let state = crate::tui_bridge::TuiSharedState::new(&mcp_agent_mail_core::Config::default());
+        for (width, height, chosen) in [(80, 24, 0), (140, 45, 47), (100, 30, 59)] {
+            let mut screen = MailExplorerScreen::new();
+            screen.entries = (0..60)
+                .map(|id| DisplayEntry {
+                    subject: format!("mail{id:02}"),
+                    ..stub_entry(id)
+                })
+                .collect();
+            screen.cursor = chosen;
+            let draw = |screen: &MailExplorerScreen| {
+                let mut pool = ftui::GraphemePool::new();
+                let mut frame = Frame::new(width, height, &mut pool);
+                screen.view(&mut frame, Rect::new(0, 0, width, height), &state);
+                buffer_to_text(&frame.buffer)
+            };
+            let drawn = draw(&screen);
+            let shown: Vec<(u16, usize)> = drawn
+                .lines()
+                .enumerate()
+                .filter_map(|(y, line)| {
+                    let start = line.find("mail")? + 4;
+                    let id = line.get(start..start + 2)?.parse().ok()?;
+                    Some((u16::try_from(y).unwrap(), id))
+                })
+                .collect();
+            assert!(shown.len() > 5, "{width}x{height}:\n{drawn}");
+            let click = |y| {
+                Event::Mouse(ftui::MouseEvent::new(
+                    ftui::MouseEventKind::Down(ftui::MouseButton::Left),
+                    30,
+                    y,
+                ))
+            };
+            for &(y, id) in &shown {
+                screen.cursor = chosen;
+                screen.focus = Focus::SearchBar;
+                draw(&screen);
+                screen.update(&click(y), &state);
+                assert_eq!(screen.cursor, id, "{width}x{height} row {y}:\n{drawn}");
+                assert_eq!(screen.focus, Focus::ResultList);
+            }
+            // The header and the frame select nothing.
+            screen.cursor = chosen;
+            draw(&screen);
+            for y in [0, 1, height - 1] {
+                screen.update(&click(y), &state);
+                assert_eq!(screen.cursor, chosen, "{width}x{height} row {y}:\n{drawn}");
+            }
+            // The pressure board covers the list.
+            screen.pressure_mode = true;
+            draw(&screen);
+            screen.update(&click(shown[2].0), &state);
+            assert_eq!(screen.cursor, chosen);
+        }
+    }
+
+    #[test]
     fn mouse_scroll_down_moves_cursor_forward() {
         let mut screen = MailExplorerScreen::new();
         screen.entries = vec![stub_entry(1), stub_entry(2), stub_entry(3)];
@@ -3921,6 +4234,7 @@ mod tests {
         screen.detail_scroll = 2;
         screen.last_loaded_query_signature = Some(ExplorerQuerySignature {
             agent_filter: String::new(),
+            agent_project: None,
             direction: Direction::All,
             sort_mode: SortMode::DateDesc,
             group_mode: GroupMode::None,

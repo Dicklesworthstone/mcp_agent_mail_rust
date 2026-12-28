@@ -10,6 +10,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, TryRecvError, sync_channel};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -63,6 +64,15 @@ const MAX_CONTACTS: usize = 200;
 
 /// Maximum reservation rows to fetch per poll cycle.
 const MAX_RESERVATIONS: usize = 1000;
+/// Messages counted in one step; a stop request is honoured between steps.
+const MESSAGE_COUNT_PAGE: usize = 20_000;
+/// Shortest pause between two counts of the whole history.
+const MESSAGE_RECOUNT_INTERVAL: Duration = Duration::from_mins(1);
+/// Shortest pause before a copy rebuilt from the archive is rebuilt again.
+const REBUILT_COPY_INTERVAL: Duration = Duration::from_mins(1);
+/// Shortest pause between two looks at whether the archive holds more than the
+/// open database.
+const ARCHIVE_LOOK_INTERVAL: Duration = Duration::from_secs(15);
 /// Maximum silent interval before a heartbeat `HealthPulse` is emitted.
 const HEALTH_PULSE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(10);
 /// Re-evaluate legacy reservation scan mode periodically (per DB path).
@@ -444,13 +454,257 @@ struct PollerConnectionState {
     conn: DbConn,
     sqlite_path: String,
     primary_sqlite_path: String,
-    _snapshot_dir: Option<crate::SnapshotDirGuard>,
+    _snapshot_dir: Option<Arc<crate::SnapshotDirGuard>>,
     last_data_version: Option<i64>,
     last_reservation_snapshot_gap_refresh_micros: i64,
     /// Completion time of the last full projection, including detail fallback.
     /// Bounds unknown-version polling and repeated unchanged detail gaps.
     last_full_snapshot_micros: i64,
     last_decision_refresh_micros: i64,
+}
+
+/// The mailbox the poller has open and what it keeps about it between polls.
+struct MailboxWatch {
+    connection: PollerConnectionState,
+    mailbox: Arc<crate::ObservedMailbox>,
+    examined: Instant,
+    examination_took: Duration,
+    archive_look: ArchiveLook,
+    message_counts: RunningMessageCounts,
+}
+
+impl MailboxWatch {
+    /// Whether the mailbox has to be examined again. Mail that arrives never
+    /// reaches a rebuilt copy, but rebuilding takes minutes on a large
+    /// mailbox, so the pause grows with its cost.
+    fn is_outdated(&mut self) -> bool {
+        if self.mailbox.is_rebuilt_copy() {
+            self.examined.elapsed()
+                >= REBUILT_COPY_INTERVAL.max(self.examination_took.saturating_mul(20))
+        } else if self.mailbox.file_was_replaced() {
+            // A file that cannot be opened is not examined without a pause.
+            self.examined.elapsed() >= self.examination_took
+        } else {
+            self.archive_look.found_more(&self.mailbox)
+        }
+    }
+}
+
+/// Looks now and then whether the archive holds more than a live file, as
+/// after a pull or a restore the server had no part in.
+///
+/// Every archived message is read once mail has arrived since the last look,
+/// so each look runs beside the poller and costs at most a fiftieth of the time.
+struct ArchiveLook {
+    running: Option<Receiver<(bool, Duration)>>,
+    last: Instant,
+    took: Duration,
+}
+
+impl ArchiveLook {
+    fn found_more(&mut self, mailbox: &Arc<crate::ObservedMailbox>) -> bool {
+        if let Some(answers) = &self.running {
+            let (more, took) = match answers.try_recv() {
+                Ok(answer) => answer,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => (false, self.last.elapsed()),
+            };
+            *self = Self {
+                running: None,
+                last: Instant::now(),
+                took,
+            };
+            return more;
+        }
+        if self.last.elapsed() >= ARCHIVE_LOOK_INTERVAL.max(self.took.saturating_mul(50)) {
+            let mailbox = Arc::clone(mailbox);
+            let (answer, answers) = sync_channel(1);
+            let spawned = thread::Builder::new()
+                .name("tui-archive-look".into())
+                .stack_size(mcp_agent_mail_core::worker_stack_size())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let more = mailbox.archive_holds_more();
+                    let _ = answer.send((more, started.elapsed()));
+                });
+            if let Err(error) = spawned {
+                tracing::debug!(%error, "tui poller could not look at the archive");
+            }
+            self.last = Instant::now();
+            self.running = Some(answers);
+        }
+        false
+    }
+}
+
+/// How many messages each agent sent or received.
+///
+/// Every poll reads only the messages it had not seen. One statement over both
+/// tables takes most of a minute on a mailbox of 200,000 messages.
+#[derive(Default)]
+struct RunningMessageCounts {
+    by_agent: HashMap<i64, u64>,
+    /// Messages counted so far, and the highest id among them.
+    counted: u64,
+    last_id: Option<i64>,
+    complete: bool,
+    /// When the whole history was last counted again, and how long that took.
+    recounted: Option<(Instant, Duration)>,
+}
+
+impl RunningMessageCounts {
+    /// Bring the counts up to date. `total` is the number of messages the
+    /// poller read since the previous call.
+    fn refresh(
+        &mut self,
+        conn: &DbConn,
+        total: u64,
+        mut keep_going: impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        let before = self.counted;
+        self.count_new_messages(conn, &mut keep_going)?;
+        // Messages are appended, so the total lies between both counts. It
+        // does not when rows were removed, or restored below the highest id.
+        let recount_due = self.recounted.is_none_or(|(at, took)| {
+            at.elapsed() >= MESSAGE_RECOUNT_INTERVAL.max(took.saturating_mul(50))
+        });
+        if self.complete && !(before..=self.counted).contains(&total) && recount_due {
+            let started = Instant::now();
+            *self = Self::default();
+            let result = self.count_new_messages(conn, &mut keep_going);
+            self.recounted = Some((Instant::now(), started.elapsed()));
+            result?;
+        }
+        Ok(())
+    }
+
+    fn count_new_messages(
+        &mut self,
+        conn: &DbConn,
+        keep_going: &mut impl FnMut() -> bool,
+    ) -> Result<(), String> {
+        self.complete = false;
+        while keep_going() {
+            // The bounds are written out: the engine seeks a row-id range only
+            // for integer literals.
+            let newer = self
+                .last_id
+                .map_or_else(String::new, |id| format!("WHERE id > {id} "));
+            let page = query_id_pairs(
+                conn,
+                &format!(
+                    "SELECT id, sender_id FROM messages {newer}ORDER BY id \
+                     LIMIT {MESSAGE_COUNT_PAGE}"
+                ),
+            )?;
+            let Some(&(last_id, _)) = page.last() else {
+                self.complete = true;
+                break;
+            };
+            let newer = self
+                .last_id
+                .map_or_else(String::new, |id| format!("message_id > {id} AND "));
+            let receipts = query_id_pairs(
+                conn,
+                &format!(
+                    "SELECT message_id, agent_id FROM message_recipients \
+                     WHERE {newer}message_id <= {last_id}"
+                ),
+            )?;
+            for (_, sender) in &page {
+                *self.by_agent.entry(*sender).or_insert(0) += 1;
+            }
+            for (message, recipient) in receipts {
+                // A message to oneself is one message.
+                let sender = page
+                    .binary_search_by_key(&message, |(id, _)| *id)
+                    .ok()
+                    .map(|position| page[position].1);
+                if sender != Some(recipient) {
+                    *self.by_agent.entry(recipient).or_insert(0) += 1;
+                }
+            }
+            self.last_id = Some(last_id);
+            self.counted = self
+                .counted
+                .saturating_add(u64::try_from(page.len()).unwrap_or(u64::MAX));
+            if page.len() < MESSAGE_COUNT_PAGE {
+                self.complete = true;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// The counts of the listed agents, under the names the list shows.
+    fn of_listed_agents(
+        &self,
+        conn: &DbConn,
+        listed: &[AgentSummary],
+    ) -> Result<Vec<AgentMessageCount>, String> {
+        let listed: HashSet<(&str, &str)> = listed
+            .iter()
+            .map(|agent| (agent.project.as_str(), agent.name.as_str()))
+            .collect();
+        let slugs: HashMap<i64, String> = conn
+            .query_sync("SELECT id, slug FROM projects", &[])
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter_map(|row| {
+                let slug = row.get_as::<String>(1).ok()?.trim().to_string();
+                (!slug.is_empty()).then_some((row.get_as::<i64>(0).ok()?, slug))
+            })
+            .collect();
+        let agents = conn
+            .query_sync("SELECT id, project_id, name FROM agents", &[])
+            .map_err(|error| error.to_string())?;
+        Ok(agents
+            .into_iter()
+            .filter_map(|row| {
+                let id = row.get_as::<i64>(0).ok()?;
+                let project_id = row.get_as::<i64>(1).unwrap_or(0);
+                let project = slugs
+                    .get(&project_id)
+                    .cloned()
+                    .unwrap_or_else(|| format!("[unknown-project-{project_id}]"));
+                let name = row
+                    .get_as::<String>(2)
+                    .ok()
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| format!("[unknown-agent-{id}]"));
+                listed
+                    .contains(&(project.as_str(), name.as_str()))
+                    .then(|| AgentMessageCount {
+                        messages: self.by_agent.get(&id).copied().unwrap_or(0),
+                        project,
+                        name,
+                    })
+            })
+            .collect())
+    }
+}
+
+/// How many messages one listed agent sent or received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AgentMessageCount {
+    pub(crate) project: String,
+    pub(crate) name: String,
+    pub(crate) messages: u64,
+}
+
+/// Rows of two ids. A row that cannot be read as such fails the whole read, so
+/// a count is never silently too low.
+fn query_id_pairs(conn: &DbConn, sql: &str) -> Result<Vec<(i64, i64)>, String> {
+    conn.query_sync(sql, &[])
+        .map_err(|error| error.to_string())?
+        .iter()
+        .map(|row| {
+            row.get_as::<i64>(0)
+                .and_then(|first| Ok((first, row.get_as::<i64>(1)?)))
+                .map_err(|error| error.to_string())
+        })
+        .collect()
 }
 
 /// Handle returned by [`DbPoller::start`].
@@ -487,6 +741,10 @@ impl DbPoller {
         let stop = Arc::clone(&self.stop);
         let wake = Arc::clone(&self.wake);
         let state = Arc::clone(&self.state);
+        // From here on the poller examines the mailbox. A screen drawn before
+        // it is done waits for its answer instead of examining it as well.
+        self.state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Unreadable));
         let join = thread::Builder::new()
             .name("tui-db-poller".into())
             .stack_size(mcp_agent_mail_core::worker_stack_size())
@@ -496,11 +754,99 @@ impl DbPoller {
         let join = match join {
             Ok(join) => Some(join),
             Err(error) => {
+                state.publish_observed_mailbox(None);
                 handle_poller_spawn_failure(&state, &error);
                 None
             }
         };
         DbPollerHandle { join, stop, wake }
+    }
+
+    /// Open the mailbox if none is open, and look again when what is open can
+    /// no longer be current. The screens open what is found here.
+    fn renew_watch(
+        &self,
+        watch: &mut Option<MailboxWatch>,
+        published: &mut Option<Arc<crate::ObservedMailbox>>,
+    ) {
+        if watch.as_mut().is_some_and(|open| !open.is_outdated()) {
+            return;
+        }
+        let config = self.state.config_snapshot();
+        let storage_root = std::path::Path::new(&config.storage_root);
+        let started = Instant::now();
+        let Some(connection) = open_poller_connection_state(&self.database_url, storage_root)
+        else {
+            if let Some(open) = watch.as_mut() {
+                // An older view of the mailbox is better than none.
+                open.examined = Instant::now();
+                open.examination_took = started.elapsed();
+            } else {
+                *published = None;
+                self.state
+                    .publish_observed_mailbox(Some(crate::TerminalMailbox::Unreadable));
+            }
+            return;
+        };
+        let found = crate::ObservedMailbox::new(
+            &self.database_url,
+            storage_root,
+            &connection.sqlite_path,
+            &connection.primary_sqlite_path,
+            connection._snapshot_dir.clone(),
+        );
+        // Screens reopen the mailbox when they are handed another one. The
+        // same live file is no reason to.
+        let mailbox = published
+            .take()
+            .filter(|known| known.is_same_live_file(&found))
+            .unwrap_or_else(|| Arc::new(found));
+        *published = Some(Arc::clone(&mailbox));
+        self.state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Observed(Arc::clone(&mailbox))));
+        let examination_took = started.elapsed();
+        *watch = Some(MailboxWatch {
+            connection,
+            mailbox,
+            examined: Instant::now(),
+            examination_took,
+            archive_look: ArchiveLook {
+                running: None,
+                last: Instant::now(),
+                took: examination_took,
+            },
+            message_counts: RunningMessageCounts::default(),
+        });
+    }
+
+    /// Count the messages that arrived since the previous poll and tell the
+    /// Agents screen. A failure leaves the last counts standing.
+    fn refresh_message_counts(&self, watch: &mut MailboxWatch, snapshot: &DbStatSnapshot) {
+        let conn = &watch.connection.conn;
+        let result = watch
+            .message_counts
+            .refresh(conn, snapshot.messages, || {
+                self.state.mark_loop_tick(TuiLoopHeartbeatKind::DbPoll);
+                !self.stop.load(Ordering::Relaxed)
+            })
+            .and_then(|()| {
+                if watch.message_counts.complete {
+                    watch
+                        .message_counts
+                        .of_listed_agents(conn, &snapshot.agents_list)
+                        .map(Some)
+                } else {
+                    Ok(None)
+                }
+            });
+        match result {
+            Ok(Some(counts)) => self.state.publish_agent_message_counts(counts),
+            Ok(None) => {}
+            Err(error) => {
+                watch.message_counts.complete = false;
+                tracing::debug!(%error, "tui poller could not count the messages per agent");
+            }
+        }
     }
 
     /// Main polling loop.
@@ -512,7 +858,8 @@ impl DbPoller {
             .checked_sub(HEALTH_PULSE_HEARTBEAT_INTERVAL)
             .unwrap_or(now);
         let mut panic_recovery_active = false;
-        let mut connection_state: Option<PollerConnectionState> = None;
+        let mut watch: Option<MailboxWatch> = None;
+        let mut published: Option<Arc<crate::ObservedMailbox>> = None;
         let mut last_warmup_failure_retry = now
             .checked_sub(DB_WARMUP_FAILURE_RETRY_INTERVAL)
             .unwrap_or(now);
@@ -523,7 +870,7 @@ impl DbPoller {
             let mut allow_poll = true;
             let mut warmup_wait_consumed_interval = false;
             let mut poll_fetch_started = None;
-            if connection_state.is_none() && prev.timestamp_micros == 0 {
+            if watch.is_none() && prev.timestamp_micros == 0 {
                 match self.state.wait_for_db_warmup(self.interval) {
                     DbWarmupState::Ready => {}
                     DbWarmupState::Pending => {
@@ -551,16 +898,10 @@ impl DbPoller {
             let snapshot_update = if allow_poll {
                 poll_fetch_started = Some(Instant::now());
                 if let Ok(snapshot) = catch_optional_panic(std::panic::AssertUnwindSafe(|| {
-                    if connection_state.is_none() {
-                        let config = self.state.config_snapshot();
-                        connection_state = open_poller_connection_state(
-                            &self.database_url,
-                            std::path::Path::new(&config.storage_root),
-                        );
-                    }
-                    connection_state
-                        .as_mut()
-                        .and_then(|state| fetch_db_stats_with_connection(state, &prev))
+                    self.renew_watch(&mut watch, &mut published);
+                    watch.as_mut().and_then(|open| {
+                        fetch_db_stats_with_connection(&mut open.connection, &prev)
+                    })
                 })) {
                     if panic_recovery_active {
                         tracing::info!(
@@ -570,7 +911,7 @@ impl DbPoller {
                     }
                     snapshot
                 } else {
-                    connection_state = None;
+                    watch = None;
                     self.state.mark_db_context_unavailable();
                     if !panic_recovery_active {
                         tracing::warn!(
@@ -590,6 +931,7 @@ impl DbPoller {
                 );
                 self.state.mark_db_context_available();
                 self.state.mark_db_ready();
+                let new_snapshot = matches!(update, DbPollSnapshotUpdate::Snapshot(_));
                 match update {
                     DbPollSnapshotUpdate::Snapshot(snapshot) => {
                         let changed = snapshot_delta(&prev, &snapshot).any_changed();
@@ -612,13 +954,23 @@ impl DbPoller {
                         }
                     }
                 }
+                // The roster is on screen by now, so the first count of a long
+                // history holds nothing up.
+                let counted = catch_optional_panic(std::panic::AssertUnwindSafe(|| {
+                    let open = watch.as_mut()?;
+                    (new_snapshot || !open.message_counts.complete)
+                        .then(|| self.refresh_message_counts(open, &prev))
+                }));
+                if counted.is_err() {
+                    watch = None;
+                }
                 last_warmup_failure_retry = Instant::now()
                     .checked_sub(DB_WARMUP_FAILURE_RETRY_INTERVAL)
                     .unwrap_or_else(Instant::now);
             } else if allow_poll {
                 self.state.mark_loop_failure(TuiLoopHeartbeatKind::DbPoll);
                 self.state.mark_db_context_unavailable();
-                connection_state = None;
+                watch = None;
             }
 
             if self.stop.load(Ordering::Relaxed) {
@@ -633,9 +985,9 @@ impl DbPoller {
             // the poller cannot cheaply detect changes and must run full
             // snapshots periodically.  Extend the sleep interval between polls
             // to avoid burning CPU on expensive no-op queries.
-            let effective_interval = if connection_state
+            let effective_interval = if watch
                 .as_ref()
-                .is_some_and(|s| s.last_data_version.is_none())
+                .is_some_and(|open| open.connection.last_data_version.is_none())
             {
                 self.interval.max(Duration::from_secs(5))
             } else {
@@ -814,6 +1166,22 @@ where
 fn fetch_db_stats(database_url: &str) -> Option<DbStatSnapshot> {
     let (conn, sqlite_path) = open_sync_connection_with_path(database_url)?;
     Some(DbStatQueryBatcher::new_with_paths(&conn, &sqlite_path, &sqlite_path).fetch_snapshot(None))
+}
+
+/// Hand a screen under test what one poll of this database publishes.
+#[cfg(test)]
+pub(crate) fn publish_one_poll(state: &TuiSharedState, database_url: &str) {
+    let snapshot = fetch_db_stats(database_url).expect("poll the test database");
+    let (conn, _) = open_sync_connection_with_path(database_url).expect("open the test database");
+    let mut counts = RunningMessageCounts::default();
+    counts
+        .refresh(&conn, snapshot.messages, || true)
+        .expect("count the messages");
+    let counts = counts
+        .of_listed_agents(&conn, &snapshot.agents_list)
+        .expect("name the counted agents");
+    state.update_db_stats(snapshot);
+    state.publish_agent_message_counts(counts);
 }
 
 fn open_poller_connection_state(
@@ -2279,6 +2647,108 @@ fn append_ack_observations(
     Ok(())
 }
 
+/// A message of the health window.
+struct RecentMessage {
+    sender_id: Option<i64>,
+    created: i64,
+}
+
+/// The messages created since `window_start` that also meet `condition`.
+///
+/// They come off the index of their times, the receipts by agent, and the two
+/// meet in memory: joined in one statement each, they cost the poller 39 seconds
+/// of a full core after every change to a mailbox of 200,000 messages.
+fn read_recent_messages(
+    conn: &impl SyncQuery,
+    sender_column: &str,
+    condition: &str,
+    window_start: i64,
+) -> Result<HashMap<i64, RecentMessage>, String> {
+    // Text sorts behind every number, so dates an older version wrote as text
+    // pass the plain comparison; their exact time decides below.
+    let created = timestamp_sort_expr("created_ts");
+    let rows = conn
+        .query_sync(
+            &format!(
+                "SELECT id, {sender_column} AS sender_id, {created} AS created FROM messages \
+                 WHERE created_ts >= {window_start}{condition}"
+            ),
+            &[],
+        )
+        .map_err(|error| error.to_string())?;
+    let mut messages = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let number = |name| {
+            row.get_named::<i64>(name)
+                .map_err(|error| error.to_string())
+        };
+        let created = number("created")?;
+        if created >= window_start {
+            let sender_id = parse_raw_i64(row, "sender_id");
+            messages.insert(number("id")?, RecentMessage { sender_id, created });
+        }
+    }
+    Ok(messages)
+}
+
+/// `(message, agent, value of the column)` of every receipt of these agents.
+fn read_receipts(
+    conn: &impl SyncQuery,
+    agent_ids_sql: &str,
+    column: &str,
+) -> Result<Vec<(i64, i64, i64)>, String> {
+    let rows = conn
+        .query_sync(
+            &format!(
+                "SELECT message_id, agent_id, {column} AS value FROM message_recipients \
+                 WHERE agent_id IN ({agent_ids_sql})"
+            ),
+            &[],
+        )
+        .map_err(|error| error.to_string())?;
+    rows.iter()
+        .map(|row| {
+            let number = |name| {
+                row.get_named::<i64>(name)
+                    .map_err(|error| error.to_string())
+            };
+            Ok((number("message_id")?, number("agent_id")?, number("value")?))
+        })
+        .collect()
+}
+
+fn append_direct_ack_stats(
+    conn: &impl SyncQuery,
+    agent_ids_sql: &str,
+    window_start: i64,
+    stats: &mut HashMap<i64, AgentAckStats>,
+    latencies: &mut HashMap<i64, Vec<u64>>,
+) -> Result<(), String> {
+    let messages = read_recent_messages(conn, "NULL", " AND ack_required != 0", window_start)?;
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let ack_expr = timestamp_sort_expr("ack_ts");
+    for (message_id, agent_id, acked) in read_receipts(conn, agent_ids_sql, &ack_expr)? {
+        let Some(message) = messages.get(&message_id) else {
+            continue;
+        };
+        let entry = stats.entry(agent_id).or_default();
+        if acked <= 0 {
+            entry.pending_count += 1;
+            continue;
+        }
+        let latency = nonnegative_i64_to_u64(acked.saturating_sub(message.created));
+        if latency <= nonnegative_i64_to_u64(ACK_ON_TIME_THRESHOLD_MICROS) {
+            entry.on_time_count += 1;
+        } else {
+            entry.late_count += 1;
+        }
+        latencies.entry(agent_id).or_default().push(latency);
+    }
+    Ok(())
+}
+
 fn fetch_agent_ack_stats(
     conn: &DbConn,
     agent_ids_sql: &str,
@@ -2287,44 +2757,18 @@ fn fetch_agent_ack_stats(
     if agent_ids_sql.is_empty() {
         return HashMap::new();
     }
-    let created_expr = timestamp_sort_expr("m.created_ts");
-    let ack_expr = timestamp_sort_expr("mr.ack_ts");
-    let ack_delta_expr = format!(
-        "CASE WHEN {ack_expr} > {created_expr} THEN ({ack_expr} - {created_expr}) ELSE 0 END"
-    );
-    let sql = format!(
-        "SELECT \
-            mr.agent_id AS agent_id, \
-            CASE \
-                    WHEN {ack_expr} > 0 \
-                    THEN {ack_delta_expr} \
-                    ELSE NULL END AS ack_latency_micros, \
-            CASE \
-                    WHEN {ack_expr} > 0 \
-                     AND {ack_delta_expr} <= {ACK_ON_TIME_THRESHOLD_MICROS} \
-                    THEN 1 ELSE 0 END AS ack_on_time, \
-            CASE \
-                    WHEN {ack_expr} > 0 \
-                     AND {ack_delta_expr} > {ACK_ON_TIME_THRESHOLD_MICROS} \
-                    THEN 1 ELSE 0 END AS ack_late, \
-            CASE \
-                    WHEN {ack_expr} <= 0 \
-                    THEN 1 ELSE 0 END AS ack_pending \
-         FROM message_recipients mr \
-         JOIN messages m ON m.id = mr.message_id \
-         WHERE mr.agent_id IN ({agent_ids_sql}) \
-           AND m.ack_required != 0 \
-           AND {created_expr} >= {window_start}"
-    );
     with_poller_read_snapshot(conn, || {
         let shared = ExplorerQuery::shared_mailbox_schema_available(conn)
             .map_err(|error| error.to_string())?;
-        let rows = conn
-            .query_sync(&sql, &[])
-            .map_err(|error| error.to_string())?;
         let mut stats = HashMap::new();
         let mut latencies = HashMap::new();
-        append_ack_observations(rows, &mut stats, &mut latencies)?;
+        append_direct_ack_stats(
+            conn,
+            agent_ids_sql,
+            window_start,
+            &mut stats,
+            &mut latencies,
+        )?;
         if shared {
             append_shared_ack_stats(
                 conn,
@@ -2433,15 +2877,14 @@ fn fetch_agent_reservation_stats(
 
 /// Per-recipient contact-policy outcomes over the health window.
 ///
-/// The approved links are read once and the recipient rows are grouped by
-/// (recipient, sender, policy) with no subqueries; the respected/violation
-/// classification runs in Rust. Expressing the link check as a correlated
-/// `EXISTS` over a CTE made the engine re-run the CTE for every recipient row
-/// in the 30-day window, which pegged the poller thread at a full core once
-/// the window held enough mail (br-bdo5g).
+/// The approved links, the recent messages and the receipts are read one after
+/// the other and the respected/violation classification runs in Rust. Expressing
+/// the link check as a correlated `EXISTS` over a CTE made the engine re-run the
+/// CTE for every recipient row in the 30-day window, which pegged the poller
+/// thread at a full core once the window held enough mail (br-bdo5g).
 ///
-/// Links and grouped deliveries share one read snapshot. Otherwise a commit
-/// between the queries can classify a new delivery using a revoked old link.
+/// All of them share one read snapshot. Otherwise a commit between the queries
+/// can classify a new delivery using a revoked old link.
 fn fetch_agent_contact_stats(
     conn: &impl SyncQuery,
     agent_ids_sql: &str,
@@ -2455,34 +2898,45 @@ fn fetch_agent_contact_stats(
         let Some(approved_links) = fetch_approved_contact_links(conn, now) else {
             return Ok(HashMap::new());
         };
-        conn.query_sync(&contact_policy_rows_sql(agent_ids_sql, window_start), &[])
-            .map(|rows| {
-                let mut stats: HashMap<i64, AgentContactStats> = HashMap::new();
-                for row in rows {
-                    let Some(recipient_id) = parse_raw_i64(&row, "agent_id") else {
-                        continue;
-                    };
-                    let sender_id = parse_raw_i64(&row, "sender_id");
-                    let policy = row.get_named::<String>("contact_policy").ok();
-                    let row_count =
-                        nonnegative_i64_to_u64(parse_raw_i64(&row, "row_count").unwrap_or(0));
-                    let (respected, violation) = classify_contact_policy_rows(
-                        policy.as_deref(),
-                        sender_id,
-                        recipient_id,
-                        &approved_links,
-                    );
-                    let entry = stats.entry(recipient_id).or_default();
-                    if respected {
-                        entry.respected_count += row_count;
-                    }
-                    if violation {
-                        entry.violation_count += row_count;
-                    }
-                }
-                stats
+        let mut stats: HashMap<i64, AgentContactStats> = HashMap::new();
+        let messages = read_recent_messages(conn, "sender_id", "", window_start)?;
+        if messages.is_empty() {
+            return Ok(stats);
+        }
+        let policies: HashMap<i64, Option<String>> = conn
+            .query_sync(
+                &format!("SELECT id, contact_policy FROM agents WHERE id IN ({agent_ids_sql})"),
+                &[],
+            )
+            .map_err(|error| error.to_string())?
+            .iter()
+            .filter_map(|row| {
+                Some((
+                    parse_raw_i64(row, "id")?,
+                    row.get_named("contact_policy").ok(),
+                ))
             })
-            .map_err(|error| error.to_string())
+            .collect();
+        for (message_id, recipient_id, _) in read_receipts(conn, agent_ids_sql, "0")? {
+            let (Some(message), Some(policy)) =
+                (messages.get(&message_id), policies.get(&recipient_id))
+            else {
+                continue;
+            };
+            let (respected, violation) = classify_contact_policy_rows(
+                policy.as_deref(),
+                message.sender_id,
+                recipient_id,
+                &approved_links,
+            );
+            let entry = stats.entry(recipient_id).or_default();
+            entry.respected_count += u64::from(respected);
+            entry.violation_count += u64::from(violation);
+        }
+        Ok(stats)
+    })
+    .map_err(|error| {
+        tracing::warn!(%error, "tui poller contact policy statistics unavailable");
     })
     .unwrap_or_default()
 }
@@ -2513,23 +2967,6 @@ fn fetch_approved_contact_links(conn: &impl SyncQuery, now: i64) -> Option<HashS
         }
     }
     Some(pairs)
-}
-
-fn contact_policy_rows_sql(agent_ids_sql: &str, window_start: i64) -> String {
-    let message_created_expr = timestamp_sort_expr("m.created_ts");
-    format!(
-        "SELECT \
-            mr.agent_id AS agent_id, \
-            m.sender_id AS sender_id, \
-            recipient.contact_policy AS contact_policy, \
-            COUNT(*) AS row_count \
-         FROM message_recipients mr \
-         JOIN messages m ON m.id = mr.message_id \
-         JOIN agents recipient ON recipient.id = mr.agent_id \
-         WHERE mr.agent_id IN ({agent_ids_sql}) \
-           AND {message_created_expr} >= {window_start} \
-         GROUP BY mr.agent_id, m.sender_id, recipient.contact_policy"
-    )
 }
 
 /// `(respected, violation)` for messages from `sender_id` to `recipient_id`
@@ -4214,6 +4651,317 @@ mod tests {
             open_poller_connection_state(&db_url, dir.path()).is_none(),
             "non-sqlite startup file should not produce a poller connection state"
         );
+    }
+
+    // ── Message counts ───────────────────────────────────────────────
+
+    fn mailbox_with_three_agents() -> DbConn {
+        let conn = DbConn::open_memory().expect("open");
+        create_empty_mail_schema(&conn);
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug) VALUES (1, 'alpha'), (2, 'beta');
+             INSERT INTO agents (id, project_id, name) VALUES
+                (1, 1, 'RedFox'), (2, 1, 'BlueLake'), (3, 2, 'RedFox');",
+        )
+        .expect("seed agents");
+        conn
+    }
+
+    fn add_message(conn: &DbConn, id: i64, sender: i64, recipients: &[i64]) {
+        conn.execute_raw(&format!(
+            "INSERT INTO messages (id, project_id, sender_id) VALUES ({id}, 1, {sender})"
+        ))
+        .expect("insert message");
+        for recipient in recipients {
+            conn.execute_raw(&format!(
+                "INSERT INTO message_recipients (message_id, agent_id, kind) \
+                 VALUES ({id}, {recipient}, 'to')"
+            ))
+            .expect("insert recipient");
+        }
+    }
+
+    fn message_total(conn: &DbConn) -> u64 {
+        DbStatQueryBatcher::new(conn)
+            .run_count_query("SELECT COUNT(*) AS c FROM messages", &[])
+            .expect("count messages")
+    }
+
+    /// The definition the running counts have to agree with: messages an agent
+    /// sent or received, each counted once.
+    fn counts_by_definition(conn: &DbConn) -> HashMap<i64, u64> {
+        let mut messages: HashMap<i64, HashSet<i64>> = HashMap::new();
+        for sql in [
+            "SELECT sender_id, id FROM messages",
+            "SELECT agent_id, message_id FROM message_recipients",
+        ] {
+            for (agent, message) in query_id_pairs(conn, sql).expect("read pairs") {
+                messages.entry(agent).or_default().insert(message);
+            }
+        }
+        messages
+            .into_iter()
+            .map(|(agent, messages)| (agent, u64::try_from(messages.len()).unwrap()))
+            .collect()
+    }
+
+    #[test]
+    fn running_message_counts_follow_new_restored_and_removed_messages() {
+        let conn = mailbox_with_three_agents();
+        let mut counts = RunningMessageCounts::default();
+        counts.refresh(&conn, 0, || true).expect("empty mailbox");
+        assert!(counts.complete);
+        assert!(counts.by_agent.is_empty());
+
+        // Sent, received, to oneself, and to oneself among others.
+        add_message(&conn, 10, 1, &[2]);
+        add_message(&conn, 11, 1, &[1]);
+        add_message(&conn, 12, 2, &[1, 2, 3]);
+        counts.refresh(&conn, 3, || true).expect("first messages");
+        assert_eq!(counts.by_agent, HashMap::from([(1, 3), (2, 2), (3, 1)]));
+        assert_eq!(counts.by_agent, counts_by_definition(&conn));
+
+        add_message(&conn, 13, 3, &[]);
+        counts.refresh(&conn, 4, || true).expect("one more");
+        assert_eq!(counts.by_agent, counts_by_definition(&conn));
+        assert!(counts.recounted.is_none(), "nothing asked for a recount");
+
+        // A repair restores a message below the highest id: only a recount
+        // finds it.
+        add_message(&conn, 5, 2, &[3]);
+        counts
+            .refresh(&conn, message_total(&conn), || true)
+            .expect("restored message");
+        assert_eq!(counts.by_agent, counts_by_definition(&conn));
+        assert!(counts.recounted.is_some());
+
+        // Recounts are spaced out; the counts are exact again after the pause.
+        conn.execute_raw(
+            "DELETE FROM message_recipients WHERE message_id = 12;
+             DELETE FROM messages WHERE id = 12;",
+        )
+        .expect("remove a message");
+        let before = counts.by_agent.clone();
+        counts
+            .refresh(&conn, message_total(&conn), || true)
+            .expect("within the pause");
+        assert_eq!(counts.by_agent, before);
+        counts.recounted = Instant::now()
+            .checked_sub(MESSAGE_RECOUNT_INTERVAL)
+            .map(|at| (at, Duration::ZERO));
+        counts
+            .refresh(&conn, message_total(&conn), || true)
+            .expect("after the pause");
+        assert_eq!(counts.by_agent, counts_by_definition(&conn));
+    }
+
+    #[test]
+    fn running_message_counts_cross_pages_and_stop_between_them() {
+        let conn = mailbox_with_three_agents();
+        let last = i64::try_from(MESSAGE_COUNT_PAGE).unwrap() + 3;
+        for (table, columns, others) in [
+            ("messages", "id, project_id, sender_id", "1, 1"),
+            ("message_recipients", "message_id, agent_id", "2"),
+        ] {
+            let values = (1..=last)
+                .map(|id| format!("({id}, {others})"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            conn.execute_raw(&format!("INSERT INTO {table} ({columns}) VALUES {values}"))
+                .expect("seed two pages");
+        }
+        let total = u64::try_from(last).unwrap();
+
+        let mut steps = 0;
+        let mut counts = RunningMessageCounts::default();
+        counts
+            .refresh(&conn, total, || {
+                steps += 1;
+                steps == 1
+            })
+            .expect("first page");
+        assert!(!counts.complete);
+        assert_eq!(counts.counted, MESSAGE_COUNT_PAGE as u64);
+
+        counts.refresh(&conn, total, || true).expect("the rest");
+        assert!(counts.complete);
+        assert_eq!(counts.by_agent, HashMap::from([(1, total), (2, total)]));
+        assert!(counts.recounted.is_none());
+    }
+
+    #[test]
+    fn message_counts_carry_the_names_of_the_listed_agents() {
+        let conn = mailbox_with_three_agents();
+        add_message(&conn, 1, 3, &[1]);
+        add_message(&conn, 2, 3, &[2]);
+        let mut counts = RunningMessageCounts::default();
+        counts.refresh(&conn, 2, || true).expect("count");
+        let listed = |project: &str, name: &str| AgentSummary {
+            project: project.to_string(),
+            name: name.to_string(),
+            ..AgentSummary::default()
+        };
+        let mut named = counts
+            .of_listed_agents(
+                &conn,
+                &[listed("alpha", "RedFox"), listed("beta", "RedFox")],
+            )
+            .expect("names");
+        named.sort_by(|a, b| a.project.cmp(&b.project));
+        assert_eq!(
+            named
+                .iter()
+                .map(|count| (count.project.as_str(), count.name.as_str(), count.messages))
+                .collect::<Vec<_>>(),
+            [("alpha", "RedFox", 1), ("beta", "RedFox", 2)]
+        );
+    }
+
+    // ── The mailbox the screens share ────────────────────────────────
+
+    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting: {what}");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn screens_get_the_polled_mailbox_and_hear_about_a_replaced_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mail.sqlite3");
+        let seed = |path: &std::path::Path, agent: &str| {
+            let conn = DbConn::open_file(path.to_string_lossy().as_ref()).expect("open");
+            create_empty_mail_schema(&conn);
+            conn.execute_raw(&format!(
+                "INSERT INTO projects (id, slug, human_key, created_at) \
+                 VALUES (1, 'alpha', '/alpha', 1);
+                 INSERT INTO agents (id, project_id, name, program, last_active_ts) \
+                 VALUES (1, 1, '{agent}', 'codex-cli', 5);
+                 INSERT INTO messages (id, project_id, sender_id) VALUES (1, 1, 1);"
+            ))
+            .expect("seed");
+            mcp_agent_mail_db::close_db_conn(conn, "shared mailbox test");
+        };
+        seed(&db_path, "GoldFox");
+        let config = Config {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: dir.path().join("archive"),
+            ..Config::default()
+        };
+        let state = TuiSharedState::new(&config);
+        assert!(matches!(
+            state.terminal_mailbox(),
+            crate::TerminalMailbox::Unwatched { .. }
+        ));
+
+        let mut handle = DbPoller::new(Arc::clone(&state), config.database_url)
+            .with_interval(Duration::from_millis(50))
+            .start();
+        // The poller waits for the database here, and the screens for it.
+        let waiting = state.terminal_mailbox();
+        assert!(matches!(waiting, crate::TerminalMailbox::Unreadable));
+        assert!(waiting.open("test").expect("no verdict yet").is_none());
+
+        state.mark_db_ready();
+        wait_until("the first counts", || {
+            state.agent_message_counts().is_some()
+        });
+        let first = state.terminal_mailbox();
+        assert!(first.supersedes(&waiting));
+        assert!(!state.terminal_mailbox().supersedes(&first));
+        let open = first.open("test").expect("open").expect("mailbox");
+        assert_eq!(open.sqlite_path, db_path.to_string_lossy());
+        assert!(!open.uses_archive_snapshot());
+        drop(open);
+        let counts = state.agent_message_counts().expect("counts");
+        assert_eq!(
+            (counts[0].name.as_str(), counts[0].messages),
+            ("GoldFox", 1)
+        );
+
+        // A repair moves the open file and everything beside it out of the
+        // way, lock records included, and puts its own file there.
+        let repaired = dir.path().join("repaired.sqlite3");
+        seed(&repaired, "RedStone");
+        let aside = dir.path().join("aside");
+        std::fs::create_dir(&aside).expect("aside");
+        let mut family: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("list")
+            .map(|entry| entry.expect("entry").file_name())
+            .filter(|name| name.to_string_lossy().starts_with("mail.sqlite3"))
+            .collect();
+        family.sort();
+        for name in family {
+            std::fs::rename(dir.path().join(&name), aside.join(&name)).expect("move aside");
+        }
+        std::fs::rename(&repaired, &db_path).expect("replace the database");
+        wait_until("the replaced file", || {
+            state.terminal_mailbox().supersedes(&first)
+                && state
+                    .db_stats_snapshot()
+                    .is_some_and(|stats| stats.agents_list[0].name == "RedStone")
+        });
+        handle.stop();
+    }
+
+    #[test]
+    fn an_archive_that_grew_beside_a_live_file_is_noticed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("mail.sqlite3");
+        let conn = DbConn::open_file(db_path.to_string_lossy().as_ref()).expect("open");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("schema");
+        mcp_agent_mail_db::close_db_conn(conn, "archive look test");
+        let config = Config {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root: dir.path().join("archive"),
+            ..Config::default()
+        };
+        let state = TuiSharedState::new(&config);
+        let poller = DbPoller::new(Arc::clone(&state), config.database_url);
+        let (mut watch, mut published) = (None, None);
+        poller.renew_watch(&mut watch, &mut published);
+        assert!(!published.as_ref().expect("live file").is_rebuilt_copy());
+
+        let project = config.storage_root.join("projects/alpha");
+        let month = project.join("messages/2026/03");
+        std::fs::create_dir_all(&month).expect("folders");
+        std::fs::write(
+            project.join("project.json"),
+            r#"{"slug":"alpha","human_key":"/alpha","created_at":0}"#,
+        )
+        .expect("project");
+        std::fs::write(
+            month.join("2026-03-22T12-00-00Z__pulled__1.md"),
+            "---json\n{\"id\": 1, \"from\": \"RedFox\", \"to\": [\"BlueLake\"], \
+             \"subject\": \"Pulled\", \"importance\": \"normal\", \
+             \"created_ts\": \"2026-03-22T12:00:00Z\"}\n---\n\nbody\n",
+        )
+        .expect("message");
+        // Not looked at again before its time.
+        poller.renew_watch(&mut watch, &mut published);
+        let look = &mut watch.as_mut().expect("watch").archive_look;
+        assert!(look.running.is_none());
+
+        look.took = Duration::ZERO;
+        look.last = Instant::now()
+            .checked_sub(ARCHIVE_LOOK_INTERVAL)
+            .expect("clock");
+        wait_until("the mail of the archive", || {
+            poller.renew_watch(&mut watch, &mut published);
+            published
+                .as_ref()
+                .is_some_and(|found| found.is_rebuilt_copy())
+        });
+        let open = state
+            .terminal_mailbox()
+            .open("test")
+            .expect("open")
+            .expect("mailbox");
+        assert!(open.uses_archive_snapshot());
+        assert_eq!(message_total(&watch.expect("watch").connection.conn), 1);
     }
 
     fn create_empty_mail_schema(conn: &DbConn) {
@@ -7350,6 +8098,78 @@ first body
         assert_eq!(agent.p50_latency_micros, Some(1_800_000_000));
     }
 
+    /// What one joined statement says about direct acknowledgements. It is what
+    /// the poller asked before, and far too slow for a long history.
+    fn joined_ack_counts(conn: &DbConn, agent_ids_sql: &str, start: i64) -> Vec<[i64; 4]> {
+        let created = timestamp_sort_expr("m.created_ts");
+        let acked = timestamp_sort_expr("mr.ack_ts");
+        let latency = format!("CASE WHEN {acked} > {created} THEN {acked} - {created} ELSE 0 END");
+        conn.query_sync(
+            &format!(
+                "SELECT mr.agent_id AS agent_id, \
+                    SUM(CASE WHEN {acked} > 0 AND {latency} <= {ACK_ON_TIME_THRESHOLD_MICROS} \
+                        THEN 1 ELSE 0 END) AS on_time, \
+                    SUM(CASE WHEN {acked} > 0 AND {latency} > {ACK_ON_TIME_THRESHOLD_MICROS} \
+                        THEN 1 ELSE 0 END) AS late, \
+                    SUM(CASE WHEN {acked} <= 0 THEN 1 ELSE 0 END) AS pending \
+                 FROM message_recipients mr JOIN messages m ON m.id = mr.message_id \
+                 WHERE mr.agent_id IN ({agent_ids_sql}) AND m.ack_required != 0 \
+                   AND {created} >= {start} \
+                 GROUP BY mr.agent_id ORDER BY mr.agent_id"
+            ),
+            &[],
+        )
+        .expect("joined acknowledgement counts")
+        .iter()
+        .map(|row| {
+            ["agent_id", "on_time", "late", "pending"]
+                .map(|column| row.get_named::<i64>(column).expect(column))
+        })
+        .collect()
+    }
+
+    #[test]
+    fn acknowledgements_count_as_in_one_joined_statement() {
+        let directory = tempfile::tempdir().expect("private database directory");
+        let path = directory.path().join("ack.sqlite3");
+        let conn = DbConn::open_file(path.to_str().expect("UTF-8 database path")).expect("open");
+        // Columns without a type keep what an older version stored in them.
+        conn.execute_raw(
+            "CREATE TABLE messages (id INTEGER PRIMARY KEY, created_ts, ack_required INTEGER); \
+             CREATE INDEX idx_messages_created_ts ON messages(created_ts); \
+             CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, ack_ts); \
+             CREATE INDEX idx_mr_agent ON message_recipients(agent_id, message_id); \
+             INSERT INTO messages VALUES \
+                 (1, 1767225600000000, 1), (2, 1767225600000000, 0), \
+                 (3, '2026-01-01 00:00:00.5', 1), (4, '2020-01-01 00:00:00', 1), \
+                 (5, 1577836800000000, 1), (6, '1767225600000000', 1), \
+                 (7, 1767225599999999, 1), (8, 1767229200000000.0, 1); \
+             INSERT INTO message_recipients VALUES \
+                 (1, 1, 1767225601000000), (1, 2, 1767312000000000), (1, 3, NULL), (1, 9, NULL), \
+                 (2, 1, NULL), (3, 1, '2026-01-01T00:00:02Z'), (3, 2, 0), (4, 1, NULL), \
+                 (5, 1, NULL), (6, 1, 1767225599000000), (6, 2, NULL), (7, 1, NULL), \
+                 (8, 3, 1767229201000000), (77, 1, NULL);",
+        )
+        .expect("seed receipts of every kind");
+
+        let start = 1_767_225_600_000_000;
+        let expected = joined_ack_counts(&conn, "1,2,3,4", start);
+        assert_eq!(expected, [[1, 3, 0, 0], [2, 0, 1, 2], [3, 1, 0, 1]]);
+        let mut counts: Vec<[i64; 4]> = fetch_agent_ack_stats(&conn, "1,2,3,4", start)
+            .into_iter()
+            .map(|(agent, stats)| {
+                let count = |number: u64| i64::try_from(number).unwrap();
+                [
+                    agent,
+                    count(stats.on_time_count),
+                    count(stats.late_count),
+                    count(stats.pending_count),
+                ]
+            })
+            .collect();
+        counts.sort_unstable();
+        assert_eq!(counts, expected);
+    }
     fn shared_ack_stats_db() -> DbConn {
         let conn = DbConn::open_memory().expect("shared acknowledgement fixture");
         conn.execute_raw(
@@ -8250,13 +9070,6 @@ first body
             (false, false),
             "policy comparison is exact, like SQLite's BINARY collation"
         );
-    }
-
-    #[test]
-    fn contact_policy_rows_sql_has_no_subquery() {
-        let sql = contact_policy_rows_sql("1,2", 0);
-        assert!(!sql.contains("EXISTS"), "{sql}");
-        assert_eq!(sql.matches("SELECT").count(), 1, "{sql}");
     }
 
     // GH#354: the clock is injected, but database/version probes and the

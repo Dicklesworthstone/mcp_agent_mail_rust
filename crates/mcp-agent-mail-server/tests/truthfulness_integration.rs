@@ -1320,7 +1320,8 @@ fn e1_message_bodies_contain_real_markdown() {
 
 // ── E3 Tests: Thread Integrity (list + detail + counts) ──────────────────
 
-/// Thread list diagnostic `raw_count` matches distinct `thread_id` count in DB.
+/// Thread list diagnostic `raw_count` counts a thread id once per project: the
+/// seed uses the same four ids in all three projects.
 #[test]
 fn e3_thread_list_cardinality_matches_db() {
     use mcp_agent_mail_server::tui_screens::threads::ThreadExplorerScreen;
@@ -1335,21 +1336,14 @@ fn e3_thread_list_cardinality_matches_db() {
     let diag = find_diagnostic(&state, "threads").expect("threads diagnostic should be emitted");
 
     let conn = env.open_conn();
-    let rows = conn
+    let db_thread_count = conn
         .query_sync(
-            "SELECT COUNT(DISTINCT thread_id) AS cnt FROM messages WHERE thread_id IS NOT NULL",
+            "SELECT DISTINCT project_id, thread_id FROM messages WHERE thread_id IS NOT NULL",
             &[],
         )
-        .expect("count");
-    let db_thread_count: u64 = rows
-        .first()
-        .and_then(|r| r.get_by_name("cnt"))
-        .and_then(|v| match v {
-            SqlValue::BigInt(n) => Some(*n as u64),
-            SqlValue::Int(n) => Some(*n as u64),
-            _ => None,
-        })
-        .unwrap_or(0);
+        .expect("threads")
+        .len() as u64;
+    assert_eq!(db_thread_count, 12);
 
     assert_eq!(
         diag.raw_count,

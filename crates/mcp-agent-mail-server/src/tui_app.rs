@@ -40,7 +40,8 @@ use ftui_runtime::tick_strategy::{
     ActiveOnly, ActivePlusAdjacent, Predictive, PredictiveStrategyConfig, ScreenTickDispatch,
     TickDecision, TickStrategy, Uniform,
 };
-use mcp_agent_mail_db::DbPoolConfig;
+use mcp_agent_mail_db::sqlmodel::Value;
+use mcp_agent_mail_db::{DbConn, DbPoolConfig};
 
 use crate::tui_action_menu::{ActionKind, ActionMenuManager, ActionMenuResult};
 use crate::tui_bridge::{
@@ -67,8 +68,9 @@ use crate::tui_screens::{
     messages::MessageBrowserScreen,
     projects::ProjectsScreen,
     reservations::ReservationsScreen,
-    screen_from_jump_key, screen_meta,
+    scoped_name, screen_from_jump_key, screen_meta,
     search::SearchCockpitScreen,
+    split_scoped_name,
     system_health::{
         GitSegfaultRetryToastSeverity, GitSegfaultRetryToastState, SystemHealthScreen,
         git_segfault_retry_toast_handler,
@@ -101,6 +103,8 @@ const PALETTE_DYNAMIC_CONTACT_CAP: usize = 30;
 const PALETTE_DYNAMIC_RESERVATION_CAP: usize = 30;
 const PALETTE_DYNAMIC_EVENT_SCAN: usize = 1500;
 const PALETTE_DB_CACHE_TTL_MICROS: i64 = 5 * 1_000_000;
+/// Keys looked up in one statement.
+const PALETTE_LOOKUP_BATCH: usize = 256;
 const PALETTE_USAGE_HALF_LIFE_MICROS: i64 = 60 * 60 * 1_000_000;
 const SCREEN_TRANSITION_TICKS: u8 = 2;
 const TOAST_ENTRANCE_TICKS: u8 = 3;
@@ -2143,6 +2147,7 @@ impl MailAppModel {
     }
 
     fn apply_deep_link_with_transition(&mut self, target: &DeepLinkTarget) {
+        let target = &target.clone().by_slug();
         let from = self.screen_manager.active_screen();
         self.remember_focus_for_screen(from);
         if !self.screen_manager.apply_deep_link(target) {
@@ -2152,7 +2157,8 @@ impl MailAppModel {
             self.tick_screen_now(target.target_screen(), 0);
             if !self.screen_manager.apply_deep_link(target) {
                 self.notifications.notify(
-                    Toast::new(format!("{} not found; check the selection", target.label()))
+                    // A narrow notice cuts the end of a long name.
+                    Toast::new(format!("Not found: {}", target.label()))
                         .icon(ToastIcon::Warning)
                         .duration(Duration::from_secs(8)),
                 );
@@ -2579,8 +2585,9 @@ impl MailAppModel {
             }
             "view_messages" => {
                 if !arg.is_empty() && arg != context {
-                    self.apply_deep_link_with_transition(&DeepLinkTarget::ThreadById(
-                        arg.to_string(),
+                    self.apply_deep_link_with_transition(&DeepLinkTarget::scoped(
+                        DeepLinkTarget::ThreadById,
+                        arg,
                     ));
                 }
                 Cmd::none()
@@ -2592,7 +2599,10 @@ impl MailAppModel {
                 Cmd::none()
             }
             "view_profile" => {
-                self.apply_deep_link_with_transition(&DeepLinkTarget::AgentByName(arg.to_string()));
+                self.apply_deep_link_with_transition(&DeepLinkTarget::scoped(
+                    DeepLinkTarget::AgentByName,
+                    arg,
+                ));
                 Cmd::none()
             }
 
@@ -2605,13 +2615,15 @@ impl MailAppModel {
                 Cmd::none()
             }
             "search_in" => {
-                let query = format!("thread:{arg}");
-                self.apply_deep_link_with_transition(&DeepLinkTarget::SearchFocused(query));
+                let (thread, project) = split_scoped_name(arg);
+                let search = DeepLinkTarget::SearchFocused(format!("thread:{thread} "));
+                self.apply_deep_link_with_transition(&search.in_project(project));
                 Cmd::none()
             }
             "compose_to" => {
-                self.apply_deep_link_with_transition(&DeepLinkTarget::ComposeToAgent(
-                    arg.to_string(),
+                self.apply_deep_link_with_transition(&DeepLinkTarget::scoped(
+                    DeepLinkTarget::ComposeToAgent,
+                    arg,
                 ));
                 Cmd::none()
             }
@@ -4374,12 +4386,12 @@ impl MailAppModel {
 
         // ── Dynamic sources ───────────────────────────────────────
         if let Some(name) = id.strip_prefix(palette_action_ids::AGENT_PREFIX) {
-            let target = DeepLinkTarget::AgentByName(name.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::AgentByName, name);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
         if let Some(thread_id) = id.strip_prefix(palette_action_ids::THREAD_PREFIX) {
-            let target = DeepLinkTarget::ThreadById(thread_id.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, thread_id);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
@@ -4411,7 +4423,7 @@ impl MailAppModel {
             return Cmd::none();
         }
         if let Some(agent) = id.strip_prefix(palette_action_ids::RESERVATION_PREFIX) {
-            let target = DeepLinkTarget::ReservationByAgent(agent.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ReservationByAgent, agent);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
@@ -4419,12 +4431,12 @@ impl MailAppModel {
         // ── Quick actions (context-aware from focused entity) ────
         if let Some(rest) = id.strip_prefix("quick:") {
             if let Some(name) = rest.strip_prefix("agent:") {
-                let target = DeepLinkTarget::AgentByName(name.to_string());
+                let target = DeepLinkTarget::scoped(DeepLinkTarget::AgentByName, name);
                 self.apply_deep_link_with_transition(&target);
                 return Cmd::none();
             }
             if let Some(id_str) = rest.strip_prefix("thread:") {
-                let target = DeepLinkTarget::ThreadById(id_str.to_string());
+                let target = DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, id_str);
                 self.apply_deep_link_with_transition(&target);
                 return Cmd::none();
             }
@@ -4446,7 +4458,7 @@ impl MailAppModel {
                 return Cmd::none();
             }
             if let Some(agent) = rest.strip_prefix("reservation:") {
-                let target = DeepLinkTarget::ReservationByAgent(agent.to_string());
+                let target = DeepLinkTarget::scoped(DeepLinkTarget::ReservationByAgent, agent);
                 self.apply_deep_link_with_transition(&target);
                 return Cmd::none();
             }
@@ -4477,19 +4489,19 @@ impl MailAppModel {
     fn dispatch_macro_action(&mut self, rest: &str) -> Cmd<MailMsg> {
         // Thread macros
         if let Some(thread_id) = rest.strip_prefix("view_thread:") {
-            let target = DeepLinkTarget::ThreadById(thread_id.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, thread_id);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
 
         // Agent macros
         if let Some(agent) = rest.strip_prefix("fetch_inbox:") {
-            let target = DeepLinkTarget::ExplorerForAgent(agent.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ExplorerForAgent, agent);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
         if let Some(agent) = rest.strip_prefix("view_reservations:") {
-            let target = DeepLinkTarget::ReservationByAgent(agent.to_string());
+            let target = DeepLinkTarget::scoped(DeepLinkTarget::ReservationByAgent, agent);
             self.apply_deep_link_with_transition(&target);
             return Cmd::none();
         }
@@ -6419,7 +6431,38 @@ fn build_palette_actions(state: &TuiSharedState) -> Vec<ActionItem> {
     let mut out = build_palette_actions_static();
     build_palette_actions_from_snapshot(state, &mut out);
     build_palette_actions_from_events(state, &mut out);
+    tell_equal_titles_apart(&mut out);
     out
+}
+
+/// Add the project to every title that stands more than once in the list:
+/// agents, threads, leases and contacts of two projects can share a name.
+fn tell_equal_titles_apart(actions: &mut [ActionItem]) {
+    let mut titles: HashMap<String, usize> = HashMap::new();
+    for action in actions.iter() {
+        *titles.entry(action.title.clone()).or_default() += 1;
+    }
+    for action in actions {
+        if titles.get(&action.title).is_none_or(|count| *count < 2) {
+            continue;
+        }
+        let name = [
+            palette_action_ids::AGENT_PREFIX,
+            palette_action_ids::THREAD_PREFIX,
+            palette_action_ids::RESERVATION_PREFIX,
+            palette_action_ids::CONTACT_PREFIX,
+        ]
+        .iter()
+        .find_map(|prefix| action.id.strip_prefix(prefix));
+        let Some(name) = name else { continue };
+        let (from, to) = name.split_once(':').unwrap_or((name, name));
+        let (from, to) = (split_scoped_name(from).1, split_scoped_name(to).1);
+        if from == to && !to.is_empty() {
+            action.title = format!("{} in {to}", action.title);
+        } else if from != to {
+            action.title = format!("{} from {from} to {to}", action.title);
+        }
+    }
 }
 
 fn palette_action_cost_columns(action: &ActionItem) -> f64 {
@@ -6473,7 +6516,6 @@ struct PaletteDbCache {
     database_url: String,
     fetched_at_micros: i64,
     source_db_stats_gen: u64,
-    agent_metadata: HashMap<String, (String, String)>,
     messages: Vec<PaletteMessageSummary>,
 }
 
@@ -6511,22 +6553,58 @@ struct AmbientEventSignalSummary {
     last_event_ts: i64,
 }
 
-type PaletteAgentDisplayMap = HashMap<String, (String, String)>;
-type PaletteDbData = (PaletteAgentDisplayMap, Vec<PaletteMessageSummary>);
+/// Recipients of each message, comma-separated.
+fn palette_recipients(conn: &DbConn, message_ids: &[i64]) -> Result<HashMap<i64, String>, String> {
+    let mut deliveries: Vec<(i64, i64)> = Vec::new();
+    for chunk in message_ids.chunks(PALETTE_LOOKUP_BATCH) {
+        let binds = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
+        let rows = conn
+            .query_sync(
+                &format!(
+                    "SELECT message_id, agent_id FROM message_recipients \
+                     WHERE message_id IN ({binds})"
+                ),
+                &params,
+            )
+            .map_err(|error| format!("command palette recipients: {error}"))?;
+        deliveries.extend(rows.iter().filter_map(|row| {
+            Some((
+                row.get_named("message_id").ok()?,
+                row.get_named("agent_id").ok()?,
+            ))
+        }));
+    }
+    deliveries.sort_unstable();
+    let names = crate::tui_screens::names_by_key(
+        conn,
+        "agents",
+        "name",
+        deliveries.iter().map(|(_, agent)| *agent),
+    )?;
+    let mut recipients: HashMap<i64, Vec<&str>> = HashMap::new();
+    for (message, agent) in &deliveries {
+        if let Some(name) = names.get(agent) {
+            let recipients = recipients.entry(*message).or_default();
+            if !recipients.contains(&name.as_str()) {
+                recipients.push(name);
+            }
+        }
+    }
+    Ok(recipients
+        .into_iter()
+        .map(|(message, names)| (message, names.join(",")))
+        .collect())
+}
 
-fn query_palette_db_data(
+/// The newest messages for the command palette. Names are looked up by key:
+/// joined, whole tables would be read while the terminal waits.
+fn query_palette_messages(
     state: &TuiSharedState,
-    agent_limit: usize,
     message_limit: usize,
-) -> Result<PaletteDbData, String> {
-    let snapshot = state.config_snapshot();
-    let Some(db) = crate::open_observability_sync_db_connection(
-        &snapshot.raw_database_url,
-        std::path::Path::new(&snapshot.storage_root),
-        "command palette db data",
-    )?
-    else {
-        return Ok((HashMap::new(), Vec::new()));
+) -> Result<Vec<PaletteMessageSummary>, String> {
+    let Some(db) = state.terminal_mailbox().open("command palette db data")? else {
+        return Ok(Vec::new());
     };
     let (conn, _, _snapshot_dir) = db.into_parts();
 
@@ -6537,88 +6615,44 @@ fn query_palette_db_data(
             "[unknown-agent]".to_string()
         }
     };
-    let unknown_project_label = |project_id: i64| {
-        if project_id > 0 {
-            format!("[unknown-project-{project_id}]")
-        } else {
-            "[unknown-project]".to_string()
-        }
-    };
-    let read_trimmed_text = |row: &mcp_agent_mail_db::sqlmodel_core::Row, name: &str| {
-        row.get_named::<String>(name)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
 
-    let agent_metadata = match conn.query_sync(
-        &format!(
-            "SELECT a.id AS raw_agent_id, a.project_id AS raw_project_id, \
-                        a.name, a.model, p.slug AS project_slug \
-                 FROM agents a \
-                 LEFT JOIN projects p ON p.id = a.project_id \
-                 ORDER BY a.last_active_ts DESC \
-                 LIMIT {agent_limit}"
-        ),
-        &[],
-    ) {
-        Ok(rows) => rows
-            .into_iter()
-            .map(|row| {
-                let agent_id = row.get_named::<i64>("raw_agent_id").ok().unwrap_or(0);
-                let project_id = row.get_named::<i64>("raw_project_id").ok().unwrap_or(0);
-                (
-                    read_trimmed_text(&row, "name")
-                        .unwrap_or_else(|| unknown_agent_label(agent_id)),
-                    (
-                        read_trimmed_text(&row, "model")
-                            .unwrap_or_else(|| "[unknown-model]".to_string()),
-                        read_trimmed_text(&row, "project_slug")
-                            .unwrap_or_else(|| unknown_project_label(project_id)),
-                    ),
-                )
-            })
-            .collect(),
-        Err(error) => {
-            tracing::debug!(
-                error = %error,
-                "command palette agent metadata query failed; continuing with recent messages only"
-            );
-            HashMap::new()
-        }
-    };
-
-    let messages = conn
+    let rows = conn
         .query_sync(
             &format!(
-                "SELECT m.id, m.sender_id AS raw_sender_id, \
-                 m.subject, m.thread_id, m.created_ts, \
-                 COALESCE(SUBSTR(m.body_md, 1, 150), '') AS body_snippet, \
-                 a_sender.name AS from_agent, \
-                 COALESCE(GROUP_CONCAT(DISTINCT a_recip.name), '') AS to_agents \
-                 FROM messages m \
-                 LEFT JOIN agents a_sender ON a_sender.id = m.sender_id \
-                 LEFT JOIN message_recipients mr ON mr.message_id = m.id \
-                 LEFT JOIN agents a_recip ON a_recip.id = mr.agent_id \
-                 GROUP BY m.id \
-                 ORDER BY m.created_ts DESC \
+                "SELECT id, sender_id, subject, thread_id, created_ts, \
+                 COALESCE(SUBSTR(body_md, 1, 150), '') AS body_snippet \
+                 FROM messages \
+                 ORDER BY created_ts DESC \
                  LIMIT {message_limit}"
             ),
             &[],
         )
-        .map_err(|error| format!("failed to query command palette recent messages: {error}"))?
-        .into_iter()
+        .map_err(|error| format!("failed to query command palette recent messages: {error}"))?;
+    let ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|row| row.get_named("id").ok())
+        .collect();
+    let senders = crate::tui_screens::names_by_key(
+        &conn,
+        "agents",
+        "name",
+        rows.iter()
+            .filter_map(|row| row.get_named("sender_id").ok()),
+    )?;
+    let mut recipients = palette_recipients(&conn, &ids)?;
+    Ok(rows
+        .iter()
         .filter_map(|row| {
-            let sender_id = row.get_named::<i64>("raw_sender_id").ok().unwrap_or(0);
+            let id = row.get_named::<i64>("id").ok()?;
+            let sender_id = row.get_named::<i64>("sender_id").ok().unwrap_or(0);
             Some(PaletteMessageSummary {
-                id: row.get_named::<i64>("id").ok()?,
+                id,
                 subject: row.get_named::<String>("subject").ok().unwrap_or_default(),
-                from_agent: read_trimmed_text(&row, "from_agent")
+                from_agent: senders
+                    .get(&sender_id)
+                    .cloned()
                     .unwrap_or_else(|| unknown_agent_label(sender_id)),
-                to_agents: row
-                    .get_named::<String>("to_agents")
-                    .ok()
-                    .unwrap_or_default(),
+                to_agents: recipients.remove(&id).unwrap_or_default(),
                 thread_id: row
                     .get_named::<String>("thread_id")
                     .ok()
@@ -6630,19 +6664,13 @@ fn query_palette_db_data(
                     .unwrap_or_default(),
             })
         })
-        .collect();
-
-    Ok((agent_metadata, messages))
+        .collect())
 }
 
-fn fetch_palette_db_data(
+fn fetch_palette_messages(
     state: &TuiSharedState,
-    agent_limit: usize,
     message_limit: usize,
-) -> (
-    HashMap<String, (String, String)>,
-    Vec<PaletteMessageSummary>,
-) {
+) -> Vec<PaletteMessageSummary> {
     let database_url = state.config_snapshot().raw_database_url;
     let bridge_state = palette_cache_bridge_state(state);
     let now = now_micros();
@@ -6652,41 +6680,23 @@ fn fetch_palette_db_data(
             now.saturating_sub(guard.fetched_at_micros) <= PALETTE_DB_CACHE_TTL_MICROS;
         let bridge_matches = guard.source_db_stats_gen == bridge_state.db_stats_gen;
         if guard.database_url == database_url && fresh_enough && bridge_matches {
-            return (
-                guard
-                    .agent_metadata
-                    .iter()
-                    .take(agent_limit)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                guard.messages.iter().take(message_limit).cloned().collect(),
-            );
+            return guard.messages.iter().take(message_limit).cloned().collect();
         }
     }
     let stale_cache = cache.lock().ok().and_then(|guard| {
-        (guard.database_url == database_url).then(|| {
-            (
-                guard
-                    .agent_metadata
-                    .iter()
-                    .take(agent_limit)
-                    .map(|(k, v)| (k.clone(), v.clone()))
-                    .collect(),
-                guard.messages.iter().take(message_limit).cloned().collect(),
-            )
-        })
+        (guard.database_url == database_url)
+            .then(|| guard.messages.iter().take(message_limit).cloned().collect())
     });
 
-    match query_palette_db_data(state, agent_limit, message_limit) {
-        Ok((agent_metadata, messages)) => {
+    match query_palette_messages(state, message_limit) {
+        Ok(messages) => {
             if let Ok(mut guard) = cache.lock() {
                 guard.database_url = database_url;
                 guard.fetched_at_micros = now;
                 guard.source_db_stats_gen = bridge_state.db_stats_gen;
-                guard.agent_metadata.clone_from(&agent_metadata);
                 guard.messages.clone_from(&messages);
             }
-            (agent_metadata, messages)
+            messages
         }
         Err(error) => {
             tracing::warn!(
@@ -6694,7 +6704,7 @@ fn fetch_palette_db_data(
                 database_url,
                 "command palette db refresh failed; reusing stale cached palette data when available"
             );
-            stale_cache.unwrap_or_else(|| (HashMap::new(), Vec::new()))
+            stale_cache.unwrap_or_default()
         }
     }
 }
@@ -6759,6 +6769,7 @@ fn append_palette_message_actions(messages: &[PaletteMessageSummary], out: &mut 
     }
 }
 
+/// What the recent events tell about each thread, by its [`scoped_name`].
 fn collect_thread_palette_stats(events: &[MailEvent]) -> HashMap<String, ThreadPaletteStats> {
     let mut stats: HashMap<String, ThreadPaletteStats> = HashMap::new();
     for event in events {
@@ -6768,6 +6779,7 @@ fn collect_thread_palette_stats(events: &[MailEvent]) -> HashMap<String, ThreadP
                 from,
                 to,
                 subject,
+                project,
                 ..
             }
             | MailEvent::MessageReceived {
@@ -6775,9 +6787,10 @@ fn collect_thread_palette_stats(events: &[MailEvent]) -> HashMap<String, ThreadP
                 from,
                 to,
                 subject,
+                project,
                 ..
             } => {
-                let entry = stats.entry(thread_id.clone()).or_default();
+                let entry = stats.entry(scoped_name(thread_id, project)).or_default();
                 entry.message_count = entry.message_count.saturating_add(1);
                 entry.latest_subject.clone_from(subject);
                 entry.participants.insert(from.clone());
@@ -6813,6 +6826,7 @@ fn collect_reservation_palette_stats(
         match event {
             MailEvent::ReservationGranted {
                 agent,
+                project,
                 exclusive,
                 ttl_s,
                 timestamp_micros,
@@ -6824,7 +6838,7 @@ fn collect_reservation_palette_stats(
                 let remaining_micros = expiry_micros.saturating_sub(now_micros_ts).max(0);
                 let ttl_remaining_secs = u64::try_from(remaining_micros / 1_000_000).ok();
                 stats.insert(
-                    agent.clone(),
+                    scoped_name(agent, project),
                     ReservationPaletteStats {
                         exclusive: *exclusive,
                         released: false,
@@ -6832,9 +6846,9 @@ fn collect_reservation_palette_stats(
                     },
                 );
             }
-            MailEvent::ReservationReleased { agent, .. } => {
+            MailEvent::ReservationReleased { agent, project, .. } => {
                 stats.insert(
-                    agent.clone(),
+                    scoped_name(agent, project),
                     ReservationPaletteStats {
                         exclusive: false,
                         released: true,
@@ -6863,30 +6877,34 @@ fn build_palette_actions_from_snapshot(state: &TuiSharedState, out: &mut Vec<Act
     let Some(snap) = state.db_stats_snapshot() else {
         return;
     };
-    let (agent_metadata, recent_messages) = fetch_palette_db_data(
-        state,
-        PALETTE_DYNAMIC_AGENT_CAP,
-        PALETTE_DYNAMIC_MESSAGE_CAP,
-    );
+    let recent_messages = fetch_palette_messages(state, PALETTE_DYNAMIC_MESSAGE_CAP);
 
     for agent in snap.agents_list.into_iter().take(PALETTE_DYNAMIC_AGENT_CAP) {
         let crate::tui_events::AgentSummary {
+            project,
             name,
             program,
+            model,
             last_active_ts,
             ..
         } = agent;
-        let desc = if let Some((model, project_slug)) = agent_metadata.get(&name) {
-            format!("{program}/{model}  project: {project_slug}  active: {last_active_ts}")
+        let model = if model.is_empty() {
+            "[unknown-model]"
         } else {
-            format!("{program} (last_active_ts: {last_active_ts})")
+            model.as_str()
         };
         out.push(
             ActionItem::new(
-                format!("{}{}", palette_action_ids::AGENT_PREFIX, name),
+                format!(
+                    "{}{}",
+                    palette_action_ids::AGENT_PREFIX,
+                    scoped_name(&name, &project)
+                ),
                 format!("Agent: {name}"),
             )
-            .with_description(desc)
+            .with_description(format!(
+                "{program}/{model}  project: {project}  active: {last_active_ts}"
+            ))
             .with_tags(&["agent"])
             .with_category("Agents"),
         );
@@ -6926,8 +6944,8 @@ fn build_palette_actions_from_snapshot(state: &TuiSharedState, out: &mut Vec<Act
                 format!(
                     "{}{}:{}",
                     palette_action_ids::CONTACT_PREFIX,
-                    contact.from_agent,
-                    contact.to_agent
+                    scoped_name(&contact.from_agent, &contact.from_project_slug),
+                    scoped_name(&contact.to_agent, &contact.to_project_slug)
                 ),
                 format!("Contact: {pair}"),
             )
@@ -6960,10 +6978,11 @@ fn build_palette_actions_from_events(state: &TuiSharedState, out: &mut Vec<Actio
 
     for ev in events.iter().rev() {
         if threads_seen.len() < PALETTE_DYNAMIC_THREAD_CAP
-            && let Some((thread_id, subject)) = extract_thread(ev)
-            && threads_seen.insert(thread_id.to_string())
+            && let Some((thread_id, project, subject)) = extract_thread(ev)
+            && threads_seen.insert(scoped_name(thread_id, project))
         {
-            let thread_desc = thread_stats.get(thread_id).map_or_else(
+            let thread = scoped_name(thread_id, project);
+            let thread_desc = thread_stats.get(&thread).map_or_else(
                 || format!("Latest: {subject}"),
                 |stats| {
                     let participants = format_participant_list(&stats.participants, 3);
@@ -6977,7 +6996,7 @@ fn build_palette_actions_from_events(state: &TuiSharedState, out: &mut Vec<Actio
             );
             out.push(
                 ActionItem::new(
-                    format!("{}{}", palette_action_ids::THREAD_PREFIX, thread_id),
+                    format!("{}{thread}", palette_action_ids::THREAD_PREFIX),
                     format!("Thread: {thread_id}"),
                 )
                 .with_description(thread_desc)
@@ -7018,10 +7037,11 @@ fn build_palette_actions_from_events(state: &TuiSharedState, out: &mut Vec<Actio
         }
 
         if reservations_seen.len() < PALETTE_DYNAMIC_RESERVATION_CAP
-            && let Some(agent) = extract_reservation_agent(ev)
-            && reservations_seen.insert(agent.to_string())
+            && let Some((agent, project)) = extract_reservation_agent(ev)
+            && reservations_seen.insert(scoped_name(agent, project))
         {
-            let desc = reservation_stats.get(agent).map_or_else(
+            let holder = scoped_name(agent, project);
+            let desc = reservation_stats.get(&holder).map_or_else(
                 || "View file reservations for this agent".to_string(),
                 |stats| {
                     if stats.released {
@@ -7041,7 +7061,7 @@ fn build_palette_actions_from_events(state: &TuiSharedState, out: &mut Vec<Actio
             );
             out.push(
                 ActionItem::new(
-                    format!("{}{}", palette_action_ids::RESERVATION_PREFIX, agent),
+                    format!("{}{holder}", palette_action_ids::RESERVATION_PREFIX),
                     format!("Reservation: {agent}"),
                 )
                 .with_description(desc)
@@ -8015,14 +8035,21 @@ fn extract_tool_name(event: &MailEvent) -> Option<&str> {
     }
 }
 
-fn extract_thread(event: &MailEvent) -> Option<(&str, &str)> {
+/// The thread of a message event, its project and the subject.
+fn extract_thread(event: &MailEvent) -> Option<(&str, &str, &str)> {
     match event {
         MailEvent::MessageSent {
-            thread_id, subject, ..
+            thread_id,
+            project,
+            subject,
+            ..
         }
         | MailEvent::MessageReceived {
-            thread_id, subject, ..
-        } => Some((thread_id, subject)),
+            thread_id,
+            project,
+            subject,
+            ..
+        } => Some((thread_id, project, subject)),
         _ => None,
     }
 }
@@ -8076,10 +8103,11 @@ fn extract_numeric_id(context: &str) -> Option<i64> {
     None
 }
 
-fn extract_reservation_agent(event: &MailEvent) -> Option<&str> {
+/// The agent of a reservation event and its project.
+fn extract_reservation_agent(event: &MailEvent) -> Option<(&str, &str)> {
     match event {
-        MailEvent::ReservationGranted { agent, .. }
-        | MailEvent::ReservationReleased { agent, .. } => Some(agent),
+        MailEvent::ReservationGranted { agent, project, .. }
+        | MailEvent::ReservationReleased { agent, project, .. } => Some((agent, project)),
         _ => None,
     }
 }
@@ -11554,61 +11582,38 @@ mod tests {
     }
 
     #[test]
-    fn query_palette_db_data_preserves_unknown_agent_metadata_labels() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let db_path = dir.path().join("palette-agent-metadata.sqlite3");
-        let conn =
-            mcp_agent_mail_db::DbConn::open_file(db_path.display().to_string()).expect("open db");
-        conn.execute_raw(
-            "CREATE TABLE agents (id INTEGER PRIMARY KEY, project_id INTEGER, name TEXT, model TEXT, last_active_ts INTEGER)",
-        )
-        .expect("create agents");
-        conn.execute_raw("CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT)")
-            .expect("create projects");
-        // `query_palette_db_data` loads recent messages too, so the
-        // `messages` and `message_recipients` tables must exist even
-        // though this test only exercises the agent-metadata branch.
-        // Without them the query errors out with "no such table: messages"
-        // before we ever get to inspect the metadata.
-        conn.execute_raw(
-            "CREATE TABLE messages (id INTEGER PRIMARY KEY, sender_id INTEGER, subject TEXT, thread_id TEXT, created_ts INTEGER, body_md TEXT)",
-        )
-        .expect("create messages");
-        conn.execute_raw(
-            "CREATE TABLE message_recipients (message_id INTEGER, agent_id INTEGER, ack_ts INTEGER, read_ts INTEGER)",
-        )
-        .expect("create message_recipients");
-        conn.execute_sync(
-            "INSERT INTO agents (id, project_id, name, model, last_active_ts) VALUES (?1, ?2, ?3, ?4, ?5)",
-            &[
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(7),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(99),
-                mcp_agent_mail_db::sqlmodel_core::Value::Text(String::new()),
-                mcp_agent_mail_db::sqlmodel_core::Value::Text(String::new()),
-                mcp_agent_mail_db::sqlmodel_core::Value::BigInt(1),
-            ],
-        )
-        .expect("insert degraded agent");
-        drop(conn);
-
-        let config = Config {
-            database_url: format!("sqlite:///{}", db_path.display()),
-            storage_root: dir.path().join("storage"),
-            ..Config::default()
-        };
-        let state = TuiSharedState::new(&config);
-        let (agent_metadata, _) = query_palette_db_data(&state, 10, 10).expect("query palette");
-        assert_eq!(
-            agent_metadata.get("[unknown-agent-7]"),
-            Some(&(
-                "[unknown-model]".to_string(),
-                "[unknown-project-99]".to_string()
-            ))
-        );
+    fn the_palette_names_senders_and_recipients_of_the_newest_mail() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        for state in [mailbox.unwatched(), Arc::clone(&mailbox.state)] {
+            let messages = query_palette_messages(&state, 10).expect("palette data");
+            let shown: Vec<_> = messages
+                .iter()
+                .map(|message| {
+                    (
+                        message.id,
+                        message.from_agent.as_str(),
+                        message.to_agents.as_str(),
+                        message.thread_id.as_str(),
+                        message.body_snippet.as_str(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                shown,
+                [
+                    (3, "RedStone", "RedStone", "alarm", "body three"),
+                    (2, "BlueLake", "GoldFox,BlueLake", "plan", "body two"),
+                    (1, "GoldFox", "BlueLake", "plan", "body one"),
+                ]
+            );
+            let messages = query_palette_messages(&state, 1).expect("palette data");
+            assert_eq!(messages.len(), 1);
+            assert_eq!(messages[0].id, 3);
+        }
     }
 
     #[test]
-    fn query_palette_db_data_preserves_unknown_message_sender_labels() {
+    fn query_palette_messages_preserves_unknown_sender_labels() {
         let dir = tempfile::tempdir().expect("tempdir");
         let db_path = dir.path().join("palette-message-sender.sqlite3");
         let conn =
@@ -11623,12 +11628,6 @@ mod tests {
         .expect("create message recipients");
         conn.execute_raw("CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT)")
             .expect("create agents");
-        // `query_palette_db_data` also loads agent metadata, which joins
-        // against the `projects` table; without it the query fails with
-        // "no such table: projects" before we ever reach the sender label
-        // path this test is actually exercising.
-        conn.execute_raw("CREATE TABLE projects (id INTEGER PRIMARY KEY, slug TEXT)")
-            .expect("create projects");
         conn.execute_sync(
             "INSERT INTO messages (id, sender_id, subject, thread_id, created_ts, body_md) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             &[
@@ -11649,7 +11648,7 @@ mod tests {
             ..Config::default()
         };
         let state = TuiSharedState::new(&config);
-        let (_, messages) = query_palette_db_data(&state, 10, 10).expect("query palette");
+        let messages = query_palette_messages(&state, 10).expect("query palette");
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, 41);
         assert_eq!(messages[0].from_agent, "[unknown-agent-123]");
@@ -11681,7 +11680,7 @@ mod tests {
         build_palette_actions_from_events(&model.state, &mut out);
         let thread_action = out
             .iter()
-            .find(|action| action.id == "thread:thread-1")
+            .find(|action| action.id == "thread:thread-1@proj-a")
             .expect("thread action");
         let desc = thread_action.description.as_deref().unwrap_or_default();
         assert!(desc.contains("2 msgs"));
@@ -11704,7 +11703,7 @@ mod tests {
         build_palette_actions_from_events(&model.state, &mut out);
         let reservation_action = out
             .iter()
-            .find(|action| action.id == "reservation:BlueLake")
+            .find(|action| action.id == "reservation:BlueLake@proj-a")
             .expect("reservation action");
         let desc = reservation_action
             .description
@@ -11748,18 +11747,10 @@ mod tests {
             guard.database_url = db_url;
             guard.fetched_at_micros = now_micros();
             guard.source_db_stats_gen = bridge_state.db_stats_gen;
-            guard.agent_metadata.insert(
-                "BlueLake".to_string(),
-                ("gpt-5".to_string(), "proj-a".to_string()),
-            );
             guard.messages = vec![expected.clone()];
         }
 
-        let (agent_metadata, messages) = fetch_palette_db_data(&state, 10, 10);
-        assert_eq!(
-            agent_metadata.get("BlueLake"),
-            Some(&("gpt-5".to_string(), "proj-a".to_string()))
-        );
+        let messages = fetch_palette_messages(&state, 10);
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, expected.id);
         assert_eq!(messages[0].subject, expected.subject);
@@ -11812,8 +11803,7 @@ mod tests {
             ..Default::default()
         });
 
-        let (agent_metadata, messages) = fetch_palette_db_data(&state, 10, 10);
-        assert!(agent_metadata.is_empty());
+        let messages = fetch_palette_messages(&state, 10);
         assert!(messages.is_empty());
 
         if let Ok(mut guard) = cache.lock() {
@@ -11896,10 +11886,6 @@ first body
             guard.database_url = db_url;
             guard.fetched_at_micros = now_micros() - PALETTE_DB_CACHE_TTL_MICROS - 1;
             guard.source_db_stats_gen = bridge_state.db_stats_gen;
-            guard.agent_metadata.insert(
-                "BlueLake".to_string(),
-                ("gpt-5".to_string(), "proj-a".to_string()),
-            );
             guard.messages = vec![expected.clone()];
         }
 
@@ -11910,16 +11896,11 @@ first body
             .expect("tmpdir override utf-8")
             .to_string();
 
-        let (agent_metadata, messages) =
-            mcp_agent_mail_core::config::with_process_env_overrides_for_test(
-                &[("TMPDIR", tmpdir.as_str())],
-                || fetch_palette_db_data(&state, 10, 10),
-            );
-
-        assert_eq!(
-            agent_metadata.get("BlueLake"),
-            Some(&("gpt-5".to_string(), "proj-a".to_string()))
+        let messages = mcp_agent_mail_core::config::with_process_env_overrides_for_test(
+            &[("TMPDIR", tmpdir.as_str())],
+            || fetch_palette_messages(&state, 10),
         );
+
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].id, expected.id);
         assert_eq!(messages[0].subject, expected.subject);
@@ -11927,11 +11908,111 @@ first body
         let guard = cache.lock().expect("cache lock");
         assert_eq!(guard.messages.len(), 1);
         assert_eq!(guard.messages[0].id, expected.id);
-        assert!(guard.agent_metadata.contains_key("BlueLake"));
         drop(guard);
 
         if let Ok(mut guard) = cache.lock() {
             *guard = PaletteDbCache::default();
+        }
+    }
+
+    /// Two projects with an agent, a thread, a lease and a contact of the
+    /// same name each, and one agent whose name is its own.
+    #[test]
+    fn the_palette_tells_equal_names_of_two_projects_apart() {
+        use crate::tui_events::{AgentSummary, ContactSummary, DbStatSnapshot};
+
+        let agent = |name: &str, project: &str| AgentSummary {
+            project: project.to_string(),
+            name: name.to_string(),
+            program: "program".to_string(),
+            model: format!("{project}-model"),
+            ..AgentSummary::default()
+        };
+        let model = test_model();
+        let mut contacts = Vec::new();
+        for (id, project) in [(1, "harbour"), (2, "station")] {
+            assert!(model.state.push_event(MailEvent::message_sent(
+                id,
+                "BlueLake",
+                vec!["RedFox".to_string()],
+                format!("{project} subject"),
+                "plan",
+                project,
+                "",
+            )));
+            assert!(model.state.push_event(MailEvent::reservation_granted(
+                "BlueLake",
+                vec!["src/*.rs".to_string()],
+                project == "harbour",
+                600,
+                project,
+            )));
+            contacts.push(ContactSummary {
+                from_agent: "BlueLake".to_string(),
+                to_agent: "RedFox".to_string(),
+                from_project_slug: project.to_string(),
+                to_project_slug: project.to_string(),
+                status: "approved".to_string(),
+                ..ContactSummary::default()
+            });
+        }
+        // One request crosses the projects.
+        contacts.push(ContactSummary {
+            from_project_slug: "harbour".to_string(),
+            to_project_slug: "station".to_string(),
+            ..contacts[0].clone()
+        });
+        model.state.update_db_stats(DbStatSnapshot {
+            agents_list: vec![
+                agent("BlueLake", "harbour"),
+                agent("BlueLake", "station"),
+                AgentSummary {
+                    model: String::new(),
+                    ..agent("GoldFox", "station")
+                },
+            ],
+            contacts_list: contacts,
+            ..DbStatSnapshot::default()
+        });
+
+        let mut out = Vec::new();
+        build_palette_actions_from_snapshot(&model.state, &mut out);
+        build_palette_actions_from_events(&model.state, &mut out);
+        tell_equal_titles_apart(&mut out);
+        let entry = |id: &str| {
+            out.iter()
+                .find(|action| action.id == id)
+                .map(|action| {
+                    (
+                        action.title.clone(),
+                        action.description.clone().unwrap_or_default(),
+                    )
+                })
+                .unwrap_or_else(|| panic!("no entry {id}"))
+        };
+        let (title, description) = entry("agent:GoldFox@station");
+        assert_eq!(title, "Agent: GoldFox");
+        assert!(description.contains("[unknown-model]"), "{description}");
+        assert_eq!(
+            entry("contact:BlueLake@harbour:RedFox@station").0,
+            "Contact: BlueLake → RedFox from harbour to station"
+        );
+        for (project, mode) in [("harbour", "exclusive"), ("station", "shared")] {
+            let (title, description) = entry(&format!("agent:BlueLake@{project}"));
+            assert_eq!(title, format!("Agent: BlueLake in {project}"));
+            assert!(description.contains(&format!("{project}-model")));
+            let (title, description) = entry(&format!("thread:plan@{project}"));
+            assert_eq!(title, format!("Thread: plan in {project}"));
+            assert!(description.starts_with("1 msgs"), "{description}");
+            assert!(description.contains(&format!("{project} subject")));
+            let (title, description) = entry(&format!("reservation:BlueLake@{project}"));
+            assert_eq!(title, format!("Reservation: BlueLake in {project}"));
+            assert!(description.contains(mode), "{description}");
+            let contact = format!("contact:BlueLake@{project}:RedFox@{project}");
+            assert_eq!(
+                entry(&contact).0,
+                format!("Contact: BlueLake → RedFox in {project}")
+            );
         }
     }
 
@@ -12220,8 +12301,11 @@ first body
         let ev2 = MailEvent::reservation_released("OtherAgent", vec![], "proj");
         let ev3 =
             MailEvent::tool_call_start("foo", serde_json::json!({}), Some("proj".into()), None);
-        assert_eq!(extract_reservation_agent(&ev1), Some("TestAgent"));
-        assert_eq!(extract_reservation_agent(&ev2), Some("OtherAgent"));
+        assert_eq!(extract_reservation_agent(&ev1), Some(("TestAgent", "proj")));
+        assert_eq!(
+            extract_reservation_agent(&ev2),
+            Some(("OtherAgent", "proj"))
+        );
         assert_eq!(extract_reservation_agent(&ev3), None);
     }
 

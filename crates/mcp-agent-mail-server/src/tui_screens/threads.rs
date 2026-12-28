@@ -7,7 +7,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use ftui_widgets::tree::TreeGuides;
 
 use mcp_agent_mail_db::DbConn;
 use mcp_agent_mail_db::mail_explorer::ExplorerQuery;
-use mcp_agent_mail_db::sqlmodel::{Row, Value};
+use mcp_agent_mail_db::sqlmodel::Value;
 use mcp_agent_mail_db::timestamps::micros_to_iso;
 use serde::{Deserialize, Serialize};
 
@@ -38,8 +38,8 @@ use crate::tui_bridge::{
     KeyboardMoveSnapshot, MessageDragSnapshot, ScreenDiagnosticSnapshot, TuiSharedState,
 };
 use crate::tui_screens::{
-    DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg, OperatorTaskResult,
-    operator_result, operator_task, operator_tool_context,
+    BackgroundRead, DeepLinkTarget, HelpEntry, MailScreen, MailScreenId, MailScreenMsg,
+    OperatorTaskResult, SearchMailbox, operator_result, operator_task, operator_tool_context,
 };
 use crate::tui_widgets::{MermaidThreadMessage, generate_thread_flow_mermaid};
 use fastmcp_core::block_on;
@@ -51,6 +51,8 @@ use fastmcp_core::block_on;
 /// Max threads to fetch.
 const MAX_THREADS: usize = 500;
 const MAX_THREAD_FILTER_IDS: usize = 400;
+/// Keys looked up in one statement.
+const LOOKUP_BATCH: usize = 256;
 
 /// Periodic refresh interval in seconds.
 const REFRESH_INTERVAL_SECS: u64 = 5;
@@ -267,8 +269,30 @@ fn iso_compact_time(iso: &str) -> &str {
 // ThreadSummary — a row in the thread list
 // ──────────────────────────────────────────────────────────────────────
 
+/// A thread id names a conversation inside one project, and two projects may
+/// use the same one: the project's row id, and the thread id.
+type ThreadKey = (i64, String);
+
+/// A thread that a link points at, in one project if the link names one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LinkedThread {
+    thread_id: String,
+    project: Option<String>,
+}
+
+impl LinkedThread {
+    fn is(&self, thread: &ThreadSummary) -> bool {
+        thread.thread_id == self.thread_id
+            && self
+                .project
+                .as_ref()
+                .is_none_or(|project| thread.project_slug == *project)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ThreadSummary {
+    project_id: i64,
     thread_id: String,
     message_count: usize,
     participant_count: usize,
@@ -290,8 +314,15 @@ struct ThreadSummary {
     unread_count: usize,
 }
 
+impl ThreadSummary {
+    fn key(&self) -> ThreadKey {
+        (self.project_id, self.thread_id.clone())
+    }
+}
+
 #[derive(Debug)]
 struct RawThreadSummaryRow {
+    project_id: i64,
     thread_id: String,
     message_count: usize,
     sender_ids: Vec<i64>,
@@ -310,12 +341,17 @@ struct ThreadDigest {
     action_items: Vec<String>,
 }
 
-#[derive(Debug, Default)]
-struct LatestThreadMeta {
-    subject: String,
+/// What the list needs to know of a message.
+struct ListedMessage {
+    id: i64,
     sender_id: i64,
-    project_id: i64,
+    created_ts: i64,
+    subject: String,
+    escalated: bool,
+    recipients_json: String,
 }
+
+type ThreadMessages = HashMap<ThreadKey, Vec<ListedMessage>>;
 
 #[derive(Debug, Default, Deserialize)]
 struct StoredRecipients {
@@ -575,18 +611,21 @@ pub struct ThreadExplorerScreen {
     /// Lazy-opened DB connection.
     db_conn: Option<DbConn>,
     /// Holds the temp snapshot directory alive when this screen binds to an archive snapshot.
-    _db_snapshot_dir: Option<crate::SnapshotDirGuard>,
+    _db_snapshot_dir: Option<std::sync::Arc<crate::SnapshotDirGuard>>,
+    /// Where the connection was last opened, or tried to be.
+    db_source: Option<crate::TerminalMailbox>,
+    list_read: BackgroundRead<ThreadListRequest, ThreadList>,
     /// Whether we attempted to open the DB connection.
     db_conn_attempted: bool,
     /// True when DB context could not be bound; used for explicit degraded empty-state copy.
     db_context_unavailable: bool,
     /// Last refresh time for periodic re-query.
     last_refresh: Option<Instant>,
-    /// Thread ID of the currently loaded detail (avoids redundant queries).
-    loaded_thread_id: String,
+    /// The thread whose messages are loaded (avoids redundant queries).
+    loaded_thread: Option<ThreadKey>,
     /// Thread a followed link named: kept in the list, although it may be
     /// older than the rest, until the operator filters the list.
-    linked_thread_id: Option<String>,
+    linked_thread: Option<LinkedThread>,
     /// A refreshed list can carry receipt changes without a new message.
     detail_dirty: bool,
     /// Whether we need to re-fetch the thread list.
@@ -667,11 +706,13 @@ impl ThreadExplorerScreen {
             focus: Focus::ThreadList,
             db_conn: None,
             _db_snapshot_dir: None,
+            db_source: None,
+            list_read: BackgroundRead::default(),
             db_conn_attempted: false,
             db_context_unavailable: false,
             last_refresh: None,
-            loaded_thread_id: String::new(),
-            linked_thread_id: None,
+            loaded_thread: None,
+            linked_thread: None,
             detail_dirty: false,
             list_dirty: true,
             filter_text: String::new(),
@@ -724,7 +765,7 @@ impl ThreadExplorerScreen {
 
     fn clear_detail_state(&mut self, state: Option<&TuiSharedState>) {
         self.detail_messages.clear();
-        self.loaded_thread_id.clear();
+        self.loaded_thread = None;
         self.detail_dirty = false;
         self.detail_scroll = 0;
         self.total_thread_messages = 0;
@@ -764,18 +805,21 @@ impl ThreadExplorerScreen {
         }
     }
 
-    /// Ensure we have a DB connection, opening one if needed.
+    /// Open the connection for the details of a thread, again when the poller
+    /// found the mailbox or opened it anew.
     fn ensure_db_conn(&mut self, state: &TuiSharedState) {
-        if self.db_conn.is_some() || self.db_conn_attempted {
+        let source = state.terminal_mailbox();
+        let earlier = self.db_source.as_ref();
+        let outdated = earlier.is_some_and(|earlier| source.supersedes(earlier));
+        if !outdated && (self.db_conn.is_some() || self.db_conn_attempted) {
             return;
         }
+        if outdated && !earlier.is_some_and(|earlier| source.is_same_mailbox(earlier)) {
+            self.db_conn = None;
+            self._db_snapshot_dir = None;
+        }
         self.db_conn_attempted = true;
-        let cfg = state.config_snapshot();
-        match crate::open_observability_sync_db_connection(
-            &cfg.raw_database_url,
-            std::path::Path::new(&cfg.storage_root),
-            "threads screen",
-        ) {
+        match source.open("threads screen") {
             Ok(Some(db)) => {
                 let (conn, _, snapshot_dir) = db.into_parts();
                 self.db_conn = Some(conn);
@@ -783,9 +827,13 @@ impl ThreadExplorerScreen {
             }
             Ok(None) => {}
             Err(error) => {
+                // What was open before no longer is the mailbox.
+                self.db_conn = None;
+                self._db_snapshot_dir = None;
                 tracing::warn!(error = %error, "threads screen db bind failed");
             }
         }
+        self.db_source = Some(source);
         self.db_context_unavailable = self.db_conn.is_none();
     }
 
@@ -793,58 +841,100 @@ impl ThreadExplorerScreen {
         !self.threads.is_empty() && self.last_loaded_filter_text == self.filter_text
     }
 
-    /// Fetch thread list from DB.
+    fn list_request(&self, state: &TuiSharedState) -> ThreadListRequest {
+        ThreadListRequest {
+            source: state.terminal_mailbox(),
+            filter: self.filter_text.clone(),
+            linked: self.linked_thread.clone(),
+        }
+    }
+
+    /// Fetch the thread list. Its statements go over all mail, so they run
+    /// beside the drawing thread; without a poller, here and now.
     fn refresh_thread_list(&mut self, state: &TuiSharedState) {
         self.ensure_db_conn(state);
-        let selected_thread_id = self.threads.get(self.cursor).map(|t| t.thread_id.clone());
-        let preserve_previous = self.can_preserve_previous_threads_on_db_unavailable();
-        let Some(conn) = &self.db_conn else {
-            if !preserve_previous {
-                self.threads.clear();
-                self.cursor = 0;
-                self.clear_detail_state(Some(state));
+        if !self.filter_text.is_empty() {
+            self.linked_thread = None;
+        }
+        let request = self.list_request(state);
+        if !request.source.is_unwatched() {
+            let started = self.list_read.start("threads-list", request, |request| {
+                let mailbox = SearchMailbox::open(request.source.clone(), "threads screen")?
+                    .ok_or_else(|| "database connection unavailable".to_string())?;
+                Ok(read_thread_list(mailbox.db.conn(), Some(&mailbox), request))
+            });
+            if started {
+                self.list_dirty = false;
             }
-            self.sync_focused_event();
-            self.list_dirty = false;
-            self.last_refresh = Some(Instant::now());
-            self.db_conn_attempted = false;
-            self.db_context_unavailable = true;
-            self.emit_thread_list_db_unavailable_diagnostic(
-                state,
-                "database connection unavailable",
-                preserve_previous,
-            );
+            return;
+        }
+        let list = self
+            .db_conn
+            .as_ref()
+            .ok_or_else(|| "database connection unavailable".to_string())
+            .map(|conn| {
+                let mailbox = if request.filter.trim().is_empty() {
+                    None
+                } else {
+                    SearchMailbox::open(request.source.clone(), "thread filter search")
+                        .unwrap_or_else(|error| {
+                            tracing::warn!("thread filter search could not start: {error}");
+                            None
+                        })
+                };
+                read_thread_list(conn, mailbox.as_ref(), &request)
+            });
+        self.apply_thread_list(state, list);
+    }
+
+    /// Take over a list read in the background, unless something else was
+    /// asked for since.
+    fn finish_thread_list(&mut self, state: &TuiSharedState) {
+        let Some((request, list)) = self.list_read.finish() else {
             return;
         };
-        self.db_context_unavailable = false;
-        let cfg = state.config_snapshot();
-        let text_match_thread_ids = resolve_text_filter_thread_ids(
-            &self.filter_text,
-            &cfg.raw_database_url,
-            &cfg.storage_root,
-        );
-        let text_match_count = text_match_thread_ids.as_ref().map_or(0, HashSet::len);
-        let global_thread_count = fetch_total_thread_count(conn);
-        self.threads = fetch_threads(
-            conn,
-            &self.filter_text,
-            text_match_thread_ids.as_ref(),
-            MAX_THREADS,
-        );
-        if !self.filter_text.is_empty() {
-            self.linked_thread_id = None;
-        }
-        if let Some(linked) = &self.linked_thread_id
-            && self
-                .threads
-                .iter()
-                .all(|thread| thread.thread_id != *linked)
+        let wanted = self.list_request(state);
+        if wanted.filter == request.filter
+            && wanted.linked == request.linked
+            && !wanted.source.supersedes(&request.source)
         {
-            let found = fetch_threads(conn, linked, None, MAX_THREADS)
-                .into_iter()
-                .find(|thread| thread.thread_id == *linked);
-            self.threads.extend(found);
+            self.apply_thread_list(state, list);
+        } else {
+            self.list_dirty = true;
         }
+    }
+
+    fn apply_thread_list(&mut self, state: &TuiSharedState, list: Result<ThreadList, String>) {
+        let selected_thread = self.threads.get(self.cursor).map(ThreadSummary::key);
+        let preserve_previous = self.can_preserve_previous_threads_on_db_unavailable();
+        let list = match list {
+            Ok(list) => list,
+            Err(reason) => {
+                if !preserve_previous {
+                    self.threads.clear();
+                    self.cursor = 0;
+                    self.clear_detail_state(Some(state));
+                }
+                self.sync_focused_event();
+                self.list_dirty = false;
+                self.last_refresh = Some(Instant::now());
+                self.db_conn_attempted = false;
+                // On a quiet mailbox nothing else would ask again.
+                self.pending_list_refresh |= !state.terminal_mailbox().is_unwatched();
+                self.db_context_unavailable = true;
+                self.emit_thread_list_db_unavailable_diagnostic(state, &reason, preserve_previous);
+                return;
+            }
+        };
+        self.db_context_unavailable = false;
+        if self.db_conn.is_none() {
+            // The list came through a connection of its own; the details
+            // still need theirs.
+            self.db_conn_attempted = false;
+            self.pending_list_refresh = true;
+        }
+        let global_thread_count = list.total;
+        self.threads = list.threads;
         self.apply_sort();
         self.last_refresh = Some(Instant::now());
         self.list_dirty = false;
@@ -872,11 +962,11 @@ impl ThreadExplorerScreen {
         // a different thread when activity changes reorder the list.
         if self.threads.is_empty() {
             self.cursor = 0;
-        } else if let Some(selected_thread_id) = selected_thread_id.as_deref() {
+        } else if let Some(selected_thread) = selected_thread {
             self.cursor = self
                 .threads
                 .iter()
-                .position(|thread| thread.thread_id == selected_thread_id)
+                .position(|thread| thread.key() == selected_thread)
                 .unwrap_or_else(|| self.cursor.min(self.threads.len() - 1));
         } else {
             self.cursor = self.cursor.min(self.threads.len() - 1);
@@ -892,7 +982,18 @@ impl ThreadExplorerScreen {
         // refresh while preserving its selection, pagination and expansion.
         self.detail_dirty = true;
         self.refresh_detail_if_needed(Some(state));
-        self.emit_thread_list_diagnostic(state, global_thread_count, text_match_count);
+        self.emit_thread_list_diagnostic(state, global_thread_count, list.text_matches);
+    }
+
+    /// What an empty list says instead of "no threads".
+    fn empty_list_text(&self, state: &TuiSharedState) -> Option<&'static str> {
+        if self.list_read.is_running()
+            || (self.db_context_unavailable && super::mailbox_is_being_examined(state))
+        {
+            return Some(" Reading threads...");
+        }
+        self.db_context_unavailable
+            .then_some(" Database context unavailable. Check DB URL/project scope and refresh.")
     }
 
     fn emit_thread_list_db_unavailable_diagnostic(
@@ -941,7 +1042,9 @@ impl ThreadExplorerScreen {
     /// Refresh the detail panel if the selected thread changed.
     fn refresh_detail_if_needed(&mut self, state: Option<&TuiSharedState>) {
         let selected_thread = self.threads.get(self.cursor);
-        let current_thread_id = selected_thread.map_or("", |t| t.thread_id.as_str());
+        let current_thread = selected_thread
+            .map(ThreadSummary::key)
+            .filter(|(_, thread_id)| !thread_id.is_empty());
         let selected_message_count = selected_thread.map_or(0, |t| t.message_count);
         let selected_last_timestamp = selected_thread.map_or(0, |t| t.last_timestamp_micros);
         let loaded_last_timestamp = self
@@ -949,7 +1052,7 @@ impl ThreadExplorerScreen {
             .last()
             .map_or(0, |m| m.timestamp_micros);
         let preserving_same_thread =
-            current_thread_id == self.loaded_thread_id && !self.loaded_thread_id.is_empty();
+            current_thread.is_some() && current_thread == self.loaded_thread;
 
         if preserving_same_thread
             && !self.detail_dirty
@@ -959,11 +1062,11 @@ impl ThreadExplorerScreen {
             return;
         }
 
-        if current_thread_id.is_empty() {
+        let Some(current_thread) = current_thread else {
             self.clear_detail_state(state);
             self.sync_focused_event();
             return;
-        }
+        };
 
         let Some(conn) = &self.db_conn else {
             self.clear_detail_state(state);
@@ -982,7 +1085,7 @@ impl ThreadExplorerScreen {
         let previous_detail_tree_focus = self.detail_tree_focus;
         let previous_load_older_selected = self.load_older_selected;
 
-        self.total_thread_messages = fetch_thread_message_count(conn, current_thread_id);
+        self.total_thread_messages = fetch_thread_message_count(conn, &current_thread);
         let additional_messages = self
             .total_thread_messages
             .saturating_sub(previous_total_thread_messages);
@@ -998,12 +1101,11 @@ impl ThreadExplorerScreen {
         // receives new messages, instead of snapping back to page zero and
         // discarding older-page context the operator already loaded.
         let (messages, offset) =
-            fetch_thread_messages_paginated(conn, current_thread_id, reload_limit, 0);
+            fetch_thread_messages_paginated(conn, &current_thread, reload_limit, 0);
         self.detail_messages = messages;
         self.detail_dirty = false;
         self.loaded_message_count = self.detail_messages.len();
-        let current_thread_id = current_thread_id.to_string();
-        self.loaded_thread_id.clone_from(&current_thread_id);
+        self.loaded_thread = Some(current_thread.clone());
         if preserving_same_thread {
             self.expanded_message_ids = previous_expanded_message_ids;
             self.collapsed_tree_ids = previous_collapsed_tree_ids;
@@ -1038,7 +1140,7 @@ impl ThreadExplorerScreen {
         if let Some(state) = state {
             self.emit_thread_detail_diagnostic(
                 state,
-                &current_thread_id,
+                &current_thread.1,
                 self.total_thread_messages,
                 self.loaded_message_count,
                 0,
@@ -1052,9 +1154,9 @@ impl ThreadExplorerScreen {
             return;
         };
 
-        if self.loaded_thread_id.is_empty() {
+        let Some(thread) = self.loaded_thread.clone() else {
             return;
-        }
+        };
 
         // Calculate how many more to load
         let remaining = self
@@ -1068,8 +1170,7 @@ impl ThreadExplorerScreen {
         let new_offset = self.loaded_message_count;
 
         // Fetch older messages (they come in chronological order)
-        let (older_messages, _) =
-            fetch_thread_messages_paginated(conn, &self.loaded_thread_id, batch, new_offset);
+        let (older_messages, _) = fetch_thread_messages_paginated(conn, &thread, batch, new_offset);
 
         let added = older_messages.len();
         if older_messages.is_empty() {
@@ -1088,10 +1189,9 @@ impl ThreadExplorerScreen {
             self.detail_scroll = self.detail_scroll.saturating_add(added);
         }
         self.load_older_selected = false;
-        let loaded_thread_id = self.loaded_thread_id.clone();
         self.emit_thread_detail_diagnostic(
             state,
-            &loaded_thread_id,
+            &thread.1,
             self.total_thread_messages,
             self.loaded_message_count,
             new_offset,
@@ -1113,7 +1213,11 @@ impl ThreadExplorerScreen {
         } else {
             filter
         };
-        let loaded_thread = sanitize_diagnostic_value(&self.loaded_thread_id);
+        let loaded_thread = sanitize_diagnostic_value(
+            self.loaded_thread
+                .as_ref()
+                .map_or("", |(_, thread_id)| thread_id),
+        );
         let signature = format!(
             "raw={raw_count};rendered={rendered_count};filter={filter};sort={:?};text_match_count={text_match_count};max_threads={MAX_THREADS};loaded_thread={loaded_thread}",
             self.sort_mode
@@ -1942,6 +2046,16 @@ impl MailScreen for ThreadExplorerScreen {
             self.pending_list_refresh = true;
         }
 
+        self.finish_thread_list(state);
+        // The poller found the mailbox, or opened it anew.
+        if self
+            .db_source
+            .as_ref()
+            .is_some_and(|earlier| state.terminal_mailbox().supersedes(earlier))
+        {
+            self.list_dirty = true;
+        }
+
         // Initial load or user-driven dirty flag — always honored.
         if self.list_dirty {
             self.refresh_thread_list(state);
@@ -1955,7 +2069,7 @@ impl MailScreen for ThreadExplorerScreen {
         let should_refresh = self
             .last_refresh
             .is_none_or(|t| t.elapsed().as_secs() >= REFRESH_INTERVAL_SECS);
-        if should_refresh && self.pending_list_refresh {
+        if should_refresh && self.pending_list_refresh && !self.list_read.is_resting() {
             self.list_dirty = true;
         }
 
@@ -1963,20 +2077,29 @@ impl MailScreen for ThreadExplorerScreen {
         self.last_data_gen = current_gen;
     }
 
+    fn prefers_fast_tick(&self, _state: &TuiSharedState) -> bool {
+        self.list_read.is_running()
+    }
+
     fn focused_event(&self) -> Option<&crate::tui_events::MailEvent> {
         self.focused_synthetic.as_ref()
     }
 
     fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+        let (target, project) = target.scope();
         match target {
             DeepLinkTarget::ThreadById(thread_id) => {
-                // Find thread by ID and move cursor to it
-                let Some(pos) = self.threads.iter().position(|t| t.thread_id == *thread_id) else {
+                let linked = LinkedThread {
+                    thread_id: thread_id.clone(),
+                    project: project.map(str::to_string),
+                };
+                // Find the thread and move the cursor to it
+                let Some(pos) = self.threads.iter().position(|thread| linked.is(thread)) else {
                     // Not read yet, hidden by the filter or older than the list.
                     self.filter_text.clear();
-                    self.linked_thread_id = Some(thread_id.clone());
+                    self.linked_thread = Some(linked);
                     self.list_dirty = true;
-                    self.loaded_thread_id.clear();
+                    self.loaded_thread = None;
                     return false;
                 };
                 self.cursor = pos;
@@ -2105,9 +2228,7 @@ impl MailScreen for ThreadExplorerScreen {
                 self.urgent_pulse_on,
                 drop_visual,
                 keyboard_move.as_ref(),
-                self.db_context_unavailable.then_some(
-                    " Database context unavailable. Check DB URL/project scope and refresh.",
-                ),
+                self.empty_list_text(state),
             );
             if self.show_mermaid_panel {
                 self.render_mermaid_panel(
@@ -2195,9 +2316,7 @@ impl MailScreen for ThreadExplorerScreen {
                 self.urgent_pulse_on,
                 drop_visual,
                 keyboard_move.as_ref(),
-                self.db_context_unavailable.then_some(
-                    " Database context unavailable. Check DB URL/project scope and refresh.",
-                ),
+                self.empty_list_text(state),
             );
             if self.show_mermaid_panel {
                 self.render_mermaid_panel(
@@ -2258,20 +2377,18 @@ impl MailScreen for ThreadExplorerScreen {
                         self.last_list_area.set(pane_area);
                         self.last_detail_area.set(Rect::new(0, 0, 0, 0));
                         render_thread_list(
-                        frame,
-                        pane_area,
-                        &self.threads,
-                        self.cursor,
+                            frame,
+                            pane_area,
+                            &self.threads,
+                            self.cursor,
                             true,
                             self.view_lens,
                             self.sort_mode,
-                        self.urgent_pulse_on,
-                        drop_visual,
-                        keyboard_move.as_ref(),
-                        self.db_context_unavailable.then_some(
-                            " Database context unavailable. Check DB URL/project scope and refresh.",
-                        ),
-                    );
+                            self.urgent_pulse_on,
+                            drop_visual,
+                            keyboard_move.as_ref(),
+                            self.empty_list_text(state),
+                        );
                     }
                     Focus::DetailPanel => {
                         self.last_list_area.set(Rect::new(0, 0, 0, 0));
@@ -2428,7 +2545,7 @@ impl MailScreen for ThreadExplorerScreen {
             .unwrap_or(u16::MAX)
             .saturating_add(2);
         Some((
-            threads_actions(&thread.thread_id),
+            threads_actions(&super::scoped_name(&thread.thread_id, &thread.project_slug)),
             anchor_row,
             thread.thread_id.clone(),
         ))
@@ -2483,8 +2600,51 @@ impl MailScreen for ThreadExplorerScreen {
 // DB query helpers
 // ──────────────────────────────────────────────────────────────────────
 
+/// What a list of threads was read for.
+#[derive(Clone)]
+struct ThreadListRequest {
+    source: crate::TerminalMailbox,
+    filter: String,
+    /// A thread to include although it may be older than the rest.
+    linked: Option<LinkedThread>,
+}
+
+struct ThreadList {
+    threads: Vec<ThreadSummary>,
+    /// Threads in the mailbox, shown or not.
+    total: usize,
+    text_matches: usize,
+}
+
+/// `mailbox` is what a text filter searches.
+fn read_thread_list(
+    conn: &DbConn,
+    mailbox: Option<&SearchMailbox>,
+    request: &ThreadListRequest,
+) -> ThreadList {
+    let matches =
+        mailbox.and_then(|mailbox| resolve_text_filter_thread_ids(&request.filter, mailbox));
+    let mut threads = fetch_threads(conn, &request.filter, matches.as_ref(), MAX_THREADS);
+    if let Some(linked) = &request.linked
+        && !threads.iter().any(|thread| linked.is(thread))
+    {
+        // By its id alone: as a text filter, 500 newer ids that contain this
+        // one would hide it.
+        let id = HashSet::from([linked.thread_id.clone()]);
+        let found = fetch_threads(conn, "", Some(&id), MAX_THREADS)
+            .into_iter()
+            .find(|thread| linked.is(thread));
+        threads.extend(found);
+    }
+    ThreadList {
+        threads,
+        total: fetch_total_thread_count(conn),
+        text_matches: matches.map_or(0, |ids| ids.len()),
+    }
+}
+
 fn fetch_total_thread_count(conn: &DbConn) -> usize {
-    let sql = "SELECT COUNT(DISTINCT thread_id) AS cnt \
+    let sql = "SELECT COUNT(DISTINCT project_id || ' ' || thread_id) AS cnt \
         FROM messages \
         WHERE thread_id IS NOT NULL AND thread_id != ''";
     match conn.query_sync(sql, &[]) {
@@ -2500,7 +2660,8 @@ fn fetch_total_thread_count(conn: &DbConn) -> usize {
     }
 }
 
-/// Fetch thread summaries grouped by `thread_id`, sorted by last activity.
+/// Fetch thread summaries grouped by project and `thread_id`, sorted by last
+/// activity.
 #[allow(clippy::too_many_lines)]
 fn fetch_threads(
     conn: &DbConn,
@@ -2538,6 +2699,27 @@ fn fetch_threads(
         params.extend(ids.into_iter().map(Value::Text));
     }
 
+    if predicates.is_empty() {
+        match newest_threads(conn, limit) {
+            Ok(Some(threads)) => {
+                let messages = messages_by_thread(conn, &threads);
+                let rows = threads
+                    .into_iter()
+                    .filter_map(|thread| {
+                        let messages = messages.get(&thread)?;
+                        Some(summarize_messages(thread, messages))
+                    })
+                    .collect();
+                return build_thread_summaries(conn, rows, &messages);
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "threads screen newest threads lookup failed");
+                return Vec::new();
+            }
+        }
+    }
+
     let filter_clause = if predicates.is_empty() {
         "WHERE thread_id IS NOT NULL AND thread_id != ''".to_string()
     } else {
@@ -2549,6 +2731,7 @@ fn fetch_threads(
 
     let sql = format!(
         "SELECT \
+           project_id, \
            thread_id, \
            COUNT(*) AS msg_count, \
            GROUP_CONCAT(DISTINCT sender_id) AS sender_ids, \
@@ -2557,7 +2740,7 @@ fn fetch_threads(
            MAX(CASE WHEN importance IN ('high','urgent') THEN 1 ELSE 0 END) AS has_escalation \
          FROM messages \
          {filter_clause} \
-         GROUP BY thread_id \
+         GROUP BY thread_id, project_id \
          ORDER BY last_ts DESC \
          LIMIT {limit}"
     );
@@ -2572,6 +2755,7 @@ fn fetch_threads(
     let rows: Vec<RawThreadSummaryRow> = query_rows
         .into_iter()
         .filter_map(|row| {
+            let project_id = row.get_named::<i64>("project_id").ok()?;
             let thread_id = row.get_named::<String>("thread_id").ok()?;
             let last_ts = row.get_named::<i64>("last_ts").ok().unwrap_or(0);
             let first_ts = row.get_named::<i64>("first_ts").ok().unwrap_or(last_ts);
@@ -2589,6 +2773,7 @@ fn fetch_threads(
                 .collect::<Vec<_>>();
 
             Some(RawThreadSummaryRow {
+                project_id,
                 thread_id,
                 message_count: msg_count,
                 sender_ids,
@@ -2599,7 +2784,59 @@ fn fetch_threads(
         })
         .collect();
 
-    build_thread_summaries(conn, rows)
+    let keys: Vec<ThreadKey> = rows
+        .iter()
+        .map(|row| (row.project_id, row.thread_id.clone()))
+        .collect();
+    build_thread_summaries(conn, rows, &messages_by_thread(conn, &keys))
+}
+
+/// The threads with the newest messages, newest first. `None` when they lie so
+/// far back that grouping the whole table is the better way to them.
+///
+/// Messages come off the index of their times, and the first one of a thread is
+/// its newest. Grouping a table of 200,000 messages takes about a second.
+fn newest_threads(conn: &DbConn, limit: usize) -> Result<Option<Vec<ThreadKey>>, String> {
+    for messages_per_thread in [4, 16, 64] {
+        let page = limit.saturating_mul(messages_per_thread);
+        let rows = conn
+            .query_sync(
+                &format!(
+                    "SELECT project_id, thread_id FROM messages \
+                     ORDER BY created_ts DESC LIMIT {page}"
+                ),
+                &[],
+            )
+            .map_err(|error| error.to_string())?;
+        let whole_table = rows.len() < page;
+        let mut seen = HashSet::new();
+        let threads: Vec<ThreadKey> = rows
+            .iter()
+            .filter_map(|row| {
+                let thread_id: String = row.get_named("thread_id").ok()?;
+                (!thread_id.is_empty()).then_some((row.get_named("project_id").ok()?, thread_id))
+            })
+            .filter(|thread| seen.insert(thread.clone()))
+            .take(limit)
+            .collect();
+        if whole_table || threads.len() == limit {
+            return Ok(Some(threads));
+        }
+    }
+    Ok(None)
+}
+
+fn summarize_messages(thread: ThreadKey, messages: &[ListedMessage]) -> RawThreadSummaryRow {
+    let times = || messages.iter().map(|message| message.created_ts);
+    RawThreadSummaryRow {
+        project_id: thread.0,
+        thread_id: thread.1,
+        message_count: messages.len(),
+        sender_ids: messages.iter().map(|message| message.sender_id).collect(),
+        last_timestamp_micros: times().max().unwrap_or_default(),
+        first_timestamp_micros: times().min().unwrap_or_default(),
+        has_escalation: messages.iter().any(|message| message.escalated),
+    }
 }
 
 fn sender_ids_by_name(conn: &DbConn, like_term: &str) -> Vec<i64> {
@@ -2616,38 +2853,40 @@ fn sender_ids_by_name(conn: &DbConn, like_term: &str) -> Vec<i64> {
     .unwrap_or_default()
 }
 
-fn build_thread_summaries(conn: &DbConn, rows: Vec<RawThreadSummaryRow>) -> Vec<ThreadSummary> {
+fn build_thread_summaries(
+    conn: &DbConn,
+    rows: Vec<RawThreadSummaryRow>,
+    messages: &ThreadMessages,
+) -> Vec<ThreadSummary> {
     if rows.is_empty() {
         return Vec::new();
     }
 
-    let thread_ids: Vec<String> = rows.iter().map(|row| row.thread_id.clone()).collect();
-    let mut agent_ids = Vec::new();
-    for row in &rows {
-        agent_ids.extend(row.sender_ids.iter().copied());
-    }
-
-    let latest_meta = latest_thread_meta_by_thread(conn, &thread_ids);
-    let mut project_ids = Vec::new();
-    for meta in latest_meta.values() {
-        agent_ids.push(meta.sender_id);
-        project_ids.push(meta.project_id);
-    }
+    let agent_ids: Vec<i64> = rows
+        .iter()
+        .flat_map(|row| row.sender_ids.iter().copied())
+        .chain(messages.values().flatten().map(|message| message.sender_id))
+        .collect();
+    let project_ids: Vec<i64> = rows.iter().map(|row| row.project_id).collect();
 
     let sender_name_map = agent_names_by_id(conn, &agent_ids);
     let project_slug_map = project_slugs_by_id(conn, &project_ids);
-    let participant_names_map = participant_names_by_thread(conn, &thread_ids, &sender_name_map);
-    let unread_map = unread_counts_by_thread(conn, &thread_ids);
+    let unread_map = unread_counts(conn, messages);
 
     rows.into_iter()
         .map(|row| {
-            let last_meta = latest_meta.get(&row.thread_id);
-            let participant_names = participant_names_map
-                .get(&row.thread_id)
-                .cloned()
-                .unwrap_or_else(|| {
-                    participant_names_for_sender_ids(&row.sender_ids, &sender_name_map)
-                });
+            let key = (row.project_id, row.thread_id);
+            let messages = messages.get(&key);
+            // Of several at one time, the last stored.
+            let newest = messages.and_then(|messages| {
+                messages
+                    .iter()
+                    .max_by_key(|message| (message.created_ts, message.id))
+            });
+            let participant_names = messages.map_or_else(
+                || participant_names_for_sender_ids(&row.sender_ids, &sender_name_map),
+                |messages| participant_names(messages, &sender_name_map),
+            );
             let participant_count = participant_names
                 .split(", ")
                 .filter(|name| !name.is_empty())
@@ -2667,172 +2906,182 @@ fn build_thread_summaries(conn: &DbConn, rows: Vec<RawThreadSummaryRow>) -> Vec<
             };
 
             ThreadSummary {
-                thread_id: row.thread_id.clone(),
                 message_count: row.message_count,
                 participant_count,
-                last_subject: last_meta
-                    .map(|meta| meta.subject.clone())
+                last_subject: newest
+                    .map(|message| message.subject.clone())
                     .unwrap_or_default(),
-                last_sender: last_meta
-                    .and_then(|meta| sender_name_map.get(&meta.sender_id))
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        last_meta
-                            .map(|meta| unknown_agent_label(meta.sender_id))
-                            .unwrap_or_default()
-                    }),
+                last_sender: newest
+                    .map(|message| {
+                        sender_name_map
+                            .get(&message.sender_id)
+                            .cloned()
+                            .unwrap_or_else(|| unknown_agent_label(message.sender_id))
+                    })
+                    .unwrap_or_default(),
                 last_timestamp_micros: row.last_timestamp_micros,
                 last_timestamp_iso: micros_to_iso(row.last_timestamp_micros),
-                project_slug: last_meta
-                    .and_then(|meta| project_slug_map.get(&meta.project_id))
+                project_slug: project_slug_map
+                    .get(&key.0)
                     .cloned()
-                    .unwrap_or_else(|| {
-                        last_meta
-                            .map(|meta| unknown_project_label(meta.project_id))
-                            .unwrap_or_default()
-                    }),
+                    .unwrap_or_else(|| unknown_project_label(key.0)),
                 has_escalation: row.has_escalation,
                 velocity_msg_per_hr: velocity,
                 participant_names,
                 first_timestamp_iso: micros_to_iso(row.first_timestamp_micros),
-                unread_count: unread_map.get(&row.thread_id).copied().unwrap_or(0),
+                unread_count: unread_map.get(&key).copied().unwrap_or(0),
+                project_id: key.0,
+                thread_id: key.1,
             }
         })
         .collect()
 }
 
-/// Messages in each thread that at least one recipient has not read yet.
-fn unread_counts_by_thread(conn: &DbConn, thread_ids: &[String]) -> HashMap<String, usize> {
-    if thread_ids.is_empty() {
-        return HashMap::new();
+/// The messages of these threads, read once for all the list shows of them. A
+/// thread id alone also finds the conversations other projects have under it;
+/// those are left out.
+fn messages_by_thread(conn: &DbConn, threads: &[ThreadKey]) -> ThreadMessages {
+    let mut found = ThreadMessages::new();
+    if threads.is_empty() {
+        return found;
     }
-
-    let shared = match ExplorerQuery::shared_mailbox_schema_available(conn) {
-        Ok(shared) => shared,
+    let wanted: HashSet<&ThreadKey> = threads.iter().collect();
+    let placeholders = vec!["?"; threads.len()].join(", ");
+    let params: Vec<Value> = threads
+        .iter()
+        .map(|(_, thread_id)| Value::Text(thread_id.clone()))
+        .collect();
+    let rows = match conn.query_sync(
+        &format!(
+            "SELECT project_id, thread_id, id, sender_id, created_ts, subject, importance, \
+             recipients_json FROM messages WHERE thread_id IN ({placeholders})"
+        ),
+        &params,
+    ) {
+        Ok(rows) => rows,
         Err(error) => {
-            tracing::warn!(%error, "threads screen delivery schema unavailable");
-            return HashMap::new();
+            tracing::warn!(%error, "threads screen message lookup failed");
+            return found;
         }
     };
-    let mut unread = "EXISTS (SELECT 1 FROM message_recipients r \
-                      WHERE r.message_id = m.id AND r.read_ts IS NULL)"
-        .to_string();
-    if shared {
-        unread.push_str(" OR ");
-        unread.push_str(&super::messages::shared_message_unread_sql());
+    for row in rows {
+        let (Ok(project_id), Ok(thread_id), Ok(id)) = (
+            row.get_named("project_id"),
+            row.get_named("thread_id"),
+            row.get_named("id"),
+        ) else {
+            continue;
+        };
+        let thread: ThreadKey = (project_id, thread_id);
+        if !wanted.contains(&thread) {
+            continue;
+        }
+        let importance: String = row.get_named("importance").unwrap_or_default();
+        found.entry(thread).or_default().push(ListedMessage {
+            id,
+            sender_id: row.get_named("sender_id").unwrap_or_default(),
+            created_ts: row.get_named("created_ts").unwrap_or_default(),
+            subject: row.get_named("subject").unwrap_or_default(),
+            escalated: matches!(importance.as_str(), "high" | "urgent"),
+            recipients_json: row.get_named("recipients_json").unwrap_or_default(),
+        });
     }
-    let placeholders = vec!["?"; thread_ids.len()].join(", ");
-    let sql = format!(
-        "SELECT m.thread_id AS thread_id, COUNT(*) AS unread \
-         FROM messages m \
-         WHERE m.thread_id IN ({placeholders}) AND ({unread}) \
-         GROUP BY m.thread_id"
-    );
-    let params: Vec<Value> = thread_ids.iter().cloned().map(Value::Text).collect();
-    conn.query_sync(&sql, &params)
-        .ok()
-        .map(|rows| {
-            rows.into_iter()
-                .filter_map(|row| {
-                    let thread_id = row.get_named::<String>("thread_id").ok()?;
-                    let unread = row.get_named::<i64>("unread").ok()?;
-                    Some((thread_id, usize::try_from(unread).unwrap_or(0)))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    found
 }
 
-fn latest_thread_meta_by_thread(
-    conn: &DbConn,
-    thread_ids: &[String],
-) -> HashMap<String, LatestThreadMeta> {
-    if thread_ids.is_empty() {
-        return HashMap::new();
-    }
-
-    let placeholders = vec!["?"; thread_ids.len()].join(", ");
-    let sql = format!(
-        "SELECT m.thread_id, m.subject, m.sender_id, m.project_id, m.id \
-         FROM messages m \
-         JOIN ( \
-             SELECT thread_id, MAX(created_ts) AS last_ts \
-             FROM messages \
-             WHERE thread_id IN ({placeholders}) \
-             GROUP BY thread_id \
-         ) latest \
-           ON latest.thread_id = m.thread_id AND latest.last_ts = m.created_ts \
-         ORDER BY m.thread_id ASC, m.id DESC"
-    );
-    let params: Vec<Value> = thread_ids.iter().cloned().map(Value::Text).collect();
-    conn.query_sync(&sql, &params)
-        .ok()
-        .map(|rows| {
-            let mut latest = HashMap::new();
-            for row in rows {
-                let Some(thread_id) = row.get_named::<String>("thread_id").ok() else {
-                    continue;
-                };
-                latest.entry(thread_id).or_insert_with(|| LatestThreadMeta {
-                    subject: row.get_named::<String>("subject").ok().unwrap_or_default(),
-                    sender_id: row.get_named::<i64>("sender_id").ok().unwrap_or_default(),
-                    project_id: row.get_named::<i64>("project_id").ok().unwrap_or_default(),
-                });
+/// Messages in each thread that at least one recipient has not read yet.
+///
+/// Receipts are read by message key: asked per message inside one statement,
+/// they took most of the time this list needs on a large mailbox.
+fn unread_counts(conn: &DbConn, messages: &ThreadMessages) -> HashMap<ThreadKey, usize> {
+    let mut counts = HashMap::new();
+    let threads: BTreeMap<i64, &ThreadKey> = messages
+        .iter()
+        .flat_map(|(thread, messages)| messages.iter().map(move |message| (message.id, thread)))
+        .collect();
+    let ids: Vec<i64> = threads.keys().copied().collect();
+    match unread_messages(conn, &ids) {
+        Ok(unread) => {
+            for thread in unread.iter().filter_map(|id| threads.get(id)) {
+                *counts.entry((*thread).clone()).or_default() += 1;
             }
-            latest
-        })
-        .unwrap_or_default()
+        }
+        Err(error) => tracing::warn!(%error, "threads screen unread lookup failed"),
+    }
+    counts
 }
 
-fn participant_names_by_thread(
-    conn: &DbConn,
-    thread_ids: &[String],
-    sender_name_map: &HashMap<i64, String>,
-) -> HashMap<String, String> {
-    if thread_ids.is_empty() {
-        return HashMap::new();
-    }
-
-    let placeholders = vec!["?"; thread_ids.len()].join(", ");
-    let sql = format!(
-        "SELECT thread_id, sender_id, recipients_json \
-         FROM messages \
-         WHERE thread_id IN ({placeholders})"
-    );
-    let params: Vec<Value> = thread_ids.iter().cloned().map(Value::Text).collect();
-    conn.query_sync(&sql, &params)
-        .ok()
-        .map(|rows| {
-            let mut participants: HashMap<String, BTreeSet<String>> = HashMap::new();
-            for row in rows {
-                let Some(thread_id) = row.get_named::<String>("thread_id").ok() else {
-                    continue;
-                };
-                let names = participants.entry(thread_id).or_default();
-                if let Ok(sender_id) = row.get_named::<i64>("sender_id") {
-                    let sender_name = sender_name_map
-                        .get(&sender_id)
-                        .cloned()
-                        .unwrap_or_else(|| unknown_agent_label(sender_id));
-                    if !sender_name.is_empty() {
-                        names.insert(sender_name);
-                    }
-                }
-                let recipients_json = row
-                    .get_named::<String>("recipients_json")
-                    .ok()
-                    .unwrap_or_default();
-                names.extend(recipient_names_from_json(&recipients_json));
+/// Those of the given messages that a direct recipient, or an eligible viewer
+/// of a shared delivery, has not read.
+fn unread_messages(conn: &DbConn, message_ids: &[i64]) -> Result<HashSet<i64>, String> {
+    let shared_schema = ExplorerQuery::shared_mailbox_schema_available(conn)
+        .map_err(|error| format!("delivery schema: {error}"))?;
+    let mut unread = HashSet::new();
+    for chunk in message_ids.chunks(LOOKUP_BATCH) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
+        let rows = conn
+            .query_sync(
+                &format!(
+                    "SELECT message_id, read_ts FROM message_recipients \
+                     WHERE message_id IN ({placeholders})"
+                ),
+                &params,
+            )
+            .map_err(|error| format!("receipts: {error}"))?;
+        for row in rows {
+            if matches!(row.get_named::<Option<i64>>("read_ts"), Ok(None))
+                && let Ok(id) = row.get_named::<i64>("message_id")
+            {
+                unread.insert(id);
             }
-            participants
-                .into_iter()
-                .map(|(thread_id, names)| {
-                    let joined = names.into_iter().collect::<Vec<_>>().join(", ");
-                    (thread_id, joined)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+        }
+        if shared_schema {
+            let shared = conn
+                .query_sync(
+                    &format!(
+                        "SELECT message_id FROM project_mailbox_deliveries \
+                         WHERE message_id IN ({placeholders})"
+                    ),
+                    &params,
+                )
+                .map_err(|error| format!("shared deliveries: {error}"))?;
+            let shared: Vec<i64> = shared
+                .iter()
+                .filter_map(|row| row.get_named("message_id").ok())
+                .filter(|id| !unread.contains(id))
+                .collect();
+            unread.extend(unread_shared_messages(conn, &shared)?);
+        }
+    }
+    Ok(unread)
+}
+
+/// Those of the given shared messages that an eligible viewer has not read.
+/// No receipt is made up for a retired, late-joining or blocked agent.
+fn unread_shared_messages(conn: &DbConn, message_ids: &[i64]) -> Result<HashSet<i64>, String> {
+    Ok(
+        super::explorer::deliveries::shared_receipts(conn, message_ids, None)?
+            .iter()
+            .filter(|receipt| receipt.read_ts.is_none())
+            .map(|receipt| receipt.message_id)
+            .collect(),
+    )
+}
+
+fn participant_names(messages: &[ListedMessage], sender_name_map: &HashMap<i64, String>) -> String {
+    let mut names = BTreeSet::new();
+    for message in messages {
+        let sender_name = sender_name_map
+            .get(&message.sender_id)
+            .cloned()
+            .unwrap_or_else(|| unknown_agent_label(message.sender_id));
+        if !sender_name.is_empty() {
+            names.insert(sender_name);
+        }
+        names.extend(recipient_names_from_json(&message.recipients_json));
+    }
+    names.into_iter().collect::<Vec<_>>().join(", ")
 }
 
 fn participant_names_for_sender_ids(
@@ -2986,19 +3235,14 @@ fn assert_thread_list_cardinality(
 
 fn resolve_text_filter_thread_ids(
     filter: &str,
-    database_url: &str,
-    storage_root: &str,
+    mailbox: &SearchMailbox,
 ) -> Option<HashSet<String>> {
     let trimmed = filter.trim();
     if trimmed.is_empty() {
         return None;
     }
 
-    let observed_pool = match crate::open_observability_db_pool(
-        database_url,
-        std::path::Path::new(storage_root),
-        "thread filter search",
-    ) {
+    let pool = match mailbox.query_pool() {
         Ok(pool) => pool,
         Err(err) => {
             tracing::warn!("thread filter search pool init failed: {err}");
@@ -3023,8 +3267,7 @@ fn resolve_text_filter_thread_ids(
     };
 
     let outcome = runtime.block_on(async {
-        mcp_agent_mail_db::search_service::execute_search_simple(&cx, observed_pool.pool(), &query)
-            .await
+        mcp_agent_mail_db::search_service::execute_search_simple(&cx, &pool, &query).await
     });
 
     match outcome {
@@ -3049,15 +3292,18 @@ fn resolve_text_filter_thread_ids(
 }
 
 /// Get the total count of messages in a thread.
-fn fetch_thread_message_count(conn: &DbConn, thread_id: &str) -> usize {
-    let sql = "SELECT COUNT(*) AS cnt FROM messages WHERE thread_id = ?";
+fn fetch_thread_message_count(conn: &DbConn, (project_id, thread_id): &ThreadKey) -> usize {
+    let sql = "SELECT COUNT(*) AS cnt FROM messages WHERE project_id = ? AND thread_id = ?";
 
-    conn.query_sync(sql, &[Value::Text(thread_id.to_string())])
-        .ok()
-        .and_then(|mut rows| rows.pop())
-        .and_then(|row| row.get_named::<i64>("cnt").ok())
-        .and_then(|v| usize::try_from(v).ok())
-        .unwrap_or(0)
+    conn.query_sync(
+        sql,
+        &[Value::BigInt(*project_id), Value::Text(thread_id.clone())],
+    )
+    .ok()
+    .and_then(|mut rows| rows.pop())
+    .and_then(|row| row.get_named::<i64>("cnt").ok())
+    .and_then(|v| usize::try_from(v).ok())
+    .unwrap_or(0)
 }
 
 /// Fetch messages in a thread with pagination, returning most recent first for
@@ -3065,7 +3311,7 @@ fn fetch_thread_message_count(conn: &DbConn, thread_id: &str) -> usize {
 /// Returns (`messages_in_chronological_order`, `offset_used`).
 fn fetch_thread_messages_paginated(
     conn: &DbConn,
-    thread_id: &str,
+    (project_id, thread_id): &ThreadKey,
     limit: usize,
     offset: usize,
 ) -> (Vec<ThreadMessage>, usize) {
@@ -3073,25 +3319,28 @@ fn fetch_thread_messages_paginated(
     // So we fetch by DESC, then reverse the result.
     // For "load older", we use offset to skip the most recent ones.
     let sql = format!(
-        "SELECT m.id, m.subject, m.body_md, m.importance, m.created_ts, \
-         m.ack_required, m.archive_metadata_json, \
-         m.sender_id AS raw_sender_id, a_sender.name AS sender_name \
-         FROM messages m \
-         LEFT JOIN agents a_sender ON a_sender.id = m.sender_id \
-         WHERE m.thread_id = ? \
-         ORDER BY m.created_ts DESC, m.id DESC \
+        "SELECT id, subject, body_md, importance, created_ts, ack_required, \
+         archive_metadata_json, sender_id \
+         FROM messages \
+         WHERE project_id = ? AND thread_id = ? \
+         ORDER BY created_ts DESC, id DESC \
          LIMIT {limit} OFFSET {offset}"
     );
 
     let rows = conn
-        .query_sync(&sql, &[Value::Text(thread_id.to_string())])
+        .query_sync(
+            &sql,
+            &[Value::BigInt(*project_id), Value::Text(thread_id.clone())],
+        )
         .ok()
         .unwrap_or_default();
-    let message_ids: Vec<i64> = rows
-        .iter()
-        .filter_map(|row| row.get_named::<i64>("id").ok())
-        .collect();
-    let recipient_map = thread_recipients_by_message(conn, &message_ids);
+    let keys = |column: &str| -> Vec<i64> {
+        rows.iter()
+            .filter_map(|row| row.get_named(column).ok())
+            .collect()
+    };
+    let recipient_map = thread_recipients_by_message(conn, &keys("id"));
+    let sender_names = agent_names_by_id(conn, &keys("sender_id"));
 
     let mut messages: Vec<ThreadMessage> = rows
         .into_iter()
@@ -3120,7 +3369,13 @@ fn fetch_thread_messages_paginated(
             Some(ThreadMessage {
                 id: message_id,
                 reply_to_id,
-                from_agent: read_thread_agent_label(&row, "sender_name", "raw_sender_id"),
+                from_agent: {
+                    let sender = row.get_named::<i64>("sender_id").unwrap_or(0);
+                    sender_names
+                        .get(&sender)
+                        .cloned()
+                        .unwrap_or_else(|| unknown_agent_label(sender))
+                },
                 to_agents: recipients
                     .map_or_else(String::new, |recipients| recipients.names.join(", ")),
                 subject: row.get_named::<String>("subject").ok().unwrap_or_default(),
@@ -3144,8 +3399,8 @@ fn fetch_thread_messages_paginated(
 
 /// Fetch all messages in a thread, sorted chronologically (legacy function for compatibility).
 #[allow(dead_code)]
-fn fetch_thread_messages(conn: &DbConn, thread_id: &str, limit: usize) -> Vec<ThreadMessage> {
-    let (messages, _) = fetch_thread_messages_paginated(conn, thread_id, limit, 0);
+fn fetch_thread_messages(conn: &DbConn, thread: &ThreadKey, limit: usize) -> Vec<ThreadMessage> {
+    let (messages, _) = fetch_thread_messages_paginated(conn, thread, limit, 0);
     messages
 }
 
@@ -3159,25 +3414,38 @@ fn thread_recipients_by_message(
 
     let placeholders = vec!["?"; message_ids.len()].join(", ");
     let sql = format!(
-        "SELECT mr.message_id, mr.agent_id AS raw_agent_id, a.name AS agent_name, \
-         mr.read_ts IS NULL AS is_unread \
-         FROM message_recipients mr \
-         LEFT JOIN agents a ON a.id = mr.agent_id \
-         WHERE mr.message_id IN ({placeholders}) \
-         ORDER BY mr.message_id ASC, mr.agent_id ASC"
+        "SELECT message_id, agent_id, read_ts IS NULL AS is_unread \
+         FROM message_recipients \
+         WHERE message_id IN ({placeholders})"
     );
     let params: Vec<Value> = message_ids.iter().copied().map(Value::BigInt).collect();
 
-    let Ok(rows) = conn.query_sync(&sql, &params) else {
+    let Ok(mut rows) = conn.query_sync(&sql, &params) else {
         return HashMap::new();
     };
+    // Sorted here: beside an ORDER BY the engine reads the whole table.
+    rows.sort_by_cached_key(|row| {
+        (
+            row.get_named::<i64>("message_id").unwrap_or(0),
+            row.get_named::<i64>("agent_id").unwrap_or(0),
+        )
+    });
+    let agent_ids: Vec<i64> = rows
+        .iter()
+        .filter_map(|row| row.get_named("agent_id").ok())
+        .collect();
+    let agent_names = agent_names_by_id(conn, &agent_ids);
 
     let mut grouped: HashMap<i64, ThreadRecipients> = HashMap::new();
     for row in rows {
         let Ok(message_id) = row.get_named::<i64>("message_id") else {
             continue;
         };
-        let agent_name = read_thread_agent_label(&row, "agent_name", "raw_agent_id");
+        let agent_id = row.get_named::<i64>("agent_id").unwrap_or(0);
+        let agent_name = agent_names
+            .get(&agent_id)
+            .cloned()
+            .unwrap_or_else(|| unknown_agent_label(agent_id));
         let recipients = grouped.entry(message_id).or_default();
         recipients.is_unread |= row.get_named::<i64>("is_unread").ok().unwrap_or(0) != 0;
         if !recipients
@@ -3197,54 +3465,23 @@ fn thread_recipients_by_message(
         }
     };
     // Restrict unread checks to the displayed shared message IDs. The address
-    // is shown even if every viewer has left; no phantom unread receipt is
-    // manufactured for a retired, late-joining or blocked agent.
+    // is shown even if every viewer has left.
     let mut shared_ids: Vec<_> = addresses.keys().copied().collect();
     shared_ids.sort_unstable();
-    for chunk in shared_ids.chunks(256) {
-        let placeholders = vec!["?"; chunk.len()].join(", ");
-        let unread = super::messages::shared_message_unread_sql();
-        let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
-        let rows = match conn.query_sync(
-            &format!(
-                "SELECT m.id, {unread} AS is_unread FROM messages m \
-                 WHERE m.id IN ({placeholders})"
-            ),
-            &params,
-        ) {
-            Ok(rows) => rows,
-            Err(error) => {
-                tracing::warn!(%error, "thread shared unread lookup failed");
-                return grouped;
-            }
-        };
-        for row in rows {
-            let Ok(message_id) = row.get_named::<i64>("id") else {
-                continue;
-            };
-            let Some(address) = addresses.get(&message_id) else {
-                continue;
-            };
-            let recipients = grouped.entry(message_id).or_default();
-            recipients.is_unread |= row.get_named::<i64>("is_unread").ok().unwrap_or(0) != 0;
-            recipients.names.push(address.clone());
+    let unread = match unread_shared_messages(conn, &shared_ids) {
+        Ok(unread) => unread,
+        Err(error) => {
+            tracing::warn!(%error, "thread shared unread lookup failed");
+            return grouped;
         }
+    };
+    for (message_id, address) in addresses {
+        let recipients = grouped.entry(message_id).or_default();
+        recipients.is_unread |= unread.contains(&message_id);
+        recipients.names.push(address);
     }
 
     grouped
-}
-
-fn read_thread_non_empty_text(row: &Row, value_column: &str) -> Option<String> {
-    row.get_named::<String>(value_column)
-        .ok()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-}
-
-fn read_thread_agent_label(row: &Row, value_column: &str, id_column: &str) -> String {
-    let agent_id = row.get_named::<i64>(id_column).unwrap_or(0);
-    read_thread_non_empty_text(row, value_column)
-        .unwrap_or_else(|| format!("[unknown-agent-{agent_id}]"))
 }
 
 // ──────────────────────────────────────────────────────────────────────
@@ -4645,6 +4882,165 @@ mod tests {
     use super::*;
     use ftui_harness::buffer_to_text;
 
+    /// A thread of the first project.
+    fn key(thread_id: &str) -> ThreadKey {
+        (1, thread_id.to_string())
+    }
+
+    #[test]
+    fn a_watched_mailbox_is_listed_beside_the_drawing_thread() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut direct = ThreadExplorerScreen::new();
+        direct.tick(0, &mailbox.unwatched());
+        let threads: Vec<_> = direct
+            .threads
+            .iter()
+            .map(|thread| {
+                (
+                    thread.thread_id.as_str(),
+                    thread.message_count,
+                    thread.unread_count,
+                    thread.last_sender.as_str(),
+                    thread.project_slug.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            threads,
+            [
+                ("alarm", 1, 1, "RedStone", "station"),
+                ("plan", 2, 1, "BlueLake", "harbour"),
+            ]
+        );
+
+        let mut screen = ThreadExplorerScreen::new();
+        screen.tick(0, &mailbox.state);
+        assert!(screen.list_read.is_running());
+        assert!(screen.threads.is_empty());
+        assert_eq!(
+            screen.empty_list_text(&mailbox.state),
+            Some(" Reading threads...")
+        );
+        mailbox.tick_until(&mut screen, "the threads", |screen| {
+            !screen.threads.is_empty()
+        });
+        assert_eq!(
+            format!("{:?}", screen.threads),
+            format!("{:?}", direct.threads)
+        );
+    }
+
+    #[test]
+    fn a_thread_id_in_two_projects_is_two_threads() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let conn = mailbox.connect();
+        conn.execute_raw(
+            "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, \
+             importance, created_ts, recipients_json) VALUES \
+             (4, 2, 3, 'plan', 'station plan', 'body four', 'high', 1700000180000000, \
+              '{\"to\":[\"RedStone\"]}');
+             INSERT INTO message_recipients (message_id, agent_id, kind, read_ts) VALUES \
+             (4, 3, 'to', NULL);",
+        )
+        .expect("the same thread id in the other project");
+        mcp_agent_mail_db::close_db_conn(conn, "two projects test");
+        mailbox.publish();
+        let mut screen = ThreadExplorerScreen::new();
+        mailbox.tick_until(&mut screen, "the threads", |screen| {
+            screen.threads.len() == 3
+        });
+        let plans: Vec<_> = screen
+            .threads
+            .iter()
+            .filter(|thread| thread.thread_id == "plan")
+            .map(|thread| {
+                (
+                    thread.project_slug.as_str(),
+                    thread.message_count,
+                    thread.unread_count,
+                    thread.has_escalation,
+                    thread.last_subject.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            plans,
+            [
+                ("station", 1, 1, true, "station plan"),
+                ("harbour", 2, 1, false, "second plan"),
+            ]
+        );
+
+        // A link that names the project selects its conversation, one that
+        // names none the latest.
+        let plan = || DeepLinkTarget::ThreadById("plan".to_string());
+        for (link, project, messages) in [
+            (plan().in_project("harbour"), "harbour", vec![1, 2]),
+            (plan().in_project("station"), "station", vec![4]),
+            (plan(), "station", vec![4]),
+        ] {
+            assert!(screen.receive_deep_link(&link));
+            assert_eq!(screen.threads[screen.cursor].project_slug, project);
+            let ids: Vec<_> = screen.detail_messages.iter().map(|m| m.id).collect();
+            assert_eq!(ids, messages);
+        }
+        assert!(!screen.receive_deep_link(&plan().in_project("nowhere")));
+    }
+
+    #[test]
+    fn threads_that_could_not_be_read_are_read_once_they_can_be() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        mailbox.take_away();
+        let mut screen = ThreadExplorerScreen::new();
+        mailbox.tick_until(&mut screen, "the failed read", |screen| {
+            screen.last_refresh.is_some()
+        });
+        assert!(screen.db_context_unavailable);
+        assert!(screen.threads.is_empty());
+
+        // The poller has nothing new to tell; only the pause is over.
+        mailbox.bring_back();
+        screen.last_refresh = None;
+        mailbox.tick_until(&mut screen, "the threads and their messages", |screen| {
+            // The pause after each read is not what is tested.
+            !screen.threads.is_empty() && !screen.detail_messages.is_empty()
+        });
+        assert!(!screen.db_context_unavailable);
+    }
+
+    #[test]
+    fn a_thread_list_read_for_something_else_is_not_shown() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let stale = || {
+            Ok(ThreadList {
+                threads: vec![make_thread("stale", 1, 1)],
+                total: 1,
+                text_matches: 0,
+            })
+        };
+        // Read from the mailbox before the poller opened it anew.
+        let mut screen = ThreadExplorerScreen::new();
+        let request = screen.list_request(&mailbox.state);
+        assert!(screen.list_read.start("stale", request, move |_| stale()));
+        mailbox.publish();
+        mailbox.tick_until(&mut screen, "the threads", |screen| {
+            !screen.threads.is_empty()
+        });
+        assert_eq!(screen.threads.len(), 2);
+        assert_eq!(screen.threads[0].thread_id, "alarm");
+
+        // Read before another filter was typed.
+        let mut screen = ThreadExplorerScreen::new();
+        let request = screen.list_request(&mailbox.state);
+        assert!(screen.list_read.start("stale", request, move |_| stale()));
+        screen.filter_text = "alarm".to_string();
+        mailbox.tick_until(&mut screen, "the filtered threads", |screen| {
+            !screen.threads.is_empty()
+        });
+        assert_eq!(screen.threads.len(), 1);
+        assert_eq!(screen.threads[0].thread_id, "alarm");
+    }
+
     fn write_archive_message(
         storage_root: &std::path::Path,
         thread_id: &str,
@@ -4819,13 +5215,15 @@ mod tests {
             .expect("init schema");
         drop(conn);
 
-        let db_url = format!("sqlite:///{}", db_path.display());
-        let thread_ids = resolve_text_filter_thread_ids(
-            "archive-only",
-            &db_url,
-            storage_root.to_string_lossy().as_ref(),
-        )
-        .expect("thread filter ids");
+        let source = crate::TerminalMailbox::Unwatched {
+            database_url: format!("sqlite:///{}", db_path.display()),
+            storage_root,
+        };
+        let mailbox = SearchMailbox::open(source, "thread filter search")
+            .expect("open mailbox")
+            .expect("mailbox");
+        let thread_ids =
+            resolve_text_filter_thread_ids("archive-only", &mailbox).expect("thread filter ids");
         assert!(
             thread_ids.contains("thread-archive-only"),
             "thread filter should search the archive-backed snapshot when the live db is stale"
@@ -4838,7 +5236,7 @@ mod tests {
         let mut screen = ThreadExplorerScreen::new();
         screen.threads.push(make_thread("th-1", 3, 2));
         screen.detail_messages.push(make_message(1));
-        screen.loaded_thread_id = "th-1".to_string();
+        screen.loaded_thread = Some(key("th-1"));
         screen.total_thread_messages = 1;
         screen.loaded_message_count = 1;
         screen.last_loaded_filter_text = screen.filter_text.clone();
@@ -4851,7 +5249,7 @@ mod tests {
         assert_eq!(screen.threads.len(), 1);
         assert_eq!(screen.threads[0].thread_id, "th-1");
         assert_eq!(screen.detail_messages.len(), 1);
-        assert_eq!(screen.loaded_thread_id, "th-1");
+        assert_eq!(screen.loaded_thread, Some(key("th-1")));
         assert!(screen.focused_event().is_some());
         let diagnostics = state.screen_diagnostics_since(0);
         let (_, diag) = diagnostics
@@ -4867,7 +5265,7 @@ mod tests {
         let mut screen = ThreadExplorerScreen::new();
         screen.threads.push(make_thread("th-1", 3, 2));
         screen.detail_messages.push(make_message(1));
-        screen.loaded_thread_id = "th-1".to_string();
+        screen.loaded_thread = Some(key("th-1"));
         screen.total_thread_messages = 1;
         screen.loaded_message_count = 1;
         screen.last_loaded_filter_text = String::new();
@@ -5986,7 +6384,7 @@ mod tests {
         for i in 0..3 {
             screen.detail_messages.push(make_message(i));
         }
-        screen.loaded_thread_id = "test-thread".to_string();
+        screen.loaded_thread = Some(key("test-thread"));
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
         let mut pool = ftui::GraphemePool::new();
         let mut frame = ftui::Frame::new(120, 30, &mut pool);
@@ -6000,7 +6398,7 @@ mod tests {
         for i in 0..3 {
             screen.detail_messages.push(make_message(i));
         }
-        screen.loaded_thread_id = "test-thread".to_string();
+        screen.loaded_thread = Some(key("test-thread"));
         screen.show_mermaid_panel = true;
         let state = TuiSharedState::new(&mcp_agent_mail_core::Config::default());
         let mut pool = ftui::GraphemePool::new();
@@ -6424,13 +6822,15 @@ mod tests {
     fn paginated_fetch_respects_offset_for_older_messages() {
         let conn = make_thread_messages_db("thread-paged", 25);
 
-        let (recent, recent_offset) = fetch_thread_messages_paginated(&conn, "thread-paged", 20, 0);
+        let (recent, recent_offset) =
+            fetch_thread_messages_paginated(&conn, &key("thread-paged"), 20, 0);
         assert_eq!(recent_offset, 0);
         assert_eq!(recent.len(), 20);
         assert_eq!(recent.first().map(|m| m.id), Some(6));
         assert_eq!(recent.last().map(|m| m.id), Some(25));
 
-        let (older, older_offset) = fetch_thread_messages_paginated(&conn, "thread-paged", 15, 20);
+        let (older, older_offset) =
+            fetch_thread_messages_paginated(&conn, &key("thread-paged"), 15, 20);
         assert_eq!(older_offset, 20);
         assert_eq!(older.len(), 5);
         assert_eq!(older.first().map(|m| m.id), Some(1));
@@ -6453,7 +6853,7 @@ mod tests {
         )
         .expect("seed reply metadata and mixed recipient receipts");
 
-        let (messages, _) = fetch_thread_messages_paginated(&conn, "thread-hydrated", 20, 0);
+        let (messages, _) = fetch_thread_messages_paginated(&conn, &key("thread-hydrated"), 20, 0);
         assert_eq!(
             messages
                 .iter()
@@ -6477,7 +6877,7 @@ mod tests {
         assert_eq!(messages[1].to_agents, "Receiver, OtherReader");
         assert_eq!(messages[4].to_agents, "");
         assert_eq!(
-            unread_counts_by_thread(&conn, &["thread-hydrated".to_string()]).get("thread-hydrated"),
+            unread_counts_by_thread(&conn, &[key("thread-hydrated")]).get(&key("thread-hydrated")),
             Some(&2),
             "detail flags and the operator-wide thread count must agree"
         );
@@ -6525,7 +6925,7 @@ mod tests {
         )
         .expect("seed legacy and malformed metadata");
 
-        let (messages, _) = fetch_thread_messages_paginated(&conn, "1", 30, 0);
+        let (messages, _) = fetch_thread_messages_paginated(&conn, &key("1"), 30, 0);
         assert_eq!(messages.len(), 22, "bad metadata must not hide messages");
         for message in &messages {
             assert_eq!(
@@ -6551,9 +6951,9 @@ mod tests {
         conn.execute_raw("UPDATE messages SET created_ts = 1700000000000000")
             .expect("give every message the same timestamp");
 
-        let (recent, _) = fetch_thread_messages_paginated(&conn, "thread-tied", 3, 0);
-        let (older, _) = fetch_thread_messages_paginated(&conn, "thread-tied", 3, 3);
-        let (oldest, _) = fetch_thread_messages_paginated(&conn, "thread-tied", 3, 6);
+        let (recent, _) = fetch_thread_messages_paginated(&conn, &key("thread-tied"), 3, 0);
+        let (older, _) = fetch_thread_messages_paginated(&conn, &key("thread-tied"), 3, 3);
+        let (oldest, _) = fetch_thread_messages_paginated(&conn, &key("thread-tied"), 3, 6);
         assert_eq!(
             recent.iter().map(|message| message.id).collect::<Vec<_>>(),
             vec![6, 7, 8]
@@ -6624,7 +7024,8 @@ mod tests {
         conn.execute_raw("DELETE FROM agents WHERE id IN (1, 2)")
             .expect("delete joined agents");
 
-        let (messages, offset) = fetch_thread_messages_paginated(&conn, "thread-orphaned", 20, 0);
+        let (messages, offset) =
+            fetch_thread_messages_paginated(&conn, &key("thread-orphaned"), 20, 0);
 
         assert_eq!(offset, 0);
         assert_eq!(messages.len(), 1);
@@ -6770,11 +7171,20 @@ mod tests {
         conn
     }
 
+    fn unread_counts_by_thread(conn: &DbConn, threads: &[ThreadKey]) -> HashMap<ThreadKey, usize> {
+        unread_counts(conn, &messages_by_thread(conn, threads))
+    }
+
     #[test]
     fn unread_counts_count_messages_some_recipient_has_not_read() {
         let conn = DbConn::open_memory().expect("open memory sqlite");
-        conn.execute_raw("CREATE TABLE messages (id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL)")
-            .expect("create messages");
+        conn.execute_raw(
+            "CREATE TABLE messages \
+             (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL, thread_id TEXT NOT NULL, \
+              sender_id INTEGER, created_ts INTEGER, subject TEXT, importance TEXT, \
+              recipients_json TEXT)",
+        )
+        .expect("create messages");
         conn.execute_raw(
             "CREATE TABLE message_recipients (\
                message_id INTEGER NOT NULL, agent_id INTEGER NOT NULL, read_ts INTEGER\
@@ -6782,22 +7192,24 @@ mod tests {
         )
         .expect("create recipients");
         // t1: message 1 unread by two of three recipients, message 2 read by
-        // all; t2: everything read; t3 is not asked for.
+        // all; t2: everything read; t3 and the other project's t2 are not
+        // asked for.
         conn.execute_raw(
-            "INSERT INTO messages (id, thread_id) VALUES (1, 't1'), (2, 't1'), (3, 't2'), (4, 't3');
+            "INSERT INTO messages (id, project_id, thread_id) VALUES \
+                (1, 1, 't1'), (2, 1, 't1'), (3, 1, 't2'), (4, 1, 't3'), (5, 2, 't2');
              INSERT INTO message_recipients (message_id, agent_id, read_ts) VALUES
-                (1, 2, NULL), (1, 3, 100), (1, 4, NULL), (2, 2, 100), (3, 2, 100), (4, 2, NULL);",
+                (1, 2, NULL), (1, 3, 100), (1, 4, NULL), (2, 2, 100), (3, 2, 100), (4, 2, NULL), \
+                (5, 2, NULL);",
         )
         .expect("seed rows");
 
-        let counts = unread_counts_by_thread(&conn, &["t1".to_string(), "t2".to_string()]);
+        let counts = unread_counts_by_thread(&conn, &[key("t1"), key("t2")]);
         assert_eq!(
-            counts.get("t1"),
+            counts.get(&key("t1")),
             Some(&1),
             "two unread copies of one message count once"
         );
-        assert_eq!(counts.get("t2"), None);
-        assert_eq!(counts.get("t3"), None, "only the requested threads");
+        assert_eq!(counts.len(), 1, "only the requested threads: {counts:?}");
         assert!(unread_counts_by_thread(&conn, &[]).is_empty());
     }
 
@@ -6840,10 +7252,11 @@ mod tests {
                  (3,2,NULL,NULL),(3,3,7,NULL),(4,3,7,NULL),(5,2,7,8);",
         )
         .expect("seed shared thread deliveries");
-        let counts = unread_counts_by_thread(&conn, &["shared".to_string(), "other".to_string()]);
-        assert_eq!(counts.get("shared"), Some(&2));
-        assert_eq!(counts.get("other"), Some(&1));
-        assert!(!counts.contains_key("outside"));
+        let other = (2, "other".to_string());
+        let counts = unread_counts_by_thread(&conn, &[key("shared"), other.clone()]);
+        assert_eq!(counts.get(&key("shared")), Some(&2));
+        assert_eq!(counts.get(&other), Some(&1));
+        assert!(!counts.contains_key(&key("outside")));
         let summaries = fetch_threads(&conn, "", None, 10);
         assert_eq!(
             summaries
@@ -6853,7 +7266,7 @@ mod tests {
                 .unread_count,
             2
         );
-        let (messages, _) = fetch_thread_messages_paginated(&conn, "shared", 10, 0);
+        let (messages, _) = fetch_thread_messages_paginated(&conn, &key("shared"), 10, 0);
         let messages: HashMap<_, _> = messages
             .into_iter()
             .map(|message| (message.id, message))
@@ -6920,7 +7333,7 @@ mod tests {
             "historical direct receipts retain their own state"
         );
         assert_eq!(
-            unread_counts_by_thread(&conn, &["shared".to_string()]).get("shared"),
+            unread_counts_by_thread(&conn, &[key("shared")]).get(&key("shared")),
             Some(&1)
         );
     }
@@ -6951,6 +7364,88 @@ mod tests {
         assert_eq!(threads[0].thread_id, "thread-by-sender");
     }
 
+    /// Thread names, message counts and escalation in the order of the list.
+    fn listed(conn: &DbConn, limit: usize) -> Vec<(i64, String, usize, i64, bool)> {
+        fetch_threads(conn, "", None, limit)
+            .into_iter()
+            .map(|thread| {
+                (
+                    thread.project_id,
+                    thread.thread_id,
+                    thread.message_count,
+                    thread.last_timestamp_micros,
+                    thread.has_escalation,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_newest_threads_are_the_same_off_the_index_and_by_grouping() {
+        let conn = make_thread_messages_db("oldest", 1);
+        conn.execute_raw("BEGIN").unwrap();
+        // Thirty conversations in two projects, two rounds of mail in each.
+        for id in 100..160_i64 {
+            let thread = (id - 100) % 30;
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, subject, body_md, importance, created_ts, sender_id, \
+                 project_id, thread_id) VALUES ({id}, 's', 'b', '{}', {}, 1, {}, 't{:02}')",
+                if id == 127 { "urgent" } else { "normal" },
+                1_800_000_000_000_000 + id,
+                1 + thread % 2,
+                thread / 2,
+            ))
+            .unwrap();
+        }
+        conn.execute_raw("COMMIT").unwrap();
+        let newest = |rank: i64| {
+            let thread = 29 - rank;
+            (
+                1 + thread % 2,
+                format!("t{:02}", thread / 2),
+                2,
+                1_800_000_000_000_159 - rank,
+                rank == 2,
+            )
+        };
+        let expected: Vec<_> = (0..5).map(newest).collect();
+        assert!(newest_threads(&conn, 5).unwrap().is_some());
+        assert_eq!(listed(&conn, 5), expected);
+        assert_eq!(listed(&conn, 500).len(), 31, "and the oldest at the end");
+
+        // Behind a long stretch of mail outside any thread the table is grouped.
+        conn.execute_raw("BEGIN").unwrap();
+        for id in 1_000..1_400_i64 {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages (id, subject, body_md, importance, created_ts, sender_id, \
+                 project_id, thread_id) VALUES ({id}, 's', 'b', 'normal', {}, 1, 1, '')",
+                1_800_000_000_000_000 + id,
+            ))
+            .unwrap();
+        }
+        conn.execute_raw("COMMIT").unwrap();
+        assert!(newest_threads(&conn, 5).unwrap().is_none());
+        assert_eq!(listed(&conn, 5), expected);
+    }
+
+    #[test]
+    fn a_list_filtered_by_sender_names_everybody_in_the_thread() {
+        let conn = make_thread_messages_db("joint", 1);
+        conn.execute_raw(
+            "INSERT INTO agents (id, name) VALUES (3, 'Third'); \
+             INSERT INTO messages (id, subject, body_md, importance, created_ts, sender_id, \
+                 project_id, thread_id) \
+             VALUES (2, 'newer', 'b', 'normal', 1700000002000000, 1, 1, 'joint'), \
+                    (3, 'older', 'b', 'normal', 1600000000000000, 3, 1, 'joint');",
+        )
+        .unwrap();
+        let threads = fetch_threads(&conn, "Receiv", None, 10);
+        assert!(threads.is_empty(), "Receiver has sent nothing");
+        let threads = fetch_threads(&conn, "Sender", None, 10);
+        assert_eq!(threads.len(), 1);
+        assert_eq!(threads[0].participant_names, "Receiver, Sender, Third");
+    }
+
     #[test]
     fn fetch_threads_preserves_unknown_sender_and_project_labels() {
         let conn = make_thread_messages_db("thread-unknown-labels", 2);
@@ -6971,6 +7466,7 @@ mod tests {
 
     fn make_thread(id: &str, msg_count: usize, participant_count: usize) -> ThreadSummary {
         ThreadSummary {
+            project_id: 1,
             thread_id: id.to_string(),
             message_count: msg_count,
             participant_count,
@@ -7204,7 +7700,7 @@ mod tests {
             let mut grandchild = make_message(3);
             grandchild.reply_to_id = Some(2);
             screen.detail_messages = vec![root, child, grandchild];
-            screen.loaded_thread_id = "guides-thread".to_string();
+            screen.loaded_thread = Some(key("guides-thread"));
             let config = mcp_agent_mail_core::Config {
                 tui_thread_guides: guides.map(str::to_string),
                 ..mcp_agent_mail_core::Config::default()
@@ -7655,6 +8151,7 @@ mod tests {
     #[test]
     fn thread_row_shows_unread_badge() {
         let thread = ThreadSummary {
+            project_id: 1,
             thread_id: "t-1".to_string(),
             message_count: 5,
             participant_count: 2,
@@ -7876,6 +8373,7 @@ mod tests {
 
     fn stub_thread_summary() -> ThreadSummary {
         ThreadSummary {
+            project_id: 1,
             thread_id: String::new(),
             message_count: 1,
             participant_count: 1,

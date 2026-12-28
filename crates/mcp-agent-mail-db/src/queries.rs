@@ -13702,44 +13702,62 @@ pub async fn list_message_recipient_names_by_message(
     };
 
     let tracked = tracked(&*conn);
-    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
-
+    // Deliveries first, then their agents by key: joined or sorted in one
+    // statement, the engine reads both tables whole.
+    let mut deliveries: Vec<(i64, i64)> = Vec::new();
     for chunk in message_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-        let placeholders = placeholders(chunk.len());
         let sql = format!(
-            "SELECT r.message_id, r.agent_id AS raw_agent_id, a.name \
-             FROM message_recipients r \
-             LEFT JOIN agents a ON a.id = r.agent_id \
-             WHERE r.message_id IN ({placeholders}) \
-             ORDER BY r.message_id ASC, a.name COLLATE NOCASE ASC, r.agent_id ASC"
+            "SELECT message_id, agent_id FROM message_recipients \
+             WHERE message_id IN ({})",
+            placeholders(chunk.len())
         );
-
         let params: Vec<Value> = chunk.iter().map(|&id| Value::BigInt(id)).collect();
-
-        match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
-            Outcome::Ok(rows) => {
-                for row in rows {
-                    let message_id: i64 = match row.get_as(0) {
-                        Ok(v) => v,
-                        Err(e) => return Outcome::Err(map_sql_error(&e)),
-                    };
-                    let agent_id: i64 = match row.get_as(1) {
-                        Ok(v) => v,
-                        Err(e) => return Outcome::Err(map_sql_error(&e)),
-                    };
-                    let name: Option<String> = match row.get_as(2) {
-                        Ok(v) => v,
-                        Err(e) => return Outcome::Err(map_sql_error(&e)),
-                    };
-                    out.entry(message_id)
-                        .or_default()
-                        .push(resolved_agent_display(agent_id, name));
-                }
-            }
+        let rows = match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
+            Outcome::Ok(rows) => rows,
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        for row in rows {
+            match (row.get_as(0), row.get_as(1)) {
+                (Ok(message_id), Ok(agent_id)) => deliveries.push((message_id, agent_id)),
+                (Err(e), _) | (_, Err(e)) => return Outcome::Err(map_sql_error(&e)),
+            }
         }
+    }
+    let agent_ids: Vec<i64> = deliveries
+        .iter()
+        .map(|(_, agent_id)| *agent_id)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut agent_names: HashMap<i64, Option<String>> = HashMap::with_capacity(agent_ids.len());
+    for chunk in agent_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
+        let sql = format!(
+            "SELECT id, name FROM agents WHERE id IN ({})",
+            placeholders(chunk.len())
+        );
+        let params: Vec<Value> = chunk.iter().map(|&id| Value::BigInt(id)).collect();
+        let rows = match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
+            Outcome::Ok(rows) => rows,
+            Outcome::Err(e) => return Outcome::Err(e),
+            Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+            Outcome::Panicked(p) => return Outcome::Panicked(p),
+        };
+        for row in rows {
+            match (row.get_as(0), row.get_as(1)) {
+                (Ok(agent_id), Ok(name)) => agent_names.insert(agent_id, name),
+                (Err(e), _) | (_, Err(e)) => return Outcome::Err(map_sql_error(&e)),
+            };
+        }
+    }
+
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
+    for (message_id, agent_id) in deliveries {
+        let name = agent_names.get(&agent_id).cloned().flatten();
+        out.entry(message_id)
+            .or_default()
+            .push(resolved_agent_display(agent_id, name));
     }
 
     for names in out.values_mut() {
@@ -13779,60 +13797,71 @@ pub async fn message_ids_with_recipient_kind(
     let tracked = tracked(&*conn);
     let mut out = HashSet::new();
     for chunk in message_ids.chunks(MAX_IN_CLAUSE_ITEMS) {
-        // Reuse the same binds in both branches so shared deliveries do not
-        // double the parameter count or shrink the existing batch bound.
-        let placeholders = (3..chunk.len() + 3)
-            .map(|index| format!("?{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let direct_sql = format!(
-            "SELECT DISTINCT r.message_id \
-             FROM message_recipients r JOIN messages m ON m.id = r.message_id \
-             WHERE m.project_id = ?1 AND r.kind = ?2 \
-               AND r.message_id IN ({placeholders})"
+        // One table at a time and by key: joined, united or made distinct in
+        // one statement, the engine reads the tables whole.
+        let ids = placeholders(chunk.len());
+        let direct = format!(
+            "SELECT message_id FROM message_recipients \
+             WHERE kind = ? AND message_id IN ({ids})"
         );
+        let shared = format!(
+            "SELECT message_id FROM project_mailbox_deliveries \
+             WHERE kind = ? AND project_id = ? AND message_id IN ({ids})"
+        );
+        let mut delivered = std::collections::BTreeSet::new();
+        for (sql, project) in [(direct, None), (shared, Some(project_id))] {
+            let mut params = Vec::with_capacity(chunk.len() + 2);
+            params.push(Value::Text(kind.to_string()));
+            params.extend(project.map(Value::BigInt));
+            params.extend(chunk.iter().copied().map(Value::BigInt));
+            let rows = match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
+                Outcome::Ok(rows) => rows,
+                Outcome::Err(error)
+                    if project.is_some()
+                        && crate::project_mailbox::is_missing_project_mailbox_table_error(
+                            &error.to_string(),
+                        ) =>
+                {
+                    match crate::project_mailbox::allow_absent_shared_schema(
+                        &**conn,
+                        &error.to_string(),
+                    ) {
+                        Ok(()) => Vec::new(),
+                        Err(error) => return Outcome::Err(error),
+                    }
+                }
+                Outcome::Err(e) => return Outcome::Err(e),
+                Outcome::Cancelled(r) => return Outcome::Cancelled(r),
+                Outcome::Panicked(p) => return Outcome::Panicked(p),
+            };
+            for row in rows {
+                match row.get_as::<i64>(0) {
+                    Ok(id) => delivered.insert(id),
+                    Err(error) => return Outcome::Err(map_sql_error(&error)),
+                };
+            }
+        }
+        if delivered.is_empty() {
+            continue;
+        }
         let sql = format!(
-            "{direct_sql} \
-             UNION \
-             SELECT d.message_id \
-             FROM project_mailbox_deliveries d JOIN messages m ON m.id = d.message_id \
-             WHERE m.project_id = ?1 AND d.project_id = ?1 AND d.kind = ?2 \
-               AND d.message_id IN ({placeholders})"
+            "SELECT id FROM messages WHERE project_id = ? AND id IN ({})",
+            placeholders(delivered.len())
         );
-        let mut params = Vec::with_capacity(chunk.len() + 2);
+        let mut params = Vec::with_capacity(delivered.len() + 1);
         params.push(Value::BigInt(project_id));
-        params.push(Value::Text(kind.to_string()));
-        params.extend(chunk.iter().copied().map(Value::BigInt));
+        params.extend(delivered.into_iter().map(Value::BigInt));
         let rows = match map_sql_outcome(traw_query(cx, &tracked, &sql, &params).await) {
             Outcome::Ok(rows) => rows,
-            Outcome::Err(error)
-                if crate::project_mailbox::is_missing_project_mailbox_table_error(
-                    &error.to_string(),
-                ) =>
-            {
-                if let Err(error) =
-                    crate::project_mailbox::allow_absent_shared_schema(&**conn, &error.to_string())
-                {
-                    return Outcome::Err(error);
-                }
-                match map_sql_outcome(traw_query(cx, &tracked, &direct_sql, &params).await) {
-                    Outcome::Ok(rows) => rows,
-                    Outcome::Err(e) => return Outcome::Err(e),
-                    Outcome::Cancelled(r) => return Outcome::Cancelled(r),
-                    Outcome::Panicked(p) => return Outcome::Panicked(p),
-                }
-            }
             Outcome::Err(e) => return Outcome::Err(e),
             Outcome::Cancelled(r) => return Outcome::Cancelled(r),
             Outcome::Panicked(p) => return Outcome::Panicked(p),
         };
         for row in rows {
             match row.get_as::<i64>(0) {
-                Ok(id) => {
-                    out.insert(id);
-                }
+                Ok(id) => out.insert(id),
                 Err(error) => return Outcome::Err(map_sql_error(&error)),
-            }
+            };
         }
     }
     Outcome::Ok(out)
@@ -55061,6 +55090,40 @@ mod tests {
                 grouped.get(&message_id),
                 Some(&vec![format!("[unknown-agent-{recipient_id}]")])
             );
+        });
+    }
+
+    #[test]
+    fn recipient_names_are_grouped_per_message_sorted_and_free_of_repeats() {
+        let rt = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (cx, pool, _dir) = setup_test_pool("recipient_names_grouped.db");
+        rt.block_on(async {
+            let conn = acquire_conn(&cx, &pool).await.into_result().unwrap();
+            conn.execute_raw(
+                "INSERT INTO projects(id,slug,human_key,created_at) \
+                 VALUES(1,'a','/a',1),(2,'b','/b',1); \
+                 INSERT INTO agents(id,project_id,name,program,model,inception_ts,last_active_ts) \
+                 VALUES(1,1,'RedFox','p','m',1,1),(2,1,'blueLake','p','m',1,1), \
+                 (3,2,'REDFOX','p','m',1,1); \
+                 INSERT INTO messages(id,project_id,sender_id,subject,body_md,created_ts) \
+                 VALUES(1,1,1,'s','b',1),(2,1,1,'s','b',2),(3,1,1,'s','b',3); \
+                 INSERT INTO message_recipients(message_id,agent_id,kind) \
+                 VALUES(1,1,'to'),(1,2,'cc'),(1,3,'bcc'),(2,3,'to')",
+            )
+            .unwrap();
+            drop(conn);
+
+            // More than one batch of keys, most of them without a message.
+            let ids: Vec<i64> = (1..=700).collect();
+            let names = list_message_recipient_names_by_message(&cx, &pool, &ids)
+                .await
+                .into_result()
+                .expect("recipient names");
+            assert_eq!(names.len(), 2);
+            assert_eq!(names[&1], ["blueLake", "REDFOX"]);
+            assert_eq!(names[&2], ["REDFOX"]);
         });
     }
 

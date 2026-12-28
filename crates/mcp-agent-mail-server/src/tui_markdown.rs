@@ -24,6 +24,39 @@ fn sanitize_body(body: &str) -> String {
     body.to_string()
 }
 
+/// Whether an object in `json` has the key under which `serde_json` 1.0.151 reads a
+/// string as further JSON, each time with a fresh nesting limit (RUSTSEC-2026-0650).
+///
+/// A few dozen such levels overflow the stack and end the process, so text from others
+/// that has this key must not be parsed into a `Value`. fastmcp 0.13 requires exactly
+/// that `serde_json`; the check can go once a fastmcp with 1.0.157 or later is in use.
+pub(crate) fn has_raw_value_key(json: &[u8]) -> bool {
+    const KEY: &str = "$serde_json::private::RawValue";
+    let mut rest = json;
+    while let Some(start) = rest.iter().position(|&byte| byte == b'"') {
+        rest = &rest[start..];
+        let mut end = 1;
+        loop {
+            match rest.get(end) {
+                Some(b'"') => break,
+                Some(b'\\') => end += 2,
+                Some(_) => end += 1,
+                None => return false,
+            }
+        }
+        let (string, after) = rest.split_at(end + 1);
+        rest = after;
+        // Quoted, and with at most six bytes for an escaped character.
+        if (KEY.len() + 2..=6 * KEY.len() + 2).contains(&string.len())
+            && after.trim_ascii_start().first() == Some(&b':')
+            && serde_json::from_slice::<String>(string).is_ok_and(|key| key == KEY)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Render a message body with auto-detected markdown support.
 ///
 /// If the text appears to contain GFM formatting (headings, bold,
@@ -195,7 +228,7 @@ impl JsonTreeViewState {
 
         self.body_hash = Some(body_hash);
         // The body is another agent's text: see `has_raw_value_key`.
-        self.parsed_value = if crate::has_raw_value_key(body.as_bytes()) {
+        self.parsed_value = if has_raw_value_key(body.as_bytes()) {
             None
         } else {
             serde_json::from_str::<serde_json::Value>(body.trim()).ok()

@@ -20,11 +20,11 @@ use ftui_widgets::input::TextInput;
 use ftui_widgets::virtualized::{RenderItem, VirtualizedList, VirtualizedListState};
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::mem::size_of;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use asupersync::Outcome;
 use mcp_agent_mail_core::config::SearchEngine;
@@ -611,6 +611,23 @@ struct ResultEntry {
     reason_codes: Vec<String>,
     /// Score factor summaries (populated when explain=on).
     score_factors: Vec<mcp_agent_mail_db::search_planner::ScoreFactorSummary>,
+}
+
+impl ResultEntry {
+    /// The project of this result, or an empty name when the terminal does
+    /// not list it.
+    fn project_slug(&self, state: &TuiSharedState) -> String {
+        self.project_id
+            .and_then(|id| {
+                state
+                    .db_stats_snapshot()?
+                    .projects_list
+                    .into_iter()
+                    .find(|project| project.id == id)
+            })
+            .map(|project| project.slug)
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1412,6 +1429,9 @@ pub struct SearchCockpitScreen {
     /// The project a Project or Product scope is pinned to: the selected
     /// result's project when the Scope facet last changed.
     scope_project: Option<i64>,
+    /// The project a followed link names, until the next search looks up its
+    /// row and pins the scope to it.
+    linked_scope: Option<String>,
     /// Project slug or product name the last search scoped to, for labels.
     scope_label: Option<String>,
     doc_kind_filter: DocKindFilter,
@@ -1445,6 +1465,8 @@ pub struct SearchCockpitScreen {
 
     // Search state
     mailbox: Option<SearchMailbox>,
+    /// Where the mailbox was last opened, or tried to be.
+    tried_source: crate::TerminalMailbox,
     metadata_database_url: String,
     db_conn_attempted: bool,
     db_context_unavailable: bool,
@@ -1539,6 +1561,7 @@ impl SearchCockpitScreen {
                 .with_focused(false),
             scope_mode: ScopeMode::Global,
             scope_project: None,
+            linked_scope: None,
             scope_label: None,
             doc_kind_filter: DocKindFilter::Messages,
             importance_filter: ImportanceFilter::Any,
@@ -1564,6 +1587,7 @@ impl SearchCockpitScreen {
             query_help_visible: false,
             query_lab_visible: false,
             mailbox: None,
+            tried_source: crate::TerminalMailbox::Unreadable,
             metadata_database_url: String::new(),
             db_conn_attempted: false,
             db_context_unavailable: false,
@@ -1855,7 +1879,7 @@ impl SearchCockpitScreen {
 
     fn apply_preset_values(&mut self, values: &BTreeMap<String, String>) {
         if let Some(query) = values.get("query") {
-            self.query_input.set_value(query);
+            self.set_query_text(query);
         }
         if let Some(scope) = values.get("scope_mode") {
             self.scope_mode = ScopeMode::from_str_lossy(scope);
@@ -1864,6 +1888,7 @@ impl SearchCockpitScreen {
             self.scope_project = Some(project);
         }
         self.scope_label = None;
+        self.linked_scope = None;
         if let Some(doc) = values.get("doc_kind_filter") {
             self.doc_kind_filter = DocKindFilter::from_route_value(doc);
         }
@@ -2125,8 +2150,20 @@ impl SearchCockpitScreen {
         });
     }
 
-    fn bind_search_context(&mut self, cfg: &crate::tui_bridge::ConfigSnapshot) {
-        if self.mailbox.as_ref().is_some_and(|db| !db.matches(cfg))
+    fn bind_search_context(
+        &mut self,
+        cfg: &crate::tui_bridge::ConfigSnapshot,
+        source: &crate::TerminalMailbox,
+    ) {
+        if let Some(earlier) = &self.mailbox
+            && source.supersedes(&earlier.source)
+            && source.is_same_mailbox(&earlier.source)
+        {
+            self.reopen_mailbox(source);
+        } else if self
+            .mailbox
+            .as_ref()
+            .is_some_and(|db| source.supersedes(&db.source))
             || (!self.metadata_database_url.is_empty()
                 && self.metadata_database_url != cfg.raw_database_url)
         {
@@ -2153,6 +2190,31 @@ impl SearchCockpitScreen {
         }
     }
 
+    /// The poller opened this mailbox anew. Carry the chosen project over and
+    /// let go of everything that is known by an id of the earlier database.
+    fn reopen_mailbox(&mut self, source: &crate::TerminalMailbox) {
+        self.tried_source = source.clone();
+        let reopened = match SearchMailbox::open(source.clone(), "search screen") {
+            Ok(Some(mailbox)) => mailbox,
+            Ok(None) => return,
+            Err(error) => {
+                tracing::warn!(%error, "search screen could not reopen the mailbox");
+                return;
+            }
+        };
+        if let Some(earlier) = self.mailbox.replace(reopened)
+            && let (Some(id), Some(mailbox)) = (self.scope_project, &self.mailbox)
+        {
+            self.scope_project = mailbox.project_id_from(&earlier, id);
+        }
+        self.scope_label = None;
+        self.last_loaded_search_signature = None;
+        self.last_diagnostics = None;
+        self.focused_synthetic = None;
+        self.clear_search_results_state();
+        *self.rendered_cache.get_mut() = RenderedTextCache::default();
+    }
+
     fn open_live_metadata_operation_db_connection(&self) -> Result<DbConn, String> {
         let sqlite_path =
             crate::resolve_server_database_url_sqlite_path(&self.metadata_database_url)
@@ -2165,10 +2227,11 @@ impl SearchCockpitScreen {
     }
 
     /// Ensure we have DB connections.
-    fn ensure_db_conn(&mut self, cfg: &crate::tui_bridge::ConfigSnapshot) {
+    fn ensure_db_conn(&mut self, source: crate::TerminalMailbox) {
         if !self.db_conn_attempted {
             self.db_conn_attempted = true;
-            match SearchMailbox::open(cfg, "search screen") {
+            self.tried_source = source.clone();
+            match SearchMailbox::open(source, "search screen") {
                 Ok(mailbox) => self.mailbox = mailbox,
                 Err(error) => {
                     self.mailbox = None;
@@ -2219,7 +2282,17 @@ impl SearchCockpitScreen {
     fn execute_search(&mut self, state: &TuiSharedState) {
         let started = Instant::now();
         let cfg = state.config_snapshot();
-        self.bind_search_context(&cfg);
+        let source = state.terminal_mailbox();
+        // The same mailbox opened anew must not take the reader's place away.
+        let place = (source.is_same_mailbox(&self.tried_source)
+            && source.supersedes(&self.tried_source))
+        .then(|| self.results.get(self.cursor))
+        .flatten()
+        .map(|entry| {
+            let known = (entry.doc_kind, entry.id, entry.title.clone());
+            (known, self.detail_scroll.get())
+        });
+        self.bind_search_context(&cfg, &source);
         let raw = self.query_input.value().trim().to_string();
         let previous_diagnostics = self.last_diagnostics.clone();
         self.search_exec_count = self.search_exec_count.saturating_add(1);
@@ -2255,7 +2328,7 @@ impl SearchCockpitScreen {
 
         self.highlight_terms = extract_query_terms(&raw);
 
-        self.ensure_db_conn(&cfg);
+        self.ensure_db_conn(source);
         let Some(mailbox) = self.mailbox.take() else {
             let preserved_stale = self.can_preserve_previous_results_on_failure(&search_signature);
             if preserved_stale {
@@ -2268,6 +2341,10 @@ impl SearchCockpitScreen {
             self.search_dirty = false;
             self.db_context_unavailable = true;
             self.db_conn_attempted = false; // allow retry on next tick
+            if SearchMailbox::is_behind(None, &self.tried_source) {
+                self.search_dirty = true;
+                self.search_debounce.defer_for(super::FAILED_READ_PAUSE);
+            }
             self.emit_db_unavailable_diagnostic(
                 state,
                 "database connection unavailable",
@@ -2285,6 +2362,7 @@ impl SearchCockpitScreen {
             Err(error) => {
                 let is_structural =
                     error.contains("table not found") || error.contains("no such table");
+                let is_busy = mcp_agent_mail_db::is_lock_error(&error);
                 self.last_error = Some(error);
                 let preserved_stale =
                     self.can_preserve_previous_results_on_failure(&search_signature);
@@ -2304,8 +2382,11 @@ impl SearchCockpitScreen {
                 if is_structural {
                     self.mailbox = None;
                     self.db_conn_attempted = false;
+                }
+                // A busy database passes with nothing else to say so.
+                if is_structural || is_busy {
                     self.search_dirty = true;
-                    self.search_debounce.defer_for(Duration::from_secs(5));
+                    self.search_debounce.defer_for(super::FAILED_READ_PAUSE);
                 }
                 return;
             }
@@ -2313,7 +2394,8 @@ impl SearchCockpitScreen {
 
         self.total_sql_rows = results.len();
         self.results = results;
-        self.last_loaded_search_signature = Some(search_signature);
+        // Taken anew: the search may have pinned the project of a link.
+        self.last_loaded_search_signature = Some(self.current_search_signature());
         self.refresh_detail_cache_generation();
 
         // Generate zero-result guidance from TUI facet state
@@ -2330,6 +2412,15 @@ impl SearchCockpitScreen {
             self.cursor = self.cursor.min(self.results.len() - 1);
         }
         self.detail_scroll.set(0);
+        if let Some(((kind, id, title), scroll)) = place
+            && let Some(row) = self
+                .results
+                .iter()
+                .position(|entry| (entry.doc_kind, entry.id) == (kind, id) && entry.title == title)
+        {
+            self.cursor = row;
+            self.detail_scroll.set(scroll);
+        }
         self.rebuild_result_rows();
         self.search_dirty = false;
         let elapsed_ms = started.elapsed().as_millis();
@@ -2577,26 +2668,90 @@ impl SearchCockpitScreen {
             format!(" WHERE {}", where_clauses.join(" AND "))
         };
 
-        let order_clause = match self.sort_direction {
-            SortDirection::OldestFirst => "m.created_ts ASC, m.id ASC",
-            SortDirection::NewestFirst | SortDirection::Relevance => "m.created_ts DESC, m.id ASC",
+        // The engine takes the newest mail off its index only without a tie
+        // break and without a join, or it sorts all mail first. So keys come
+        // first, ties are settled here, then rows and names are read by key.
+        let newest_first = self.sort_direction != SortDirection::OldestFirst;
+        let read_keys = |sql: &str, params: &[Value]| -> Result<Vec<(i64, i64, i64)>, String> {
+            let rows = conn
+                .query_sync(sql, params)
+                .map_err(|e| format!("Search failed: {e}"))?;
+            Ok(rows
+                .iter()
+                .filter_map(|row| {
+                    Some((
+                        row.get_named("created_ts").unwrap_or(0),
+                        row.get_named("id").ok()?,
+                        row.get_named("sender_id").unwrap_or(0),
+                    ))
+                })
+                .collect())
         };
+        let select = format!("SELECT m.id, m.created_ts, m.sender_id FROM messages m{where_sql}");
+        let direction = if newest_first { "DESC" } else { "ASC" };
+        let mut keys = read_keys(
+            &format!("{select} ORDER BY m.created_ts {direction} LIMIT {MAX_RESULTS}"),
+            &params,
+        )?;
+        if keys.len() == MAX_RESULTS
+            && let Some(&(moment, ..)) = keys.last()
+        {
+            // Of several messages of one moment the lowest IDs belong in the list.
+            let also = if where_clauses.is_empty() {
+                "WHERE"
+            } else {
+                "AND"
+            };
+            params.push(Value::BigInt(moment));
+            keys.extend(read_keys(
+                &format!("{select} {also} m.created_ts = ?"),
+                &params,
+            )?);
+        }
+        keys.sort_unstable_by(|(a_time, a_id, _), (b_time, b_id, _)| {
+            let by_time = if newest_first {
+                b_time.cmp(a_time)
+            } else {
+                a_time.cmp(b_time)
+            };
+            by_time.then(a_id.cmp(b_id))
+        });
+        keys.dedup();
+        keys.truncate(MAX_RESULTS);
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
 
         let sql = format!(
             "SELECT m.id, m.subject, m.importance, m.ack_required, m.created_ts, \
-             m.thread_id, COALESCE(a.name, '{UNKNOWN_SENDER_DISPLAY}') AS from_name, \
-             m.body_md, m.project_id, 0.0 AS score \
-             FROM messages m \
-             LEFT JOIN agents a ON a.id = m.sender_id{where_sql} \
-             ORDER BY {order_clause} \
-             LIMIT ?"
+             m.thread_id, m.body_md, m.project_id, 0.0 AS score \
+             FROM messages m WHERE m.id IN ({})",
+            vec!["?"; keys.len()].join(", ")
         );
-        params.push(Value::BigInt(i64::try_from(MAX_RESULTS).unwrap_or(50)));
-
-        match query_message_rows(conn, &sql, &params, &self.highlight_terms) {
-            Ok(results) => Ok(results),
-            Err(e) => Err(format!("Search failed: {e}")),
-        }
+        let ids: Vec<Value> = keys.iter().map(|(_, id, _)| Value::BigInt(*id)).collect();
+        let mut found: HashMap<i64, ResultEntry> =
+            query_message_rows(conn, &sql, &ids, &self.highlight_terms)
+                .map_err(|e| format!("Search failed: {e}"))?
+                .into_iter()
+                .map(|entry| (entry.id, entry))
+                .collect();
+        let names = super::names_by_key(
+            conn,
+            "agents",
+            "name",
+            keys.iter().map(|(_, _, sender)| *sender),
+        )
+        .map_err(|e| format!("Search failed: {e}"))?;
+        Ok(keys
+            .iter()
+            .filter_map(|(_, id, sender)| {
+                let mut entry = found.remove(id)?;
+                if let Some(name) = names.get(sender) {
+                    entry.from_agent = Some(name.clone());
+                }
+                Some(entry)
+            })
+            .collect())
     }
 
     /// Search agent or project metadata inside the same facet as the messages.
@@ -2679,6 +2834,7 @@ impl SearchCockpitScreen {
     fn cycle_scope(&mut self) {
         if let Some(project) = self.results.get(self.cursor).and_then(|r| r.project_id) {
             self.scope_project = Some(project);
+            self.linked_scope = None;
         }
         self.scope_mode = self.scope_mode.next();
         self.scope_label = None;
@@ -2689,7 +2845,21 @@ impl SearchCockpitScreen {
     fn resolve_scope(&mut self, conn: &DbConn) -> Result<(Option<i64>, Option<i64>), String> {
         self.scope_label = None;
         if self.scope_mode == ScopeMode::Global {
+            self.linked_scope = None;
             return Ok((None, None));
+        }
+        if let Some(slug) = &self.linked_scope {
+            let id = conn
+                .query_sync(
+                    "SELECT id FROM projects WHERE slug = ?",
+                    &[Value::Text(slug.clone())],
+                )
+                .map_err(|e| format!("Scope lookup failed: {e}"))?
+                .first()
+                .and_then(|row| row.get_named::<i64>("id").ok())
+                .ok_or_else(|| format!("Project {slug} is not in this mailbox"))?;
+            self.scope_project = Some(id);
+            self.linked_scope = None;
         }
         let project = self.scope_project.ok_or_else(|| {
             format!(
@@ -3026,12 +3196,20 @@ impl SearchCockpitScreen {
         }
     }
 
+    /// Put a text into the query box as if typed, so that the next words follow
+    /// it: `set_value` leaves the cursor where it was.
+    fn set_query_text(&mut self, text: &str) {
+        self.query_input.clear();
+        self.query_input.insert_text(text);
+    }
+
     /// Load a recipe into the current search state.
     fn load_recipe(&mut self, recipe: &SearchRecipe) {
-        self.query_input.set_value(&recipe.query_text);
+        self.set_query_text(&recipe.query_text);
         self.scope_mode = recipe.scope_mode;
         if recipe.scope_id.is_some() {
             self.scope_project = recipe.scope_id;
+            self.linked_scope = None;
         }
         self.scope_label = None;
         self.importance_filter = ImportanceFilter::from_persist(&recipe.importance_filter);
@@ -3100,7 +3278,9 @@ impl SearchCockpitScreen {
         format!(
             "scope={}{};type={};imp={};ack={};sort={};field={};mode={};explain={};thread={thread}",
             self.scope_mode.as_str(),
-            self.pinned_scope_project()
+            self.linked_scope
+                .clone()
+                .or_else(|| self.pinned_scope_project().map(|id| id.to_string()))
                 .map_or_else(String::new, |project| format!("@{project}")),
             self.doc_kind_filter.route_value(),
             importance,
@@ -3351,7 +3531,7 @@ impl Default for SearchCockpitScreen {
 
 impl MailScreen for SearchCockpitScreen {
     #[allow(clippy::too_many_lines)]
-    fn update(&mut self, event: &Event, _state: &TuiSharedState) -> Cmd<MailScreenMsg> {
+    fn update(&mut self, event: &Event, state: &TuiSharedState) -> Cmd<MailScreenMsg> {
         if let Event::Key(key) = event
             && key.kind == KeyEventKind::Press
         {
@@ -3652,25 +3832,24 @@ impl MailScreen for SearchCockpitScreen {
                         KeyCode::Char('{') => self.dock.cycle_position_prev(),
                         KeyCode::Enter => {
                             if let Some(entry) = self.results.get(self.cursor) {
-                                return Cmd::msg(match entry.doc_kind {
-                                    DocKind::Message => MailScreenMsg::DeepLink(
-                                        DeepLinkTarget::MessageById(entry.id),
-                                    ),
-                                    DocKind::Agent => MailScreenMsg::DeepLink(
-                                        DeepLinkTarget::AgentByName(entry.title.clone()),
-                                    ),
-                                    DocKind::Project => MailScreenMsg::DeepLink(
-                                        DeepLinkTarget::ProjectBySlug(entry.title.clone()),
-                                    ),
-                                    DocKind::Thread => {
-                                        MailScreenMsg::DeepLink(
-                                            entry.thread_id.as_ref().map_or(
-                                                DeepLinkTarget::MessageById(entry.id),
-                                                |tid| DeepLinkTarget::ThreadById(tid.clone()),
-                                            ),
-                                        )
+                                let project = entry.project_slug(state);
+                                return Cmd::msg(MailScreenMsg::DeepLink(match entry.doc_kind {
+                                    DocKind::Message => DeepLinkTarget::MessageById(entry.id),
+                                    DocKind::Agent => {
+                                        DeepLinkTarget::AgentByName(entry.title.clone())
+                                            .in_project(&project)
                                     }
-                                });
+                                    DocKind::Project => {
+                                        DeepLinkTarget::ProjectBySlug(entry.title.clone())
+                                    }
+                                    DocKind::Thread => entry.thread_id.as_ref().map_or(
+                                        DeepLinkTarget::MessageById(entry.id),
+                                        |tid| {
+                                            DeepLinkTarget::ThreadById(tid.clone())
+                                                .in_project(&project)
+                                        },
+                                    ),
+                                }));
                             }
                         }
                         KeyCode::Char('t') => {
@@ -3688,7 +3867,8 @@ impl MailScreen for SearchCockpitScreen {
                                 && let Some(ref tid) = entry.thread_id
                             {
                                 return Cmd::msg(MailScreenMsg::DeepLink(
-                                    DeepLinkTarget::ThreadById(tid.clone()),
+                                    DeepLinkTarget::ThreadById(tid.clone())
+                                        .in_project(&entry.project_slug(state)),
                                 ));
                             }
                         }
@@ -3697,7 +3877,8 @@ impl MailScreen for SearchCockpitScreen {
                                 && let Some(ref agent) = entry.from_agent
                             {
                                 return Cmd::msg(MailScreenMsg::DeepLink(
-                                    DeepLinkTarget::AgentByName(agent.clone()),
+                                    DeepLinkTarget::AgentByName(agent.clone())
+                                        .in_project(&entry.project_slug(state)),
                                 ));
                             }
                         }
@@ -3750,6 +3931,11 @@ impl MailScreen for SearchCockpitScreen {
                 .is_some_and(|mailbox| mailbox.db.archive_primary_path.is_some())
         {
             self.db_conn_attempted = false;
+        }
+
+        // The poller found the mailbox, or opened it anew.
+        if state.terminal_mailbox().is_new_since(&self.tried_source) {
+            self.search_dirty = true;
         }
 
         if self.search_dirty && self.search_debounce.is_ready() {
@@ -4210,6 +4396,7 @@ impl MailScreen for SearchCockpitScreen {
     }
 
     fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+        let (target, project) = target.scope();
         match target {
             DeepLinkTarget::ThreadById(tid) => {
                 // Set thread filter and search
@@ -4220,10 +4407,16 @@ impl MailScreen for SearchCockpitScreen {
                 true
             }
             DeepLinkTarget::SearchFocused(query) => {
+                if let Some(project) = project {
+                    self.scope_mode = ScopeMode::Project;
+                    self.scope_project = None;
+                    self.scope_label = None;
+                    self.linked_scope = Some(project.to_string());
+                }
                 self.focus = Focus::QueryBar;
                 self.query_input.set_focused(true);
                 if !query.is_empty() {
-                    self.query_input.set_value(query);
+                    self.set_query_text(query);
                     self.search_dirty = true;
                     self.search_debounce.clear();
                 }
@@ -6274,6 +6467,7 @@ const fn point_in_rect(area: Rect, x: u16, y: u16) -> bool {
 mod tests {
     use super::*;
     use ftui_harness::buffer_to_text;
+    use std::time::Duration;
 
     fn write_archive_message(
         storage_root: &std::path::Path,
@@ -6494,12 +6688,11 @@ mod tests {
             limit: Some(10),
             ..Default::default()
         };
-        let cfg = crate::tui_bridge::ConfigSnapshot::from_config(&mcp_agent_mail_core::Config {
+        let source = crate::TerminalMailbox::Unwatched {
             database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&db_path),
             storage_root,
-            ..Default::default()
-        });
-        let mailbox = SearchMailbox::open(&cfg, "search test").unwrap().unwrap();
+        };
+        let mailbox = SearchMailbox::open(source, "search test").unwrap().unwrap();
         let session = UnifiedSearch::new(&mailbox, &query.text).unwrap();
         assert_ne!(
             session.pool.sqlite_path(),
@@ -7071,6 +7264,50 @@ mod tests {
     }
 
     #[test]
+    fn a_link_searches_a_thread_in_its_project_only() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let conn = mailbox.connect();
+        conn.execute_raw(
+            "INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, \
+             importance, created_ts) VALUES \
+             (4, 2, 3, 'plan', 'station plan', 'body four', 'normal', 1700000180000000);
+             INSERT INTO message_recipients (message_id, agent_id, kind) VALUES (4, 3, 'to');",
+        )
+        .expect("the same thread id in the other project");
+        mcp_agent_mail_db::close_db_conn(conn, "two projects test");
+        mailbox.publish();
+        let mut screen = SearchCockpitScreen::new();
+        let search = || DeepLinkTarget::SearchFocused("thread:plan".to_string());
+        for (link, projects) in [
+            (search(), vec![1, 1, 2]),
+            (search().in_project("harbour"), vec![1, 1]),
+            (search().in_project("station"), vec![2]),
+        ] {
+            assert!(screen.receive_deep_link(&link));
+            mailbox.tick_until(&mut screen, &link.label(), |screen| !screen.search_dirty);
+            assert_eq!(screen.last_error, None);
+            let mut found: Vec<_> = screen
+                .results
+                .iter()
+                .filter_map(|row| row.project_id)
+                .collect();
+            found.sort_unstable();
+            assert_eq!(found, projects, "{}", link.label());
+        }
+        assert_eq!(screen.scope_value_label(), "Project: station");
+        // Words typed after following the link refine it.
+        screen.query_input.insert_text(" second");
+        assert_eq!(screen.query_input.value(), "thread:plan second");
+
+        // An unknown project is said, not searched for everywhere.
+        assert!(screen.receive_deep_link(&search().in_project("nowhere")));
+        mailbox.tick_until(&mut screen, "the refusal", |screen| {
+            screen.last_error.is_some()
+        });
+        assert!(screen.results.is_empty());
+    }
+
+    #[test]
     fn deep_link_other_ignored() {
         let mut screen = SearchCockpitScreen::new();
         assert!(!screen.receive_deep_link(&DeepLinkTarget::MessageById(1)));
@@ -7218,7 +7455,8 @@ mod tests {
                 .map(|id| {
                     let mut entry = make_msg_entry();
                     entry.id = id;
-                    entry.title = format!("hit{id:02}");
+                    // Short enough to be readable in the narrowest list.
+                    entry.title = format!("#{id:02}");
                     entry.created_ts = None;
                     entry
                 })
@@ -7235,7 +7473,7 @@ mod tests {
             for y in results.y..results.bottom() {
                 let row = shown(&text, results, y);
                 let hit: Option<usize> = row
-                    .split_once("hit")
+                    .split_once('#')
                     .and_then(|(_, number)| number.get(..2)?.parse().ok());
                 screen.cursor = 0;
                 let _ = screen.update(&click(results.x + 3, y), &state);
@@ -9406,14 +9644,12 @@ mod tests {
     fn search_failure_preserves_previous_results_for_same_signature() {
         let state = crate::tui_bridge::TuiSharedState::new(&mcp_agent_mail_core::Config::default());
         let mut screen = SearchCockpitScreen::new();
-        let cfg = state.config_snapshot();
         screen.mailbox = Some(SearchMailbox {
             db: crate::ObservabilitySyncDb::live(
                 DbConn::open_memory().unwrap(),
                 ":memory:".to_owned(),
             ),
-            raw_database_url: cfg.raw_database_url,
-            storage_root: cfg.storage_root,
+            source: state.terminal_mailbox(),
         });
         screen.db_conn_attempted = true;
         screen.results = vec![make_msg_entry()];
@@ -9498,6 +9734,132 @@ mod tests {
     }
 
     #[test]
+    fn a_mailbox_that_could_not_be_opened_is_searched_once_it_can_be() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        mailbox.take_away();
+        let mut screen = SearchCockpitScreen::new();
+        screen.tick(0, &mailbox.state);
+        assert!(screen.db_context_unavailable);
+        assert!(screen.search_dirty);
+        assert!(!screen.search_debounce.is_ready());
+
+        // The poller has nothing new to tell; only the pause is over.
+        mailbox.bring_back();
+        screen.search_debounce.clear();
+        mailbox.tick_until(&mut screen, "the hits", |screen| screen.results.len() > 2);
+        assert!(!screen.db_context_unavailable);
+        assert!(!screen.search_dirty);
+    }
+
+    #[test]
+    fn a_mailbox_that_is_opened_anew_keeps_the_chosen_hit() {
+        let mailbox = crate::tui_screens::WatchedMailbox::new();
+        let mut screen = SearchCockpitScreen::new();
+        mailbox.tick_until(&mut screen, "the hits", |screen| screen.results.len() > 2);
+        let row = screen
+            .results
+            .iter()
+            .position(|entry| entry.title == "first plan")
+            .expect("the first plan");
+        assert!(row > 0);
+        screen.cursor = row;
+        screen.detail_scroll.set(3);
+
+        // One more message above it, seen once the poller has opened the
+        // mailbox again.
+        let conn = mailbox.connect();
+        conn.execute_raw(
+            "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts) \
+             VALUES (4, 1, 1, 'latest', 'body four', 1700000180000000)",
+        )
+        .expect("one more message");
+        mcp_agent_mail_db::close_db_conn(conn, "watched mailbox test");
+        mailbox.publish();
+        mailbox.tick_until(&mut screen, "the later message", |screen| {
+            screen.results.iter().any(|entry| entry.title == "latest")
+        });
+        assert_eq!(screen.results[screen.cursor].title, "first plan");
+        assert_eq!(screen.detail_scroll.get(), 3);
+    }
+
+    #[test]
+    fn the_newest_mail_is_listed_with_ties_in_id_order_and_every_filter() {
+        let conn = DbConn::open_memory().expect("open in-memory sqlite");
+        conn.execute_raw(
+            "CREATE TABLE agents (id INTEGER PRIMARY KEY, name TEXT);
+             CREATE TABLE messages (
+                 id INTEGER PRIMARY KEY, sender_id INTEGER NOT NULL,
+                 subject TEXT NOT NULL, importance TEXT NOT NULL,
+                 ack_required INTEGER NOT NULL, created_ts INTEGER NOT NULL,
+                 thread_id TEXT, body_md TEXT NOT NULL, project_id INTEGER NOT NULL
+             );
+             CREATE INDEX by_time ON messages(created_ts);
+             INSERT INTO agents VALUES (1, 'GoldFox'), (2, '  ');",
+        )
+        .expect("schema");
+        // Four messages a moment; 1..=4 the oldest, 401..=404 the newest.
+        for id in 1..=404_i64 {
+            conn.execute_raw(&format!(
+                "INSERT INTO messages VALUES ({id}, {}, 's{id}', '{}', {}, {}, 't{}', 'b', 1)",
+                1 + id % 3,
+                if id % 2 == 0 { "high" } else { "normal" },
+                id % 2,
+                1000 + (id - 1) / 4,
+                id % 5,
+            ))
+            .expect("message");
+        }
+        let mut screen = SearchCockpitScreen::new();
+        let listed = |screen: &mut SearchCockpitScreen, filter: &str, order: &str| {
+            let expected: Vec<i64> = conn
+                .query_sync(
+                    &format!(
+                        "SELECT id FROM messages {filter} ORDER BY created_ts {order}, id ASC \
+                         LIMIT {MAX_RESULTS}"
+                    ),
+                    &[],
+                )
+                .expect("expected order")
+                .iter()
+                .map(|row| row.get_named("id").expect("id"))
+                .collect();
+            let results = screen
+                .search_messages_recent(&conn, None, None)
+                .expect("recent mail");
+            let ids: Vec<i64> = results.iter().map(|entry| entry.id).collect();
+            assert_eq!(ids, expected, "{filter} {order}");
+            for entry in &results {
+                let sender = if entry.id % 3 == 0 {
+                    "GoldFox"
+                } else {
+                    UNKNOWN_SENDER_DISPLAY
+                };
+                assert_eq!(entry.from_agent.as_deref(), Some(sender), "#{}", entry.id);
+                assert_eq!(entry.title, format!("s{}", entry.id));
+            }
+            ids
+        };
+        let newest = listed(&mut screen, "", "DESC");
+        assert_eq!(newest[..5], [401, 402, 403, 404, 397]);
+        screen.sort_direction = SortDirection::OldestFirst;
+        assert_eq!(listed(&mut screen, "", "ASC")[..5], [1, 2, 3, 4, 5]);
+        screen.sort_direction = SortDirection::NewestFirst;
+
+        // The cut falls into the middle of a moment.
+        conn.execute_raw("UPDATE messages SET created_ts = 5000 WHERE id = 1")
+            .expect("shift the cut");
+        listed(&mut screen, "", "DESC");
+        screen.importance_filter = ImportanceFilter::High;
+        listed(&mut screen, "WHERE importance = 'high'", "DESC");
+        screen.importance_filter = ImportanceFilter::Any;
+        screen.thread_filter = Some("t3".to_string());
+        assert_eq!(
+            listed(&mut screen, "WHERE thread_id = 't3'", "DESC").len(),
+            81
+        );
+    }
+
+    #[test]
     fn scope_facet_narrows_every_result_kind_to_the_pinned_project_or_its_product() {
         let conn = DbConn::open_memory().expect("open in-memory sqlite");
         conn.execute_raw(
@@ -9566,12 +9928,12 @@ mod tests {
                 .contains("gamma belongs to no product")
         );
 
-        let cfg = crate::tui_bridge::TuiSharedState::new(&mcp_agent_mail_core::Config::default())
-            .config_snapshot();
+        let source =
+            crate::tui_bridge::TuiSharedState::new(&mcp_agent_mail_core::Config::default())
+                .terminal_mailbox();
         let mailbox = SearchMailbox {
             db: crate::ObservabilitySyncDb::live(conn, ":memory:".to_owned()),
-            raw_database_url: cfg.raw_database_url,
-            storage_root: cfg.storage_root,
+            source,
         };
         screen.scope_project = Some(1);
         for kind in [

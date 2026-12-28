@@ -126,14 +126,9 @@ fn should_preserve_previous_project_rows(
 }
 
 fn recover_projects_list_from_sqlite(
-    database_url: &str,
-    storage_root: &std::path::Path,
+    mailbox: &crate::TerminalMailbox,
 ) -> Option<Vec<ProjectSummary>> {
-    let db = match crate::open_observability_sync_db_connection(
-        database_url,
-        storage_root,
-        "projects screen recovery",
-    ) {
+    let db = match mailbox.open("projects screen recovery") {
         Ok(Some(db)) => db,
         Ok(None) => return None,
         Err(error) => {
@@ -316,10 +311,7 @@ impl ProjectsScreen {
                     && rows.iter().all(|project| project.reservation_count == 0)));
         let recovery_attempted = total_rows > 0 && (rows.is_empty() || zero_only_counts);
         let detail_recovered = if recovery_attempted
-            && let Some(recovered) = recover_projects_list_from_sqlite(
-                &cfg.raw_database_url,
-                std::path::Path::new(&cfg.storage_root),
-            )
+            && let Some(recovered) = recover_projects_list_from_sqlite(&state.terminal_mailbox())
             && !recovered.is_empty()
         {
             rows = recovered;

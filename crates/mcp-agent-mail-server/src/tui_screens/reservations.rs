@@ -336,6 +336,8 @@ pub struct ReservationsScreen {
     /// Agent the table is narrowed to ("View reservations" on an agent);
     /// `X` clears it.
     agent_filter: Option<String>,
+    /// The project that agent is in, if the link named it.
+    agent_project: Option<String>,
     last_seq: u64,
     /// Timestamp of the last DB snapshot consumed by this screen.
     last_snapshot_micros: i64,
@@ -397,6 +399,7 @@ impl ReservationsScreen {
             sort_asc: true,
             show_released: false,
             agent_filter: None,
+            agent_project: None,
             last_seq: 0,
             last_snapshot_micros: 0,
             empty_snapshot_streak: 0,
@@ -648,11 +651,10 @@ impl ReservationsScreen {
             return false;
         }
 
-        let db = match crate::open_observability_sync_db_connection(
-            &database_url,
-            std::path::Path::new(&cfg.storage_root),
-            "reservations screen fallback",
-        ) {
+        let db = match state
+            .terminal_mailbox()
+            .open("reservations screen fallback")
+        {
             Ok(Some(db)) => db,
             Ok(None) => {
                 self.fallback_issue = Some(
@@ -693,6 +695,11 @@ impl ReservationsScreen {
             .iter()
             .filter(|(_, r)| show_released || !r.released)
             .filter(|(_, r)| self.agent_filter.as_ref().is_none_or(|a| r.agent == *a))
+            .filter(|(_, r)| {
+                self.agent_project
+                    .as_ref()
+                    .is_none_or(|project| r.project == *project)
+            })
             .collect();
 
         entries.sort_by(|(ka, a), (kb, b)| {
@@ -1111,7 +1118,20 @@ impl ReservationsScreen {
         if let Some(agent) = &self.agent_filter {
             values.insert("agent".to_string(), agent.clone());
         }
+        if let Some(project) = &self.agent_project {
+            values.insert("agent_project".to_string(), project.clone());
+        }
         values
+    }
+
+    /// The agent the table is narrowed to, as the operator reads it.
+    fn filtered_agent(&self) -> Option<String> {
+        let agent = self.agent_filter.as_ref()?;
+        Some(
+            self.agent_project
+                .as_ref()
+                .map_or_else(|| agent.clone(), |project| format!("{agent} in {project}")),
+        )
     }
 
     fn save_named_preset(&mut self, name: &str, description: Option<String>) -> bool {
@@ -1159,6 +1179,7 @@ impl ReservationsScreen {
         // A preset is the whole filter state: one saved without an agent
         // shows every agent.
         self.agent_filter = values.get("agent").cloned();
+        self.agent_project = values.get("agent_project").cloned();
         self.rebuild_sorted();
     }
 
@@ -1838,6 +1859,7 @@ impl MailScreen for ReservationsScreen {
                 }
                 KeyCode::Char('X') if self.agent_filter.is_some() => {
                     self.agent_filter = None;
+                    self.agent_project = None;
                     self.rebuild_sorted();
                 }
                 KeyCode::Char('n') => self.open_create_form(),
@@ -1929,7 +1951,7 @@ impl MailScreen for ReservationsScreen {
                 query_params: format!(
                     "show_released={};agent={};sort_col={};sort_asc={};active={};exclusive={};shared={};expired={}",
                     self.show_released,
-                    self.agent_filter.as_deref().unwrap_or("all"),
+                    self.filtered_agent().unwrap_or_else(|| "all".to_string()),
                     self.sort_col,
                     self.sort_asc,
                     a, e, s, x,
@@ -2018,7 +2040,7 @@ impl MailScreen for ReservationsScreen {
         } else {
             reservations_actions(
                 reservation.reservation_id,
-                &reservation.agent,
+                &super::scoped_name(&reservation.agent, &reservation.project),
                 &reservation.path_pattern,
             )
         };
@@ -2134,8 +2156,7 @@ impl MailScreen for ReservationsScreen {
         // The filter leads the line: with the detail panel open the table
         // column is too narrow for the tail of it.
         let agent_label = self
-            .agent_filter
-            .as_ref()
+            .filtered_agent()
             .map_or_else(String::new, |agent| format!(" Agent: {agent} (X clears) ·"));
         let summary_base = format!(
             "{agent_label} {active} active  {exclusive} exclusive  {shared} shared{selected_label}   Sort: {sort_label}{sort_indicator} {released_label}",
@@ -2359,7 +2380,7 @@ impl MailScreen for ReservationsScreen {
                     // The table refreshes itself; `r` does nothing here.
                     "Press n to reserve (agents use file_reservation_paths)."
                 };
-                let title = self.agent_filter.as_ref().map_or_else(
+                let title = self.filtered_agent().map_or_else(
                     || "No Active Reservations".to_string(),
                     |agent| format!("No Reservations Held by {agent}"),
                 );
@@ -2485,12 +2506,14 @@ impl MailScreen for ReservationsScreen {
     }
 
     fn receive_deep_link(&mut self, target: &DeepLinkTarget) -> bool {
+        let (target, project) = target.scope();
         let DeepLinkTarget::ReservationByAgent(agent) = target else {
             return false;
         };
         // Narrow the table to this agent. An agent holding nothing gets an
         // empty table that says so, not everyone else's reservations.
         self.agent_filter = Some(agent.clone());
+        self.agent_project = project.map(str::to_string);
         self.rebuild_sorted();
         self.table_state.selected = (!self.sorted_keys.is_empty()).then_some(0);
         self.detail_scroll = 0;
@@ -4539,6 +4562,8 @@ mod tests {
                 let times: Vec<String> = row
                     .split(" left")
                     .filter_map(|part| part.split_whitespace().last())
+                    // The column divider may stand right before the time.
+                    .map(|word| word.trim_start_matches('│'))
                     .filter(|word| word.ends_with('h'))
                     .map(str::to_string)
                     .collect();
@@ -4769,6 +4794,53 @@ mod tests {
         screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('X'))), &state);
         assert_eq!(screen.agent_filter, None);
         assert_eq!(visible_agents(&screen).len(), 4);
+    }
+
+    #[test]
+    fn a_link_narrows_the_table_to_the_agent_of_its_project() {
+        use crate::tui_action_menu::ActionKind;
+        use crate::tui_screens::DeepLinkTarget;
+
+        let state = test_state();
+        let mut screen = ReservationsScreen::new();
+        for (path, project) in [("src/*.rs", "harbour"), ("docs/**", "station")] {
+            let _ = state.push_event(MailEvent::reservation_granted(
+                "BlueLake",
+                vec![path.to_string()],
+                true,
+                3600,
+                project,
+            ));
+        }
+        assert!(screen.ingest_events(&state));
+        let paths = |screen: &ReservationsScreen| -> Vec<String> {
+            screen
+                .sorted_keys
+                .iter()
+                .map(|key| screen.reservations[key].path_pattern.clone())
+                .collect()
+        };
+        let link = DeepLinkTarget::scoped(DeepLinkTarget::ReservationByAgent, "BlueLake@station");
+        assert!(screen.receive_deep_link(&link));
+        assert_eq!(paths(&screen), ["docs/**"]);
+        let (actions, _, _) = screen.contextual_actions().expect("menu for the row");
+        assert!(actions.iter().any(|entry| matches!(
+            &entry.action,
+            ActionKind::DeepLink(target) if target.label() == "Agent BlueLake in station"
+        )));
+
+        let mut pool = ftui::GraphemePool::new();
+        let mut frame = Frame::new(140, 30, &mut pool);
+        screen.view(&mut frame, Rect::new(0, 0, 140, 30), &state);
+        let text = buffer_to_text(&frame.buffer);
+        assert!(text.contains("Agent: BlueLake in station (X"), "{text}");
+
+        // A saved view keeps the project.
+        let saved = screen.snapshot_filter_values();
+        screen.update(&Event::Key(ftui::KeyEvent::new(KeyCode::Char('X'))), &state);
+        assert_eq!(paths(&screen).len(), 2);
+        screen.apply_preset_values(&saved);
+        assert_eq!(paths(&screen), ["docs/**"]);
     }
 
     #[test]

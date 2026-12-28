@@ -201,6 +201,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::task::{Context, Poll};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use tui_markdown::has_raw_value_key;
 
 struct InstrumentedTool<T> {
     tool_index: usize,
@@ -3784,6 +3785,7 @@ enum ObservabilitySyncDbKind {
     ArchiveSnapshot,
 }
 
+#[derive(Debug)]
 pub(crate) struct SnapshotDirGuard {
     path: PathBuf,
 }
@@ -3934,7 +3936,7 @@ pub(crate) struct ObservabilitySyncDb {
     archive_primary_path: Option<String>,
     #[cfg(test)]
     kind: ObservabilitySyncDbKind,
-    _snapshot_dir: Option<SnapshotDirGuard>,
+    _snapshot_dir: Option<Arc<SnapshotDirGuard>>,
 }
 
 /// Suppression window after a *failed* archive-backed observability snapshot
@@ -4040,7 +4042,7 @@ impl ObservabilitySyncDb {
             archive_primary_path: Some(primary_sqlite_path.to_owned()),
             #[cfg(test)]
             kind: ObservabilitySyncDbKind::ArchiveSnapshot,
-            _snapshot_dir: Some(snapshot_dir),
+            _snapshot_dir: Some(Arc::new(snapshot_dir)),
         })
     }
 
@@ -4058,7 +4060,7 @@ impl ObservabilitySyncDb {
             .unwrap_or(&self.sqlite_path)
     }
 
-    pub(crate) fn into_parts(mut self) -> (DbConn, String, Option<SnapshotDirGuard>) {
+    pub(crate) fn into_parts(mut self) -> (DbConn, String, Option<Arc<SnapshotDirGuard>>) {
         let conn = self
             .conn
             .take()
@@ -4082,17 +4084,190 @@ impl Drop for ObservabilitySyncDb {
     }
 }
 
-pub(crate) struct ObservabilityDbPool {
-    pool: mcp_agent_mail_db::DbPool,
-    _snapshot_dir: Option<SnapshotDirGuard>,
+/// Device and inode of a database file, read without opening it: closing a
+/// second descriptor would drop this process's locks on the file.
+#[cfg(unix)]
+fn database_file_identity(sqlite_path: &str) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    std::fs::metadata(sqlite_path)
+        .ok()
+        .map(|file| (file.dev(), file.ino()))
 }
 
+#[cfg(not(unix))]
+const fn database_file_identity(_sqlite_path: &str) -> Option<(u64, u64)> {
+    None
+}
+
+/// The mailbox the terminal's poller reads: the live database, or the private
+/// copy it rebuilt because the archive is ahead of the database.
+///
+/// Telling the two apart reads the inventory of the whole archive, and a
+/// rebuild replays it: minutes on a large mailbox. The poller does that on its
+/// own thread. A screen opens what was found, so drawing never waits for it.
+#[derive(Debug)]
+pub(crate) struct ObservedMailbox {
+    database_url: String,
+    storage_root: PathBuf,
+    sqlite_path: String,
+    /// For a rebuilt copy: the database it stands in for.
+    archive_primary_path: Option<String>,
+    snapshot_dir: Option<Arc<SnapshotDirGuard>>,
+    /// The live file as it was found. A repair puts another one in its place.
+    file: Option<(u64, u64)>,
+}
+
+impl ObservedMailbox {
+    pub(crate) fn new(
+        database_url: &str,
+        storage_root: &Path,
+        sqlite_path: &str,
+        primary_sqlite_path: &str,
+        snapshot_dir: Option<Arc<SnapshotDirGuard>>,
+    ) -> Self {
+        Self {
+            database_url: database_url.to_owned(),
+            storage_root: storage_root.to_path_buf(),
+            sqlite_path: sqlite_path.to_owned(),
+            archive_primary_path: snapshot_dir
+                .is_some()
+                .then(|| primary_sqlite_path.to_owned()),
+            snapshot_dir,
+            file: database_file_identity(sqlite_path),
+        }
+    }
+
+    pub(crate) fn serves(&self, database_url: &str, storage_root: &Path) -> bool {
+        self.database_url == database_url && self.storage_root == storage_root
+    }
+
+    pub(crate) const fn is_rebuilt_copy(&self) -> bool {
+        self.snapshot_dir.is_some()
+    }
+
+    /// Whether the archive holds mail or projects this file lacks. May read
+    /// the whole archive.
+    pub(crate) fn archive_holds_more(&self) -> bool {
+        let Ok(conn) = open_best_effort_sync_db_connection(&self.sqlite_path) else {
+            return false;
+        };
+        let drift =
+            inspect_archive_db_drift(&self.storage_root, Path::new(&self.sqlite_path), &conn);
+        mcp_agent_mail_db::close_db_conn(conn, "terminal archive look");
+        matches!(drift, Ok(Some(_)))
+    }
+
+    /// Whether another file took the place of the live one. A file that is
+    /// missing right now is still being replaced.
+    pub(crate) fn file_was_replaced(&self) -> bool {
+        database_file_identity(&self.sqlite_path).is_some_and(|now| self.file != Some(now))
+    }
+
+    /// Whether `other` found the same live file, so connections stay valid.
+    pub(crate) fn is_same_live_file(&self, other: &Self) -> bool {
+        !self.is_rebuilt_copy()
+            && !other.is_rebuilt_copy()
+            && other.serves(&self.database_url, &self.storage_root)
+            && self.sqlite_path == other.sqlite_path
+            && self.file == other.file
+    }
+
+    fn open(&self) -> Result<ObservabilitySyncDb, String> {
+        let conn = open_best_effort_sync_db_connection(&self.sqlite_path)
+            .map_err(|error| format!("failed to open {}: {error}", self.sqlite_path))?;
+        Ok(ObservabilitySyncDb {
+            conn: Some(conn),
+            sqlite_path: self.sqlite_path.clone(),
+            archive_primary_path: self.archive_primary_path.clone(),
+            #[cfg(test)]
+            kind: if self.is_rebuilt_copy() {
+                ObservabilitySyncDbKind::ArchiveSnapshot
+            } else {
+                ObservabilitySyncDbKind::LiveSqlite
+            },
+            _snapshot_dir: self.snapshot_dir.clone(),
+        })
+    }
+}
+
+/// Where a terminal screen reads the mailbox.
+#[derive(Clone, Debug)]
+pub(crate) enum TerminalMailbox {
+    /// No poller watches the mailbox, so the reader examines it itself.
+    Unwatched {
+        database_url: String,
+        storage_root: PathBuf,
+    },
+    /// The poller found no readable mailbox, or none yet.
+    Unreadable,
+    Observed(Arc<ObservedMailbox>),
+}
+
+impl TerminalMailbox {
+    pub(crate) fn open(&self, context: &str) -> Result<Option<ObservabilitySyncDb>, String> {
+        match self {
+            Self::Unwatched {
+                database_url,
+                storage_root,
+            } => open_observability_sync_db_connection(database_url, storage_root, context),
+            Self::Unreadable => Ok(None),
+            Self::Observed(mailbox) => mailbox.open().map(Some),
+        }
+    }
+
+    /// The configured database URL and storage root, where this is known.
+    pub(crate) fn location(&self) -> Option<(&str, &Path)> {
+        match self {
+            Self::Unwatched {
+                database_url,
+                storage_root,
+            } => Some((database_url, storage_root)),
+            Self::Unreadable => None,
+            Self::Observed(mailbox) => Some((&mailbox.database_url, &mailbox.storage_root)),
+        }
+    }
+
+    pub(crate) fn is_same_mailbox(&self, other: &Self) -> bool {
+        self.location().is_some() && self.location() == other.location()
+    }
+
+    /// Whether no poller will ever tell where to read.
+    pub(crate) const fn is_unwatched(&self) -> bool {
+        matches!(self, Self::Unwatched { .. })
+    }
+
+    /// Whether what was opened from `earlier` no longer shows the mailbox:
+    /// another mailbox is configured, or the poller has opened this one anew.
+    pub(crate) fn supersedes(&self, earlier: &Self) -> bool {
+        match (self, earlier) {
+            (Self::Observed(now), Self::Observed(then)) => !Arc::ptr_eq(now, then),
+            (Self::Observed(_), _) => true,
+            (Self::Unwatched { .. }, _) => !self.is_same_mailbox(earlier),
+            (Self::Unreadable, _) => false,
+        }
+    }
+
+    /// Whether the poller has a mailbox a screen has not tried yet, when it
+    /// last tried `earlier`.
+    pub(crate) fn is_new_since(&self, earlier: &Self) -> bool {
+        matches!(self, Self::Observed(_)) && self.supersedes(earlier)
+    }
+}
+
+#[cfg(test)]
+pub(crate) struct ObservabilityDbPool {
+    pool: mcp_agent_mail_db::DbPool,
+    _snapshot_dir: Option<Arc<SnapshotDirGuard>>,
+}
+
+#[cfg(test)]
 impl ObservabilityDbPool {
     pub(crate) fn pool(&self) -> &mcp_agent_mail_db::DbPool {
         &self.pool
     }
 }
 
+#[cfg(test)]
 pub(crate) fn open_observability_db_pool(
     database_url: &str,
     storage_root: &Path,
@@ -19754,39 +19929,6 @@ fn maybe_inject_localhost_authorization_for_base_passthrough(
         req.headers
             .push(("authorization".to_string(), format!("Bearer {token}")));
     }
-}
-
-/// Whether an object in `json` has the key under which `serde_json` 1.0.151 reads a
-/// string as further JSON, each time with a fresh nesting limit (RUSTSEC-2026-0650).
-///
-/// A few dozen such levels overflow the stack and end the process, so text from others
-/// that has this key must not be parsed into a `Value`. fastmcp 0.13 requires exactly
-/// that `serde_json`; the check can go once a fastmcp with 1.0.157 or later is in use.
-pub(crate) fn has_raw_value_key(json: &[u8]) -> bool {
-    const KEY: &str = "$serde_json::private::RawValue";
-    let mut rest = json;
-    while let Some(start) = rest.iter().position(|&byte| byte == b'"') {
-        rest = &rest[start..];
-        let mut end = 1;
-        loop {
-            match rest.get(end) {
-                Some(b'"') => break,
-                Some(b'\\') => end += 2,
-                Some(_) => end += 1,
-                None => return false,
-            }
-        }
-        let (string, after) = rest.split_at(end + 1);
-        rest = after;
-        // Quoted, and with at most six bytes for an escaped character.
-        if (KEY.len() + 2..=6 * KEY.len() + 2).contains(&string.len())
-            && after.trim_ascii_start().first() == Some(&b':')
-            && serde_json::from_slice::<String>(string).is_ok_and(|key| key == KEY)
-        {
-            return true;
-        }
-    }
-    false
 }
 
 fn to_mcp_http_request(req: &Http1Request, path: &str) -> HttpRequest {

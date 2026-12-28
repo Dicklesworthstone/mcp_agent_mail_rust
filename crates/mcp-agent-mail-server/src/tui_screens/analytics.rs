@@ -464,14 +464,16 @@ impl AnalyticsScreen {
             "screen" => {
                 crate::tui_app::screen_from_palette_action_id(link).map(MailScreenMsg::Navigate)
             }
-            "thread" => Some(MailScreenMsg::DeepLink(DeepLinkTarget::ThreadById(
-                value.to_string(),
+            "thread" => Some(MailScreenMsg::DeepLink(DeepLinkTarget::scoped(
+                DeepLinkTarget::ThreadById,
+                value,
             ))),
             "tool" => Some(MailScreenMsg::DeepLink(DeepLinkTarget::ToolByName(
                 value.to_string(),
             ))),
-            "agent" => Some(MailScreenMsg::DeepLink(DeepLinkTarget::AgentByName(
-                value.to_string(),
+            "agent" => Some(MailScreenMsg::DeepLink(DeepLinkTarget::scoped(
+                DeepLinkTarget::AgentByName,
+                value,
             ))),
             _ => None,
         }

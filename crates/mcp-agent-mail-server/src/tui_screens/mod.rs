@@ -27,6 +27,7 @@ use fastmcp::prelude::McpContext;
 use fastmcp_core::block_on;
 use ftui::layout::Rect;
 use ftui_runtime::program::Cmd;
+use mcp_agent_mail_db::sqlmodel_core::Value;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::time::{Duration, Instant};
@@ -82,56 +83,208 @@ impl SearchDebounce {
 /// lifetime must cover both the synchronous reads and search service calls.
 struct SearchMailbox {
     db: crate::ObservabilitySyncDb,
-    raw_database_url: String,
-    storage_root: String,
+    source: crate::TerminalMailbox,
 }
 
 impl SearchMailbox {
-    fn open(
-        cfg: &crate::tui_bridge::ConfigSnapshot,
-        context: &str,
-    ) -> Result<Option<Self>, String> {
-        let db = crate::open_observability_sync_db_connection(
-            &cfg.raw_database_url,
-            std::path::Path::new(&cfg.storage_root),
-            context,
-        )?;
-        Ok(db.map(|db| Self {
-            db,
-            raw_database_url: cfg.raw_database_url.clone(),
-            storage_root: cfg.storage_root.clone(),
-        }))
+    fn open(source: crate::TerminalMailbox, context: &str) -> Result<Option<Self>, String> {
+        Ok(source.open(context)?.map(|db| Self { db, source }))
     }
 
-    fn matches(&self, cfg: &crate::tui_bridge::ConfigSnapshot) -> bool {
-        self.raw_database_url == cfg.raw_database_url && self.storage_root == cfg.storage_root
+    /// The id that `id` of `earlier` has here. Another database of the same
+    /// mailbox may number its projects differently.
+    fn project_id_from(&self, earlier: &Self, id: i64) -> Option<i64> {
+        let read = |db: &crate::ObservabilitySyncDb, sql: &str, value: Value| {
+            db.conn()
+                .query_sync(sql, &[value])
+                .ok()
+                .and_then(|rows| rows.into_iter().next())
+        };
+        let slug = read(
+            &earlier.db,
+            "SELECT slug FROM projects WHERE id = ?",
+            Value::BigInt(id),
+        )?
+        .get_as::<String>(0)
+        .ok()?;
+        read(
+            &self.db,
+            "SELECT id FROM projects WHERE slug = ?",
+            Value::Text(slug),
+        )?
+        .get_as::<i64>(0)
+        .ok()
+    }
+
+    /// Whether the poller's mailbox could not be opened in place of what a
+    /// screen has open. On a quiet mailbox nothing else would ask for it again.
+    fn is_behind(open: Option<&Self>, wanted: &crate::TerminalMailbox) -> bool {
+        let shown = open.map_or(&crate::TerminalMailbox::Unreadable, |mailbox| {
+            &mailbox.source
+        });
+        wanted.is_new_since(shown)
     }
 
     fn query_pool(&self) -> Result<mcp_agent_mail_db::DbPool, String> {
-        let config = mcp_agent_mail_db::DbPoolConfig {
-            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(std::path::Path::new(
-                &self.db.sqlite_path,
-            )),
-            storage_root: Some(self.storage_root.clone().into()),
-            min_connections: 0,
-            max_connections: 4,
-            run_migrations: false,
-            ..Default::default()
-        };
-        self.db
-            .archive_primary_path
-            .as_ref()
-            .map_or_else(
-                || mcp_agent_mail_db::get_or_create_live_query_only_pool(&config),
-                |primary| {
-                    // Never cache a temporary DB or let its private lexical
-                    // index replace the live index.
-                    mcp_agent_mail_db::create_query_only_pool(&config)
-                        .map(|pool| pool.with_search_identity_path(primary))
-                },
-            )
-            .map_err(|error| format!("failed to open search pool: {error}"))
+        observed_query_pool(
+            &self.db.sqlite_path,
+            self.source.location().map(|(_, root)| root.to_path_buf()),
+            self.db.archive_primary_path.as_deref(),
+        )
     }
+}
+
+/// The pool a text search reads an opened mailbox through. For a rebuilt copy,
+/// `archive_primary_path` names the database it stands in for.
+fn observed_query_pool(
+    sqlite_path: &str,
+    storage_root: Option<std::path::PathBuf>,
+    archive_primary_path: Option<&str>,
+) -> Result<mcp_agent_mail_db::DbPool, String> {
+    let config = mcp_agent_mail_db::DbPoolConfig {
+        database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(std::path::Path::new(
+            sqlite_path,
+        )),
+        storage_root,
+        min_connections: 0,
+        max_connections: 4,
+        run_migrations: false,
+        ..Default::default()
+    };
+    archive_primary_path
+        .map_or_else(
+            || mcp_agent_mail_db::get_or_create_live_query_only_pool(&config),
+            |primary| {
+                // Never cache a temporary DB or let its private lexical
+                // index replace the live index.
+                mcp_agent_mail_db::create_query_only_pool(&config)
+                    .map(|pool| pool.with_search_identity_path(primary))
+            },
+        )
+        .map_err(|error| format!("failed to open search pool: {error}"))
+}
+
+/// Pause before a screen repeats a read that failed.
+const FAILED_READ_PAUSE: Duration = Duration::from_secs(5);
+
+/// What a background read answers, and how long it took.
+type TimedAnswer<T> = (Result<T, String>, Duration);
+
+/// A read that takes long on a large mailbox, kept off the thread that draws.
+///
+/// One read runs at a time. What it was asked for is kept beside it, so the
+/// screen can tell an answer that came too late from the one it waits for.
+struct BackgroundRead<R, T> {
+    running: Option<(R, std::sync::mpsc::Receiver<TimedAnswer<T>>)>,
+    rest_until: Option<Instant>,
+}
+
+impl<R, T> Default for BackgroundRead<R, T> {
+    fn default() -> Self {
+        Self {
+            running: None,
+            rest_until: None,
+        }
+    }
+}
+
+impl<R: Clone + Send + 'static, T: Send + 'static> BackgroundRead<R, T> {
+    /// Rest after a read nobody asked for, as a multiple of its length.
+    const REST_FACTOR: u32 = 4;
+
+    /// Start `read` for `request`, unless an earlier one is still running.
+    fn start(
+        &mut self,
+        name: &str,
+        request: R,
+        read: impl FnOnce(&R) -> Result<T, String> + Send + 'static,
+    ) -> bool {
+        if self.running.is_some() {
+            return false;
+        }
+        let (answer, answers) = std::sync::mpsc::sync_channel(1);
+        let asked = request.clone();
+        let spawned = std::thread::Builder::new()
+            .name(name.to_string())
+            .stack_size(mcp_agent_mail_core::worker_stack_size())
+            .spawn(move || {
+                let started = Instant::now();
+                let result = read(&asked);
+                let _ = answer.send((result, started.elapsed()));
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, name, "could not start a background read");
+        }
+        // Without a thread, or after a panic in it, the channel is closed and
+        // `finish` reports the failure.
+        self.running = Some((request, answers));
+        true
+    }
+
+    const fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Whether a repeated read has to wait, so that a slow one does not follow
+    /// itself without a pause.
+    fn is_resting(&self) -> bool {
+        self.rest_until.is_some_and(|until| Instant::now() < until)
+    }
+
+    /// What was asked for and the answer, once it is there.
+    fn finish(&mut self) -> Option<(R, Result<T, String>)> {
+        let (_, answers) = self.running.as_ref()?;
+        let (result, took) = match answers.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => (
+                Err("the background read stopped unexpectedly".to_string()),
+                Duration::ZERO,
+            ),
+        };
+        self.rest_until = Instant::now().checked_add(took.saturating_mul(Self::REST_FACTOR));
+        let (request, _) = self.running.take()?;
+        Some((request, result))
+    }
+}
+
+/// Names by key, without the rows that have none. Joined to other rows, the
+/// engine would read the whole table.
+pub(crate) fn names_by_key(
+    conn: &mcp_agent_mail_db::DbConn,
+    table: &'static str,
+    column: &'static str,
+    ids: impl Iterator<Item = i64>,
+) -> Result<std::collections::HashMap<i64, String>, String> {
+    /// Keys looked up in one statement.
+    const BATCH: usize = 256;
+    let ids: Vec<_> = ids
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut names = std::collections::HashMap::with_capacity(ids.len());
+    for chunk in ids.chunks(BATCH) {
+        let binds = vec!["?"; chunk.len()].join(", ");
+        let params: Vec<_> = chunk.iter().copied().map(Value::BigInt).collect();
+        let rows = conn
+            .query_sync(
+                &format!("SELECT id, {column} FROM {table} WHERE id IN ({binds})"),
+                &params,
+            )
+            .map_err(|error| format!("{table} lookup by key: {error}"))?;
+        names.extend(rows.iter().filter_map(|row| {
+            let name = row.get_named::<String>(column).ok()?.trim().to_string();
+            (!name.is_empty()).then_some((row.get_named("id").ok()?, name))
+        }));
+    }
+    Ok(names)
+}
+
+/// Whether the poller is still looking for the mailbox, so that a screen
+/// without one has nothing to report yet.
+fn mailbox_is_being_examined(state: &TuiSharedState) -> bool {
+    !state.terminal_mailbox().is_unwatched()
+        && state.db_warmup_state() == crate::tui_bridge::DbWarmupState::Pending
 }
 
 /// Zero-allocation case-insensitive string comparison for sort comparators.
@@ -881,6 +1034,39 @@ pub enum MailScreenMsg {
     },
 }
 
+/// A name and the project it belongs to, as palette ids, action operations
+/// and contact links carry it: `BlueLake@harbour`. Agent names and thread ids
+/// never contain an `@`.
+#[must_use]
+pub(crate) fn scoped_name(name: &str, project: &str) -> String {
+    if project.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}@{project}")
+    }
+}
+
+/// The name and the project of a [`scoped_name`]; no project is an empty one.
+#[must_use]
+pub(crate) fn split_scoped_name(scoped: &str) -> (&str, &str) {
+    scoped.split_once('@').unwrap_or((scoped, ""))
+}
+
+/// A name and its project in at most `width` columns. The end of a project's
+/// name tells more than its start, which often is the same for all of them.
+pub(crate) fn name_with_project(name: &str, project: &str, width: usize) -> String {
+    let room = width.saturating_sub(name.chars().count() + 3);
+    let length = project.chars().count();
+    if project.is_empty() || room < 4 {
+        return name.to_string();
+    }
+    if length <= room {
+        return format!("{name} [{project}]");
+    }
+    let end: String = project.chars().skip(length + 1 - room).collect();
+    format!("{name} […{end}]")
+}
+
 /// Context for deep-link navigation between screens.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeepLinkTarget {
@@ -902,15 +1088,60 @@ pub enum DeepLinkTarget {
     ProjectBySlug(String),
     /// Jump to a specific file reservation in the Reservations screen.
     ReservationByAgent(String),
-    /// Jump to a contact link between two agents.
+    /// Jump to a contact link between two agents, each as a plain name or as
+    /// `name@project`.
     ContactByPair(String, String),
     /// Jump to the Explorer filtered for a specific agent.
     ExplorerForAgent(String),
     /// Open Search Cockpit with query bar focused (and optional pre-filled query).
     SearchFocused(String),
+    /// One of the targets above in the project with this slug. Agent names and
+    /// thread ids are only unique inside a project.
+    InProject(String, Box<Self>),
 }
 
 impl DeepLinkTarget {
+    /// The same target in one project; an empty slug leaves it as it is.
+    #[must_use]
+    pub fn in_project(self, project: &str) -> Self {
+        if project.is_empty() {
+            self
+        } else {
+            Self::InProject(project.to_string(), Box::new(self))
+        }
+    }
+
+    /// A link to a name that may carry its project, see [`scoped_name`].
+    #[must_use]
+    pub(crate) fn scoped(link: impl FnOnce(String) -> Self, name: &str) -> Self {
+        let (name, project) = split_scoped_name(name);
+        link(name.to_string()).in_project(project)
+    }
+
+    /// The same link with its project named by slug. A tool call names its
+    /// project as the agent did, which can be the folder.
+    #[must_use]
+    pub(crate) fn by_slug(self) -> Self {
+        match self {
+            Self::InProject(project, target) => {
+                Self::InProject(crate::normalize_project_value(project), target)
+            }
+            Self::ProjectBySlug(project) => {
+                Self::ProjectBySlug(crate::normalize_project_value(project))
+            }
+            target => target,
+        }
+    }
+
+    /// What is linked to, and the project it is in if the link names one.
+    #[must_use]
+    pub fn scope(&self) -> (&Self, Option<&str>) {
+        match self {
+            Self::InProject(project, target) => (target.scope().0, Some(project)),
+            target => (target, None),
+        }
+    }
+
     /// Returns the screen ID that this deep-link targets.
     #[must_use]
     pub const fn target_screen(&self) -> MailScreenId {
@@ -927,6 +1158,7 @@ impl DeepLinkTarget {
             Self::ContactByPair(_, _) => MailScreenId::Contacts,
             Self::ExplorerForAgent(_) => MailScreenId::Explorer,
             Self::SearchFocused(_) => MailScreenId::Search,
+            Self::InProject(_, target) => target.target_screen(),
         }
     }
 
@@ -945,6 +1177,7 @@ impl DeepLinkTarget {
             Self::ProjectBySlug(project) => format!("Project {project}"),
             Self::ContactByPair(from, to) => format!("Contact {from} -> {to}"),
             Self::SearchFocused(query) => format!("Search {query}"),
+            Self::InProject(project, target) => format!("{} in {project}", target.label()),
         }
     }
 }
@@ -991,6 +1224,145 @@ impl MailScreen for PlaceholderScreen {
     }
 }
 
+/// A small mailbox and a terminal whose poller has found it.
+#[cfg(test)]
+pub(crate) struct WatchedMailbox {
+    dir: tempfile::TempDir,
+    config: mcp_agent_mail_core::Config,
+    pub(crate) state: std::sync::Arc<TuiSharedState>,
+}
+
+#[cfg(test)]
+impl WatchedMailbox {
+    /// Three agents in two projects, a thread of two messages with one still
+    /// unread, an overdue acknowledgement, an attachment and a lease.
+    pub(crate) fn new() -> Self {
+        let dir = tempfile::tempdir().expect("mailbox folder");
+        let storage_root = dir.path().join("archive");
+        std::fs::create_dir_all(&storage_root).expect("archive folder");
+        let path = dir.path().join("mail.sqlite3");
+        let config = mcp_agent_mail_core::Config {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(&path),
+            storage_root,
+            ..mcp_agent_mail_core::Config::default()
+        };
+        let mailbox = Self {
+            state: TuiSharedState::new(&config),
+            config,
+            dir,
+        };
+        let conn = mailbox.connect();
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql())
+            .expect("mailbox schema");
+        conn.execute_raw(
+            "INSERT INTO projects (id, slug, human_key, created_at) VALUES \
+             (1, 'harbour', '/harbour', 1), (2, 'station', '/station', 2); \
+             INSERT INTO agents (id, project_id, name, program, model, inception_ts, last_active_ts) \
+             VALUES (1, 1, 'GoldFox', 'p', 'model-a', 1, 10), \
+             (2, 1, 'BlueLake', 'p', 'model-b', 1, 20), \
+             (3, 2, 'RedStone', 'p', 'model-c', 1, 30); \
+             INSERT INTO messages (id, project_id, sender_id, thread_id, subject, body_md, \
+             importance, ack_required, created_ts, attachments) VALUES \
+             (1, 1, 1, 'plan', 'first plan', 'body one', 'normal', 0, 1700000000000000, '[]'), \
+             (2, 1, 2, 'plan', 'second plan', 'body two', 'normal', 0, 1700000060000000, \
+              '[{\"type\":\"file\",\"media_type\":\"image/webp\",\"bytes\":7,\"path\":\"a.webp\"}]'), \
+             (3, 2, 3, 'alarm', 'please confirm', 'body three', 'urgent', 1, 1700000120000000, '[]'); \
+             INSERT INTO message_recipients (message_id, agent_id, kind, read_ts, ack_ts) VALUES \
+             (1, 2, 'to', 5, NULL), (2, 1, 'to', NULL, NULL), (2, 2, 'cc', 5, NULL), \
+             (3, 3, 'to', NULL, NULL); \
+             INSERT INTO file_reservations \
+             (id, project_id, agent_id, path_pattern, created_ts, expires_ts) \
+             VALUES (1, 1, 2, 'src/*.rs', 1, 9000000000000000);",
+        )
+        .expect("mailbox rows");
+        mcp_agent_mail_db::close_db_conn(conn, "watched mailbox test");
+        mailbox.publish();
+        mailbox
+    }
+
+    pub(crate) fn database_path(&self) -> String {
+        self.dir
+            .path()
+            .join("mail.sqlite3")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    pub(crate) fn connect(&self) -> mcp_agent_mail_db::DbConn {
+        mcp_agent_mail_db::DbConn::open_file(self.database_path()).expect("open the mailbox")
+    }
+
+    /// Hand the screens the mailbox as if the poller had just opened it anew.
+    pub(crate) fn publish(&self) {
+        let path = self.database_path();
+        let found = crate::ObservedMailbox::new(
+            &self.config.database_url,
+            &self.config.storage_root,
+            &path,
+            &path,
+            None,
+        );
+        self.state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Observed(std::sync::Arc::new(
+                found,
+            ))));
+    }
+
+    /// Put a folder in the place of the database, so that opening it fails.
+    pub(crate) fn take_away(&self) {
+        std::fs::rename(self.database_path(), self.dir.path().join("away.sqlite3"))
+            .expect("take the database away");
+        std::fs::create_dir(self.database_path()).expect("a folder in its place");
+    }
+
+    pub(crate) fn bring_back(&self) {
+        std::fs::remove_dir(self.database_path()).expect("remove the empty folder");
+        std::fs::rename(self.dir.path().join("away.sqlite3"), self.database_path())
+            .expect("bring the database back");
+    }
+
+    /// Hand the screens a copy rebuilt from the archive in its place.
+    pub(crate) fn publish_copy(
+        &self,
+        copy: &std::path::Path,
+        folder: std::sync::Arc<crate::SnapshotDirGuard>,
+    ) {
+        let found = crate::ObservedMailbox::new(
+            &self.config.database_url,
+            &self.config.storage_root,
+            &copy.to_string_lossy(),
+            &self.database_path(),
+            Some(folder),
+        );
+        self.state
+            .publish_observed_mailbox(Some(crate::TerminalMailbox::Observed(std::sync::Arc::new(
+                found,
+            ))));
+    }
+
+    /// A terminal without a poller on the same mailbox: its screens read on
+    /// the spot what the others have to wait for.
+    pub(crate) fn unwatched(&self) -> std::sync::Arc<TuiSharedState> {
+        TuiSharedState::new(&self.config)
+    }
+
+    pub(crate) fn tick_until<S: MailScreen>(
+        &self,
+        screen: &mut S,
+        what: &str,
+        done: impl Fn(&S) -> bool,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut tick = 0;
+        while !done(screen) {
+            assert!(Instant::now() < deadline, "timed out waiting: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+            tick += 1;
+            screen.tick(tick, &self.state);
+        }
+    }
+}
+
 // ──────────────────────────────────────────────────────────────────────
 // Tests
 // ──────────────────────────────────────────────────────────────────────
@@ -1000,6 +1372,55 @@ mod tests {
     use super::*;
     use mcp_agent_mail_core::Config;
     use std::collections::HashSet;
+
+    fn answer_of<R, T>(read: &mut BackgroundRead<R, T>) -> (R, Result<T, String>)
+    where
+        R: Clone + Send + 'static,
+        T: Send + 'static,
+    {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(answer) = read.finish() {
+                return answer;
+            }
+            assert!(Instant::now() < deadline, "no answer from the read");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_background_read_runs_once_at_a_time_and_rests_as_long_as_it_took() {
+        let mut read = BackgroundRead::<u8, u8>::default();
+        assert!(read.finish().is_none());
+        assert!(!read.is_resting());
+        let (go, wait) = std::sync::mpsc::channel();
+        assert!(read.start("test-read", 1, move |asked| {
+            wait.recv().map_err(|error| error.to_string())?;
+            std::thread::sleep(Duration::from_millis(500));
+            Ok(asked + 10)
+        }));
+        assert!(!read.start("test-read", 2, |asked| Ok(*asked)));
+        assert!(read.is_running());
+        assert!(read.finish().is_none());
+        go.send(()).expect("let the read go on");
+        assert_eq!(answer_of(&mut read), (1, Ok(11)));
+        assert!(!read.is_running());
+        assert!(read.is_resting(), "half a second of reading, two of rest");
+        assert!(read.finish().is_none(), "an answer is handed out once");
+        // Only repeated reads wait; one that is asked for starts at once.
+        assert!(read.start("test-read", 3, |_| Err("no".to_string())));
+        assert_eq!(answer_of(&mut read), (3, Err("no".to_string())));
+    }
+
+    #[test]
+    fn a_background_read_that_dies_is_reported_as_failed() {
+        let mut read = BackgroundRead::<u8, u8>::default();
+        assert!(read.start("test-read", 1, |_| panic!("planted")));
+        let (asked, answer) = answer_of(&mut read);
+        assert_eq!(asked, 1);
+        assert!(answer.unwrap_err().contains("stopped unexpectedly"));
+        assert!(!read.is_running());
+    }
 
     #[test]
     fn search_debounce_uses_elapsed_time_instead_of_tick_count() {
@@ -1429,6 +1850,50 @@ mod tests {
         let mut pool = ftui::GraphemePool::new();
         let mut frame = ftui::Frame::new(80, 24, &mut pool);
         screen.view(&mut frame, ftui::layout::Rect::new(0, 0, 80, 24), &state);
+    }
+
+    #[test]
+    fn a_long_project_keeps_the_end_of_its_name() {
+        assert_eq!(name_with_project("Blue", "station", 20), "Blue [station]");
+        assert_eq!(
+            name_with_project("Blue", "data-station", 14),
+            "Blue [\u{2026}tation]"
+        );
+        assert_eq!(name_with_project("BlueLake", "station", 14), "BlueLake");
+        assert_eq!(name_with_project("BlueLake", "", 40), "BlueLake");
+    }
+
+    #[test]
+    fn a_link_carries_the_project_of_its_name() {
+        let link = DeepLinkTarget::scoped(DeepLinkTarget::AgentByName, "BlueLake@harbour");
+        assert_eq!(link.target_screen(), MailScreenId::Agents);
+        assert_eq!(link.label(), "Agent BlueLake in harbour");
+        assert_eq!(
+            link.scope(),
+            (
+                &DeepLinkTarget::AgentByName("BlueLake".to_string()),
+                Some("harbour")
+            )
+        );
+        let plain = DeepLinkTarget::scoped(DeepLinkTarget::ThreadById, "br-7");
+        assert_eq!(plain, DeepLinkTarget::ThreadById("br-7".to_string()));
+        assert_eq!(plain.clone().in_project(""), plain);
+        assert_eq!(scoped_name("BlueLake", "harbour"), "BlueLake@harbour");
+        assert_eq!(scoped_name("BlueLake", ""), "BlueLake");
+
+        // A tool call may name its project by folder.
+        let dir = tempfile::tempdir().expect("project folder");
+        let folder = dir.path().to_string_lossy().into_owned();
+        let slug = mcp_agent_mail_core::resolve_project_identity(&folder).slug;
+        assert_ne!(slug, folder);
+        assert_eq!(
+            plain.clone().in_project(&folder).by_slug(),
+            plain.in_project(&slug)
+        );
+        assert_eq!(
+            DeepLinkTarget::ProjectBySlug(folder).by_slug(),
+            DeepLinkTarget::ProjectBySlug(slug)
+        );
     }
 
     #[test]
