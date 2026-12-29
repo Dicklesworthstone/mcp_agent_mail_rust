@@ -3510,7 +3510,7 @@ pub(crate) fn open_read_only_sync_db_connection_with_busy_timeout(
 ) -> std::io::Result<mcp_agent_mail_db::GuardedReadOnlyConn> {
     let path = resolve_server_sync_sqlite_path(path);
     let conn = if path == ":memory:" {
-        DbConn::open_memory().map(mcp_agent_mail_db::GuardedReadOnlyConn::Franken)
+        DbConn::open_memory().map(mcp_agent_mail_db::GuardedReadOnlyConn::franken)
     } else {
         // Engine-dispatching: the readiness probe runs right after startup
         // recovery, when the primary may be a reconstructed or restored
@@ -18635,7 +18635,7 @@ fn readiness_check_quick(config: &mcp_agent_mail_core::Config) -> Result<(), Str
     };
 
     let conn = if is_memory {
-        mcp_agent_mail_db::GuardedReadOnlyConn::Franken(
+        mcp_agent_mail_db::GuardedReadOnlyConn::franken(
             DbConn::open_memory().map_err(|e| e.to_string())?,
         )
     } else {
@@ -18772,7 +18772,7 @@ fn readiness_check_request_path(config: &mcp_agent_mail_core::Config) -> Result<
     };
 
     let conn = if is_memory {
-        mcp_agent_mail_db::GuardedReadOnlyConn::Franken(
+        mcp_agent_mail_db::GuardedReadOnlyConn::franken(
             DbConn::open_memory().map_err(|e| e.to_string())?,
         )
     } else {

@@ -45,13 +45,13 @@ use crate::models::MessageRow;
 use crate::queries::InboxRow;
 #[cfg(test)]
 use crate::queries::UNKNOWN_SENDER_DISPLAY;
-use crate::recovery_state::ReceiptPublication;
+use crate::recovery_state::{OpenReceiptPublication, ReceiptPublication};
 #[cfg(test)]
 use crate::sync::InboxBodyPolicy;
 use crate::sync::InboxFetchOptions;
 use crate::sync::{
     ReceiptWriteError, SyncWriteTransaction, receipt_write_checkpoint, receipt_write_outcome,
-    retry_receipt_archive_contention,
+    with_open_publication,
 };
 use sqlmodel_core::Value;
 use std::collections::{HashMap, HashSet};
@@ -1609,7 +1609,7 @@ fn mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
     conn: &DbConn,
     agent_id: i64,
     message_ids: &[i64],
-    publication: Option<&ReceiptPublication<'_>>,
+    publication: Option<OpenReceiptPublication<'_>>,
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
 ) -> Result<Option<ProjectMailboxReadBatch>, ReceiptWriteError> {
     checkpoint()?;
@@ -1749,12 +1749,12 @@ fn mark_project_mailbox_read_batch_sync_with_checkpoint(
         let publication = (sqlite_path != ":memory:")
             .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, message_ids))
             .transpose()?;
-        retry_receipt_archive_contention(publication.as_ref(), checkpoint, || {
+        with_open_publication(publication.as_ref(), checkpoint, |publication| {
             mark_project_mailbox_read_batch_sync_conn_with_checkpoint(
                 &conn,
                 agent_id,
                 message_ids,
-                publication.as_ref(),
+                publication,
                 checkpoint,
             )
         })

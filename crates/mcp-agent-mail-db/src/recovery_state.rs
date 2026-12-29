@@ -4513,7 +4513,7 @@ pub(crate) fn receipt_publication_error(error: DbError) -> DbError {
 }
 
 /// Resolve the database generation before opening the receipt transaction.
-/// The archive lock is acquired only at commit, after SQLite writer admission.
+/// [`Self::open`] then prepares the archive, also before that transaction.
 pub(crate) struct ReceiptPublication<'a> {
     root: &'a Path,
     generation: String,
@@ -4545,7 +4545,7 @@ impl<'a> ReceiptPublication<'a> {
     }
 
     /// Wait for the turn that orders this process's publications. Hold it from
-    /// before the SQL transaction through [`Self::commit`]. `None` means the
+    /// before [`Self::open`] until the publication has ended. `None` means the
     /// wait ran out; the lock itself then decides, as it does between processes.
     pub(crate) fn wait_for_turn(
         &self,
@@ -4555,63 +4555,103 @@ impl<'a> ReceiptPublication<'a> {
         crate::turn_queue::recovery_state(self.root).wait(Place::Back, wait, checkpoint)
     }
 
-    /// Wait for a publisher that holds the lock without a turn to release it.
-    pub(crate) fn wait_for_lock(
+    /// Lock the archive and durably withdraw the seal that calls it complete.
+    ///
+    /// Do this before the SQL transaction begins. Both wait for the disk, and
+    /// inside the transaction every other writer waited along, about 30 ms for
+    /// each group of receipts (br-kp1in.13). The lock may be held while waiting
+    /// for the SQLite writer, because nobody waits for the lock while holding
+    /// that writer.
+    ///
+    /// Without a `turn` the line did not reach us in time. Then only look once.
+    pub(crate) fn open(
         &self,
-        remaining: Duration,
+        turn: Option<&Turn>,
+        deadline: Instant,
         checkpoint: &dyn Fn() -> Result<(), crate::sync::ReceiptWriteError>,
-    ) -> Result<(), crate::sync::ReceiptWriteError> {
-        if LockedState::acquire_while(self.root, true, remaining, checkpoint)?.is_none() {
+    ) -> Result<OpenReceiptPublication<'_>, crate::sync::ReceiptWriteError> {
+        let wait = turn.map_or(Duration::ZERO, |_| {
+            deadline.saturating_duration_since(Instant::now())
+        });
+        let Some(state) = LockedState::acquire_while(self.root, true, wait, checkpoint)? else {
             return Err(crate::sync::ReceiptWriteError::ArchiveBusy);
-        }
-        Ok(())
+        };
+        let revision = begin_read_revision(&state, &self.generation, Unseal::Now)?;
+        Ok(OpenReceiptPublication {
+            publication: self,
+            seal: WithdrawnSeal {
+                previous: revision.previous_completed.clone(),
+                state,
+            },
+            revision,
+        })
     }
+}
 
+/// An archive that is locked and no longer called complete, ready for the
+/// receipt transaction. Dropping it before COMMIT is attempted restores it.
+pub(crate) struct OpenReceiptPublication<'a> {
+    publication: &'a ReceiptPublication<'a>,
+    revision: PendingReadRevision,
+    seal: WithdrawnSeal,
+}
+
+/// Puts back the seal that a refused transaction did not need to withdraw.
+struct WithdrawnSeal {
+    /// `None` once COMMIT is attempted, or if an earlier interrupted
+    /// publication had left no complete revision to restore.
+    previous: Option<ReadRevision>,
+    state: LockedState,
+}
+
+impl Drop for WithdrawnSeal {
+    fn drop(&mut self) {
+        if let Some(previous) = self.previous.take()
+            && let Err(error) = write_revision(&self.state, &previous)
+        {
+            // The archive then only counts as incomplete, which the next
+            // publication repairs. The refusal itself is what the caller needs.
+            tracing::warn!(%error, "archive seal was not restored after a refused receipt");
+        }
+    }
+}
+
+impl OpenReceiptPublication<'_> {
     /// The caller owns the SQLite writer during both callbacks. The checkpoint
     /// only checks liveness, so a refusal there leaves the prior seal valid.
     pub(crate) fn commit<T>(
-        &self,
+        self,
         conn: &impl SyncQuery,
         checkpoint: impl FnOnce() -> Result<(), crate::sync::ReceiptWriteError>,
         commit: impl FnOnce() -> Result<T, crate::sync::ReceiptWriteError>,
     ) -> Result<T, crate::sync::ReceiptWriteError> {
-        if ensure_generation(conn)? != self.generation {
+        let Self {
+            publication,
+            revision,
+            mut seal,
+        } = self;
+        let (root, generation) = (publication.root, &publication.generation);
+        if &ensure_generation(conn)? != generation {
             return Err(state_error("receipt publication", "database generation changed").into());
         }
-        // Never wait for the archive lock inside the SQLite write transaction.
-        let Some(state) = LockedState::acquire(self.root, true, Duration::ZERO)? else {
-            return Err(crate::sync::ReceiptWriteError::ArchiveBusy);
-        };
-        let publication = begin_read_revision(&state, &self.generation, Unseal::Now)?;
-        if let Err(error) = checkpoint() {
-            // Restore authority while both locks are held. An earlier
-            // interrupted publication had no complete revision to restore.
-            if let Some(previous) = &publication.previous_completed {
-                write_revision(&state, previous)?;
-            }
-            return Err(error);
-        }
+        // The withdrawal counts only while the lock is still the archive's own.
+        seal.state.validate()?;
+        checkpoint()?;
         // An attempted COMMIT may have made the receipt durable even if the
         // reply was lost. Leave the invalidation for reconciliation on error.
+        seal.previous = None;
         let value = commit().map_err(crate::sync::ReceiptWriteError::for_publication)?;
-        finish_read_revision(
-            &state,
-            conn,
-            self.root,
-            &self.generation,
-            publication,
-            |revision| {
-                let change = write_all_receipts(
-                    &state,
-                    conn,
-                    self.root,
-                    &self.generation,
-                    revision,
-                    &self.receipts,
-                )?;
-                Ok((value, change))
-            },
-        )
+        finish_read_revision(&seal.state, conn, root, generation, revision, |revision| {
+            let change = write_all_receipts(
+                &seal.state,
+                conn,
+                root,
+                generation,
+                revision,
+                &publication.receipts,
+            )?;
+            Ok((value, change))
+        })
         .map_err(crate::sync::ReceiptWriteError::from)
     }
 }
@@ -6769,20 +6809,29 @@ mod tests {
             );
 
             let publication = ReceiptPublication::prepare(conn, root, 29, &receipts).unwrap();
+            let open = || publication.open(None, Instant::now(), &|| Ok(())).unwrap();
             let commit = || {
                 conn.execute_raw("COMMIT")
                     .map_err(|error| state_error("test receipt commit", error))?;
                 Ok(())
             };
-            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
-            publication.commit(conn, || Ok(()), commit).unwrap();
+            // Refused receipts leave the archive as complete as it was.
+            let opened = open();
+            assert!(read_revision_witness(root).unwrap().is_none());
+            drop(opened);
             assert_eq!(read_revision_witness(root).unwrap().unwrap(), before);
 
+            let opened = open();
+            conn.execute_raw("BEGIN IMMEDIATE").unwrap();
+            opened.commit(conn, || Ok(()), commit).unwrap();
+            assert_eq!(read_revision_witness(root).unwrap().unwrap(), before);
+
+            let opened = open();
             conn.execute_raw(
                 "BEGIN IMMEDIATE; UPDATE message_recipients SET ack_ts=444 WHERE message_id=41",
             )
             .unwrap();
-            publication.commit(conn, || Ok(()), commit).unwrap();
+            opened.commit(conn, || Ok(()), commit).unwrap();
             let after = read_revision_witness(root).unwrap().unwrap();
             assert_ne!(after, before);
             assert_eq!(assert_sealed_inventory(root).count, 2);
@@ -7593,13 +7642,14 @@ mod tests {
             let conn =
                 crate::DbConn::open_file(root.join("mailbox.sqlite3").to_str().unwrap()).unwrap();
             let publication = ReceiptPublication::prepare(&conn, &archive, 29, &[41, 52]).unwrap();
+            let opened = publication.open(None, Instant::now(), &|| Ok(())).unwrap();
             conn.execute_raw(
                 "BEGIN IMMEDIATE;
                  UPDATE message_recipients SET read_ts = 444 WHERE message_id = 41;
                  UPDATE project_mailbox_receipts SET read_ts = 555 WHERE message_id = 52;",
             )
             .unwrap();
-            let _: Result<(), _> = publication.commit(
+            let _: Result<(), _> = opened.commit(
                 &conn,
                 || Ok(()),
                 || {
@@ -7672,8 +7722,11 @@ mod tests {
             2
         );
         let cancelled_retry = ReceiptPublication::prepare(&conn, &archive, 29, &[41, 52]).unwrap();
+        let opened = cancelled_retry
+            .open(None, Instant::now(), &|| Ok(()))
+            .unwrap();
         conn.execute_raw("BEGIN IMMEDIATE").unwrap();
-        let result: Result<(), _> = cancelled_retry.commit(
+        let result: Result<(), _> = opened.commit(
             &conn,
             || {
                 Err(crate::sync::ReceiptWriteError::Cancelled(

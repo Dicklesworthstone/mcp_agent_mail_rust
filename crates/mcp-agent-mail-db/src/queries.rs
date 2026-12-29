@@ -154,10 +154,10 @@ fn archive_product_after_commit(
 /// write when an archive flush held the recovery-state lock at commit.
 ///
 /// `ProductPublication::before_commit` refuses at once instead of waiting for
-/// that lock while it holds the SQL writer, and the write rolls back. Receipts
-/// meet the same refusal in `retry_receipt_archive_contention`; as there, wait
-/// for the lock outside the transaction, bounded by `LOCK_TIMEOUT` overall,
-/// then run the write again.
+/// that lock while it holds the SQL writer, and the write rolls back. Wait for
+/// the lock outside the transaction, bounded by `LOCK_TIMEOUT` overall, then
+/// run the write again. Receipts avoid the refusal: `ReceiptPublication::open`
+/// takes the lock before their transaction begins.
 async fn run_product_write_with_retry<T, F, Fut>(
     cx: &Cx,
     pool: &DbPool,

@@ -8,7 +8,7 @@ use crate::error::DbError;
 #[cfg(test)]
 use crate::models::MessageRow;
 use crate::queries::{InboxRow, UNKNOWN_SENDER_DISPLAY};
-use crate::recovery_state::ReceiptPublication;
+use crate::recovery_state::{OpenReceiptPublication, ReceiptPublication};
 use crate::turn_queue::{
     Place, SQLITE_WRITER_WAIT, SharedLine, SharedLines, SharedTurn, TakenWork, Turn,
 };
@@ -473,53 +473,24 @@ pub(crate) fn receipt_write_outcome<T>(
     }
 }
 
-pub(crate) fn retry_receipt_archive_contention<T>(
+/// Run `write`, a receipt transaction, with the archive already open for its
+/// publication, see [`ReceiptPublication::open`].
+pub(crate) fn with_open_publication<T>(
     publication: Option<&ReceiptPublication<'_>>,
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
-    attempt: impl FnMut() -> Result<T, ReceiptWriteError>,
+    write: impl FnOnce(Option<OpenReceiptPublication<'_>>) -> Result<T, ReceiptWriteError>,
 ) -> Result<T, ReceiptWriteError> {
-    let deadline = std::time::Instant::now() + crate::recovery_state::LOCK_TIMEOUT;
-    // Keep other receipts of this process out from before the transaction until
-    // its publication is sealed. Without this, four in five contended receipts
-    // found the lock taken again at commit and threw their work away.
-    let turn = match publication {
-        Some(publication) => {
-            publication.wait_for_turn(crate::recovery_state::LOCK_TIMEOUT, checkpoint)?
-        }
-        None => None,
+    let Some(publication) = publication else {
+        return write(None);
     };
-    retry_receipt_while_archive_busy(publication, turn.as_ref(), deadline, checkpoint, attempt)
-}
-
-/// Run `attempt` until it no longer finds the archive lock held, or `deadline`
-/// passes. `turn` is the caller's place among this process's publishers.
-fn retry_receipt_while_archive_busy<T>(
-    publication: Option<&ReceiptPublication<'_>>,
-    turn: Option<&Turn>,
-    deadline: std::time::Instant,
-    checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
-    mut attempt: impl FnMut() -> Result<T, ReceiptWriteError>,
-) -> Result<T, ReceiptWriteError> {
-    if let (Some(publication), None) = (publication, turn) {
-        // The line did not reach us in time. A transaction started while the
-        // lock is held would occupy the SQLite writer only to be rolled back,
-        // and make every wait behind it run out as well.
-        publication.wait_for_lock(std::time::Duration::ZERO, checkpoint)?;
-    }
-    loop {
-        let result = attempt();
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let (Err(ReceiptWriteError::ArchiveBusy), Some(publication)) = (&result, publication)
-        else {
-            return result;
-        };
-        if remaining.is_zero() {
-            return result;
-        }
-        // The failed attempt has rolled back and released its SQLite writer.
-        // While waiting, stop as soon as the request loses liveness.
-        publication.wait_for_lock(remaining, checkpoint)?;
-    }
+    let deadline = std::time::Instant::now() + crate::recovery_state::LOCK_TIMEOUT;
+    // Keep other publishers of this process out until this one is done.
+    let turn = publication.wait_for_turn(crate::recovery_state::LOCK_TIMEOUT, checkpoint)?;
+    write(Some(publication.open(
+        turn.as_ref(),
+        deadline,
+        checkpoint,
+    )?))
 }
 
 /// A body-free, durable delivery event for one inbox recipient.
@@ -2169,7 +2140,7 @@ fn mark_messages_read_batch_sync_conn_with_checkpoint(
     conn: &DbConn,
     agent_id: i64,
     message_ids: &[i64],
-    publication: Option<&ReceiptPublication<'_>>,
+    publication: Option<OpenReceiptPublication<'_>>,
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
 ) -> Result<Option<MarkMessagesReadBatch>, ReceiptWriteError> {
     checkpoint()?;
@@ -2371,9 +2342,8 @@ fn record_inbox_reads(
             .map(|read| (read.agent_id, read.all_ids.as_slice()))
             .collect();
         let publication = ReceiptPublication::prepare_shared(conn, storage_root, receipts)?;
-        retry_receipt_while_archive_busy(Some(&publication), turn, deadline, checkpoint, || {
-            record_inbox_receipts_sync_conn(conn, reads, Some(&publication), checkpoint)
-        })
+        let opened = publication.open(turn, deadline, checkpoint)?;
+        record_inbox_receipts_sync_conn(conn, reads, Some(opened), checkpoint)
     };
 
     if !taken.is_empty() {
@@ -2453,7 +2423,7 @@ pub fn mark_inbox_read_batch_sync_if_live(
 fn record_inbox_receipts_sync_conn(
     conn: &DbConn,
     reads: &[&InboxReceipts],
-    publication: Option<&ReceiptPublication<'_>>,
+    publication: Option<OpenReceiptPublication<'_>>,
     checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
 ) -> Result<Vec<Option<MarkMessagesReadBatch>>, ReceiptWriteError> {
     checkpoint()?;
@@ -2593,12 +2563,12 @@ fn mark_messages_read_batch_sync_with_checkpoint(
         let publication = (sqlite_path != ":memory:")
             .then(|| ReceiptPublication::prepare(&conn, storage_root, agent_id, message_ids))
             .transpose()?;
-        retry_receipt_archive_contention(publication.as_ref(), checkpoint, || {
+        with_open_publication(publication.as_ref(), checkpoint, |publication| {
             mark_messages_read_batch_sync_conn_with_checkpoint(
                 &conn,
                 agent_id,
                 message_ids,
-                publication.as_ref(),
+                publication,
                 checkpoint,
             )
         })
@@ -2718,26 +2688,34 @@ impl<'a> SyncWriteTransaction<'a> {
     pub(crate) fn finish_receipts<T>(
         mut self,
         result: Result<T, ReceiptWriteError>,
-        publication: Option<&ReceiptPublication<'_>>,
+        publication: Option<OpenReceiptPublication<'_>>,
         checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
     ) -> Result<T, ReceiptWriteError> {
         let conn = self.conn;
-        let result = result.and_then(|value| {
-            let commit = || {
-                self.commit()?;
-                Ok(value)
-            };
-            if let Some(publication) = publication {
-                publication.commit(conn, checkpoint, commit)
-            } else {
-                checkpoint()?;
-                commit()
+        let mut refused = None;
+        let result = match result {
+            Ok(value) => {
+                let commit = || {
+                    self.commit()?;
+                    Ok(value)
+                };
+                if let Some(publication) = publication {
+                    publication.commit(conn, checkpoint, commit)
+                } else {
+                    checkpoint().and_then(|()| commit())
+                }
             }
-        });
+            Err(error) => {
+                refused = publication;
+                Err(error)
+            }
+        };
         let publication_failed = result
             .as_ref()
             .is_err_and(ReceiptWriteError::is_publication_failure);
         let result = self.finish_result(result);
+        // Restoring the seal waits for the disk, so let the next writer go first.
+        drop(refused);
         if publication_failed {
             // Rollback can add SQL diagnostics. Keep recovery failure visible
             // to the inbox caller that otherwise treats SQL errors as best effort.
@@ -7444,15 +7422,32 @@ mod tests {
             let ids = [first, second];
             let publication =
                 ReceiptPublication::prepare(conn, root.path(), recipient, &ids).unwrap();
+            let open = || {
+                publication
+                    .open(None, std::time::Instant::now(), &|| Ok(()))
+                    .unwrap()
+            };
             let cx = asupersync::Cx::for_testing();
+            // The request ends when its receipts are written but not committed.
+            let ended_after_writing = std::cell::Cell::new(false);
+            let request_live = || {
+                assert_eq!(witness(), None, "the seal is withdrawn before BEGIN");
+                let written = direct_read_receipts(conn, recipient, &ids)
+                    .unwrap()
+                    .values()
+                    .all(|(read, _)| read.is_some());
+                ended_after_writing.set(written);
+                !written
+            };
             let result = mark_messages_read_batch_sync_conn_with_checkpoint(
                 conn,
                 recipient,
                 &ids,
-                Some(&publication),
-                &|| receipt_write_checkpoint(&cx, &|| witness().is_some()),
+                Some(open()),
+                &|| receipt_write_checkpoint(&cx, &request_live),
             );
             assert!(matches!(result, Err(ReceiptWriteError::Cancelled(_))));
+            assert!(ended_after_writing.get());
             assert_no_fixture_reads(conn, recipient);
             assert_eq!(witness(), Some(before));
 
@@ -7460,7 +7455,7 @@ mod tests {
                 conn,
                 recipient,
                 &ids,
-                Some(&publication),
+                Some(open()),
                 &|| Ok(()),
             )
             .unwrap()
@@ -7482,7 +7477,7 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_receipt_retry_stops_waiting_for_held_archive_lock() {
+    fn cancelled_receipt_stops_waiting_for_held_archive_lock() {
         write_failure_fixture(|conn, _, recipient, first, second| {
             let root = tempfile::tempdir().unwrap();
             crate::recovery_state::ensure_checkpoint(conn, root.path()).unwrap();
@@ -7499,50 +7494,40 @@ mod tests {
             let publication =
                 ReceiptPublication::prepare(conn, root.path(), recipient, &ids).unwrap();
             let cx = asupersync::Cx::for_testing();
-            let was_staged = std::cell::Cell::new(false);
             let wait_checks = std::cell::Cell::new(0);
+            // Disconnect during the wait, while the archive lock is still held.
             let request_live = || {
-                let staged = direct_read_receipts(conn, recipient, &ids)
-                    .unwrap()
-                    .values()
-                    .all(|(read, _)| read.is_some());
-                was_staged.set(was_staged.get() || staged);
-                // Stay live through the first poll after rollback. Disconnect
-                // during the wait, while the archive lock is still held.
-                if !staged && was_staged.get() {
-                    wait_checks.set(wait_checks.get() + 1);
-                    wait_checks.get() < 2
-                } else {
-                    true
-                }
+                wait_checks.set(wait_checks.get() + 1);
+                wait_checks.get() < 3
             };
             let checkpoint = || receipt_write_checkpoint(&cx, &request_live);
-            let result = retry_receipt_archive_contention(Some(&publication), &checkpoint, || {
-                mark_messages_read_batch_sync_conn_with_checkpoint(
-                    conn,
-                    recipient,
-                    &ids,
-                    Some(&publication),
-                    &checkpoint,
-                )
+            let began = std::cell::Cell::new(false);
+            let result = with_open_publication(Some(&publication), &checkpoint, |_| {
+                began.set(true);
+                Ok(())
             });
-            assert!(was_staged.get(), "the request must reach the receipt write");
+            assert!(
+                !began.get(),
+                "no transaction may begin while the archive lock is held"
+            );
             assert!(
                 matches!(result, Err(ReceiptWriteError::Cancelled(_))),
                 "{result:?}"
             );
-            assert_eq!(wait_checks.get(), 2);
+            assert_eq!(wait_checks.get(), 3);
             assert_no_fixture_reads(conn, recipient);
             drop(lock);
             assert_eq!(witness(), Some(before));
 
-            let committed = mark_messages_read_batch_sync_conn_with_checkpoint(
-                conn,
-                recipient,
-                &ids,
-                Some(&publication),
-                &|| Ok(()),
-            )
+            let committed = with_open_publication(Some(&publication), &|| Ok(()), |publication| {
+                mark_messages_read_batch_sync_conn_with_checkpoint(
+                    conn,
+                    recipient,
+                    &ids,
+                    publication,
+                    &|| Ok(()),
+                )
+            })
             .unwrap()
             .unwrap();
             assert_eq!(committed.message_ids, ids);
@@ -7595,20 +7580,18 @@ mod tests {
             let publication =
                 ReceiptPublication::prepare(conn, root.path(), recipient, &ids).unwrap();
             let attempts = std::cell::Cell::new(0);
-            let publish = || {
+            let committed = with_open_publication(Some(&publication), &|| Ok(()), |publication| {
                 attempts.set(attempts.get() + 1);
                 mark_messages_read_batch_sync_conn_with_checkpoint(
                     conn,
                     recipient,
                     &ids,
-                    Some(&publication),
+                    publication,
                     &|| Ok(()),
                 )
-            };
-            let committed =
-                retry_receipt_archive_contention(Some(&publication), &|| Ok(()), publish)
-                    .unwrap()
-                    .unwrap();
+            })
+            .unwrap()
+            .unwrap();
             assert!(
                 publisher.join().unwrap(),
                 "the receipt must wait in line, not start its transaction"
@@ -8207,6 +8190,9 @@ mod tests {
                 ReceiptPublication::prepare(conn, root.path(), recipient, &ids).unwrap();
             let witness = || crate::recovery_state::read_revision_witness(root.path()).unwrap();
             let before = witness().expect("completed checkpoint");
+            let opened = publication
+                .open(None, std::time::Instant::now(), &|| Ok(()))
+                .unwrap();
             let transaction = SyncWriteTransaction::begin(conn).unwrap();
             conn.execute_raw(&format!(
                 "UPDATE message_recipients SET read_ts=999 WHERE agent_id={recipient}"
@@ -8217,7 +8203,7 @@ mod tests {
             conn.execute_raw("ROLLBACK").unwrap();
             let result: Result<(), ReceiptWriteError> = transaction.finish_receipts(
                 Err(ReceiptWriteError::ArchiveBusy),
-                Some(&publication),
+                Some(opened),
                 &|| Ok(()),
             );
             let Err(ReceiptWriteError::Database(error)) = result else {
@@ -8614,7 +8600,7 @@ mod tests {
         agent_id: i64,
         direct_ids: &[i64],
         shared_ids: &[i64],
-        publication: Option<&ReceiptPublication<'_>>,
+        publication: Option<OpenReceiptPublication<'_>>,
         checkpoint: &dyn Fn() -> Result<(), ReceiptWriteError>,
     ) -> Result<Option<MarkMessagesReadBatch>, ReceiptWriteError> {
         let receipts = InboxReceipts::new(agent_id, direct_ids, shared_ids);

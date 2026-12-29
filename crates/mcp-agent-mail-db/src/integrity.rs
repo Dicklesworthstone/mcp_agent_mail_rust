@@ -1198,8 +1198,11 @@ pub fn attempt_vacuum_recovery(conn: &DbConn, original_path: &str) -> DbResult<S
         cleanup_recovery_artifacts(&recovery_path);
         DbError::Sqlite(format!("failed to open recovery copy: {e}"))
     })?;
+    let verdict = quick_check(&recovery_conn);
+    // Closed before its files are handed on or removed.
+    crate::close_db_conn(recovery_conn, "recovery copy check");
 
-    match quick_check(&recovery_conn) {
+    match verdict {
         Ok(_) => Ok(recovery_path),
         Err(e) => {
             cleanup_recovery_artifacts(&recovery_path);

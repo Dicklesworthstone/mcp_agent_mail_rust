@@ -18807,14 +18807,26 @@ impl GuardedReadOnlyEngine {
 /// engine answered. Callers whose next step is engine-specific, such as a
 /// FrankenSQLite `VACUUM INTO` export of a live family, ask for the Franken
 /// connection explicitly through [`Self::as_franken`].
+///
+/// Dropping one closes its files before the drop returns, with either engine.
+/// A bare FrankenSQLite connection would close them later, on its own thread:
+/// the next step could then meet its namespace lock (and report a database
+/// that nobody uses as busy), or remove a private copy that is still open
+/// (br-tpcu5, br-ixu46).
 pub enum GuardedReadOnlyConn {
     /// Served by the bound FrankenSQLite read-only opener.
-    Franken(DbConn),
+    Franken(crate::DbConnGuard),
     /// Served by canonical SQLite's true read-only flags.
     Canonical(crate::CanonicalDbConn),
 }
 
 impl GuardedReadOnlyConn {
+    /// Take over a FrankenSQLite connection.
+    #[must_use]
+    pub const fn franken(conn: DbConn) -> Self {
+        Self::Franken(crate::guard_db_conn(conn, "guarded read-only connection"))
+    }
+
     /// The engine that served this connection.
     #[must_use]
     pub const fn engine(&self) -> GuardedReadOnlyEngine {
@@ -18827,7 +18839,7 @@ impl GuardedReadOnlyConn {
     /// The underlying FrankenSQLite connection, when the family was
     /// Franken-admitted.
     #[must_use]
-    pub const fn as_franken(&self) -> Option<&DbConn> {
+    pub fn as_franken(&self) -> Option<&DbConn> {
         match self {
             Self::Franken(conn) => Some(conn),
             Self::Canonical(_) => None,
@@ -18840,7 +18852,7 @@ impl GuardedReadOnlyConn {
     #[must_use]
     pub fn into_franken(self) -> Option<DbConn> {
         match self {
-            Self::Franken(conn) => Some(conn),
+            Self::Franken(conn) => Some(conn.into_inner()),
             Self::Canonical(_) => None,
         }
     }
@@ -19093,7 +19105,7 @@ fn open_guarded_read_only_for_shape(
     match shape {
         NamespaceSidecarShape::Complete => {
             open_guarded_read_only_franken_existing_file(sqlite_path, context)
-                .map(GuardedReadOnlyConn::Franken)
+                .map(GuardedReadOnlyConn::franken)
         }
         NamespaceSidecarShape::Absent => {
             open_guarded_read_only_canonical_sqlite_file(sqlite_path, context)
@@ -25505,6 +25517,34 @@ mod tests {
                 .is_err(),
             "the dispatched connection must be read-only"
         );
+    }
+
+    /// br-tpcu5, br-ixu46: the drop used to return while the connection's own
+    /// thread still held the files and the namespace lock.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropped_guarded_read_only_connection_holds_no_file_and_no_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().canonicalize().unwrap().join("live.sqlite3");
+        seed_settled_diagnostic_database(&db_path);
+        admit_diagnostic_database_with_franken(&db_path);
+
+        for round in 0..30 {
+            let conn = open_guarded_read_only_sqlite_file(&db_path, "drop fixture").unwrap();
+            assert_eq!(conn.engine(), GuardedReadOnlyEngine::Franken);
+            conn.query_sync("SELECT value FROM diagnostic_fixture", &[])
+                .unwrap();
+            drop(conn);
+            let still_open: Vec<_> = std::fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+                .filter(|target| target.starts_with(db_path.parent().unwrap()))
+                .collect();
+            assert!(still_open.is_empty(), "round {round}: {still_open:?}");
+            let namespace = std::fs::File::open(sqlite_sidecar_path(&db_path, "-fsqlite-ns-use"));
+            fs2::FileExt::try_lock_exclusive(&namespace.unwrap())
+                .unwrap_or_else(|error| panic!("round {round}: namespace still held: {error}"));
+        }
     }
 
     /// A half namespace pair is ambiguous authority: the dispatcher refuses it

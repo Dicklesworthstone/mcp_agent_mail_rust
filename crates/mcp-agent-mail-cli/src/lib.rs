@@ -16647,7 +16647,7 @@ fn open_live_sqlite_read_only(
                     "{context}: cannot configure in-memory read-only connection: {error}"
                 ))
             })?;
-        mcp_agent_mail_db::pool::GuardedReadOnlyConn::Franken(conn)
+        mcp_agent_mail_db::pool::GuardedReadOnlyConn::franken(conn)
     } else {
         let conn =
             mcp_agent_mail_db::pool::open_guarded_read_only_sqlite_file(Path::new(path), context)
@@ -17649,7 +17649,7 @@ impl CanonicalSnapshotSource {
             CanonicalSnapshotSourceKind::LiveSnapshot
             | CanonicalSnapshotSourceKind::ArchiveSnapshot => {
                 open_private_sqlite_read_only(&self.actual_path, context)
-                    .map(mcp_agent_mail_db::pool::GuardedReadOnlyConn::Franken)
+                    .map(mcp_agent_mail_db::pool::GuardedReadOnlyConn::franken)
             }
             CanonicalSnapshotSourceKind::StagedFamilyCopy => {
                 // The copy was settled by canonical SQLite; read it the same way
@@ -24238,7 +24238,7 @@ fn handle_migrate_cmd(
             .map(mcp_agent_mail_db::pool::GuardedReadOnlyConn::Canonical)
     } else {
         mcp_agent_mail_db::pool::open_guarded_read_only_franken_existing_file(&db_path, context)
-            .map(mcp_agent_mail_db::pool::GuardedReadOnlyConn::Franken)
+            .map(mcp_agent_mail_db::pool::GuardedReadOnlyConn::franken)
     }
     .map_err(|error| {
         CliError::Other(format!(

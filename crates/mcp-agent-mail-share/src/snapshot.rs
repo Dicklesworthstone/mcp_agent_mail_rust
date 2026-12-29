@@ -1690,7 +1690,7 @@ fn create_full_archive_snapshot(
         match source_profile {
             SnapshotSourceProfile::Runtime => {
                 open_guarded_read_only_franken_existing_file(&source, "full archive snapshot")
-                    .map(GuardedReadOnlyConn::Franken)
+                    .map(GuardedReadOnlyConn::franken)
             }
             SnapshotSourceProfile::CanonicalExport => {
                 open_guarded_read_only_canonical_sqlite_file(&source, "full archive snapshot")
