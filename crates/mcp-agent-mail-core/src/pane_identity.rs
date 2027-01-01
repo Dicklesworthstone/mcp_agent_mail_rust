@@ -540,6 +540,9 @@ pub enum PaneBindingStatus {
     /// The record was unverifiable (legacy bare-name or written outside
     /// tmux) and was returned under the conservative compatibility rule.
     LegacyUnverified,
+    /// A lookup that never writes ([`lookup_identity_with_binding`]) found a
+    /// record that resolution would adopt, and left it as it is (GH#445).
+    Dead,
 }
 
 impl PaneBindingStatus {
@@ -550,6 +553,7 @@ impl PaneBindingStatus {
             Self::VerifiedLive => "verified-live",
             Self::AdoptedDead => "adopted-dead",
             Self::LegacyUnverified => "legacy-unverified",
+            Self::Dead => "dead",
         }
     }
 }
@@ -876,7 +880,57 @@ pub fn resolve_identity_with_binding_on_server(
     pane_id: &str,
     server: TmuxServer<'_>,
 ) -> Option<(String, PathBuf, PaneBindingStatus)> {
-    let mut resolver = PaneBindingResolver::new(pane_id, server);
+    resolve_identity_on_server(project_key, pane_id, server, true)
+}
+
+/// [`resolve_identity_with_binding`] for a caller that only looks (GH#445).
+///
+/// Same lookup order and liveness rules, but nothing is written: where
+/// resolution would adopt the record and rewrite it with this pane's facts,
+/// the name is returned as [`PaneBindingStatus::Dead`] and the record keeps
+/// the facts it has. A monitor, or an agent asking who holds another pane,
+/// therefore leaves the evidence of a restart in place. Adopting stays with
+/// the agent that starts in the pane.
+#[must_use]
+pub fn lookup_identity_with_binding(
+    project_key: &str,
+    pane_id: &str,
+) -> Option<(String, PathBuf, PaneBindingStatus)> {
+    resolve_identity_on_server(project_key, pane_id, TmuxServer::AMBIENT, false)
+}
+
+/// Whether the ambient tmux server has the pane `pane_id` names.
+///
+/// `pane_id` is a composite `session:window:pane` key (or tmux's
+/// `session:window.pane`) or a bare `%N` id. `None` when tmux lists no pane at
+/// all: it is not running or cannot be reached, so the pane may still exist
+/// elsewhere (GH#445).
+#[must_use]
+pub fn tmux_pane_is_known(pane_id: &str) -> Option<bool> {
+    let live = list_live_tmux_panes();
+    if live.is_empty() {
+        return None;
+    }
+    let pane = pane_id.trim();
+    // tmux's own `session:window.pane` form names the same composite key.
+    let colon_form = pane.rsplit_once(':').and_then(|(session, rest)| {
+        rest.rsplit_once('.')
+            .map(|(window, index)| format!("{session}:{window}:{index}"))
+    });
+    Some(
+        std::iter::once(pane.to_string())
+            .chain(colon_form)
+            .any(|key| live.contains(&sanitize_pane_id(&key))),
+    )
+}
+
+fn resolve_identity_on_server(
+    project_key: &str,
+    pane_id: &str,
+    server: TmuxServer<'_>,
+    adopt: bool,
+) -> Option<(String, PathBuf, PaneBindingStatus)> {
+    let mut resolver = PaneBindingResolver::new(pane_id, server, adopt);
 
     // 1. Canonical path (composite or bare)
     let canonical = canonical_identity_path(project_key, pane_id);
@@ -1581,16 +1635,37 @@ struct PaneBindingResolver<'a> {
     server: TmuxServer<'a>,
     facts_queried: bool,
     facts: Option<TargetPaneFacts>,
+    /// Whether a record this pane may take over is rewritten with its facts
+    /// (resolution) or only reported as [`PaneBindingStatus::Dead`] (a lookup).
+    adopt: bool,
 }
 
 impl<'a> PaneBindingResolver<'a> {
-    fn new(pane_id: &str, server: TmuxServer<'a>) -> Self {
+    fn new(pane_id: &str, server: TmuxServer<'a>, adopt: bool) -> Self {
         Self {
             pane_arg: pane_id.to_string(),
             server,
             facts_queried: false,
             facts: None,
+            adopt,
         }
+    }
+
+    /// Take over the record at `path` for this pane, or, for a lookup, only
+    /// say that it could be taken over.
+    fn adopt_or_report(
+        &self,
+        path: PathBuf,
+        name: String,
+        facts: Option<&TargetPaneFacts>,
+    ) -> (String, PathBuf, PaneBindingStatus) {
+        if !self.adopt {
+            return (name, path, PaneBindingStatus::Dead);
+        }
+        if let Some(facts) = facts {
+            adopt_record_at(&path, &name, facts);
+        }
+        (name, path, PaneBindingStatus::AdoptedDead)
     }
 
     fn target_facts(&mut self) -> Option<&TargetPaneFacts> {
@@ -1621,10 +1696,8 @@ impl<'a> PaneBindingResolver<'a> {
                 None
             }
             PaneBindingLiveness::Dead => {
-                if let Some(facts) = self.target_facts().cloned() {
-                    adopt_record_at(&path, &record.name, &facts);
-                }
-                Some((record.name, path, PaneBindingStatus::AdoptedDead))
+                let facts = self.target_facts().cloned();
+                Some(self.adopt_or_report(path, record.name, facts.as_ref()))
             }
             PaneBindingLiveness::Unverifiable => {
                 // Legacy bare-name record, a record written outside tmux, or
@@ -1640,10 +1713,7 @@ impl<'a> PaneBindingResolver<'a> {
                     Some(facts) if is_agent_pane_command(&facts.current_command) => {
                         Some((record.name, path, PaneBindingStatus::LegacyUnverified))
                     }
-                    Some(facts) => {
-                        adopt_record_at(&path, &record.name, &facts);
-                        Some((record.name, path, PaneBindingStatus::AdoptedDead))
-                    }
+                    Some(facts) => Some(self.adopt_or_report(path, record.name, Some(&facts))),
                     None => Some((record.name, path, PaneBindingStatus::LegacyUnverified)),
                 }
             }
@@ -4325,6 +4395,130 @@ esac
                 assert_eq!(record.socket_path.as_deref(), Some(sock_text.as_str()));
             },
         );
+        drop(config);
+    }
+
+    /// GH#445: a lookup names the holder of a dead binding and leaves its
+    /// record as it is. Resolution of the same pane, the contrast, still
+    /// adopts it, so the lookup is what differs and not the fixture.
+    #[cfg(unix)]
+    #[test]
+    fn lookup_reports_a_dead_binding_without_rewriting_its_record() {
+        let config = IsolatedConfigBaseDir::new();
+        let project = config.project_key("lookup-dead-project");
+        let sock = config.tempdir.path().join("tmux-sock");
+        std::fs::write(&sock, b"").expect("create socket placeholder");
+        let sock_text = sock.to_string_lossy().into_owned();
+
+        let path = canonical_identity_path(&project, "alpha:0:1");
+        write_record_fixture(
+            &path,
+            &verifiable_record("AmberRabbit", "%5", 111, &sock_text),
+        );
+        let before = std::fs::read(&path).expect("read record");
+
+        let stub_dir = tempfile::tempdir().expect("stub dir");
+        let script = liveness_stub_script(
+            &stub_print("alpha\t222\tclaude"),
+            &stub_print(&format!("alpha\t%5\t222\tclaude\t{sock_text}")),
+        );
+        let tmux_bin = write_tmux_stub(stub_dir.path(), &script);
+
+        crate::config::with_process_env_overrides_for_test(
+            &[("AM_TEST_TMUX_BIN", tmux_bin.as_str()), ("TMUX_PANE", "")],
+            || {
+                for _ in 0..2 {
+                    let (name, resolved_path, status) =
+                        lookup_identity_with_binding(&project, "alpha:0:1")
+                            .expect("a dead binding still names its holder");
+                    assert_eq!(name, "AmberRabbit");
+                    assert_eq!(resolved_path, path);
+                    assert_eq!(status, PaneBindingStatus::Dead);
+                    assert_eq!(status.as_str(), "dead");
+                    assert_eq!(
+                        std::fs::read(&path).expect("read record"),
+                        before,
+                        "a lookup must not touch the record"
+                    );
+                }
+
+                let (_, _, status) = resolve_identity_with_binding(&project, "alpha:0:1")
+                    .expect("resolution adopts the dead binding");
+                assert_eq!(status, PaneBindingStatus::AdoptedDead);
+                let record = read_identity_record(&path).expect("read adopted record");
+                assert_eq!(record.pane_pid, Some(222), "resolution rewrites the record");
+            },
+        );
+        drop(config);
+    }
+
+    /// GH#445: a lookup does not upgrade a legacy bare-name file whose pane
+    /// idles in a shell, which resolution does (the contrast).
+    #[cfg(unix)]
+    #[test]
+    fn lookup_leaves_an_adoptable_legacy_file_as_it_is() {
+        let config = IsolatedConfigBaseDir::new();
+        let project = config.project_key("lookup-legacy-project");
+        let sock = config.tempdir.path().join("tmux-sock");
+        std::fs::write(&sock, b"").expect("create socket placeholder");
+        let sock_text = sock.to_string_lossy().into_owned();
+
+        let path = canonical_identity_path(&project, "alpha:0:2");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("create parent");
+        std::fs::write(&path, "AmberRabbit\n").expect("write legacy bare-name file");
+
+        let stub_dir = tempfile::tempdir().expect("stub dir");
+        let script = liveness_stub_script(
+            "exit 1",
+            &stub_print(&format!("alpha\t%2\t42\tzsh\t{sock_text}")),
+        );
+        let tmux_bin = write_tmux_stub(stub_dir.path(), &script);
+
+        crate::config::with_process_env_overrides_for_test(
+            &[("AM_TEST_TMUX_BIN", tmux_bin.as_str()), ("TMUX_PANE", "")],
+            || {
+                let (name, _, status) = lookup_identity_with_binding(&project, "alpha:0:2")
+                    .expect("the legacy file still names its holder");
+                assert_eq!(name, "AmberRabbit");
+                assert_eq!(status, PaneBindingStatus::Dead);
+                assert_eq!(
+                    std::fs::read_to_string(&path).expect("read legacy file"),
+                    "AmberRabbit\n",
+                    "a lookup must not upgrade the file"
+                );
+
+                let (_, _, status) = resolve_identity_with_binding(&project, "alpha:0:2")
+                    .expect("resolution adopts the legacy file");
+                assert_eq!(status, PaneBindingStatus::AdoptedDead);
+                let record = read_identity_record(&path).expect("read upgraded record");
+                assert_eq!(record.pane_pid, Some(42), "resolution upgrades the file");
+            },
+        );
+        drop(config);
+    }
+
+    /// GH#445: which panes the tmux server has, in each spelling a caller
+    /// may pass, and no answer when tmux lists none.
+    #[test]
+    fn tmux_pane_is_known_checks_the_live_pane_list() {
+        let config = IsolatedConfigBaseDir::new();
+        {
+            let _tmux = LiveTmuxPanesGuard::new(
+                ["shop-0-0", "0", "shop-0-1", "1"]
+                    .map(str::to_string)
+                    .to_vec(),
+            );
+            for pane in ["shop:0:1", "shop:0.1", "%1", " shop:0:0 "] {
+                assert_eq!(tmux_pane_is_known(pane), Some(true), "{pane}");
+            }
+            for pane in ["shop:0:7", "shop:0.7", "%7", "other:0:1"] {
+                assert_eq!(tmux_pane_is_known(pane), Some(false), "{pane}");
+            }
+        }
+        {
+            let _tmux = LiveTmuxPanesGuard::new(Vec::new());
+            assert_eq!(tmux_pane_is_known("shop:0:1"), None);
+        }
         drop(config);
     }
 

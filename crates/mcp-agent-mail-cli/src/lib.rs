@@ -3356,8 +3356,9 @@ pub enum AgentsCommand {
     },
     /// Resolve an already-registered pane identity (read-only; GH#240).
     ///
-    /// Performs no registration and no inbox read. Fails closed (exit 2) when
-    /// no identity file matches the pane.
+    /// Performs no registration and no inbox read, and writes nothing unless
+    /// `--adopt` is given (GH#445). Fails closed (exit 2) when no identity
+    /// file matches the pane, or when tmux runs and has no such pane.
     #[command(name = "resolve-pane")]
     ResolvePane {
         /// Project key (slug or human_key / absolute path).
@@ -3367,6 +3368,12 @@ pub enum AgentsCommand {
         /// `%N`). Resolved from the current tmux pane when omitted.
         #[arg(long)]
         pane: Option<String>,
+        /// Take over a binding whose agent has gone, as an agent starting in
+        /// the pane does (GH#252): its identity file is rewritten with the
+        /// pane's facts and the binding reported as `adopted-dead`. Without
+        /// it such a binding is reported as `dead` and nothing is written.
+        #[arg(long, default_value_t = false)]
+        adopt: bool,
         /// Output format: table, json, or toon (default: table, piped or not).
         #[arg(long, value_parser)]
         format: Option<output::CliOutputFormat>,
@@ -44267,6 +44274,7 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
         AgentsCommand::ResolvePane {
             project_key,
             pane,
+            adopt,
             format,
             json,
         } => {
@@ -44281,6 +44289,13 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
                      or run inside a tmux session"
                         .into(),
                 ));
+            }
+            // GH#445: without this, a pane tmux does not have was answered
+            // with the identity of the caller's own pane (`$TMUX_PANE`).
+            if mcp_agent_mail_core::tmux_pane_is_known(&effective_pane) == Some(false) {
+                return Err(CliError::InvalidArgument(format!(
+                    "the tmux server this command reaches has no pane '{effective_pane}'"
+                )));
             }
 
             // Identity files hash the project's human_key (absolute path).
@@ -44299,7 +44314,11 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
             }
 
             let resolved = candidate_keys.iter().find_map(|key| {
-                mcp_agent_mail_core::resolve_identity_with_binding(key, &effective_pane)
+                if adopt {
+                    mcp_agent_mail_core::resolve_identity_with_binding(key, &effective_pane)
+                } else {
+                    mcp_agent_mail_core::lookup_identity_with_binding(key, &effective_pane)
+                }
             });
 
             let Some((agent_name, resolved_path, binding)) = resolved else {
@@ -44312,7 +44331,8 @@ async fn handle_agents_async(action: AgentsCommand) -> CliResult<()> {
 
             // GH#240 contract: report the source category, never the identity
             // file path or contents. GH#252 adds the binding status
-            // (verified-live / adopted-dead / legacy-unverified) alongside it.
+            // (verified-live / adopted-dead / legacy-unverified, or dead from
+            // a lookup without `--adopt`, GH#445) alongside it.
             let source = mcp_agent_mail_core::identity_source_category(&resolved_path);
             let binding = binding.as_str();
             let data = serde_json::json!({
@@ -81586,12 +81606,14 @@ startup_timeout_sec = 42
                     AgentsCommand::ResolvePane {
                         project_key,
                         pane,
+                        adopt,
                         json,
                         ..
                     } => {
                         assert_eq!(project_key, "/home/me/projects/foo");
                         assert_eq!(pane.as_deref(), Some("main:0:2"));
                         assert!(json);
+                        assert!(!adopt, "a lookup writes nothing unless asked (GH#445)");
                     }
                     other => panic!("unexpected agents action: {other:?}"),
                 }
@@ -81606,6 +81628,16 @@ startup_timeout_sec = 42
             Commands::Agents {
                 action: AgentsCommand::ResolvePane { pane, .. },
             } => assert_eq!(pane, None),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // GH#445: adopting a dead binding is asked for explicitly.
+        let cli = Cli::try_parse_from(["am", "agents", "resolve-pane", "-p", "x", "--adopt"])
+            .expect("resolve-pane --adopt must parse");
+        match cli.command.expect("expected command") {
+            Commands::Agents {
+                action: AgentsCommand::ResolvePane { adopt, .. },
+            } => assert!(adopt),
             other => panic!("unexpected command: {other:?}"),
         }
     }
