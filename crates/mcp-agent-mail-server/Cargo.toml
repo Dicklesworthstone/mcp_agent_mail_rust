@@ -71,7 +71,7 @@ mcp-agent-mail-tools = { path = "../mcp-agent-mail-tools", default-features = fa
 [target.'cfg(unix)'.dependencies]
 ftui-runtime = { workspace = true, features = ["native-backend"] }
 ftui-tty.workspace = true
-nix = { workspace = true, features = ["fs"] }
+nix = { workspace = true, features = ["fs", "poll"] }
 signal-hook.workspace = true
 
 [target.'cfg(not(unix))'.dependencies]

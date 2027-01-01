@@ -38,6 +38,7 @@ mod setup_fresh_remote_clients;
 mod share_archive_harness;
 mod share_verify_decrypt;
 mod sibling_discovery_cli;
+mod stdio_second_server;
 mod tui_accessibility_harness;
 mod tui_transport_harness;
 

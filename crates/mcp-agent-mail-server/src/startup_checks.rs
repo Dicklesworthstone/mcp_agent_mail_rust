@@ -1541,6 +1541,161 @@ fn pid_is_agent_mail(pid: u32) -> bool {
             .is_some_and(|basename| executable_name_has_agent_mail_signature(&basename))
 }
 
+/// What a process holding the mailbox is to a stdio client (br-e7qjn).
+///
+/// A stdio server listens on no port, so the free HTTP port that proves an
+/// HTTP holder stale says nothing about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StdioHolder {
+    /// Not an Agent Mail stdio server: an HTTP server, a CLI command, or a
+    /// process whose command line could not be read.
+    NotStdio,
+    /// A stdio server whose client has gone: it now belongs to init or a
+    /// service manager.
+    Orphaned,
+    /// A stdio server whose parent, the client that started it, still runs,
+    /// or whose parent could not be read.
+    Attached,
+}
+
+/// Classify a mailbox holder for the startup takeover check (br-e7qjn).
+#[must_use]
+pub fn stdio_holder(pid: u32) -> StdioHolder {
+    if !pid_command_line(pid).is_some_and(|command| command_line_is_stdio_server(&command)) {
+        return StdioHolder::NotStdio;
+    }
+    let parent = pid_parent(pid);
+    let parent_name = parent.filter(|&ppid| ppid > 1).and_then(pid_short_name);
+    if parent_means_orphaned(parent, parent_name.as_deref()) {
+        StdioHolder::Orphaned
+    } else {
+        StdioHolder::Attached
+    }
+}
+
+/// `am serve-stdio`, or `mcp-agent-mail` with no subcommand (its default
+/// transport is stdio).
+fn command_line_is_stdio_server(command: &str) -> bool {
+    let mut tokens = command.split_whitespace();
+    let Some(argv0) = tokens.next() else {
+        return false;
+    };
+    let basename = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0);
+    if !executable_name_has_agent_mail_signature(basename) {
+        return false;
+    }
+    let rest: Vec<&str> = tokens.collect();
+    if rest.contains(&"serve-stdio") {
+        return true;
+    }
+    let name = basename.to_ascii_lowercase();
+    matches!(
+        name.trim_end_matches(".exe"),
+        "mcp-agent-mail" | "mcp_agent_mail"
+    ) && rest.iter().all(|token| token.starts_with('-'))
+}
+
+/// A parent that cannot be read counts as a live client: refusing a start is
+/// recoverable, ending another client's server is not.
+fn parent_means_orphaned(parent: Option<u32>, parent_name: Option<&str>) -> bool {
+    match parent {
+        None => false,
+        Some(0 | 1) => true,
+        Some(_) => parent_name.is_some_and(|name| {
+            matches!(
+                name.rsplit('/').next().unwrap_or(name),
+                "systemd" | "init" | "launchd"
+            )
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn pid_parent(pid: u32) -> Option<u32> {
+    // The command name in field 2 may hold spaces and parentheses; the
+    // fields after its closing parenthesis are state, then the parent PID.
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_name = &stat[stat.rfind(')')? + 1..];
+    after_name.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_parent(pid: u32) -> Option<u32> {
+    ps_output_value(pid, "ppid=")?.trim().parse().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn pid_short_name(pid: u32) -> Option<String> {
+    let name = std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()?;
+    Some(name.trim_end().to_owned())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn pid_short_name(pid: u32) -> Option<String> {
+    pid_executable_basename(pid)
+}
+
+/// Whether the client that started this stdio server has gone (br-e7qjn).
+///
+/// A stdio server reads its standard input only once startup is done, so while
+/// it waits for the mailbox it would not otherwise notice that its client closed
+/// the input, leaving nothing for the server to read. Requests a client wrote
+/// before closing are left for the server: only a hang-up with no unread bytes
+/// counts. Anything uncertain (a terminal, a file, an error) counts as a client
+/// that is still there.
+#[cfg(unix)]
+#[must_use]
+pub fn stdio_client_gone() -> bool {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::fd::AsFd;
+    use std::os::unix::fs::FileTypeExt;
+
+    let stdin = std::io::stdin();
+    let fd = stdin.as_fd();
+    let mut fds = [PollFd::new(fd, PollFlags::POLLIN)];
+    if !matches!(poll(&mut fds, PollTimeout::ZERO), Ok(1)) {
+        return false;
+    }
+    let Some(events) = fds[0].revents() else {
+        return false;
+    };
+    if !events.contains(PollFlags::POLLHUP) {
+        return false;
+    }
+    let Ok(input) = fd.try_clone_to_owned().map(std::fs::File::from) else {
+        return false;
+    };
+    let Ok(metadata) = input.metadata() else {
+        return false;
+    };
+    if metadata.file_type().is_socket() {
+        // std's only stable peek is `TcpStream::peek`: recv(2) with
+        // MSG_PEEK, which consumes nothing from any stream socket, the Unix
+        // socket pairs that Node.js clients give their servers included.
+        let socket = std::net::TcpStream::from(std::os::fd::OwnedFd::from(input));
+        return matches!(socket.peek(&mut [0_u8; 1]), Ok(0));
+    }
+    metadata.file_type().is_fifo() && hung_up_pipe_is_drained(events, metadata.len())
+}
+
+/// Linux reports a hung-up pipe readable only while bytes remain in it and
+/// gives a pipe no size; macOS and the BSDs report it readable either way and
+/// give the unread byte count as its size.
+#[cfg(unix)]
+const fn hung_up_pipe_is_drained(events: nix::poll::PollFlags, size: u64) -> bool {
+    if cfg!(target_os = "linux") {
+        !events.contains(nix::poll::PollFlags::POLLIN)
+    } else {
+        size == 0
+    }
+}
+
+#[cfg(not(unix))]
+#[must_use]
+pub const fn stdio_client_gone() -> bool {
+    false
+}
+
 fn pid_executable_path_matches(pid: u32, expected_path: &str) -> bool {
     #[cfg(target_os = "linux")]
     let Some(actual_path) = pid_executable_path(pid) else {
@@ -5270,6 +5425,47 @@ mod tests {
         assert!(executable_name_has_agent_mail_signature(
             "mcp_agent_mail_cli.exe"
         ));
+    }
+
+    #[test]
+    fn stdio_server_command_lines_are_recognized() {
+        assert!(command_line_is_stdio_server(
+            "/usr/local/bin/am serve-stdio"
+        ));
+        assert!(command_line_is_stdio_server("am serve-stdio"));
+        assert!(command_line_is_stdio_server("/opt/bin/mcp-agent-mail"));
+        assert!(command_line_is_stdio_server("mcp-agent-mail --verbose"));
+        assert!(!command_line_is_stdio_server("am serve-http --port 8765"));
+        assert!(!command_line_is_stdio_server(
+            "/usr/local/bin/mcp-agent-mail serve --port 8765"
+        ));
+        assert!(!command_line_is_stdio_server("am doctor check"));
+        assert!(!command_line_is_stdio_server("am"));
+        assert!(!command_line_is_stdio_server("python3 serve-stdio"));
+        assert!(!command_line_is_stdio_server(""));
+    }
+
+    #[test]
+    fn only_init_or_a_service_manager_parent_orphans_a_stdio_server() {
+        assert!(parent_means_orphaned(Some(1), None));
+        assert!(parent_means_orphaned(Some(0), None));
+        assert!(parent_means_orphaned(Some(812), Some("systemd")));
+        assert!(parent_means_orphaned(Some(812), Some("/sbin/launchd")));
+        assert!(!parent_means_orphaned(Some(812), Some("node")));
+        assert!(!parent_means_orphaned(Some(812), Some("claude")));
+        assert!(!parent_means_orphaned(Some(812), None));
+        assert!(!parent_means_orphaned(None, None));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pid_parent_reads_the_parent_of_a_running_process() {
+        assert_eq!(
+            pid_parent(std::process::id()),
+            Some(std::os::unix::process::parent_id())
+        );
+        // The test harness is no Agent Mail binary.
+        assert_eq!(stdio_holder(std::process::id()), StdioHolder::NotStdio);
     }
 
     #[test]

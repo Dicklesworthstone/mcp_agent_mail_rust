@@ -2225,6 +2225,34 @@ fn acquire_runtime_mailbox_activity_locks(
     )
 }
 
+/// Startup checks and mailbox admission of a stdio server: the part of its
+/// startup that runs before the server reads its standard input.
+fn admit_stdio_startup(
+    config: &mcp_agent_mail_core::Config,
+    mut cancelled: impl FnMut() -> bool,
+) -> std::io::Result<RuntimeMailboxActivityLocks> {
+    ensure_startup_not_cancelled(&mut cancelled)?;
+    // Initialize console theme from parsed config (includes persisted envfile values).
+    let _ = theme::init_console_theme_from_config(config.console_theme);
+    // Pre-intern well-known strings to avoid first-request contention.
+    mcp_agent_mail_core::pre_intern_policies();
+
+    // Check for resource collisions (e.g. another am process holding locks).
+    // IMPORTANT: probes must run BEFORE acquiring runtime locks because
+    // `probe_integrity` takes an exclusive flock on the activity lockfile.
+    // If we already hold a shared flock (from `acquire_runtime_mailbox_activity_locks`),
+    // the exclusive attempt will fail with EAGAIN, deadlocking startup.
+    let probe_report =
+        startup_checks::run_stdio_startup_probes_with_cancellation(config, &mut cancelled);
+    ensure_startup_not_cancelled(&mut cancelled)?;
+    ensure_stdio_startup_probes_pass(&probe_report)?;
+    ensure_boot_archive_preflight_pass(config)?;
+
+    // Acquire runtime ownership for the duration of the process, waiting if a
+    // direct CLI writer won the race after the integrity probe released its lock.
+    acquire_runtime_mailbox_activity_locks(config, cancelled)
+}
+
 fn ensure_startup_not_cancelled(cancelled: &mut impl FnMut() -> bool) -> std::io::Result<()> {
     if cancelled() {
         Err(std::io::Error::new(
@@ -2277,27 +2305,29 @@ async fn initialize_stdio_database(
 
 pub async fn run_stdio(cx: &Cx, config: &mcp_agent_mail_core::Config) -> std::io::Result<()> {
     config.validate_user_env_authority()?;
-    let mut cancelled = || cx.is_cancel_requested();
-    ensure_startup_not_cancelled(&mut cancelled)?;
-    // Initialize console theme from parsed config (includes persisted envfile values).
-    let _ = theme::init_console_theme_from_config(config.console_theme);
-    // Pre-intern well-known strings to avoid first-request contention.
-    mcp_agent_mail_core::pre_intern_policies();
-
-    // Check for resource collisions (e.g. another am process holding locks).
-    // IMPORTANT: probes must run BEFORE acquiring runtime locks because
-    // `probe_integrity` takes an exclusive flock on the activity lockfile.
-    // If we already hold a shared flock (from `acquire_runtime_mailbox_activity_locks`),
-    // the exclusive attempt will fail with EAGAIN, deadlocking startup.
-    let probe_report =
-        startup_checks::run_stdio_startup_probes_with_cancellation(config, &mut cancelled);
-    ensure_startup_not_cancelled(&mut cancelled)?;
-    ensure_stdio_startup_probes_pass(&probe_report)?;
-    ensure_boot_archive_preflight_pass(config)?;
-
-    // Acquire runtime ownership for the duration of the process, waiting if a
-    // direct CLI writer won the race after the integrity probe released its lock.
-    let _runtime_mailbox_locks = acquire_runtime_mailbox_activity_locks(config, cancelled)?;
+    // Standard input is read only once startup is done, so a client that
+    // closes it during startup, or while this server waits for the mailbox,
+    // would go unnoticed and the server would take the mailbox for nobody
+    // (br-e7qjn).
+    let client_left = std::cell::Cell::new(false);
+    let cancelled = || {
+        cx.is_cancel_requested() || {
+            let left = startup_checks::stdio_client_gone();
+            client_left.set(left);
+            left
+        }
+    };
+    let _runtime_mailbox_locks = match admit_stdio_startup(config, cancelled) {
+        Ok(locks) => locks,
+        Err(error) if client_left.get() && error.kind() == std::io::ErrorKind::Interrupted => {
+            tracing::info!(
+                target: "mcp_agent_mail_server::startup",
+                "stdio client closed standard input before startup finished; exiting"
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
 
     // Finish the first pooled initialization before integrity/backup workers
     // open this database directly. Those opens bypass the pool's init gate and

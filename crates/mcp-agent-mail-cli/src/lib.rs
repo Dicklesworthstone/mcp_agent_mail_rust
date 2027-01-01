@@ -5947,6 +5947,49 @@ fn resolve_auto_clear_db_blockers_sqlite_path(config: &Config) -> Option<PathBuf
     resolve_mailbox_activity_sqlite_path(&config.database_url).ok()
 }
 
+/// How long a new server waits for the stdio server of a running client to
+/// exit before it refuses to start (br-e7qjn). A client that reconnects starts
+/// its new server while the old one is still shutting down.
+const STDIO_PREDECESSOR_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A stdio server listens on no port, so the free port that marks an HTTP
+/// holder stale proves nothing about it (br-e7qjn). Give each holder that is
+/// the stdio server of a still-running client [`STDIO_PREDECESSOR_GRACE`] to
+/// exit, as the old server of a reconnecting client does, and refuse to start
+/// if one stays. A stdio server whose client is gone, and every other holder,
+/// is returned for the stale-holder path, as before.
+fn settle_stdio_holders(db_path: &Path, holders: Vec<u32>) -> CliResult<Vec<u32>> {
+    use mcp_agent_mail_server::startup_checks::{
+        StdioHolder, agent_mail_pids_holding_file, stdio_holder,
+    };
+    use std::time::{Duration, Instant};
+
+    let attached = |pids: &[u32]| -> Vec<u32> {
+        pids.iter()
+            .copied()
+            .filter(|&pid| stdio_holder(pid) == StdioHolder::Attached)
+            .collect()
+    };
+    let mut holders = holders;
+    let mut serving = attached(&holders);
+    let deadline = Instant::now() + STDIO_PREDECESSOR_GRACE;
+    while !serving.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(CliError::Other(format!(
+                "another client's Agent Mail stdio server is using this mailbox ({}): PID(s) {serving:?}. \
+                 A stdio server serves only the client that started it, and two cannot share one \
+                 mailbox. Stop that server, or let several clients share the mailbox through one \
+                 HTTP server: run `am serve-http` and point each client at its URL.",
+                db_path.display(),
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        holders = agent_mail_pids_holding_file(db_path);
+        serving = attached(&holders);
+    }
+    Ok(holders)
+}
+
 /// Clear stale Agent Mail processes holding the storage DB so a fresh server can
 /// boot.
 ///
@@ -5961,7 +6004,9 @@ fn resolve_auto_clear_db_blockers_sqlite_path(config: &Config) -> Option<PathBuf
 /// clear error (non-zero exit) instead of killing it. Only a provably
 /// non-responsive holder is eligible for the kill path. Pass `takeover = true` (via
 /// `am serve-http --takeover`) to opt back into the legacy seize-the-port
-/// behavior and kill the live holder anyway.
+/// behavior and kill the live holder anyway. A stdio server listens on no port:
+/// one whose client still runs is given [`STDIO_PREDECESSOR_GRACE`] to exit and
+/// otherwise refused the same way (br-e7qjn).
 fn auto_clear_db_blockers_with_takeover(config: &Config, takeover: bool) -> CliResult<()> {
     use mcp_agent_mail_server::startup_checks::{agent_mail_pids_holding_file, pids_holding_file};
     use std::time::{Duration, Instant};
@@ -5978,7 +6023,7 @@ fn auto_clear_db_blockers_with_takeover(config: &Config, takeover: bool) -> CliR
         return Ok(());
     }
 
-    let am_pids = agent_mail_pids_holding_file(&db_path);
+    let mut am_pids = agent_mail_pids_holding_file(&db_path);
     if am_pids.is_empty() {
         // No Agent Mail process holds the DB. Clean only stale activity locks
         // here; the immediately-following self-heal owns all automatic
@@ -5999,7 +6044,14 @@ fn auto_clear_db_blockers_with_takeover(config: &Config, takeover: bool) -> CliR
 
         match check_port_status_at_mcp_path(&config.http_host, config.http_port, &config.http_path)
         {
-            PortStatus::Free => {}
+            PortStatus::Free => {
+                // A free port says nothing about a stdio server (br-e7qjn).
+                am_pids = settle_stdio_holders(&db_path, am_pids)?;
+                if am_pids.is_empty() {
+                    cleanup_stale_db_activity_locks(&db_path)?;
+                    return Ok(());
+                }
+            }
             PortStatus::AgentMailServer => {
                 return Err(CliError::Other(format!(
                     "another Agent Mail server is already serving this storage root \
