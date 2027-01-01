@@ -25464,18 +25464,106 @@ fn memory_sink_bytes(sink: StreamingSink) -> Vec<u8> {
     }
 }
 
-/// Detect the current platform target triple (mirrors install.sh detect_platform).
+/// Detect the release target triple to install on this host (mirrors
+/// install.sh `detect_platform`).
 fn detect_platform_target() -> Option<String> {
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
     match (os, arch) {
-        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu".to_string()),
+        ("linux", "x86_64") => Some(
+            linux_x86_64_self_update_target(
+                std::env::var("AM_INSTALL_LINUX_LIBC").ok().as_deref(),
+                host_glibc_version(),
+            )
+            .to_string(),
+        ),
         ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu".to_string()),
         ("macos", "x86_64") => Some("x86_64-apple-darwin".to_string()),
         ("macos", "aarch64") => Some("aarch64-apple-darwin".to_string()),
         ("windows", "x86_64") => Some("x86_64-pc-windows-msvc".to_string()),
         _ => None,
     }
+}
+
+/// The newest GLIBC symbol version the Linux x86_64 glibc release build needs.
+/// Every release `am self-update` installs (v0.3.31 and later) is built against
+/// it.
+const SELF_UPDATE_GLIBC_FLOOR: (u32, u32) = (2, 28);
+
+/// The Linux x86_64 build `am self-update` installs, chosen as install.sh
+/// chooses it: `AM_INSTALL_LINUX_LIBC=gnu|musl` when set, otherwise the glibc
+/// build where the host's glibc is at least [`SELF_UPDATE_GLIBC_FLOOR`] (it
+/// serves more requests per second, br-xl1pw), and the static musl build where
+/// the host has no glibc, an older one, or does not report its version. The
+/// updater used to install the glibc build everywhere, which cannot start on
+/// Alpine or on a glibc older than 2.28.
+fn linux_x86_64_self_update_target(
+    choice: Option<&str>,
+    host_glibc: Option<(u32, u32)>,
+) -> &'static str {
+    const GNU: &str = "x86_64-unknown-linux-gnu";
+    const MUSL: &str = "x86_64-unknown-linux-musl";
+    match choice.map(str::trim) {
+        Some("gnu") => GNU,
+        Some("musl") => MUSL,
+        _ if host_glibc.is_some_and(|version| version >= SELF_UPDATE_GLIBC_FLOOR) => GNU,
+        _ => MUSL,
+    }
+}
+
+/// The host's glibc version, from `getconf GNU_LIBC_VERSION` or else the first
+/// line of `ldd --version` (neither loads a program). `None` on a host without
+/// glibc, such as Alpine, or when neither reports a version.
+fn host_glibc_version() -> Option<(u32, u32)> {
+    fn run(program: &str, arg: &str) -> Option<std::process::Output> {
+        std::process::Command::new(program)
+            .arg(arg)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+    }
+    if let Some(output) = run("getconf", "GNU_LIBC_VERSION")
+        && output.status.success()
+        && let Some(version) = parse_getconf_glibc_version(&String::from_utf8_lossy(&output.stdout))
+    {
+        return Some(version);
+    }
+    let output = run("ldd", "--version")?;
+    // glibc's ldd prints its version on stdout; musl's ldd prints to stderr.
+    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+    if text.trim().is_empty() {
+        text = String::from_utf8_lossy(&output.stderr).into_owned();
+    }
+    parse_ldd_glibc_version(text.lines().next().unwrap_or_default())
+}
+
+fn parse_major_minor(text: &str) -> Option<(u32, u32)> {
+    let mut parts = text.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor_digits: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor_digits.parse().ok()?))
+}
+
+/// `glibc 2.39` -> `(2, 39)`.
+fn parse_getconf_glibc_version(output: &str) -> Option<(u32, u32)> {
+    parse_major_minor(output.trim().strip_prefix("glibc")?.trim())
+}
+
+/// `ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39` or `ldd (GNU libc) 2.28` ->
+/// the version at the end of the line; `musl libc (x86_64)` -> `None`.
+fn parse_ldd_glibc_version(first_line: &str) -> Option<(u32, u32)> {
+    if !(first_line.contains("GLIBC") || first_line.contains("GNU libc")) {
+        return None;
+    }
+    let last = first_line.split_whitespace().next_back()?;
+    if !last.chars().next()?.is_ascii_digit() {
+        return None;
+    }
+    parse_major_minor(last)
 }
 
 /// Construct the download URL for a release asset.
@@ -111538,6 +111626,58 @@ fn detect_platform_target_returns_some() {
         t.contains("linux") || t.contains("darwin") || t.contains("windows"),
         "target should contain OS: {t}"
     );
+}
+
+#[test]
+fn self_update_linux_target_needs_a_glibc_the_build_runs_on() {
+    const GNU: &str = "x86_64-unknown-linux-gnu";
+    const MUSL: &str = "x86_64-unknown-linux-musl";
+    assert_eq!(linux_x86_64_self_update_target(None, Some((2, 39))), GNU);
+    assert_eq!(linux_x86_64_self_update_target(None, Some((2, 28))), GNU);
+    assert_eq!(linux_x86_64_self_update_target(None, Some((3, 0))), GNU);
+    // Alpine, an older glibc, and an unreadable version get the static build.
+    assert_eq!(linux_x86_64_self_update_target(None, None), MUSL);
+    assert_eq!(linux_x86_64_self_update_target(None, Some((2, 27))), MUSL);
+    assert_eq!(linux_x86_64_self_update_target(None, Some((2, 3))), MUSL);
+    // An explicit choice wins either way; anything else is the automatic choice.
+    assert_eq!(
+        linux_x86_64_self_update_target(Some("musl"), Some((2, 39))),
+        MUSL
+    );
+    assert_eq!(linux_x86_64_self_update_target(Some(" gnu "), None), GNU);
+    assert_eq!(linux_x86_64_self_update_target(Some("auto"), None), MUSL);
+    assert_eq!(
+        linux_x86_64_self_update_target(Some(""), Some((2, 39))),
+        GNU
+    );
+}
+
+#[test]
+fn self_update_linux_target_reads_the_host_glibc_version() {
+    assert_eq!(parse_getconf_glibc_version("glibc 2.39\n"), Some((2, 39)));
+    assert_eq!(parse_getconf_glibc_version("glibc 2.3"), Some((2, 3)));
+    assert_eq!(
+        parse_getconf_glibc_version("glibc 2.28.9000"),
+        Some((2, 28))
+    );
+    assert_eq!(parse_getconf_glibc_version("musl 1.2.4"), None);
+    assert_eq!(parse_getconf_glibc_version(""), None);
+    assert_eq!(
+        parse_ldd_glibc_version("ldd (Ubuntu GLIBC 2.39-0ubuntu8.3) 2.39"),
+        Some((2, 39))
+    );
+    assert_eq!(
+        parse_ldd_glibc_version("ldd (Debian GLIBC 2.36-9+deb12u4) 2.36"),
+        Some((2, 36))
+    );
+    assert_eq!(
+        parse_ldd_glibc_version("ldd (GNU libc) 2.17"),
+        Some((2, 17))
+    );
+    assert_eq!(parse_ldd_glibc_version("musl libc (x86_64)"), None);
+    assert_eq!(parse_ldd_glibc_version("Version 1.2.4"), None);
+    assert_eq!(parse_ldd_glibc_version("ldd (GNU libc)"), None);
+    assert_eq!(parse_ldd_glibc_version(""), None);
 }
 
 #[test]
