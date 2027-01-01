@@ -11566,6 +11566,14 @@ fn build_agents_with_health(
     let health_enabled =
         health_target.is_some() || threshold.is_some() || sort_field == Some("health");
 
+    // Only each name's original row is listed (`crate::canonical_agent_ids`).
+    let identities = conn
+        .query_sync(
+            "SELECT id, name FROM agents WHERE project_id = ?",
+            &[Value::BigInt(project_id)],
+        )
+        .map_err(|e| CliError::Other(format!("agents query: {e}")))?;
+    let canonical = crate::canonical_agent_ids(&identities);
     let rows = conn
         .query_sync(
             "SELECT a.id, a.name, a.program, a.model, a.last_active_ts,
@@ -11575,11 +11583,6 @@ fn build_agents_with_health(
                AND a.retired_at IS NULL
                AND NOT EXISTS (
                    SELECT 1 FROM agent_deregistrations d WHERE d.agent_id = a.id
-               )
-               AND a.id = (
-                   SELECT MIN(canonical.id) FROM agents canonical
-                   WHERE canonical.project_id = a.project_id
-                     AND canonical.name = a.name COLLATE NOCASE
                )
              ORDER BY a.last_active_ts DESC, a.id DESC",
             &[Value::BigInt(project_id)],
@@ -11596,6 +11599,7 @@ fn build_agents_with_health(
             last_active_ts: row.get_named("last_active_ts").unwrap_or(0),
             msg_count: row.get_named::<i64>("msg_count").unwrap_or(0).max(0) as usize,
         })
+        .filter(|row| canonical.contains(&row.agent_id))
         .collect();
     let health_inputs = if health_enabled {
         let identities = raw_agents
@@ -25778,6 +25782,75 @@ mod tests {
             !rows.iter().any(|row| row.name == "rubyprairie"),
             "the non-canonical duplicate must not appear in the roster"
         );
+    }
+
+    #[test]
+    fn build_agents_lists_each_names_original_row_like_the_query_it_replaces() {
+        // GH #443: `robot agents` kept a row only when a correlated
+        // `MIN(id) ... COLLATE NOCASE` subquery, run per row, named it.
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let db_path = temp_dir.path().join("robot_agents_original_rows.sqlite3");
+        let conn = open_robot_test_db_with_real_schema(&db_path);
+        let empty: [mcp_agent_mail_db::sqlmodel_core::Value; 0] = [];
+
+        conn.query_sync(
+            "INSERT INTO agents
+                (id, project_id, name, program, model, inception_ts, last_active_ts, retired_at)
+             VALUES
+                (1, 2, 'AMBERRIDGE', 'codex-cli', 'gpt-5', 0, 100, NULL),
+                (2, 1, 'RubyPrairie', 'claude-code', 'opus', 0, 1000, 50),
+                (3, 1, 'rubyprairie', 'codex-cli', 'gpt-5', 0, 2000, NULL),
+                (4, 1, 'JadePine', 'claude-code', 'opus', 0, 1500, NULL),
+                (5, 1, 'JADEPINE', 'codex-cli', 'gpt-5', 0, 2500, NULL),
+                (6, 1, 'CopperLake', 'claude-code', 'opus', 0, 1200, NULL),
+                (7, 1, 'copperlake', 'codex-cli', 'gpt-5', 0, 3000, NULL),
+                (8, 1, 'AmberRidge', 'claude-code', 'opus', 0, 1100, NULL),
+                (9, 1, 'SilverCove', 'claude-code', 'opus', 0, 700, NULL)",
+            &empty,
+        )
+        .expect("insert agents");
+        conn.query_sync(
+            "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (4, 60)",
+            &empty,
+        )
+        .expect("deregister JadePine");
+        conn.query_sync(
+            "INSERT INTO messages (id, project_id, sender_id, subject, body_md, created_ts)
+             VALUES (10, 1, 6, '', '', 0), (20, 1, 7, '', '', 0), (30, 1, 7, '', '', 0)",
+            &empty,
+        )
+        .expect("insert messages");
+
+        let rows = build_agents(&conn, 1, false, None).expect("build agents");
+        let names: Vec<&str> = rows.iter().map(|row| row.name.as_str()).collect();
+        // A retired or deregistered original hides its live variants, a live
+        // original hides a newer one, and another project's lower id hides
+        // nothing in this one.
+        assert_eq!(names, ["CopperLake", "AmberRidge", "SilverCove"]);
+        assert_eq!(rows[0].program, "claude-code");
+        assert_eq!(rows[0].msg_count, 1);
+
+        let correlated: Vec<String> = conn
+            .query_sync(
+                "SELECT a.name FROM agents a
+                 WHERE a.project_id = 1
+                   AND a.retired_at IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_deregistrations d WHERE d.agent_id = a.id
+                   )
+                   AND a.id = (
+                       SELECT MIN(canonical.id) FROM agents canonical
+                       WHERE canonical.project_id = a.project_id
+                         AND canonical.name = a.name COLLATE NOCASE
+                   )
+                 ORDER BY a.last_active_ts DESC, a.id DESC",
+                &empty,
+            )
+            .expect("correlated roster query")
+            .iter()
+            .map(|row| row.get_named::<String>("name").expect("agent name"))
+            .collect();
+        assert_eq!(names, correlated);
     }
 
     #[test]

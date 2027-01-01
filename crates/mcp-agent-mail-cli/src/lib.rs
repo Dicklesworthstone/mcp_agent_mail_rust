@@ -12972,34 +12972,7 @@ fn handle_list_projects_with_database_url(
             let mut map = std::collections::HashMap::new();
             for row in &projects {
                 let id: i64 = row.get_named("id").unwrap_or(0);
-                let agents = conn
-                    .query_sync(
-                        "SELECT a.name, a.program, a.model \
-                         FROM agents a \
-                         WHERE a.project_id = ? \
-                           AND a.retired_at IS NULL \
-                           AND NOT EXISTS ( \
-                               SELECT 1 FROM agent_deregistrations d WHERE d.agent_id = a.id \
-                           ) \
-                           AND a.id = ( \
-                               SELECT MIN(canonical.id) FROM agents canonical \
-                               WHERE canonical.project_id = a.project_id \
-                                 AND canonical.name = a.name COLLATE NOCASE \
-                           ) \
-                         ORDER BY a.last_active_ts DESC, a.id DESC",
-                        &[sqlmodel_core::Value::BigInt(id)],
-                    )
-                    .unwrap_or_default();
-                let agent_list: Vec<(String, String, String)> = agents
-                    .iter()
-                    .map(|a| {
-                        let name: String = a.get_named("name").unwrap_or_default();
-                        let program: String = a.get_named("program").unwrap_or_default();
-                        let model: String = a.get_named("model").unwrap_or_default();
-                        (name, program, model)
-                    })
-                    .collect();
-                map.insert(id, agent_list);
+                map.insert(id, list_project_roster(conn, id));
             }
             map
         } else {
@@ -13062,6 +13035,73 @@ fn handle_list_projects_with_database_url(
         }
     });
     Ok(())
+}
+
+/// The agents `list-projects --include-agents` shows for one project, most
+/// recently active first, as (name, program, model): each name's original
+/// row (see [`canonical_agent_ids`]) while it is neither retired nor
+/// deregistered. A read that fails lists no agents for the project.
+fn list_project_roster(
+    conn: &impl mcp_agent_mail_db::pool::SyncQuery,
+    project_id: i64,
+) -> Vec<(String, String, String)> {
+    let params = [sqlmodel_core::Value::BigInt(project_id)];
+    let Ok(identities) =
+        conn.query_sync("SELECT id, name FROM agents WHERE project_id = ?", &params)
+    else {
+        return Vec::new();
+    };
+    let canonical = canonical_agent_ids(&identities);
+    let agents = conn
+        .query_sync(
+            "SELECT a.id, a.name, a.program, a.model \
+             FROM agents a \
+             WHERE a.project_id = ? \
+               AND a.retired_at IS NULL \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM agent_deregistrations d WHERE d.agent_id = a.id \
+               ) \
+             ORDER BY a.last_active_ts DESC, a.id DESC",
+            &params,
+        )
+        .unwrap_or_default();
+    agents
+        .iter()
+        .filter(|a| {
+            a.get_named::<i64>("id")
+                .is_ok_and(|id| canonical.contains(&id))
+        })
+        .map(|a| {
+            let name: String = a.get_named("name").unwrap_or_default();
+            let program: String = a.get_named("program").unwrap_or_default();
+            let model: String = a.get_named("model").unwrap_or_default();
+            (name, program, model)
+        })
+        .collect()
+}
+
+/// The id of each agent name's original row among one project's `agents`
+/// rows (each with `id` and `name`): the lowest id of the names that are
+/// equal ignoring ASCII case, the comparison SQLite's `NOCASE` makes.
+/// `get_agent` resolves a name to that row, so rosters list only it, and
+/// nothing for the name while that row is retired or deregistered, even
+/// when a later case variant is live. One pass over the rows replaces a
+/// correlated `MIN(id) ... COLLATE NOCASE` subquery per listed agent, which
+/// no index served and which made a roster quadratic in the project's
+/// agents (GH #443).
+pub(crate) fn canonical_agent_ids(rows: &[sqlmodel_core::Row]) -> std::collections::HashSet<i64> {
+    let mut lowest = std::collections::HashMap::<String, i64>::new();
+    for row in rows {
+        let (Ok(id), Ok(name)) = (row.get_named::<i64>("id"), row.get_named::<String>("name"))
+        else {
+            continue;
+        };
+        lowest
+            .entry(name.to_ascii_lowercase())
+            .and_modify(|held| *held = id.min(*held))
+            .or_insert(id);
+    }
+    lowest.into_values().collect()
 }
 
 fn is_sqlite_corruption_error_message(message: &str) -> bool {
@@ -80494,6 +80534,96 @@ startup_timeout_sec = 42
     // ── br-2ei.5.7.2: integration exit codes ────────────────────────────
     //
     // Tests that exercise the actual command handlers and verify exit behavior.
+
+    #[test]
+    fn list_project_roster_matches_the_correlated_query_it_replaces() {
+        // GH #443: the roster was one correlated `MIN(id) ... COLLATE
+        // NOCASE` subquery per agent. Its replacement must list the same
+        // agents in the same order, also where case variants of a name meet
+        // a retired or deregistered original. The base schema, unlike a
+        // migrated one, admits case variants, as older mailboxes hold them.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let conn = mcp_agent_mail_db::DbConn::open_file(
+            dir.path().join("roster.sqlite3").display().to_string(),
+        )
+        .expect("open sqlite db");
+        conn.execute_raw("PRAGMA foreign_keys = OFF;")
+            .expect("disable foreign key enforcement like the production pool");
+        conn.execute_raw(&mcp_agent_mail_db::schema::init_schema_sql_base())
+            .expect("apply production base schema");
+        let empty: [sqlmodel_core::Value; 0] = [];
+        conn.query_sync(
+            "INSERT INTO agents
+                (id, project_id, name, program, model, inception_ts, last_active_ts, retired_at)
+             VALUES
+                (1, 2, 'AMBERRIDGE', 'codex-cli', 'gpt-5', 0, 100, NULL),
+                (2, 1, 'RubyPrairie', 'claude-code', 'opus', 0, 1000, 50),
+                (3, 1, 'rubyprairie', 'codex-cli', 'gpt-5', 0, 2000, NULL),
+                (4, 1, 'JadePine', 'claude-code', 'opus', 0, 1500, NULL),
+                (5, 1, 'JADEPINE', 'codex-cli', 'gpt-5', 0, 2500, NULL),
+                (6, 1, 'CopperLake', 'claude-code', 'opus', 0, 1200, NULL),
+                (7, 1, 'copperlake', 'codex-cli', 'gpt-5', 0, 3000, NULL),
+                (8, 1, 'AmberRidge', 'claude-code', 'opus', 0, 1100, NULL),
+                (9, 1, 'Ärger', 'claude-code', 'opus', 0, 900, NULL),
+                (10, 1, 'ärger', 'codex-cli', 'gpt-5', 0, 900, NULL),
+                (11, 1, 'SilverCove', 'claude-code', 'opus', 0, 700, NULL)",
+            &empty,
+        )
+        .expect("insert agents");
+        conn.query_sync(
+            "INSERT INTO agent_deregistrations (agent_id, deregistered_at) VALUES (4, 60)",
+            &empty,
+        )
+        .expect("deregister JadePine");
+
+        let correlated = |project_id: i64| -> Vec<String> {
+            conn.query_sync(
+                "SELECT a.name FROM agents a
+                 WHERE a.project_id = ?
+                   AND a.retired_at IS NULL
+                   AND NOT EXISTS (
+                       SELECT 1 FROM agent_deregistrations d WHERE d.agent_id = a.id
+                   )
+                   AND a.id = (
+                       SELECT MIN(canonical.id) FROM agents canonical
+                       WHERE canonical.project_id = a.project_id
+                         AND canonical.name = a.name COLLATE NOCASE
+                   )
+                 ORDER BY a.last_active_ts DESC, a.id DESC",
+                &[sqlmodel_core::Value::BigInt(project_id)],
+            )
+            .expect("correlated roster query")
+            .iter()
+            .map(|row| row.get_named::<String>("name").expect("agent name"))
+            .collect()
+        };
+        let roster = |project_id: i64| -> Vec<String> {
+            list_project_roster(&conn, project_id)
+                .into_iter()
+                .map(|(name, _, _)| name)
+                .collect()
+        };
+
+        // A retired or deregistered original hides its live variants; a live
+        // original hides newer ones; another project's lower id hides
+        // nothing here; NOCASE folds only ASCII, so the umlauts stay apart.
+        assert_eq!(
+            roster(1),
+            ["CopperLake", "AmberRidge", "ärger", "Ärger", "SilverCove"]
+        );
+        assert_eq!(roster(2), ["AMBERRIDGE"]);
+        assert!(roster(3).is_empty());
+        assert_eq!(roster(1), correlated(1));
+        assert_eq!(roster(2), correlated(2));
+        assert_eq!(
+            list_project_roster(&conn, 1)[0],
+            (
+                "CopperLake".to_string(),
+                "claude-code".to_string(),
+                "opus".to_string()
+            )
+        );
+    }
 
     #[test]
     fn integration_migrate_and_list_projects_json() {
