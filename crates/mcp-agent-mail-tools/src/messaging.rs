@@ -8467,6 +8467,39 @@ mod tests {
             ));
             assert!(!queries::agent_touch_due(&read_pool, recipient_id));
             assert_eq!(active_writer_count(), 0);
+
+            // br-j08cq: another read inside the interval writes nothing, and
+            // the ATC sweep's activity read still sees it.
+            let message_reached = mcp_agent_mail_db::now_micros();
+            std::thread::sleep(Duration::from_millis(5));
+            runtime.block_on(fetch(&ctx, true)).expect("read again");
+            assert_eq!(
+                read_persisted_state().0,
+                activity,
+                "a read inside the interval must not write"
+            );
+            let project_key =
+                mcp_agent_mail_db::DbConn::open_file(mailbox.database_path.to_str().unwrap())
+                    .expect("project inspection")
+                    .query_sync("SELECT human_key FROM projects", &[])
+                    .expect("stored project")[0]
+                    .get_named::<String>("human_key")
+                    .unwrap();
+            let write_pool = get_db_pool().expect("authoritative pool");
+            let seen = runtime
+                .block_on(queries::get_atc_agent_activity(
+                    &Cx::for_testing(),
+                    &write_pool,
+                    &project_key,
+                    "BlueLake",
+                    message_reached,
+                ))
+                .into_result()
+                .expect("activity read");
+            assert!(
+                seen.is_some_and(|seen| seen > message_reached),
+                "a read after the message must count as later activity: {seen:?}, message at {message_reached}"
+            );
         });
     }
 

@@ -816,26 +816,24 @@ fn e2e_message_learning_loop_covers_ack_and_ack_overdue_branches() {
                 "GreenCanyon inbox should include message two"
             );
 
-            // The sweep reads activity from the database, and an agent's calls
-            // update it at most once a minute. Registering again always does.
-            let active_again = tool_payload(
-                "register_agent.beta_again",
+            // One more call after message two arrived. Inside the minute an
+            // agent's calls write no activity, but the sweep still sees them
+            // (br-j08cq). Message one was read and acknowledged in that minute.
+            let inbox_again = tool_payload(
+                "fetch_inbox.again",
                 &call_tool(
                     port,
                     10,
-                    "register_agent",
+                    "fetch_inbox",
                     json!({
                         "project_key": project_key,
-                        "program": "codex-cli",
-                        "model": "gpt-5",
-                        "name": "GreenCanyon",
-                        "task_description": "ATC learning loop recipient"
+                        "agent_name": "GreenCanyon"
                     }),
                 ),
             );
-            assert_eq!(
-                active_again.get("name").and_then(Value::as_str),
-                Some("GreenCanyon")
+            assert!(
+                message_ids(&inbox_again).contains(&message_two_id),
+                "GreenCanyon inbox should still include message two"
             );
 
             age_message_sent_row(&runtime, &cx, &db_pool, message_two_id);

@@ -7980,6 +7980,11 @@ pub async fn list_atc_population_snapshot(
 /// The canonical lowest-ID agent owns lifecycle and activity even when legacy
 /// case-variant aliases exist. Missing or ambiguous authority supplies no
 /// evidence. These bounded reads bypass caches and share one fresh snapshot.
+///
+/// `last_active_ts` is written at most once a minute per agent, so the later
+/// of it and that agent's last call in this process is returned (br-j08cq,
+/// see [`note_agent_call`]). The call is looked up by the canonical agent's
+/// id, so a same-name agent of another project cannot supply it.
 pub async fn get_atc_agent_activity(
     cx: &Cx,
     pool: &DbPool,
@@ -8016,16 +8021,19 @@ pub async fn get_atc_agent_activity(
     );
     try_in_tx!(cx, &tracked, commit_read_tx(cx, &tracked).await);
     conn.retire_on_drop.store(false, Ordering::Release);
-    Outcome::Ok(activity)
+    Outcome::Ok(activity.map(|(agent_id, last_active_ts)| {
+        latest_agent_call(pool, agent_id).map_or(last_active_ts, |call| call.max(last_active_ts))
+    }))
 }
 
+/// The canonical agent's id and `last_active_ts`, when it may supply evidence.
 async fn get_atc_agent_activity_in_tx(
     cx: &Cx,
     tracked: &TrackedConnection<'_>,
     project_key: &str,
     agent_name: &str,
     experience_created_ts: i64,
-) -> Outcome<Option<i64>, DbError> {
+) -> Outcome<Option<(i64, i64)>, DbError> {
     let sql = if Path::new(project_key).is_absolute() {
         "SELECT id, created_at FROM projects WHERE human_key = ? ORDER BY id LIMIT 2"
     } else {
@@ -8056,7 +8064,7 @@ async fn get_atc_agent_activity_in_tx(
         traw_query(
             cx,
             tracked,
-            "SELECT a.inception_ts, a.last_active_ts, a.retired_at, \
+            "SELECT a.id AS agent_id, a.inception_ts, a.last_active_ts, a.retired_at, \
                     d.agent_id AS deregistered_id \
              FROM agents a LEFT JOIN agent_deregistrations d ON d.agent_id = a.id \
              WHERE a.project_id = ? AND a.name = ? COLLATE NOCASE \
@@ -8076,7 +8084,8 @@ async fn get_atc_agent_activity_in_tx(
     let Some(agent) = agents.first() else {
         return Outcome::Ok(None);
     };
-    let activity = (|| -> std::result::Result<Option<i64>, SqlError> {
+    let activity = (|| -> std::result::Result<Option<(i64, i64)>, SqlError> {
+        let agent_id = agent.get_named::<i64>("agent_id")?;
         let inception_ts = agent.get_named::<i64>("inception_ts")?;
         let last_active_ts = agent.get_named::<i64>("last_active_ts")?;
         let retired_at = agent.get_named::<Option<i64>>("retired_at")?;
@@ -8086,7 +8095,7 @@ async fn get_atc_agent_activity_in_tx(
             && last_active_ts > 0
             && retired_at.is_none()
             && deregistered_id.is_none())
-        .then_some(last_active_ts))
+        .then_some((agent_id, last_active_ts)))
     })();
     match activity {
         Ok(activity) => Outcome::Ok(activity),
@@ -8396,6 +8405,127 @@ pub fn agent_touch_due(pool: &DbPool, agent_id: i64) -> bool {
         .is_none_or(|&last| agent_touch_elapsed(last, now_micros()))
 }
 
+/// How long a call that `last_active_ts` does not show stays evidence that
+/// its agent was active (br-j08cq). The ATC resolution sweep runs every ten
+/// operator ticks, 20 minutes at the default 120 s tick.
+const AGENT_CALL_EVIDENCE_MICROS: i64 = 30 * 60 * 1_000_000;
+
+/// Remembered calls before stale ones are first dropped.
+const AGENT_CALL_EVIDENCE_PRUNE_AT: usize = 4096;
+
+/// The latest call per (database, agent) that came inside the touch interval
+/// and so is not in `last_active_ts` yet, keyed like the touch throttle.
+struct AgentCallEvidence {
+    calls: HashMap<(String, i64), AgentCall>,
+    /// Size at which stale calls are dropped next: twice what the last pass
+    /// kept, so a mailbox with many recently active agents is not scanned on
+    /// every new call.
+    prune_at: usize,
+}
+
+static AGENT_CALL_EVIDENCE: LazyLock<std::sync::Mutex<AgentCallEvidence>> = LazyLock::new(|| {
+    std::sync::Mutex::new(AgentCallEvidence {
+        calls: HashMap::new(),
+        prune_at: AGENT_CALL_EVIDENCE_PRUNE_AT,
+    })
+});
+
+struct AgentCall {
+    at: i64,
+    /// The canonical file recovery retires the pool's database by.
+    database: Option<std::path::PathBuf>,
+}
+
+fn agent_call_evidence() -> std::sync::MutexGuard<'static, AgentCallEvidence> {
+    AGENT_CALL_EVIDENCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Remember a call of an agent whose activity write was skipped because the
+/// last one is less than [`AGENT_TOUCH_MIN_INTERVAL_MICROS`] old (br-j08cq).
+///
+/// Writes nothing. Activity reads for the ATC resolution sweep
+/// ([`get_atc_agent_activity`]) take the later of this call and
+/// `last_active_ts`, so an agent that reads a message, acknowledges it and
+/// stops within the minute is still seen as active after the message.
+///
+/// A closed pool belongs to a generation that recovery retired, whose numeric
+/// agent ids may name other agents in its replacement, so its calls are not
+/// kept. That check runs under the lock [`forget_agent_calls_after_recovery`]
+/// takes after closing the retired pools: a call is either recorded before
+/// recovery forgets it, or finds its pool closed.
+pub fn note_agent_call(pool: &DbPool, agent_id: i64) {
+    note_agent_call_at(pool, agent_id, now_micros());
+}
+
+fn note_agent_call_at(pool: &DbPool, agent_id: i64, at: i64) {
+    if agent_id <= 0 {
+        return;
+    }
+    let key = (agent_touch_throttle_key(pool), agent_id);
+    let mut evidence = agent_call_evidence();
+    if pool.is_closed() {
+        return;
+    }
+    if !evidence.calls.contains_key(&key) && evidence.calls.len() >= evidence.prune_at {
+        // A wall clock that stepped backwards keeps a call rather than drop it.
+        evidence
+            .calls
+            .retain(|_, call| at < call.at || at - call.at < AGENT_CALL_EVIDENCE_MICROS);
+        evidence.prune_at = evidence
+            .calls
+            .len()
+            .saturating_mul(2)
+            .max(AGENT_CALL_EVIDENCE_PRUNE_AT);
+    }
+    evidence
+        .calls
+        .entry(key)
+        .and_modify(|call| call.at = call.at.max(at))
+        .or_insert_with(|| AgentCall {
+            at,
+            database: pool.sqlite_identity_path().map(Path::to_path_buf),
+        });
+    drop(evidence);
+}
+
+/// Forget a remembered call that a committed activity write now covers.
+fn forget_agent_call_covered_by(key: &(String, i64), written: i64) {
+    let mut evidence = agent_call_evidence();
+    if evidence
+        .calls
+        .get(key)
+        .is_some_and(|call| call.at <= written)
+    {
+        evidence.calls.remove(key);
+    }
+}
+
+/// The latest remembered call of an agent, unless `pool` was retired.
+fn latest_agent_call(pool: &DbPool, agent_id: i64) -> Option<i64> {
+    let key = (agent_touch_throttle_key(pool), agent_id);
+    let evidence = agent_call_evidence();
+    let call = if pool.is_closed() {
+        None
+    } else {
+        evidence.calls.get(&key).map(|call| call.at)
+    };
+    drop(evidence);
+    call
+}
+
+/// Forget the remembered calls of a database that recovery replaced
+/// (br-j08cq): its replacement may give the same agents other numeric ids.
+///
+/// Called once the retired pools are closed, so no call made through them
+/// can be remembered afterwards (see [`note_agent_call`]).
+pub(crate) fn forget_agent_calls_after_recovery(database: &Path) {
+    agent_call_evidence()
+        .calls
+        .retain(|_, call| call.database.as_deref() != Some(database));
+}
+
 /// Record agent activity (`last_active_ts`), throttled write-through (GH#334).
 ///
 /// Writes at most once per [`AGENT_TOUCH_MIN_INTERVAL_MICROS`] per agent and
@@ -8414,6 +8544,9 @@ pub fn agent_touch_due(pool: &DbPool, agent_id: i64) -> bool {
 /// for an inactive or missing identity. A failed write still counts against the
 /// interval, so it is retried by the first call after the interval rather than
 /// by every call against a contended database.
+///
+/// A call that does not write, or whose write fails, is remembered for
+/// activity reads instead (see [`note_agent_call`]).
 pub async fn touch_agent(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<bool, DbError> {
     let now = now_micros();
     let key = (agent_touch_throttle_key(pool), agent_id);
@@ -8423,12 +8556,14 @@ pub async fn touch_agent(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<bool,
             .get(&key)
             .is_some_and(|&last| !agent_touch_elapsed(last, now))
         {
+            drop(throttle);
+            note_agent_call_at(pool, agent_id, now);
             return Outcome::Ok(false);
         }
         if throttle.len() >= AGENT_TOUCH_THROTTLE_PRUNE_AT {
             throttle.retain(|_, last| !agent_touch_elapsed(*last, now));
         }
-        throttle.insert(key, now);
+        throttle.insert(key.clone(), now);
     }
 
     let outcome =
@@ -8475,10 +8610,18 @@ pub async fn touch_agent(cx: &Cx, pool: &DbPool, agent_id: i64) -> Outcome<bool,
             if let Some(agent) = cache.get_agent_by_id_scoped(scope, agent_id) {
                 cache.invalidate_agent_scoped(scope, agent.project_id, &agent.name, Some(agent_id));
             }
+            forget_agent_call_covered_by(&key, now);
             Outcome::Ok(true)
         }
-        Outcome::Err(e) => Outcome::Err(e),
-        Outcome::Cancelled(r) => Outcome::Cancelled(r),
+        // The call itself happened; only its record failed.
+        Outcome::Err(e) => {
+            note_agent_call_at(pool, agent_id, now);
+            Outcome::Err(e)
+        }
+        Outcome::Cancelled(r) => {
+            note_agent_call_at(pool, agent_id, now);
+            Outcome::Cancelled(r)
+        }
         Outcome::Panicked(p) => Outcome::Panicked(p),
     }
 }
@@ -56737,6 +56880,119 @@ mod tests {
                 });
             }
         }
+    }
+
+    /// br-j08cq: a call inside the touch interval writes nothing, yet the ATC
+    /// activity read sees it, for the agent of that project only, until a
+    /// write covers it or recovery replaces that database.
+    #[test]
+    fn atc_activity_sees_calls_inside_the_touch_interval() {
+        use asupersync::runtime::RuntimeBuilder;
+
+        let rt = RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let (cx, pool, _dir) = setup_test_pool("atc_activity_calls.db");
+
+        rt.block_on(async {
+            let mut agents = Vec::new();
+            for key in ["/tmp/atc-calls-a", "/tmp/atc-calls-b"] {
+                let project = ensure_project(&cx, &pool, key)
+                    .await
+                    .into_result()
+                    .expect("ensure project");
+                let agent = register_agent(
+                    &cx,
+                    &pool,
+                    project.id.expect("project id"),
+                    "BlueLake",
+                    "codex-cli",
+                    "gpt-5",
+                    None,
+                    None,
+                    None,
+                )
+                .await
+                .into_result()
+                .expect("register agent");
+                let agent_id = agent.id.expect("agent id");
+                assert!(
+                    touch_agent(&cx, &pool, agent_id)
+                        .await
+                        .into_result()
+                        .expect("first touch"),
+                    "the first touch must write"
+                );
+                let written = read_agent_last_active_for_test(&cx, &pool, agent_id).await;
+                agents.push((project.human_key, agent_id, written));
+            }
+            let (key_a, agent_a, written_a) = agents[0].clone();
+            let (key_b, agent_b, _) = agents[1].clone();
+            let activity = |key: String, at: i64| {
+                let cx = &cx;
+                let pool = &pool;
+                async move {
+                    get_atc_agent_activity(cx, pool, &key, "BlueLake", at)
+                        .await
+                        .into_result()
+                        .expect("activity read")
+                }
+            };
+
+            let message_reached = now_micros();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            // The same name in another project calls; this project's agent does not.
+            assert!(
+                !touch_agent(&cx, &pool, agent_b)
+                    .await
+                    .into_result()
+                    .expect("throttled touch")
+            );
+            assert!(
+                activity(key_b.clone(), message_reached)
+                    .await
+                    .is_some_and(|seen| seen > message_reached),
+                "the calling agent is active after the message"
+            );
+            assert_eq!(
+                activity(key_a.clone(), message_reached).await,
+                Some(written_a),
+                "another project's agent of the same name supplies no activity"
+            );
+
+            // A call inside the interval: no write, but later activity.
+            assert!(
+                !touch_agent(&cx, &pool, agent_a)
+                    .await
+                    .into_result()
+                    .expect("throttled touch")
+            );
+            assert_eq!(
+                read_agent_last_active_for_test(&cx, &pool, agent_a).await,
+                written_a,
+                "a call inside the interval must not write"
+            );
+            let seen = activity(key_a.clone(), message_reached).await;
+            assert!(
+                seen.is_some_and(|seen| seen > message_reached),
+                "a call after the message must count as later activity: {seen:?}, message at {message_reached}"
+            );
+
+            // Recovery of another database keeps it; a write covers it.
+            forget_agent_calls_after_recovery(Path::new("/tmp/atc-calls-other.db"));
+            assert_eq!(activity(key_a.clone(), message_reached).await, seen);
+            agent_touch_throttle().remove(&(agent_touch_throttle_key(&pool), agent_a));
+            assert!(
+                touch_agent(&cx, &pool, agent_a)
+                    .await
+                    .into_result()
+                    .expect("touch after the interval")
+            );
+            let rewritten = read_agent_last_active_for_test(&cx, &pool, agent_a).await;
+            assert!(rewritten >= seen.expect("seen"));
+            assert_eq!(latest_agent_call(&pool, agent_a), None);
+            assert_eq!(activity(key_a, message_reached).await, Some(rewritten));
+        });
     }
 
     /// GH#334: `touch_agent` writes `last_active_ts` through immediately, at

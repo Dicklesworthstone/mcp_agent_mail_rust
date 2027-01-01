@@ -4383,6 +4383,11 @@ impl DbPool {
         sample_registered_pool_stats();
     }
 
+    /// The canonical database file recovery retires this pool by, if any.
+    pub(crate) fn sqlite_identity_path(&self) -> Option<&Path> {
+        self.sqlite_identity.as_deref()
+    }
+
     fn retire_runtime_state_after_recovery(&self, trigger_error: &str) {
         if let Some(identity) = self.sqlite_identity.as_deref() {
             retire_cached_runtime_state_after_recovery(identity, trigger_error);
@@ -6680,6 +6685,9 @@ fn retire_cached_runtime_state_after_recovery_with_owner(
     for pool in &retired_pools {
         pool.close();
     }
+    // Calls remembered for activity reads name agents by numeric id, which
+    // the replacement may assign to others; no closed pool records more.
+    crate::queries::forget_agent_calls_after_recovery(identity);
     let namespace = sqlite_identity_cache_namespace(identity);
     for generation in &retired_generations {
         crate::cache::read_cache().invalidate_scope(&format!("{namespace}@{generation}"));
@@ -35807,6 +35815,94 @@ mod tests {
             schema_version(),
             created + 2,
             "creating and dropping the trigger are two schema changes"
+        );
+    }
+
+    /// br-j08cq: recovery forgets the calls remembered for a replaced
+    /// database (its agents may get other ids), and a retired pool can
+    /// remember no more.
+    #[test]
+    fn recovery_forgets_remembered_agent_calls_of_the_replaced_database() {
+        use crate::queries;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = DbPoolConfig {
+            database_url: mcp_agent_mail_core::disk::sqlite_url_from_path(
+                &dir.path().join("calls.sqlite3"),
+            ),
+            storage_root: Some(dir.path().join("storage")),
+            min_connections: 0,
+            max_connections: 1,
+            run_migrations: true,
+            warmup_connections: 0,
+            ..Default::default()
+        };
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let cx = Cx::for_testing();
+        let pool = get_or_create_pool(&config).expect("mailbox pool");
+        let (project_key, agent_id, written) = runtime.block_on(async {
+            let project = queries::ensure_project(&cx, &pool, "/tmp/recovery-calls")
+                .await
+                .into_result()
+                .expect("ensure project");
+            let agent = queries::register_agent(
+                &cx,
+                &pool,
+                project.id.expect("project id"),
+                "BlueLake",
+                "codex-cli",
+                "gpt-5",
+                None,
+                None,
+                None,
+            )
+            .await
+            .into_result()
+            .expect("register agent");
+            let agent_id = agent.id.expect("agent id");
+            queries::touch_agent(&cx, &pool, agent_id)
+                .await
+                .into_result()
+                .expect("first touch");
+            let written = queries::get_agent_by_id_fresh(&cx, &pool, agent_id)
+                .await
+                .into_result()
+                .expect("agent row")
+                .last_active_ts;
+            (project.human_key, agent_id, written)
+        });
+        let activity = |pool: &DbPool, at: i64| {
+            runtime
+                .block_on(queries::get_atc_agent_activity(
+                    &cx,
+                    pool,
+                    &project_key,
+                    "BlueLake",
+                    at,
+                ))
+                .into_result()
+                .expect("activity read")
+        };
+        let message_reached = crate::now_micros();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        queries::note_agent_call(&pool, agent_id);
+        assert!(
+            activity(&pool, message_reached).is_some_and(|seen| seen > message_reached),
+            "the remembered call is later activity"
+        );
+
+        let identity = pool.sqlite_identity.clone().expect("file identity");
+        retire_cached_runtime_state_after_recovery(&identity, "remembered calls test");
+        assert!(pool.is_closed());
+        queries::note_agent_call(&pool, agent_id);
+        let replacement = get_or_create_pool(&config).expect("post-recovery pool");
+        assert!(!replacement.is_closed());
+        assert_eq!(
+            activity(&replacement, message_reached),
+            Some(written),
+            "recovery must forget the calls, and the retired pool must remember none"
         );
     }
 

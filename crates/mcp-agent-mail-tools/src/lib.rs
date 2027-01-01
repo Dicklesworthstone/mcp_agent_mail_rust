@@ -1944,6 +1944,9 @@ pub mod tool_util {
     /// pool. Optional bookkeeping uses only a hot authoritative pool and
     /// immediate write admission. A completed read must not start recovery or
     /// wait behind it to update a best-effort activity timestamp.
+    ///
+    /// A read inside the touch interval is remembered without a write, as
+    /// `touch_agent` remembers one (br-j08cq).
     pub(crate) async fn touch_acting_agent_after_live_read(
         ctx: &McpContext,
         read_pool: &DbPool,
@@ -1952,10 +1955,11 @@ pub mod tool_util {
         let Some(agent_id) = agent_id.filter(|id| *id > 0) else {
             return;
         };
-        if acts_for_operator(ctx)
-            || ensure_request_live(ctx).is_err()
-            || !mcp_agent_mail_db::queries::agent_touch_due(read_pool, agent_id)
-        {
+        if acts_for_operator(ctx) || ensure_request_live(ctx).is_err() {
+            return;
+        }
+        if !mcp_agent_mail_db::queries::agent_touch_due(read_pool, agent_id) {
+            mcp_agent_mail_db::queries::note_agent_call(read_pool, agent_id);
             return;
         }
         let Some(activity) = mcp_agent_mail_db::write_barrier::try_begin_write_activity() else {
