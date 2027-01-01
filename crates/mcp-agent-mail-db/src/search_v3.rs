@@ -2151,9 +2151,101 @@ pub(crate) fn search_private_snapshot(
 ) -> Result<Vec<PlannerResult>, String> {
     let cancelled = cx.map(|cx| cx as &dyn BackfillCancellation);
     backfill_checkpoint(cancelled)?;
+    let index = private_snapshot_index(db_url, cancelled)?;
+    backfill_checkpoint(cancelled)?;
+    let results = index.bridge.search_inner(query, false)?;
+    backfill_checkpoint(cancelled)?;
+    Ok(results)
+}
+
+/// A private lexical index of one snapshot source. Searches of the same
+/// unchanged source share it (br-v0cwt): building it reads the whole mailbox,
+/// 5.5 s at 203,498 messages, and while a server warms up every search is
+/// answered from a private snapshot.
+struct PrivateSnapshotIndex {
+    /// The source as it was before the build read it, so the index holds
+    /// that state or a later one. `None` for a source whose changes cannot be
+    /// observed (no change clock, no file identity): never shared.
+    source: Option<ObservedLexicalSource>,
+    bridge: TantivyBridge,
     // Keep the corpus on disk: a RAM directory retains every segment even
-    // after the writer's bounded buffer flushes. The private directory lives
-    // until the writer/readers are dropped at the end of this search.
+    // after the writer's bounded buffer flushes. The directory goes when the
+    // last search using the index drops it; the bridge is dropped first.
+    _directory: tempfile::TempDir,
+}
+
+/// Indexes kept per process, and how long one may stay unused: enough for a
+/// warm-up's searches, not a copy of the mailbox kept for good.
+const PRIVATE_SNAPSHOT_INDEX_LIMIT: usize = 4;
+const PRIVATE_SNAPSHOT_INDEX_IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct CachedPrivateSnapshotIndex {
+    index: Arc<PrivateSnapshotIndex>,
+    last_used: std::time::Instant,
+}
+
+static PRIVATE_SNAPSHOT_INDEXES: Mutex<Vec<CachedPrivateSnapshotIndex>> = Mutex::new(Vec::new());
+/// One build at a time, so searches that arrive together share one index.
+static PRIVATE_SNAPSHOT_BUILD: Mutex<()> = Mutex::new(());
+
+fn private_snapshot_index(
+    db_url: &str,
+    cancelled: Option<&dyn BackfillCancellation>,
+) -> Result<Arc<PrivateSnapshotIndex>, String> {
+    let Some(source) = private_snapshot_source(db_url, cancelled)? else {
+        return build_private_snapshot_index(db_url, None, cancelled);
+    };
+    if let Some(index) = cached_private_snapshot_index(&source) {
+        return Ok(index);
+    }
+    let build = private_snapshot_build_lock(cancelled)?;
+    // A search that waited here finds the index the previous holder built.
+    if let Some(index) = cached_private_snapshot_index(&source) {
+        return Ok(index);
+    }
+    let index = build_private_snapshot_index(db_url, Some(source), cancelled)?;
+    remember_private_snapshot_index(&index);
+    drop(build);
+    Ok(index)
+}
+
+/// The identity the live index uses to prove itself current: path, logical
+/// generation, change clock and file identity. A replaced file can keep the
+/// first three, so its identity counts too.
+fn private_snapshot_source(
+    db_url: &str,
+    cancelled: Option<&dyn BackfillCancellation>,
+) -> Result<Option<ObservedLexicalSource>, String> {
+    if mcp_agent_mail_core::disk::is_sqlite_memory_database_url(db_url) {
+        return Ok(None);
+    }
+    let Some(db_path) = resolve_search_sqlite_path_from_database_url(db_url) else {
+        return Ok(None);
+    };
+    let conn = open_backfill_conn_with_cancellation(&db_path, cancelled)?;
+    let generation = crate::queries::db_generation_id_conn(&conn);
+    let Some(clock) = lexical_change_clock_with_cancellation(&conn, cancelled)? else {
+        return Ok(None);
+    };
+    let Some(file_fingerprint) = sqlite_file_backfill_fingerprint(&db_path) else {
+        return Ok(None);
+    };
+    Ok(Some(ObservedLexicalSource {
+        path: db_path,
+        generation,
+        clock: Some(clock),
+        memory: false,
+        file_fingerprint: Some(file_fingerprint),
+    }))
+}
+
+fn build_private_snapshot_index(
+    db_url: &str,
+    source: Option<ObservedLexicalSource>,
+    cancelled: Option<&dyn BackfillCancellation>,
+) -> Result<Arc<PrivateSnapshotIndex>, String> {
+    #[cfg(test)]
+    count_private_snapshot_build(db_url);
     let directory =
         tempfile::tempdir().map_err(|error| format!("private lexical index: {error}"))?;
     let bridge = TantivyBridge::open_scoped(directory.path(), false)?;
@@ -2167,10 +2259,109 @@ pub(crate) fn search_private_snapshot(
             cancelled,
         )
     })?;
-    backfill_checkpoint(cancelled)?;
-    let results = bridge.search_inner(query, false)?;
-    backfill_checkpoint(cancelled)?;
-    Ok(results)
+    Ok(Arc::new(PrivateSnapshotIndex {
+        source,
+        bridge,
+        _directory: directory,
+    }))
+}
+
+fn cached_private_snapshot_index(
+    source: &ObservedLexicalSource,
+) -> Option<Arc<PrivateSnapshotIndex>> {
+    let mut indexes = PRIVATE_SNAPSHOT_INDEXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let now = std::time::Instant::now();
+    indexes.retain(|cached| now.duration_since(cached.last_used) < PRIVATE_SNAPSHOT_INDEX_IDLE);
+    let index = indexes
+        .iter_mut()
+        .find(|cached| cached.index.source.as_ref() == Some(source))
+        .map(|cached| {
+            cached.last_used = now;
+            Arc::clone(&cached.index)
+        });
+    drop(indexes);
+    index
+}
+
+fn remember_private_snapshot_index(index: &Arc<PrivateSnapshotIndex>) {
+    let Some(source) = index.source.as_ref() else {
+        return;
+    };
+    let mut indexes = PRIVATE_SNAPSHOT_INDEXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // An older state of the same file never answers again.
+    indexes.retain(|cached| {
+        cached
+            .index
+            .source
+            .as_ref()
+            .is_some_and(|cached| cached.path != source.path)
+    });
+    if indexes.len() >= PRIVATE_SNAPSHOT_INDEX_LIMIT
+        && let Some(least_recent) = indexes
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, cached)| cached.last_used)
+            .map(|(position, _)| position)
+    {
+        indexes.remove(least_recent);
+    }
+    indexes.push(CachedPrivateSnapshotIndex {
+        index: Arc::clone(index),
+        last_used: std::time::Instant::now(),
+    });
+}
+
+/// Release private indexes nobody has used for a while. Called when the live
+/// index answers, so a warm-up's index does not outlive the warm-up.
+fn release_idle_private_snapshot_indexes() {
+    let mut indexes = PRIVATE_SNAPSHOT_INDEXES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !indexes.is_empty() {
+        let now = std::time::Instant::now();
+        indexes.retain(|cached| now.duration_since(cached.last_used) < PRIVATE_SNAPSHOT_INDEX_IDLE);
+    }
+}
+
+fn private_snapshot_build_lock(
+    cancelled: Option<&dyn BackfillCancellation>,
+) -> Result<MutexGuard<'static, ()>, String> {
+    loop {
+        match PRIVATE_SNAPSHOT_BUILD.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+            Err(TryLockError::WouldBlock) => {
+                backfill_wait(std::time::Duration::from_millis(10), cancelled)?;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+static PRIVATE_SNAPSHOT_BUILDS: Mutex<std::collections::BTreeMap<String, u64>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn count_private_snapshot_build(db_url: &str) {
+    *PRIVATE_SNAPSHOT_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(db_url.to_string())
+        .or_default() += 1;
+}
+
+#[cfg(test)]
+fn private_snapshot_builds(db_url: &str) -> u64 {
+    PRIVATE_SNAPSHOT_BUILDS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(db_url)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// Record the live source revision without indexing anything (br-ekdk1). A
@@ -2264,6 +2455,7 @@ fn search_database_inner(
         drop(source_guard);
         return search_private_snapshot(cx, db_url, query).map(Some);
     }
+    release_idle_private_snapshot_indexes();
     // Searches queued behind one catch-up share it (br-ekdk1) instead of each
     // committing the index again in turn.
     if !mcp_agent_mail_core::disk::is_sqlite_memory_database_url(db_url)
@@ -6074,6 +6266,172 @@ mod tests {
         assert_eq!(std::fs::read_dir(source.path()).unwrap().count(), 1);
         assert!(!index.path().join("backfill_state.json").exists());
         reset_bridge_for_tests();
+    }
+
+    /// A snapshot source with the real change clock and a logical generation,
+    /// as every current mailbox has them.
+    fn clocked_private_snapshot_source(
+        dir: &std::path::Path,
+        messages: &[(i64, &str, &str, &str, &str)],
+    ) -> String {
+        let db_path = create_test_db(dir, messages);
+        let conn = DbConn::open_file(&db_path).unwrap();
+        for migration in crate::schema::schema_migrations()
+            .into_iter()
+            .filter(|migration| migration.id.starts_with("v29_"))
+        {
+            conn.execute_sync(&migration.up, &[])
+                .expect("install real clock migration");
+        }
+        conn.execute_sync(
+            "CREATE TABLE db_identity (singleton INTEGER PRIMARY KEY, generation_id TEXT NOT NULL)",
+            &[],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "INSERT INTO db_identity VALUES (0, 'snapshot-generation')",
+            &[],
+        )
+        .unwrap();
+        crate::close_db_conn(conn, "clocked snapshot fixture");
+        db_path
+    }
+
+    fn private_snapshot_ids(db_path: &str, text: &str) -> Vec<i64> {
+        let query = PlannerQuery {
+            text: text.to_string(),
+            doc_kind: DocKind::Message,
+            ..Default::default()
+        };
+        search_private_snapshot(None, db_path, &query)
+            .unwrap()
+            .iter()
+            .map(|result| result.id)
+            .collect()
+    }
+
+    #[test]
+    fn private_snapshot_searches_of_an_unchanged_source_share_one_index() {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let one = tempfile::TempDir::new().unwrap();
+        let sequential = clocked_private_snapshot_source(
+            one.path(),
+            &[(1, "sharedphrase", "first body", "normal", "thread-one")],
+        );
+        for _ in 0..3 {
+            assert_eq!(private_snapshot_ids(&sequential, "sharedphrase"), vec![1]);
+        }
+        assert_eq!(
+            private_snapshot_builds(&sequential),
+            1,
+            "three searches of one unchanged source build one index"
+        );
+
+        // Searches that arrive together wait for one build, not one each.
+        let two = tempfile::TempDir::new().unwrap();
+        let together = clocked_private_snapshot_source(
+            two.path(),
+            &[(7, "togetherphrase", "second body", "normal", "thread-two")],
+        );
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert_eq!(private_snapshot_ids(&together, "togetherphrase"), vec![7]);
+                });
+            }
+        });
+        assert_eq!(
+            private_snapshot_builds(&together),
+            1,
+            "four concurrent searches of one unchanged source build one index"
+        );
+        // Each source is answered from its own index.
+        assert_eq!(
+            private_snapshot_ids(&together, "sharedphrase"),
+            [] as [i64; 0]
+        );
+        assert_eq!(
+            private_snapshot_ids(&sequential, "togetherphrase"),
+            [] as [i64; 0]
+        );
+    }
+
+    #[test]
+    fn a_changed_private_snapshot_source_is_never_answered_from_an_older_index() {
+        let _guard = BRIDGE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tmp = tempfile::TempDir::new().unwrap();
+        let db_path = clocked_private_snapshot_source(
+            tmp.path(),
+            &[(1, "firstphrase", "first body", "normal", "thread-one")],
+        );
+        assert_eq!(private_snapshot_ids(&db_path, "firstphrase"), vec![1]);
+        assert_eq!(private_snapshot_builds(&db_path), 1);
+
+        // An edit inside the same file moves its change clock.
+        let conn = DbConn::open_file(&db_path).unwrap();
+        let replacement_path = tmp.path().join("replacement.sqlite3");
+        conn.execute_sync(
+            "VACUUM INTO ?",
+            &[Value::Text(replacement_path.to_str().unwrap().to_string())],
+        )
+        .unwrap();
+        conn.execute_sync(
+            "UPDATE messages SET subject = 'firstbranch' WHERE id = 1",
+            &[],
+        )
+        .unwrap();
+        assert_eq!(private_snapshot_ids(&db_path, "firstbranch"), vec![1]);
+        assert_eq!(
+            private_snapshot_ids(&db_path, "firstphrase"),
+            [] as [i64; 0]
+        );
+        assert_eq!(
+            private_snapshot_builds(&db_path),
+            2,
+            "the edited source is indexed again, once"
+        );
+
+        // A restored file can keep the generation and every clock value; only
+        // its file identity tells it apart.
+        let replacement = DbConn::open_file(replacement_path.to_str().unwrap()).unwrap();
+        replacement
+            .execute_sync(
+                "UPDATE messages SET subject = 'restoredbranch' WHERE id = 1",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            lexical_change_clock(&conn).unwrap(),
+            lexical_change_clock(&replacement).unwrap()
+        );
+        assert_eq!(
+            crate::queries::db_generation_id_conn(&conn),
+            crate::queries::db_generation_id_conn(&replacement)
+        );
+        conn.execute_raw("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+        replacement
+            .execute_raw("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        crate::close_db_conn(conn, "source before replacement");
+        crate::close_db_conn(replacement, "replacement before promotion");
+        let before = sqlite_file_backfill_fingerprint(&db_path).unwrap();
+        std::fs::rename(&db_path, tmp.path().join("retained-original.sqlite3")).unwrap();
+        std::fs::rename(&replacement_path, &db_path).unwrap();
+        assert_ne!(
+            before,
+            sqlite_file_backfill_fingerprint(&db_path).unwrap(),
+            "the fixture must replace the actual source file"
+        );
+        assert_eq!(private_snapshot_ids(&db_path, "restoredbranch"), vec![1]);
+        assert_eq!(
+            private_snapshot_ids(&db_path, "firstbranch"),
+            [] as [i64; 0]
+        );
+        assert_eq!(private_snapshot_builds(&db_path), 3);
     }
 
     #[test]
