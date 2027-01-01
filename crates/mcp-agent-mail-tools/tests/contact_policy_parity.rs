@@ -722,6 +722,7 @@ fn test_shared_reservation_allows_auto_but_not_contacts_only() {
                 Some(false),
                 Some(scenario.to_string()),
                 None,
+                None,
             )
             .await
             .expect("shared non-exclusive reservation");

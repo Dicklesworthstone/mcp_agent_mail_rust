@@ -103,6 +103,7 @@ fn test_empty_paths_error() {
             None,
             None,
             None,
+            None,
         )
         .await
         .expect_err("empty paths should fail");
@@ -159,6 +160,7 @@ fn test_reservation_conflict_response_structure() {
             Some(true),
             Some("test".to_string()),
             None,
+            None,
         )
         .await
         .expect("initial reservation should succeed");
@@ -179,6 +181,7 @@ fn test_reservation_conflict_response_structure() {
             Some(3600),
             Some(true),
             Some("test".to_string()),
+            None,
             None,
         )
         .await
@@ -273,6 +276,7 @@ fn test_glob_pattern_conflict() {
             Some(true),
             Some("test".to_string()),
             None,
+            None,
         )
         .await
         .expect("glob reservation should succeed");
@@ -286,6 +290,7 @@ fn test_glob_pattern_conflict() {
             Some(3600),
             Some(true),
             Some("test".to_string()),
+            None,
             None,
         )
         .await
@@ -378,6 +383,7 @@ fn test_granted_response_structure() {
             Some(3600),
             Some(true),
             Some("test".to_string()),
+            None,
             None,
         )
         .await

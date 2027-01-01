@@ -539,6 +539,59 @@ fn sc_file_reservations_db_parity() {
     assert_eq!(shared, 1, "--shared asks for a shared hold");
 }
 
+/// GH #444: `reserve --all-or-nothing` reserves nothing while any path is held;
+/// without the option the free path is reserved, as before.
+#[test]
+fn sc_file_reservations_all_or_nothing_reserves_nothing_while_a_path_is_held() {
+    let env = TestEnv::new();
+    let conn = init_schema(&env.db_path);
+    insert_project(&conn, 1, "test-proj", "/tmp/test-proj");
+    insert_agent(&conn, 1, 1, "BlueLake", "claude-code", "opus-4.6");
+    insert_agent(&conn, 2, 1, "RedFox", "claude-code", "opus-4.6");
+    drop(conn);
+
+    let reserve = |agent: &str, extra: &[&str]| {
+        let mut args = vec!["file_reservations", "reserve", "test-proj", agent];
+        args.extend(extra);
+        let out = run_am(&env.base_env(), &args);
+        assert!(
+            out.status.success(),
+            "reserve {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        out
+    };
+    let active = |agent_id: i64| -> Vec<String> {
+        env.open_conn()
+            .query_sync(
+                "SELECT path_pattern FROM file_reservations \
+                 WHERE agent_id = ? AND released_ts IS NULL ORDER BY path_pattern",
+                &[SqlValue::BigInt(agent_id)],
+            )
+            .unwrap()
+            .iter()
+            .map(|r| r.get_named::<String>("path_pattern").unwrap())
+            .collect()
+    };
+
+    reserve("RedFox", &["src/a.txt"]);
+    assert_eq!(active(2), vec!["src/a.txt"]);
+
+    let out = reserve("BlueLake", &["src/a.txt", "src/b.txt", "--all-or-nothing"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("\"conflicts\"") && stdout.contains("RedFox"),
+        "the refusal names the holder: {stdout}"
+    );
+    assert!(
+        active(1).is_empty(),
+        "a refused request must reserve nothing"
+    );
+
+    reserve("BlueLake", &["src/a.txt", "src/b.txt"]);
+    assert_eq!(active(1), vec!["src/b.txt"]);
+}
+
 /// SC-6: CLI file_reservations release produces same effect as MCP release.
 #[test]
 fn sc_file_reservations_release_db_parity() {

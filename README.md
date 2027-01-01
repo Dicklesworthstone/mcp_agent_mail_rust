@@ -1005,6 +1005,15 @@ Keys recorded before the normalized path-set fingerprint update can return
 `IDEMPOTENCY_KEY_CONFLICT` after an upgrade, even within their retention window.
 The original grants remain unchanged; inspect them before making a new attempt.
 
+`file_reservation_paths` also accepts `all_or_nothing: true` (CLI:
+`am file_reservations reserve … --all-or-nothing`). When any requested path is
+held, no reservation is created and the response lists the conflicts with an
+empty `granted`, so an agent that needs every path never ends up holding some of
+them. An agent picking its own work can then reserve first and claim second:
+reserve with the bead id as the reason, and on a refusal pick another bead.
+Without the option, the free paths are granted and the held ones reported, as
+before. With a key, the option is part of the request a retry must repeat.
+
 ### Agent identities
 
 **Check the specific operation before a transcript-visible registration.**

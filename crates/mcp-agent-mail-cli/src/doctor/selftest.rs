@@ -680,6 +680,7 @@ fn run_selftest_sequence_in_process(project_key: &str) -> WriteSelftestReport {
             Some(true),
             Some("doctor write-selftest".to_string()),
             None,
+            None,
         )
         .await
         {

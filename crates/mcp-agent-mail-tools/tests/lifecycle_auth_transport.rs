@@ -287,6 +287,7 @@ fn authorized_lifecycle_transitions_revoke_new_reservations_but_allow_release_an
             Some(true),
             Some("lifecycle test".into()),
             Some("lifecycle-original".into()),
+            None,
         )
         .await
         .expect("active owner can reserve");
@@ -333,6 +334,7 @@ fn authorized_lifecycle_transitions_revoke_new_reservations_but_allow_release_an
                     Some(true),
                     Some("new work".into()),
                     None,
+                    None,
                 )
                 .await
                 .expect_err("inactive owner cannot acquire or reacquire");
@@ -375,6 +377,7 @@ fn authorized_lifecycle_transitions_revoke_new_reservations_but_allow_release_an
                 Some(true),
                 Some("lifecycle test".into()),
                 Some("lifecycle-original".into()),
+                None,
             )
             .await
             .expect("read-only historical replay remains available");
@@ -403,6 +406,7 @@ fn authorized_lifecycle_transitions_revoke_new_reservations_but_allow_release_an
                     vec!["src/restored.rs".into()],
                     Some(3600),
                     Some(true),
+                    None,
                     None,
                     None,
                 )

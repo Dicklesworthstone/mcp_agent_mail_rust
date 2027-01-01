@@ -1936,6 +1936,10 @@ pub enum FileReservationsCommand {
         /// Reason for the reservation.
         #[arg(long, default_value = "")]
         reason: String,
+        /// Reserve every path or none: if any path is held, reserve nothing and
+        /// list the conflicts. By default the free paths are reserved.
+        #[arg(long)]
+        all_or_nothing: bool,
     },
     /// Renew (extend TTL) of existing reservations.
     Renew {
@@ -21743,6 +21747,7 @@ fn handle_file_reservations_mutation_locally(
                 exclusive: _,
                 shared,
                 reason,
+                all_or_nothing,
             } => (
                 "file_reservation_paths",
                 mcp_agent_mail_tools::reservations::file_reservation_paths(
@@ -21754,6 +21759,7 @@ fn handle_file_reservations_mutation_locally(
                     Some(!*shared),
                     Some(reason.clone()),
                     None,
+                    all_or_nothing.then_some(true),
                 )
                 .await,
             ),
@@ -21881,19 +21887,25 @@ fn file_reservations_proxy_request(
             exclusive: _,
             shared,
             reason,
+            all_or_nothing,
         } => {
             let exclusive_val = !*shared;
+            let mut arguments = serde_json::json!({
+                "project_key": project,
+                "agent_name": agent,
+                "paths": paths,
+                "ttl_seconds": ttl,
+                "exclusive": exclusive_val,
+                "reason": reason,
+            });
+            // Sent only when set, so a default request is the one sent before.
+            if *all_or_nothing {
+                arguments["all_or_nothing"] = serde_json::Value::Bool(true);
+            }
             Some((
                 "file_reservation_paths",
                 "file_reservations reserve",
-                serde_json::json!({
-                    "project_key": project,
-                    "agent_name": agent,
-                    "paths": paths,
-                    "ttl_seconds": ttl,
-                    "exclusive": exclusive_val,
-                    "reason": reason,
-                }),
+                arguments,
             ))
         }
         FileReservationsCommand::Renew {
@@ -21952,7 +21964,7 @@ fn emit_proxied_file_reservations_output(
     payload: &serde_json::Value,
 ) {
     match action {
-        FileReservationsCommand::Reserve { .. } => {
+        FileReservationsCommand::Reserve { all_or_nothing, .. } => {
             // Local shape: pretty `{granted, conflicts}` JSON + conflict warning.
             ftui_runtime::ftui_println!(
                 "{}",
@@ -21962,7 +21974,12 @@ fn emit_proxied_file_reservations_output(
                 .get("conflicts")
                 .and_then(serde_json::Value::as_array)
                 .map_or(0, Vec::len);
-            if conflicts > 0 {
+            if conflicts > 0 && *all_or_nothing {
+                output::warn(&format!(
+                    "{conflicts} conflict(s) detected — with --all-or-nothing, no reservation \
+                     was created."
+                ));
+            } else if conflicts > 0 {
                 output::warn(&format!(
                     "{conflicts} conflict(s) detected — conflicting reservations were not created."
                 ));
@@ -78233,6 +78250,7 @@ startup_timeout_sec = 42
                         exclusive,
                         shared,
                         reason,
+                        all_or_nothing,
                     },
             } => {
                 assert_eq!(project, "proj");
@@ -78242,9 +78260,50 @@ startup_timeout_sec = 42
                 assert!(!exclusive); // default false
                 assert!(!shared);
                 assert_eq!(reason, "");
+                assert!(!all_or_nothing);
             }
             other => panic!("expected Reserve, got {other:?}"),
         }
+    }
+
+    /// #444: `--all-or-nothing` reaches the tool, in the local call and in the
+    /// request sent to a running server; without it the request is unchanged.
+    #[test]
+    fn file_reservations_reserve_forwards_all_or_nothing_only_when_set_444() {
+        let parse = |extra: &[&str]| {
+            let mut argv = vec!["am", "file_reservations", "reserve", "proj", "BlueLake"];
+            argv.extend(["src/a.txt", "src/b.txt"]);
+            argv.extend(extra);
+            match Cli::try_parse_from(argv).unwrap().command {
+                Some(Commands::FileReservations { action }) => action,
+                other => panic!("expected file_reservations, got {other:?}"),
+            }
+        };
+        let set = parse(&["--all-or-nothing"]);
+        assert!(matches!(
+            set,
+            FileReservationsCommand::Reserve {
+                all_or_nothing: true,
+                ..
+            }
+        ));
+        let (tool, _, arguments) = file_reservations_proxy_request(&set).expect("proxied");
+        assert_eq!(tool, "file_reservation_paths");
+        assert_eq!(arguments["all_or_nothing"], true);
+        assert_eq!(
+            arguments["paths"],
+            serde_json::json!(["src/a.txt", "src/b.txt"])
+        );
+
+        let unset = parse(&[]);
+        let (_, _, arguments) = file_reservations_proxy_request(&unset).expect("proxied");
+        assert!(
+            !arguments
+                .as_object()
+                .expect("arguments are an object")
+                .contains_key("all_or_nothing"),
+            "a default request must not carry the option: {arguments}"
+        );
     }
 
     #[test]
@@ -83118,6 +83177,7 @@ startup_timeout_sec = 42
                 exclusive: true,
                 shared: false,
                 reason: "br-123".to_string(),
+                all_or_nothing: false,
             },
         );
         let output = capture.drain_to_string();
@@ -83169,6 +83229,7 @@ startup_timeout_sec = 42
                     exclusive: false,
                     shared: true,
                     reason: "shared minimum TTL".to_string(),
+                    all_or_nothing: false,
                 },
             )
             .expect("shared grants may overlap");
@@ -83243,6 +83304,7 @@ startup_timeout_sec = 42
                 exclusive: true,
                 shared: false,
                 reason: "br-orphan".to_string(),
+                all_or_nothing: false,
             },
         );
         let output = capture.drain_to_string();
@@ -83292,6 +83354,7 @@ startup_timeout_sec = 42
                 exclusive: true,
                 shared: false,
                 reason: "overlap test".to_string(),
+                all_or_nothing: false,
             },
         );
         let output = capture.drain_to_string();
@@ -83337,6 +83400,7 @@ startup_timeout_sec = 42
                 exclusive: true,
                 shared: false,
                 reason: "mixed overlap test".to_string(),
+                all_or_nothing: false,
             },
         );
         let output = capture.drain_to_string();
@@ -83396,6 +83460,7 @@ startup_timeout_sec = 42
                 exclusive: true,
                 shared: false,
                 reason: "overlap test".to_string(),
+                all_or_nothing: false,
             },
         );
         let output = capture.drain_to_string();
@@ -83444,6 +83509,7 @@ startup_timeout_sec = 42
                 exclusive: true,
                 shared: false,
                 reason: "glob overlap test".to_string(),
+                all_or_nothing: false,
             },
         );
         let output = capture.drain_to_string();
@@ -84270,6 +84336,7 @@ startup_timeout_sec = 42
                 exclusive: true,
                 shared: false,
                 reason: String::new(),
+                all_or_nothing: false,
             },
         );
         assert!(result.is_err(), "should fail for invalid project");
@@ -84294,6 +84361,7 @@ startup_timeout_sec = 42
                 exclusive: true,
                 shared: false,
                 reason: String::new(),
+                all_or_nothing: false,
             },
         );
         assert!(result.is_err(), "should fail for invalid agent");

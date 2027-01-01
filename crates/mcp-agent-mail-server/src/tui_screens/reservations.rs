@@ -1435,6 +1435,7 @@ impl ReservationsScreen {
             Some(payload.exclusive),
             payload.reason,
             None,
+            None,
         ))
         .map_err(|err| operator_reason(&err))?;
 
@@ -3513,6 +3514,7 @@ mod tests {
                 Some(true),
                 None,
                 None,
+                None,
             ))
             .expect("peer reservation");
             let mut screen = ReservationsScreen::new();
@@ -4186,6 +4188,7 @@ mod tests {
                     Some(true),
                     None,
                     None,
+                    None,
                 ))
                 .expect("file_reservation_paths"),
             )
@@ -4268,6 +4271,7 @@ mod tests {
                     vec!["src/**".to_string(), "docs/**".to_string()],
                     Some(3600),
                     Some(true),
+                    None,
                     None,
                     None,
                 ))

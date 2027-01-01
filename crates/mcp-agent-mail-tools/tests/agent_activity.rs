@@ -274,6 +274,7 @@ async fn grant_lease(ctx: &McpContext, project: &str, path: &str, key: Option<&s
             Some(true),
             None,
             key.map(str::to_string),
+            None,
         )
         .await
         .expect("file_reservation_paths"),

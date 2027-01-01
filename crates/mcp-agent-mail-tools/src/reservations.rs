@@ -108,6 +108,7 @@ struct ReservationAcquireRequest {
     is_exclusive: bool,
     reason_str: String,
     idempotency_key: Option<String>,
+    all_or_nothing: bool,
 }
 
 /// Result of an authoritative, side-effect-free reservation conflict check.
@@ -2344,17 +2345,18 @@ pub async fn check_file_reservation_conflicts(
 /// - `ttl_seconds`: Time to live (min 60s, default: 3600)
 /// - `exclusive`: Exclusive intent (default: true)
 /// - `reason`: Explanation for reservation
+/// - `all_or_nothing`: Grant every path or none (default: false)
 ///
 /// # Returns
 /// Granted reservations and any conflicts
 ///
 /// # Conformance
-/// Python-parity.
+/// Python-parity, plus the Rust-only `idempotency_key` and `all_or_nothing`.
 // idempotency_key (8th arg, br-idempotency-keys-...-h0x9k) pushes this tool over
 // clippy's 7-arg threshold; a params struct would ripple to ~25 callers.
 #[allow(clippy::too_many_arguments)]
 #[tool(
-    description = "Request advisory file reservations (leases) on project-relative paths/globs.\n\nSemantics\n---------\n- Conflicts are reported if an overlapping active exclusive reservation exists held by another agent\n- Glob matching is symmetric (`fnmatchcase(a,b)` or `fnmatchcase(b,a)`), including exact matches\n- When granted, a JSON artifact is written under `file_reservations/<sha1(path)>.json` and the DB is updated\n- TTL must be >= 60 seconds (enforced by the server settings/policy)\n- Server-side enforcement (if enabled) only checks reservations that target mail archive paths\n  such as `agents/`, `messages/`, or `attachments/`; code repo enforcement is via the pre-commit guard\n\nDo / Don't\n----------\nDo:\n- Reserve files before starting edits to signal intent to other agents.\n- Use specific, minimal patterns (e.g., `app/api/*.py`) instead of broad globs.\n- Set a realistic TTL and renew with `renew_file_reservations` if you need more time.\n\nDon't:\n- Reserve the entire repository or very broad patterns (e.g., `**/*`) unless absolutely necessary.\n- Hold long-lived exclusive reservations when you are not actively editing.\n- Ignore conflicts; resolve them by coordinating with holders or waiting for expiry.\n\nParameters\n----------\nproject_key : str\nagent_name : str\npaths : list[str]\n    File paths or glob patterns relative to the project workspace (e.g., \"app/api/*.py\").\nttl_seconds : int\n    Time to live for the file_reservation; expired file_reservations are auto-released.\nexclusive : bool\n    If true, exclusive intent; otherwise shared/observe-only.\nreason : str\n    Optional explanation (helps humans reviewing Git artifacts).\n\nReturns\n-------\ndict\n    { granted: [{id, path_pattern, exclusive, reason, expires_ts}], conflicts: [{path, holders: [...]}] }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"12\",\"method\":\"tools/call\",\"params\":{\"name\":\"file_reservation_paths\",\"arguments\":{\n  \"project_key\":\"/abs/path/backend\",\"agent_name\":\"GreenCastle\",\"paths\":[\"app/api/*.py\"],\n  \"ttl_seconds\":7200,\"exclusive\":true,\"reason\":\"migrations\"\n}}}\n```\n\nIdempotency\n-----------\nidempotency_key : Optional[str]\n    Optional client key that makes this reservation call safe to retry after a\n    timeout. A retry with the same key and identical paths/ttl/exclusive/reason\n    replays the original grant (same reservation ids; no second lease; no second\n    archive write) with \"idempotent_replay\": true. Reusing the key with different\n    arguments returns error type IDEMPOTENCY_KEY_CONFLICT. Keys are scoped per\n    (project, tool) and retained for a configurable window (default 24h;\n    AM_IDEMPOTENCY_RETENTION_SECS). Omit to preserve default behavior."
+    description = "Request advisory file reservations (leases) on project-relative paths/globs.\n\nSemantics\n---------\n- Conflicts are reported if an overlapping active exclusive reservation exists held by another agent\n- Glob matching is symmetric (`fnmatchcase(a,b)` or `fnmatchcase(b,a)`), including exact matches\n- When granted, a JSON artifact is written under `file_reservations/<sha1(path)>.json` and the DB is updated\n- TTL must be >= 60 seconds (enforced by the server settings/policy)\n- Server-side enforcement (if enabled) only checks reservations that target mail archive paths\n  such as `agents/`, `messages/`, or `attachments/`; code repo enforcement is via the pre-commit guard\n\nDo / Don't\n----------\nDo:\n- Reserve files before starting edits to signal intent to other agents.\n- Use specific, minimal patterns (e.g., `app/api/*.py`) instead of broad globs.\n- Set a realistic TTL and renew with `renew_file_reservations` if you need more time.\n\nDon't:\n- Reserve the entire repository or very broad patterns (e.g., `**/*`) unless absolutely necessary.\n- Hold long-lived exclusive reservations when you are not actively editing.\n- Ignore conflicts; resolve them by coordinating with holders or waiting for expiry.\n\nParameters\n----------\nproject_key : str\nagent_name : str\npaths : list[str]\n    File paths or glob patterns relative to the project workspace (e.g., \"app/api/*.py\").\nttl_seconds : int\n    Time to live for the file_reservation; expired file_reservations are auto-released.\nexclusive : bool\n    If true, exclusive intent; otherwise shared/observe-only.\nreason : str\n    Optional explanation (helps humans reviewing Git artifacts).\n\nReturns\n-------\ndict\n    { granted: [{id, path_pattern, exclusive, reason, expires_ts}], conflicts: [{path, holders: [...]}] }\n\nExample\n-------\n```json\n{\"jsonrpc\":\"2.0\",\"id\":\"12\",\"method\":\"tools/call\",\"params\":{\"name\":\"file_reservation_paths\",\"arguments\":{\n  \"project_key\":\"/abs/path/backend\",\"agent_name\":\"GreenCastle\",\"paths\":[\"app/api/*.py\"],\n  \"ttl_seconds\":7200,\"exclusive\":true,\"reason\":\"migrations\"\n}}}\n```\n\nIdempotency\n-----------\nidempotency_key : Optional[str]\n    Optional client key that makes this reservation call safe to retry after a\n    timeout. A retry with the same key and identical paths/ttl/exclusive/reason\n    replays the original grant (same reservation ids; no second lease; no second\n    archive write) with \"idempotent_replay\": true. Reusing the key with different\n    arguments returns error type IDEMPOTENCY_KEY_CONFLICT. Keys are scoped per\n    (project, tool) and retained for a configurable window (default 24h;\n    AM_IDEMPOTENCY_RETENTION_SECS). Omit to preserve default behavior.\n\nAll or nothing\n--------------\nall_or_nothing : Optional[bool]\n    If true, grant every requested path or none. When any path conflicts, no\n    reservation is created and the response lists the conflicts with an empty\n    `granted`, so there is nothing to give back. Default false: the free paths\n    are granted and the held ones reported, as before. With an idempotency_key,\n    the flag is part of the request a retry must repeat."
 )]
 pub async fn file_reservation_paths(
     ctx: &McpContext,
@@ -2365,6 +2367,7 @@ pub async fn file_reservation_paths(
     exclusive: Option<bool>,
     reason: Option<String>,
     idempotency_key: Option<String>,
+    all_or_nothing: Option<bool>,
 ) -> McpResult<String> {
     let agent_name =
         mcp_agent_mail_core::models::normalize_agent_name(&agent_name).unwrap_or(agent_name);
@@ -2427,6 +2430,7 @@ pub async fn file_reservation_paths(
         is_exclusive,
         reason_str,
         idempotency_key,
+        all_or_nothing: all_or_nothing.unwrap_or(false),
     };
     if request.idempotency_key.is_some()
         && let Some(pool) = crate::idempotency::replay_read_pool(ctx).await?
@@ -2463,6 +2467,7 @@ async fn file_reservation_paths_with_pool(
         is_exclusive,
         reason_str,
         idempotency_key,
+        all_or_nothing,
     } = request;
     let project = if replay_only {
         match resolve_existing_project(ctx, &pool, &project_key).await {
@@ -2558,16 +2563,20 @@ async fn file_reservation_paths_with_pool(
         let mut canonical_paths = normalized_paths.clone();
         canonical_paths.sort();
         canonical_paths.dedup();
-        crate::idempotency::compute_fingerprint(
-            "file_reservation_paths",
-            &[
-                ("agent", agent.name.clone()),
-                ("paths", json!(canonical_paths).to_string()),
-                ("ttl", ttl.to_string()),
-                ("exclusive", is_exclusive.to_string()),
-                ("reason", reason_str.clone()),
-            ],
-        )
+        let mut fields = vec![
+            ("agent", agent.name.clone()),
+            ("paths", json!(canonical_paths).to_string()),
+            ("ttl", ttl.to_string()),
+            ("exclusive", is_exclusive.to_string()),
+            ("reason", reason_str.clone()),
+        ];
+        // Only when set, so every key recorded without the option keeps its
+        // fingerprint. A retry that drops or adds the option is a different
+        // request: one may grant what the other refused.
+        if all_or_nothing {
+            fields.push(("all_or_nothing", "true".to_string()));
+        }
+        crate::idempotency::compute_fingerprint("file_reservation_paths", &fields)
     });
     // Resolve a committed claim before live conflict checks can hide it. The
     // original lease may already have expired or been released and replaced by
@@ -2743,6 +2752,12 @@ async fn file_reservation_paths_with_pool(
                 holders,
             });
         }
+    }
+    // All or nothing (#444): one held path refuses the whole request, so the
+    // caller is never left holding part of what it needs. The conflicts are
+    // reported as usual and, with a key, the empty grant is recorded below.
+    if all_or_nothing && !pending_conflicts.is_empty() {
+        paths_to_grant.clear();
     }
 
     // Only resolve agent names if there were actual conflicts.
@@ -4645,6 +4660,7 @@ mod tests {
                 None,
                 None,
                 key.map(str::to_string),
+                None,
             )
             .await
             .expect("reservation tool succeeds"),
@@ -4668,6 +4684,7 @@ mod tests {
                     project_key.clone(),
                     agent.name.clone(),
                     vec!["src/lib.rs".to_string()],
+                    None,
                     None,
                     None,
                     None,
@@ -4764,6 +4781,7 @@ mod tests {
                             None,
                             None,
                             Some("unpublished-winner".to_string()),
+                            None,
                         )
                         .await
                         .expect_err("disk pressure leaves a committed but unpublished winner");
@@ -4784,6 +4802,7 @@ mod tests {
                     None,
                     None,
                     Some("unpublished-winner".to_string()),
+                    None,
                 )
                 .await
                 .expect_err("replay must refresh after the concurrent winner commits");
@@ -4897,6 +4916,7 @@ mod tests {
                     None,
                     None,
                     Some("unpublished-winner".to_string()),
+                    None,
                 )
                 .await
                 .expect_err("guard-suppressed coverage cannot certify a replay");
@@ -4985,6 +5005,7 @@ mod tests {
                     None,
                     None,
                     Some("renew-failure".to_string()),
+                    None,
                 )
                 .await
                 .expect_err("old artifact expiry cannot certify the current renewed lease");
@@ -5188,6 +5209,7 @@ mod tests {
                                 None,
                                 None,
                                 Some("winner-race".to_string()),
+                                None,
                             )
                             .await
                             .expect("competing request commits the key and its lease"),
@@ -5209,6 +5231,7 @@ mod tests {
                     None,
                     None,
                     Some("winner-race".to_string()),
+                    None,
                 )
                 .await;
                 let (winner, enqueued) = observed
@@ -5382,6 +5405,7 @@ mod tests {
                             None,
                             None,
                             Some("lost-reply".to_string()),
+                            None,
                         )
                         .await
                         .expect_err("changed TTL must conflict even when every path is held");
@@ -5488,6 +5512,7 @@ mod tests {
                             is_exclusive: true,
                             reason_str: String::new(),
                             idempotency_key: Some("unseen-read-probe".to_string()),
+                            all_or_nothing: false,
                         },
                         true,
                     )
@@ -5507,6 +5532,7 @@ mod tests {
                         None,
                         None,
                         Some("missing-coverage".to_string()),
+                        None,
                     )
                     .await
                     .expect_err("an old receipt cannot certify missing current coverage")
@@ -5671,6 +5697,7 @@ mod tests {
                     None,
                     None,
                     Some("empty-grant".to_string()),
+                    None,
                 )
                 .await
                 .expect_err("one path containing a separator is distinct from two paths");
@@ -5687,6 +5714,229 @@ mod tests {
                 )
                 .await;
                 assert_eq!(fresh["granted"].as_array().expect("fresh grants").len(), 2);
+            });
+        });
+    }
+
+    async fn all_or_nothing_response(
+        ctx: &McpContext,
+        project_key: &str,
+        agent_name: &str,
+        paths: &[&str],
+        key: Option<&str>,
+        all_or_nothing: Option<bool>,
+    ) -> McpResult<Value> {
+        file_reservation_paths(
+            ctx,
+            project_key.to_string(),
+            agent_name.to_string(),
+            paths.iter().map(|path| (*path).to_string()).collect(),
+            None,
+            None,
+            None,
+            key.map(str::to_string),
+            all_or_nothing,
+        )
+        .await
+        .map(|json| serde_json::from_str(&json).expect("reservation response JSON"))
+    }
+
+    async fn active_paths_of(
+        cx: &Cx,
+        pool: &DbPool,
+        project_id: i64,
+        agent_id: i64,
+    ) -> Vec<String> {
+        let mut paths: Vec<String> = queries::get_active_reservations(cx, pool, project_id)
+            .await
+            .into_result()
+            .expect("active rows")
+            .into_iter()
+            .filter(|row| row.agent_id == agent_id)
+            .map(|row| row.path_pattern)
+            .collect();
+        paths.sort();
+        paths
+    }
+
+    /// #444: one held path refuses the whole request, and nothing is created;
+    /// without the option the free path is granted, as before.
+    #[test]
+    fn all_or_nothing_grants_nothing_while_any_path_is_held_444() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let project_key = format!("/tmp/reservation-all-or-nothing-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let project_id = project.id.expect("project id");
+                let caller = register_agent(&cx, &pool, project_id, "SwiftSpring").await;
+                let peer = register_agent(&cx, &pool, project_id, "CobaltGoose").await;
+                let caller_id = caller.id.expect("caller id");
+                let ctx = McpContext::new(cx.clone(), 1);
+                keyed_reservation_response(&ctx, &project_key, &peer.name, &["src/a.txt"], None)
+                    .await;
+                let both = ["src/a.txt", "src/b.txt"];
+
+                let refused = all_or_nothing_response(
+                    &ctx,
+                    &project_key,
+                    &caller.name,
+                    &both,
+                    None,
+                    Some(true),
+                )
+                .await
+                .expect("a refusal is a normal response");
+                assert!(
+                    refused["granted"].as_array().expect("grants").is_empty(),
+                    "a held path must refuse every path: {refused}"
+                );
+                let conflicts = refused["conflicts"].as_array().expect("conflicts");
+                assert_eq!(conflicts.len(), 1, "{refused}");
+                assert_eq!(conflicts[0]["path"], "src/a.txt");
+                assert_eq!(conflicts[0]["holders"][0]["agent"], peer.name.as_str());
+                assert!(
+                    active_paths_of(&cx, &pool, project_id, caller_id)
+                        .await
+                        .is_empty(),
+                    "a refused request must create no reservation"
+                );
+
+                let free = ["src/c.txt", "src/d.txt"];
+                let granted = all_or_nothing_response(
+                    &ctx,
+                    &project_key,
+                    &caller.name,
+                    &free,
+                    None,
+                    Some(true),
+                )
+                .await
+                .expect("free paths");
+                assert_eq!(granted["granted"].as_array().expect("grants").len(), 2);
+                assert_eq!(granted["conflicts"], json!([]));
+
+                for unset in [None, Some(false)] {
+                    let partial = all_or_nothing_response(
+                        &ctx,
+                        &project_key,
+                        &caller.name,
+                        &both,
+                        None,
+                        unset,
+                    )
+                    .await
+                    .expect("default request");
+                    assert_eq!(
+                        partial["granted"].as_array().expect("grants").len(),
+                        1,
+                        "without the option the free path is granted: {partial}"
+                    );
+                    assert_eq!(partial["granted"][0]["path_pattern"], "src/b.txt");
+                    assert_eq!(partial["conflicts"].as_array().expect("conflicts").len(), 1);
+                }
+                assert_eq!(
+                    active_paths_of(&cx, &pool, project_id, caller_id).await,
+                    vec!["src/b.txt", "src/c.txt", "src/d.txt"]
+                );
+            });
+        });
+    }
+
+    /// #444: a keyed refusal is recorded, so a retry after the holder leaves
+    /// replays it instead of acquiring; the option is part of the request, and
+    /// an explicit `false` is the same request as leaving it out.
+    #[test]
+    fn all_or_nothing_refusal_replays_and_the_option_is_part_of_the_key_444() {
+        with_serialized_reservations(|| {
+            run_async(|cx| async move {
+                let pool = get_db_pool().expect("db pool");
+                let project_key =
+                    format!("/tmp/reservation-all-or-nothing-key-{}", unique_suffix());
+                let project = ensure_project(&cx, &pool, &project_key).await;
+                let project_id = project.id.expect("project id");
+                let caller = register_agent(&cx, &pool, project_id, "SwiftSpring").await;
+                let peer = register_agent(&cx, &pool, project_id, "CobaltGoose").await;
+                let caller_id = caller.id.expect("caller id");
+                let ctx = McpContext::new(cx.clone(), 1);
+                let both = ["src/a.txt", "src/b.txt"];
+                keyed_reservation_response(&ctx, &project_key, &peer.name, &["src/a.txt"], None)
+                    .await;
+
+                let first = all_or_nothing_response(
+                    &ctx,
+                    &project_key,
+                    &caller.name,
+                    &both,
+                    Some("aon"),
+                    Some(true),
+                )
+                .await
+                .expect("keyed refusal");
+                assert_eq!(first["granted"], json!([]));
+                release_file_reservations(&ctx, project_key.clone(), peer.name, None, None)
+                    .await
+                    .expect("peer release");
+
+                let replay = all_or_nothing_response(
+                    &ctx,
+                    &project_key,
+                    &caller.name,
+                    &both,
+                    Some("aon"),
+                    Some(true),
+                )
+                .await
+                .expect("keyed retry");
+                assert_eq!(replay["idempotent_replay"], true, "{replay}");
+                assert!(
+                    replay["granted"].as_array().expect("grants").is_empty(),
+                    "a retry must replay the refusal: {replay}"
+                );
+                assert_eq!(
+                    active_paths_of(&cx, &pool, project_id, caller_id).await,
+                    Vec::<String>::new()
+                );
+
+                for changed in [None, Some(false)] {
+                    let error = all_or_nothing_response(
+                        &ctx,
+                        &project_key,
+                        &caller.name,
+                        &both,
+                        Some("aon"),
+                        changed,
+                    )
+                    .await
+                    .expect_err("dropping the option changes the request");
+                    assert_eq!(
+                        error.data.expect("typed key conflict")["error"]["type"],
+                        "IDEMPOTENCY_KEY_CONFLICT"
+                    );
+                }
+
+                let plain = all_or_nothing_response(
+                    &ctx,
+                    &project_key,
+                    &caller.name,
+                    &["src/e.txt"],
+                    Some("plain"),
+                    None,
+                )
+                .await
+                .expect("keyed default request");
+                let same = all_or_nothing_response(
+                    &ctx,
+                    &project_key,
+                    &caller.name,
+                    &["src/e.txt"],
+                    Some("plain"),
+                    Some(false),
+                )
+                .await
+                .expect("an explicit false is the same request");
+                assert_eq!(same["idempotent_replay"], true, "{same}");
+                assert_eq!(same["granted"], plain["granted"]);
             });
         });
     }
@@ -5719,6 +5969,7 @@ mod tests {
                             None,
                             Some(exclusive),
                             Some(reason.to_string()),
+                            None,
                             None,
                         )
                         .await
@@ -7203,6 +7454,7 @@ mod tests {
                     Some(true),
                     Some("f1 reconcile holder".to_string()),
                     None,
+                    None,
                 )
                 .await
                 .expect("initial reservation");
@@ -7247,6 +7499,7 @@ mod tests {
                     Some(3600),
                     Some(false),
                     Some("f1 reconcile next access".to_string()),
+                    None,
                     None,
                 )
                 .await
@@ -7301,6 +7554,7 @@ mod tests {
                     Some(3600),
                     Some(true),
                     Some("released-heal holder".to_string()),
+                    None,
                     None,
                 )
                 .await
@@ -7367,6 +7621,7 @@ mod tests {
                     Some(false),
                     Some("released-heal next access".to_string()),
                     None,
+                    None,
                 )
                 .await
                 .expect("second reservation triggers released-row reconcile");
@@ -7413,6 +7668,7 @@ mod tests {
                     vec!["src/**".to_string()],
                     Some(3600),
                     Some(true),
+                    None,
                     None,
                     None,
                 )
@@ -7646,6 +7902,7 @@ mod tests {
                     Some(true),
                     None,
                     None,
+                    None,
                 )
                 .await
                 .expect("holder reserve");
@@ -7656,6 +7913,7 @@ mod tests {
                     vec!["docs/**".to_string()],
                     Some(3600),
                     Some(false),
+                    None,
                     None,
                     None,
                 )
@@ -7739,6 +7997,7 @@ mod tests {
                     Some(true),
                     None,
                     None,
+                    None,
                 )
                 .await
                 .expect("holder reserve");
@@ -7787,6 +8046,7 @@ mod tests {
                     vec!["src/**".to_string()],
                     Some(3600),
                     Some(true),
+                    None,
                     None,
                     None,
                 )
