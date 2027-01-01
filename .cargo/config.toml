@@ -79,4 +79,6 @@ git-fetch-with-cli = false
 protocol = "sparse"
 
 [env]
-RUST_TEST_THREADS = "1"
+# Tests share process-wide state, such as the recovery admission. Forced, because
+# build runners set this variable themselves; `-- --test-threads=N` still wins.
+RUST_TEST_THREADS = { value = "1", force = true }
