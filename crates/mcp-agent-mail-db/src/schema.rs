@@ -6053,7 +6053,42 @@ pub async fn repair_file_reservation_text_timestamps<C: Connection>(
     }
 }
 
+/// Whether a migration pass ends by creating the `trg_inbox_stats_insert`
+/// compatibility trigger.
+///
+/// Callers that migrate without the start-up repairs count on the trigger to
+/// keep `inbox_stats` current, so the public entry points create it. Pool
+/// initialization runs those repairs straight after migrating, and they drop
+/// the trigger again: creating it there only changed the schema twice on every
+/// start and every offline command, and each other open connection then had to
+/// read the whole schema again (br-n6wsx).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InboxStatsTrigger {
+    /// Create the trigger if it is missing.
+    Ensure,
+    /// Leave the trigger as it is.
+    Leave,
+}
+
 pub async fn migrate_to_latest<C: Connection>(cx: &Cx, conn: &C) -> Outcome<Vec<String>, SqlError> {
+    migrate_full(cx, conn, InboxStatsTrigger::Ensure).await
+}
+
+/// [`migrate_to_latest`] for pool initialization, whose start-up repairs drop
+/// the `trg_inbox_stats_insert` trigger right after: it leaves the trigger as
+/// it is, so a start with nothing to migrate does not change the schema.
+pub(crate) async fn migrate_to_latest_for_startup<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+) -> Outcome<Vec<String>, SqlError> {
+    migrate_full(cx, conn, InboxStatsTrigger::Leave).await
+}
+
+async fn migrate_full<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    trigger: InboxStatsTrigger,
+) -> Outcome<Vec<String>, SqlError> {
     match init_migrations_table(cx, conn).await {
         Outcome::Ok(()) => {}
         Outcome::Err(e) => return Outcome::Err(e),
@@ -6093,6 +6128,18 @@ pub async fn migrate_to_latest<C: Connection>(cx: &Cx, conn: &C) -> Outcome<Vec<
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     }
+    finish_with_inbox_stats_trigger(cx, conn, applied, trigger).await
+}
+
+async fn finish_with_inbox_stats_trigger<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+    applied: Vec<String>,
+    trigger: InboxStatsTrigger,
+) -> Outcome<Vec<String>, SqlError> {
+    if trigger == InboxStatsTrigger::Leave {
+        return Outcome::Ok(applied);
+    }
     match ensure_inbox_stats_insert_trigger_compat(cx, conn).await {
         Outcome::Ok(()) => Outcome::Ok(applied),
         Outcome::Err(e) => Outcome::Err(e),
@@ -6110,13 +6157,24 @@ pub async fn migrate_to_latest_base<C: Connection>(
     cx: &Cx,
     conn: &C,
 ) -> Outcome<Vec<String>, SqlError> {
-    migrate_base(cx, conn, MigrationAccess::Shared).await
+    migrate_base(cx, conn, MigrationAccess::Shared, InboxStatsTrigger::Ensure).await
+}
+
+/// [`migrate_to_latest_base`] for pool initialization: like
+/// [`migrate_to_latest_for_startup`], it leaves the `trg_inbox_stats_insert`
+/// trigger as it is.
+pub(crate) async fn migrate_to_latest_base_for_startup<C: Connection>(
+    cx: &Cx,
+    conn: &C,
+) -> Outcome<Vec<String>, SqlError> {
+    migrate_base(cx, conn, MigrationAccess::Shared, InboxStatsTrigger::Leave).await
 }
 
 async fn migrate_base<C: Connection>(
     cx: &Cx,
     conn: &C,
     access: MigrationAccess,
+    trigger: InboxStatsTrigger,
 ) -> Outcome<Vec<String>, SqlError> {
     match init_migrations_table(cx, conn).await {
         Outcome::Ok(()) => {}
@@ -6164,12 +6222,7 @@ async fn migrate_base<C: Connection>(
         Outcome::Cancelled(r) => return Outcome::Cancelled(r),
         Outcome::Panicked(p) => return Outcome::Panicked(p),
     }
-    match ensure_inbox_stats_insert_trigger_compat(cx, conn).await {
-        Outcome::Ok(()) => Outcome::Ok(applied),
-        Outcome::Err(e) => Outcome::Err(e),
-        Outcome::Cancelled(r) => Outcome::Cancelled(r),
-        Outcome::Panicked(p) => Outcome::Panicked(p),
-    }
+    finish_with_inbox_stats_trigger(cx, conn, applied, trigger).await
 }
 
 pub async fn migrate_runtime_canonical_followup<C: Connection>(
@@ -6211,7 +6264,14 @@ pub(crate) async fn migrate_private_memory(cx: &Cx, conn: &crate::DbConn) -> Out
             "private memory migrations require a :memory: connection".into(),
         ));
     }
-    match migrate_base(cx, conn, MigrationAccess::PrivateMemory).await {
+    match migrate_base(
+        cx,
+        conn,
+        MigrationAccess::PrivateMemory,
+        InboxStatsTrigger::Ensure,
+    )
+    .await
+    {
         Outcome::Ok(_) => {}
         Outcome::Err(err) => {
             return Outcome::Err(SqlError::Custom(format!(

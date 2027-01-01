@@ -8428,7 +8428,9 @@ async fn run_sqlite_init_once(
             )));
         }
 
-        match schema::migrate_to_latest_base(cx, &*mig_conn).await {
+        // The startup variants leave out the inbox_stats compatibility
+        // trigger: startup_data_repairs below would drop it again (br-n6wsx).
+        match schema::migrate_to_latest_base_for_startup(cx, &*mig_conn).await {
             Outcome::Ok(_) => {}
             Outcome::Err(err) => {
                 // Display omits QueryError.sql. Retain the failing built-in
@@ -8469,7 +8471,7 @@ async fn run_sqlite_init_once(
             )));
         }
 
-        let full_applied = match schema::migrate_to_latest(cx, &canonical_conn).await {
+        let full_applied = match schema::migrate_to_latest_for_startup(cx, &canonical_conn).await {
             Outcome::Ok(applied) => applied,
             Outcome::Err(err) => {
                 return Outcome::Err(SqlError::Custom(format!(
@@ -35740,6 +35742,72 @@ mod tests {
             .expect("initialization succeeds once the reader has finished");
         let reopened = DbConn::open_file(path).expect("reopen the mailbox");
         assert_eq!(count_projects(&reopened), 10, "no committed row is lost");
+    }
+
+    /// br-n6wsx: a start with nothing to migrate leaves the schema as it is.
+    /// The migration passes used to create trg_inbox_stats_insert and the
+    /// startup repairs dropped it again: two schema changes on every start, so
+    /// every other open connection read the whole schema again.
+    #[test]
+    fn a_start_with_nothing_to_migrate_leaves_the_schema_unchanged() {
+        let dir = tempfile::tempdir().expect("temporary mailbox");
+        let db_path = dir.path().join("restart-schema.sqlite3");
+        let path = db_path.to_str().expect("UTF-8 fixture path");
+        let runtime = asupersync::runtime::RuntimeBuilder::current_thread()
+            .build()
+            .expect("build runtime");
+        let cx = Cx::for_testing();
+        let read = |sql: &str, column: &str| -> i64 {
+            let conn = crate::CanonicalDbConn::open_file(path).expect("open the mailbox");
+            conn.query_sync(sql, &[]).expect("read the mailbox schema")[0]
+                .get_named::<i64>(column)
+                .expect("integer value")
+        };
+        let schema_version = || read("PRAGMA schema_version", "schema_version");
+        let insert_triggers = || {
+            read(
+                "SELECT COUNT(*) AS n FROM sqlite_master \
+                 WHERE type = 'trigger' AND name = 'trg_inbox_stats_insert'",
+                "n",
+            )
+        };
+
+        runtime
+            .block_on(run_sqlite_init_once(&cx, path, true))
+            .into_result()
+            .expect("create the mailbox");
+        let created = schema_version();
+        let mut versions = vec![created];
+        for _ in 0..2 {
+            runtime
+                .block_on(run_sqlite_init_once(&cx, path, true))
+                .into_result()
+                .expect("start again");
+            versions.push(schema_version());
+        }
+        assert_eq!(
+            versions,
+            vec![created; 3],
+            "schema version after creating the mailbox and after each later start"
+        );
+        assert_eq!(insert_triggers(), 0, "no start leaves the trigger behind");
+
+        // The probe sees the pair a start used to run: the public migration
+        // entry point still creates the trigger, and the repairs drop it.
+        let conn = DbConn::open_file(path).expect("open the mailbox");
+        runtime
+            .block_on(schema::migrate_to_latest_base(&cx, &conn))
+            .into_result()
+            .expect("migrate through the public entry point");
+        assert_eq!(insert_triggers(), 1, "the public entry point creates it");
+        startup_data_repairs(&conn).expect("startup repairs");
+        drop(conn);
+        assert_eq!(insert_triggers(), 0, "the startup repairs drop it");
+        assert_eq!(
+            schema_version(),
+            created + 2,
+            "creating and dropping the trigger are two schema changes"
+        );
     }
 
     /// GH#333 / br-8r6dl: request-path reads must share one strict query-only
